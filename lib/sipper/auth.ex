@@ -128,35 +128,42 @@ defmodule Sipper.Auth do
          true <- scoped_credentials != [] do
       counts = opts[:counts] || %{}
       key = {scope, challenge.realm, challenge.nonce}
-      nc = if challenge.stale, do: 1, else: Map.get(counts, key, 0) + 1
       cnonce = opts[:cnonce] || :crypto.strong_rand_bytes(16) |> Base.encode16(case: :lower)
       body = opts[:body] || request.body
 
-      case Digest.authorization(
-             challenge,
-             scoped_credentials,
-             request.method,
-             request.request_uri,
-             cnonce: cnonce,
-             nc: nc,
-             body: body
-           ) do
-        "Digest " <> _ = value ->
-          new_request =
-            request
-            |> increment_cseq()
-            |> replace_via_branch(opts[:branch])
-            |> put_auth_header(scope, value)
+      with {:ok, nc} <- Digest.next_nonce_count(Map.get(counts, key, 0)),
+           counts <- bound_counts(counts, key),
+           "Digest " <> _ = value <-
+             Digest.authorization(
+               challenge,
+               scoped_credentials,
+               request.method,
+               request.request_uri,
+               cnonce: cnonce,
+               nc: nc,
+               body: body
+             ) do
+        new_request =
+          request
+          |> increment_cseq()
+          |> replace_via_branch(opts[:branch])
+          |> put_auth_header(scope, value)
 
-          meta = %{scope: scope, challenge: challenge, nc: nc, cnonce: cnonce, key: key}
-          {:ok, new_request, Map.put(counts, key, nc), meta}
-
-        {:error, reason} ->
-          {:error, reason}
+        meta = %{scope: scope, challenge: challenge, nc: nc, cnonce: cnonce, key: key}
+        {:ok, new_request, Map.put(counts, key, nc), meta}
       end
     else
       {:error, reason} -> {:error, reason}
       nil -> {:error, :no_challenge}
+    end
+  end
+
+  @spec bound_counts(map(), {atom(), binary(), binary()}) :: map()
+  defp bound_counts(counts, key) do
+    if map_size(counts) >= 64 and not Map.has_key?(counts, key) do
+      Map.drop(counts, [List.first(Map.keys(counts))])
+    else
+      counts
     end
   end
 

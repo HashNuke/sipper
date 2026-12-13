@@ -33,49 +33,53 @@ defmodule Sipper.Endpoint do
     %{id: Keyword.get(opts, :name, __MODULE__), start: {__MODULE__, :start_link, [opts]}}
   end
 
-  @spec local_port(t()) :: integer()
+  @spec local_port(GenServer.server()) :: integer()
   def local_port(endpoint), do: GenServer.call(endpoint, :local_port)
-  @spec local_ip(t()) :: :inet.ip_address()
+  @spec local_ip(GenServer.server()) :: :inet.ip_address()
   def local_ip(endpoint), do: GenServer.call(endpoint, :local_ip)
 
-  @spec request(t(), binary(), binary(), keyword()) :: {:ok, reference()} | {:error, term()}
+  @spec request(GenServer.server(), binary(), binary(), keyword()) ::
+          {:ok, reference()} | {:error, term()}
   def request(endpoint, method, target, opts) do
     GenServer.call(endpoint, {:request, method, target, opts, self()}, 15_000)
   end
 
-  @spec request_message(t(), Sipper.Message.t(), keyword()) ::
+  @spec request_message(GenServer.server(), Sipper.Message.t(), keyword()) ::
           {:ok, reference()} | {:error, term()}
   def request_message(endpoint, message, opts) do
     GenServer.call(endpoint, {:request_message, message, opts, self()}, 15_000)
   end
 
-  @spec cancel(t(), reference()) :: {:ok, reference()} | {:error, atom()}
+  @spec cancel(GenServer.server(), reference()) :: {:ok, reference()} | {:error, atom()}
   def cancel(endpoint, invite_ref) do
     GenServer.call(endpoint, {:cancel, invite_ref}, 5_000)
   end
 
-  @spec ack(t(), reference(), Sipper.Message.t(), keyword()) :: {:ok, map()} | {:error, atom()}
+  @spec ack(GenServer.server(), reference(), Sipper.Message.t(), keyword()) ::
+          {:ok, map()} | {:error, atom()}
   def ack(endpoint, invite_ref, response, opts) do
     GenServer.call(endpoint, {:ack, invite_ref, response, opts, self()}, 5_000)
   end
 
-  @spec bye(t(), Sipper.Dialog.t(), keyword()) :: {:ok, reference()} | {:error, term()}
+  @spec bye(GenServer.server(), Sipper.Dialog.t(), keyword()) ::
+          {:ok, reference()} | {:error, term()}
   def bye(endpoint, dialog, opts) do
     GenServer.call(endpoint, {:bye, dialog, opts, self()}, 5_000)
   end
 
-  @spec dialog(t(), reference(), Sipper.Message.t()) ::
+  @spec dialog(GenServer.server(), reference(), Sipper.Message.t()) ::
           {:ok, Sipper.Dialog.t()} | {:error, atom()}
   def dialog(endpoint, invite_ref, response) do
     GenServer.call(endpoint, {:dialog, invite_ref, response}, 5_000)
   end
 
-  @spec request_info(t(), reference()) :: {:ok, map()} | {:error, atom()}
+  @spec request_info(GenServer.server(), reference()) :: {:ok, map()} | {:error, atom()}
   def request_info(endpoint, ref) do
     GenServer.call(endpoint, {:request_info, ref}, 5_000)
   end
 
-  @spec respond(t(), term(), Sipper.Message.t()) :: {:ok, Sipper.Message.t()} | {:error, atom()}
+  @spec respond(GenServer.server(), term(), Sipper.Message.t()) ::
+          {:ok, Sipper.Message.t()} | {:error, atom()}
   def respond(endpoint, server_key, %Message{} = response) do
     GenServer.call(endpoint, {:respond, server_key, response}, 5_000)
   end
@@ -562,7 +566,7 @@ defmodule Sipper.Endpoint do
   end
 
   @spec authenticate_retry(term(), term(), term(), term(), term()) :: term()
-  defp authenticate_retry(state, _key, record, response, effects) do
+  defp authenticate_retry(state, key, record, response, effects) do
     with %{attempts: attempts} = auth when not is_nil(auth) <- record.auth,
          true <- active_request?(state, record),
          true <- Enum.any?(effects, &match?({:deliver, ^response}, &1)),
@@ -577,7 +581,7 @@ defmodule Sipper.Endpoint do
          challenge_key = {scope, challenge.realm},
          true <- challenge.stale or not MapSet.member?(auth.rejected, challenge_key),
          true <- attempts < Sipper.Auth.max_retries(),
-         counts = Map.merge(state.nonce_counts, auth.counts),
+         counts = Map.merge(auth.counts, state.nonce_counts),
          {:ok, request, counts, _meta} <-
            Sipper.Auth.retry_request(record.request, response, auth.credentials,
              branch: new_branch(state),
@@ -609,11 +613,15 @@ defmodule Sipper.Endpoint do
       }
 
       new_record = sync_timers(new_record)
+      old_record = sync_timers(record)
       send_datagram(state, record.destination, request)
 
       state = %{
         state
-        | transactions: Map.put(state.transactions, new_key, new_record),
+        | transactions:
+            state.transactions
+            |> Map.put(key, old_record)
+            |> Map.put(new_key, new_record),
           by_ref: Map.put(state.by_ref, new_ref, new_record),
           nonce_counts: counts
       }
@@ -663,14 +671,20 @@ defmodule Sipper.Endpoint do
         state = %{state | transactions: Map.delete(state.transactions, key)}
         state = purge_invite_acks(state, record)
 
-        case Map.get(state.by_ref, record.ref) do
-          ^record -> %{state | by_ref: Map.delete(state.by_ref, record.ref)}
-          _newer -> state
+        if active_request?(state, record) do
+          %{state | by_ref: Map.delete(state.by_ref, record.ref)}
+        else
+          state
         end
 
       _ ->
         record = sync_timers(record)
-        by_ref = Map.put(state.by_ref, record.ref, record)
+
+        by_ref =
+          if active_request?(state, record),
+            do: Map.put(state.by_ref, record.ref, record),
+            else: state.by_ref
+
         %{state | transactions: Map.put(state.transactions, key, record), by_ref: by_ref}
     end
   end
@@ -798,7 +812,15 @@ defmodule Sipper.Endpoint do
     case find_server(state, %{cancel | method: "INVITE"}, Message.top_via_branch(cancel)) do
       {:ok, _key, record} ->
         notify_handler(state, {:cancel, cancel, record.tx.request})
-        response = prepare_response(Message.response(cancel, 200, "OK", []), cancel, source)
+
+        response =
+          prepare_response(
+            Message.response(cancel, 200, "OK", []),
+            cancel,
+            source,
+            state.id_source.()
+          )
+
         send_response(state, source, response)
         state
 
@@ -807,7 +829,8 @@ defmodule Sipper.Endpoint do
           prepare_response(
             Message.response(cancel, 481, "Call/Transaction Does Not Exist", []),
             cancel,
-            source
+            source,
+            state.id_source.()
           )
 
         send_response(state, source, response)
@@ -828,14 +851,22 @@ defmodule Sipper.Endpoint do
       pid: nil,
       timer_refs: %{},
       trying_ref: nil,
-      started_at: System.monotonic_time(:millisecond)
+      started_at: System.monotonic_time(:millisecond),
+      to_tag: state.id_source.()
     }
 
     state = %{state | servers: Map.put(state.servers, key, record)}
 
     state =
       if request.method == "INVITE" do
-        trying = prepare_response(Message.response(request, 100, "Trying", []), request, source)
+        trying =
+          prepare_response(
+            Message.response(request, 100, "Trying", []),
+            request,
+            source,
+            record.to_tag
+          )
+
         {tx, effects} = Transaction.respond(tx, trying)
         apply_server_effects(state, key, %{record | tx: tx}, effects)
       else
@@ -898,17 +929,25 @@ defmodule Sipper.Endpoint do
     %{record | trying_ref: nil}
   end
 
-  @spec prepare_response(term(), term(), term()) :: term()
-  defp prepare_response(response, request, {source_ip, source_port}) do
+  @spec prepare_response(
+          Sipper.Message.t(),
+          Sipper.Message.t(),
+          {:inet.ip_address(), integer()},
+          binary() | nil
+        ) :: Sipper.Message.t()
+  defp prepare_response(response, request, source, to_tag \\ nil)
+
+  defp prepare_response(response, request, {source_ip, source_port}, to_tag) do
     response
-    |> ensure_to_tag(request)
+    |> ensure_to_tag(to_tag)
     |> UDPTransport.add_received_rport(request, source_ip, source_port)
   end
 
-  @spec ensure_to_tag(term(), term()) :: term()
-  defp ensure_to_tag(%Message{status: 100} = response, _request), do: response
+  @spec ensure_to_tag(Sipper.Message.t(), binary() | nil) :: Sipper.Message.t()
+  defp ensure_to_tag(%Message{status: 100} = response, _to_tag), do: response
+  defp ensure_to_tag(response, nil), do: response
 
-  defp ensure_to_tag(response, request) do
+  defp ensure_to_tag(response, to_tag) do
     case Message.get(response, "To") do
       nil ->
         response
@@ -917,17 +956,9 @@ defmodule Sipper.Endpoint do
         if Message.to_tag(%{response | headers: [{"To", to} | response.headers]}) do
           response
         else
-          Message.put(response, "To", to <> ";tag=sipper-" <> tag_for(request))
+          Message.put(response, "To", to <> ";tag=" <> to_tag)
         end
     end
-  end
-
-  @spec tag_for(term()) :: term()
-  defp tag_for(request) do
-    :erlang.phash2(
-      {Message.call_id(request), Message.from_tag(request), Message.top_via_branch(request)}
-    )
-    |> Integer.to_string(36)
   end
 
   @spec send_response(term(), term(), term()) :: term()
@@ -1036,7 +1067,13 @@ defmodule Sipper.Endpoint do
       end
 
     {_reply, state} = respond_to_server(state, key, Map.fetch!(state.servers, key), response)
-    state
+
+    if response.status == 200 do
+      dialog_key = {Message.call_id(request), Message.to_tag(request), Message.from_tag(request)}
+      %{state | dialogs: Map.delete(state.dialogs, dialog_key)}
+    else
+      state
+    end
   end
 
   defp default_handler(state, {:request, %Message{method: "CANCEL"} = request, key}) do

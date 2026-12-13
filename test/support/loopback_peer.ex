@@ -13,12 +13,28 @@ defmodule Sipper.TestLoopbackPeer do
 
   alias Sipper.Message
 
+  @type handler ::
+          (Sipper.Message.t() ->
+             nil
+             | Sipper.Message.t()
+             | {:raw, binary()}
+             | {:replies, [Sipper.Message.t() | {:raw, binary()}]}
+             | {:reply, Sipper.Message.t() | nil, handler()})
+
+  @type t :: %__MODULE__{
+          pid: pid(),
+          socket: port(),
+          port: :inet.port_number(),
+          ip: :inet.ip_address()
+        }
+
   defstruct [:pid, :socket, :port, :ip]
 
   @doc """
   Starts a loopback UDP peer. The handler is a one-argument function or a
   `{module, state}` pair whose module implements `handle_request/2`.
   """
+  @spec start(handler() | {module(), term()}, keyword()) :: t()
   def start(handler, opts \\ []) do
     ip = Keyword.get(opts, :ip, {127, 0, 0, 1})
     {:ok, socket} = :gen_udp.open(0, [:binary, active: false, ip: ip, reuseaddr: true])
@@ -28,6 +44,7 @@ defmodule Sipper.TestLoopbackPeer do
     %__MODULE__{pid: pid, socket: socket, port: port, ip: ip}
   end
 
+  @spec requests(t()) :: [Sipper.Message.t()]
   def requests(%__MODULE__{pid: pid}) do
     ref = make_ref()
     send(pid, {:requests, self(), ref})
@@ -39,6 +56,7 @@ defmodule Sipper.TestLoopbackPeer do
     end
   end
 
+  @spec send_message(t(), Sipper.Message.t() | {:raw, binary()}) :: :ok | {:error, :timeout}
   def send_message(%__MODULE__{pid: pid}, message) do
     ref = make_ref()
     send(pid, {:send, message, self(), ref})
@@ -50,6 +68,7 @@ defmodule Sipper.TestLoopbackPeer do
     end
   end
 
+  @spec stop(t()) :: :ok
   def stop(%__MODULE__{pid: pid, socket: socket}) do
     send(pid, :stop)
     :gen_udp.close(socket)
@@ -123,6 +142,8 @@ defmodule Sipper.TestLoopbackPeer do
     {reply, {module, state}}
   end
 
+  @spec response(Sipper.Message.t(), integer(), binary(), [{binary(), binary()}]) ::
+          Sipper.Message.t()
   def response(request, status, reason, extra_headers \\ []) do
     Message.response(request, status, reason, extra_headers)
   end

@@ -13,7 +13,13 @@ defmodule Sipper.Client do
   @type t :: pid()
   @type branch :: binary()
   @type ref :: reference()
-  @type error :: atom() | {:response, Sipper.Message.t()} | {:timeout, atom()} | term()
+  @type error ::
+          atom()
+          | {:response, Sipper.Message.t()}
+          | {:contact_not_registered, Sipper.Message.t()}
+          | {:authentication_challenge, Sipper.Message.t()}
+          | {:timeout, atom()}
+          | {:transport_error, term()}
 
   @spec start_link(keyword()) :: GenServer.on_start()
   defdelegate start_link(opts \\ []), to: Endpoint

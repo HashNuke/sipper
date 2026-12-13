@@ -16,5 +16,15 @@ defmodule Sipper.Registration do
             state: :active,
             response: nil
 
-  @type t :: %__MODULE__{}
+  @type t :: %__MODULE__{
+          client: pid(),
+          aor: binary(),
+          registrar: binary(),
+          contact: binary(),
+          call_id: binary(),
+          cseq: non_neg_integer(),
+          expires: non_neg_integer(),
+          state: :active | :inactive,
+          response: Sipper.Message.t() | nil
+        }
 end

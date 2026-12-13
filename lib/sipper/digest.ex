@@ -326,6 +326,12 @@ defmodule Sipper.Digest do
     hash_hex(algorithm, "#{ha1}:#{nonce}:#{nc_hex(nc)}:#{cnonce}:#{qop}:#{ha2}")
   end
 
+  @doc "Allocates the next nonce count, bounded by the RFC 7616 32-bit field."
+  @spec next_nonce_count(non_neg_integer()) ::
+          {:ok, pos_integer()} | {:error, :nonce_count_exhausted}
+  def next_nonce_count(current) when current < 0xFFFFFFFF, do: {:ok, current + 1}
+  def next_nonce_count(_current), do: {:error, :nonce_count_exhausted}
+
   @doc "Hashes bytes with a supported Digest algorithm."
   @spec hash_hex(binary(), binary()) :: binary()
   def hash_hex(algorithm, data) do

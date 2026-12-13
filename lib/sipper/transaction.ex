@@ -50,7 +50,20 @@ defmodule Sipper.Transaction do
           | {:deliver, Message.t()}
           | {:timeout, atom()}
           | :terminated
-  @type t :: %__MODULE__{}
+  @type t :: %__MODULE__{
+          kind: kind(),
+          state: state(),
+          branch: binary() | nil,
+          request: Sipper.Message.t() | nil,
+          last_response: Sipper.Message.t() | nil,
+          last_ack: Sipper.Message.t() | nil,
+          timers: %{atom() => non_neg_integer()},
+          t1: pos_integer(),
+          t2: pos_integer(),
+          t4: non_neg_integer(),
+          reliable: boolean(),
+          method: binary() | nil
+        }
 
   @doc "Starts a client transaction for a request."
   @spec client(Sipper.Message.t(), keyword()) :: t()
