@@ -34,6 +34,11 @@ defmodule Sipper.Auth do
     Digest.parse_challenges(headers)
   end
 
+  @doc "True when a credential scope may sign a challenge in the given scope."
+  @spec scope_allows?(scope() | nil, scope()) :: boolean()
+  def scope_allows?(nil, _challenge_scope), do: true
+  def scope_allows?(credential_scope, challenge_scope), do: credential_scope == challenge_scope
+
   @doc "Returns the scope for a 401 or 407 response."
   @spec scope(integer()) :: :origin | :proxy | nil
   def scope(401), do: :origin
@@ -57,7 +62,7 @@ defmodule Sipper.Auth do
   defp filter_scope(credentials, scope) do
     credentials
     |> credential_list()
-    |> Enum.filter(fn credential -> Map.get(credential, :scope) in [nil, scope] end)
+    |> Enum.filter(fn credential -> scope_allows?(Map.get(credential, :scope), scope) end)
   end
 
   @spec credentials_for(credentials(), scope(), binary()) :: [credential()]
@@ -65,7 +70,8 @@ defmodule Sipper.Auth do
     credentials
     |> credential_list()
     |> Enum.filter(fn credential ->
-      Map.get(credential, :scope) in [nil, scope] and Map.get(credential, :realm) in [nil, realm]
+      scope_allows?(Map.get(credential, :scope), scope) and
+        Map.get(credential, :realm) in [nil, realm]
     end)
   end
 

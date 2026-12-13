@@ -354,11 +354,22 @@ defmodule Sipper.Transaction do
   end
 
   @spec retransmission(t()) :: {t(), [effect()]}
-  defp retransmission(%__MODULE__{state: :accepted} = tx), do: {tx, []}
+  defp retransmission(%__MODULE__{state: state} = tx) do
+    case absorption_decision(state, tx) do
+      {:absorbed, tx} -> {tx, []}
+      :retransmit -> retransmit_last(tx)
+    end
+  end
 
-  defp retransmission(%__MODULE__{last_response: nil} = tx), do: {tx, []}
+  @doc "Decides whether an Accepted server transaction absorbs a retransmission."
+  @spec absorption_decision(state(), t()) :: {:absorbed, t()} | :retransmit
+  def absorption_decision(:accepted, tx), do: {:absorbed, tx}
+  def absorption_decision(_state, _tx), do: :retransmit
 
-  defp retransmission(%__MODULE__{last_response: response} = tx) do
+  @spec retransmit_last(t()) :: {t(), [effect()]}
+  defp retransmit_last(%__MODULE__{last_response: nil} = tx), do: {tx, []}
+
+  defp retransmit_last(%__MODULE__{last_response: response} = tx) do
     {tx, [{:send_response, response}]}
   end
 

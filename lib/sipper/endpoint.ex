@@ -1294,8 +1294,11 @@ defmodule Sipper.Endpoint do
     if Sipper.Responder.provisional_allowed?(status), do: nil, else: :provisional_not_allowed
   end
 
-  defp server_response_error(%{tx: %Transaction{kind: :server_non_invite}}, %Message{status: 408}) do
-    :status_408_not_allowed
+  defp server_response_error(%{tx: %Transaction{kind: :server_non_invite}}, %Message{
+         status: status
+       })
+       when status >= 200 do
+    if Sipper.Responder.final_status_allowed?(status), do: nil, else: :status_408_not_allowed
   end
 
   defp server_response_error(record, %Message{status: 100}) do
