@@ -26,6 +26,7 @@ print("READY", flush=True)
 connection, _address = listener.accept()
 tls = context.wrap_socket(connection, server_side=True)
 print("PROTOCOL", tls.version(), flush=True)
+print("EARLY", tls.pending(), flush=True)
 
 buffer = b""
 bytes_received = 0

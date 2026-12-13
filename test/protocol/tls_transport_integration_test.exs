@@ -63,6 +63,7 @@ defmodule Sipper.Protocol.TLSTransportIntegrationTest do
 
     output = collect_peer_output(python, "")
     assert output =~ "PROTOCOL TLSv1.3"
+    assert output =~ "EARLY 0"
     assert output =~ "REQUESTS 2"
   end
 
