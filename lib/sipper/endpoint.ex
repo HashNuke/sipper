@@ -312,6 +312,8 @@ defmodule Sipper.Endpoint do
     %{state | dialogs: Map.delete(state.dialogs, key)}
   end
 
+  @spec cached_ack_reply(t(), Sipper.Dialog.t(), {Sipper.Message.t(), {term(), integer()}}) ::
+          {:reply, {:ok, map()} | {:error, term()}, t()}
   defp cached_ack_reply(state, dialog, {ack, destination}) do
     case send_datagram(state, destination, ack) do
       :ok -> {:reply, {:ok, %{dialog: dialog, ack: ack}}, state}
@@ -319,6 +321,8 @@ defmodule Sipper.Endpoint do
     end
   end
 
+  @spec build_and_send_ack(t(), map(), Sipper.Dialog.t(), Sipper.Message.t(), keyword(), term()) ::
+          {{:ok, map()} | {:error, term()}, t()}
   defp build_and_send_ack(state, record, dialog, _response, opts, key) do
     via = "SIP/2.0/UDP #{format_host(state.ip)}:#{state.port};rport;branch=#{new_branch(state)}"
     ack = Sipper.Ack.build(dialog, record.request, opts, via)

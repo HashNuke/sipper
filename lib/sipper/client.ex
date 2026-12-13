@@ -572,6 +572,8 @@ defmodule Sipper.Client do
   defp handle_success(_client, _ref, _state, _response, _opts),
     do: {:error, :offer_already_pending}
 
+  @spec reject_success(t(), ref(), Sipper.OfferAnswer.t(), Sipper.Message.t(), keyword(), atom()) ::
+          {:error, {atom(), map()}} | {:error, error()}
   defp reject_success(client, ref, state, response, opts, reason) do
     {:ok, rolled_back} = Sipper.OfferAnswer.reject(state, ref)
 

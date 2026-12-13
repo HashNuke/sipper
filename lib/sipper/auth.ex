@@ -209,6 +209,15 @@ defmodule Sipper.Auth do
     end)
   end
 
+  @spec resign_one(
+          {atom(), Sipper.Digest.t()},
+          Sipper.Message.t(),
+          map(),
+          term(),
+          binary(),
+          atom()
+        ) ::
+          {:ok, Sipper.Message.t(), map()} | {:error, term()}
   defp resign_one(
          {scope, challenge},
          request,

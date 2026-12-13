@@ -84,16 +84,18 @@ defmodule Sipper.Protocol.OfferAndAnswerStateTest do
     assert call.answer == @answer
     assert Message.body(call.response) == @answer
     assert Message.body(call.ack) == ""
-    [invite] = TestLoopbackPeer.requests(peer)
+    invite = Enum.find(TestLoopbackPeer.requests(peer), &(&1.method == "INVITE"))
     assert Message.body(invite) == @offer
   end
 
   test "a delayed offer in 200 is answered byte-for-byte in ACK" do
+    {:ok, agent} = Agent.start_link(fn -> 0 end)
+
     peer =
       TestLoopbackPeer.start(fn request ->
         if request.method == "INVITE" do
           Message.response(request, 200, "OK", [
-            {"Contact", "<sip:600@127.0.0.1:#{peer_port(request)}>"},
+            {"Contact", "<sip:600@127.0.0.1:#{Agent.get(agent, & &1)}>"},
             {"Content-Type", "application/sdp"}
           ])
           |> Message.put("To", "<sip:600@127.0.0.1>;tag=peer")
@@ -103,6 +105,7 @@ defmodule Sipper.Protocol.OfferAndAnswerStateTest do
         end
       end)
 
+    Agent.update(agent, fn _ -> peer.port end)
     {:ok, client} = Client.start_link(ip: {127, 0, 0, 1})
 
     assert {:ok, call} =
@@ -493,9 +496,5 @@ defmodule Sipper.Protocol.OfferAndAnswerStateTest do
       {:ok, {:response, _provisional}} -> await_final(ref, attempts - 1)
       other -> other
     end
-  end
-
-  defp peer_port(request) do
-    request |> Message.get("Via") |> Message.parse_via() |> Map.fetch!(:port)
   end
 end
