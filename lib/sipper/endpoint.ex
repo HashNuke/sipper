@@ -55,7 +55,44 @@ defmodule Sipper.Endpoint do
   @spec request(GenServer.server(), binary(), binary(), keyword()) ::
           {:ok, reference()} | {:error, term()}
   def request(endpoint, method, target, opts) do
-    GenServer.call(endpoint, {:request, method, target, opts, self()}, 15_000)
+    request = {:request, method, target, opts, self()}
+
+    case opts[:options_deadline] do
+      nil -> GenServer.call(endpoint, request, 15_000)
+      deadline -> request_before(endpoint, request, deadline)
+    end
+  end
+
+  # A timed out GenServer call can still be queued. The endpoint must
+  # independently enforce the same absolute deadline before writing.
+  @spec request_before(
+          GenServer.server(),
+          {:request, binary(), binary(), keyword(), pid()},
+          integer()
+        ) ::
+          {:ok, reference()} | {:error, term()}
+  defp request_before(endpoint, request, deadline) do
+    remaining = deadline - System.monotonic_time(:millisecond)
+
+    if remaining > 0,
+      do: GenServer.call(endpoint, request, remaining),
+      else: {:error, :options_deadline}
+  catch
+    :exit, {:timeout, _call} -> {:error, :options_deadline}
+  end
+
+  # API-000 and API-001 share one absolute operation cutoff. Unmanaged
+  # transactions keep their normal RFC 3261 §17.1.2.2 timers.
+  @doc false
+  @spec write_open?(integer(), integer() | nil) :: boolean()
+  def write_open?(_now, nil), do: true
+  def write_open?(now, deadline), do: now < deadline
+
+  @spec check_write(integer() | nil) :: :ok | {:error, :options_deadline}
+  defp check_write(deadline) do
+    if write_open?(System.monotonic_time(:millisecond), deadline),
+      do: :ok,
+      else: {:error, :options_deadline}
   end
 
   @spec request_message(GenServer.server(), Sipper.Message.t(), keyword()) ::
@@ -285,7 +322,8 @@ defmodule Sipper.Endpoint do
   def handle_call(:transport, _from, state), do: {:reply, state.transport, state}
 
   def handle_call({:request, method, target, opts, pid}, _from, state) do
-    with {:ok, destination} <- destination(state, target, opts),
+    with :ok <- check_write(opts[:options_deadline]),
+         {:ok, destination} <- destination(state, target, opts),
          {:ok, state} <- ensure_transport(state, destination, opts) do
       message = build_request(state, method, target, opts)
       {reply, state} = do_request_message(state, message, opts, pid, destination)
@@ -834,13 +872,14 @@ defmodule Sipper.Endpoint do
       cancel_ref: nil,
       transport: if(socket, do: :tcp, else: state.transport),
       auth: auth_context(opts),
+      options_deadline: opts[:options_deadline],
       notify_request?: Keyword.get(opts, :notify_request, false)
     }
 
-    record = sync_timers(record)
-
-    case send_encoded(state, conn_key(state, destination, opts), message, socket) do
+    case write_request(state, record, message, socket) do
       :ok ->
+        record = sync_timers(record)
+
         state = %{
           state
           | transactions: Map.put(state.transactions, key, record),
@@ -848,6 +887,9 @@ defmodule Sipper.Endpoint do
         }
 
         {{:ok, ref}, state}
+
+      {:error, :options_deadline} ->
+        {{:error, :options_deadline}, state}
 
       {:error, _reason} ->
         {tx, effects} = Transaction.transport_error(tx, :send_failed)
@@ -901,18 +943,15 @@ defmodule Sipper.Endpoint do
     end
   end
 
-  @spec send_encoded(
-          t(),
-          {:inet.ip_address(), :inet.port_number()},
-          Sipper.Message.t(),
-          port() | nil
-        ) ::
-          :ok | {:error, term()}
-  defp send_encoded(state, destination, message, nil),
-    do: send_datagram(state, destination, message)
-
-  defp send_encoded(state, _destination, message, socket) do
-    transport_send(state, socket, Message.encode(message))
+  # Recheck at the write boundary after queueing, connection setup or
+  # signing. Timer E and Digest retries must use the original cutoff too.
+  @spec write_request(t(), map(), Message.t(), port() | nil) :: :ok | {:error, term()}
+  defp write_request(state, record, message, socket) do
+    with :ok <- check_write(record.options_deadline) do
+      if socket,
+        do: transport_send(state, socket, Message.encode(message)),
+        else: send_datagram(state, record.conn_key || record.destination, message)
+    end
   end
 
   @spec transport_send(t(), port() | :ssl.sslsocket(), iodata()) :: :ok | {:error, term()}
@@ -1156,6 +1195,7 @@ defmodule Sipper.Endpoint do
           {:retried, t()} | :no_retry
   defp authenticate_retry(state, key, record, response, effects) do
     with %{attempts: attempts} = auth when not is_nil(auth) <- record.auth,
+         :ok <- check_write(record.options_deadline),
          true <- active_request?(state, record),
          true <- Enum.any?(effects, &match?({:deliver, ^response}, &1)),
          true <- Message.final_response?(response),
@@ -1220,7 +1260,7 @@ defmodule Sipper.Endpoint do
 
       new_record = sync_timers(new_record)
       old_record = sync_timers(record)
-      send_datagram(state, record.conn_key || record.destination, request)
+      write_request(state, record, request, nil)
 
       state = %{
         state
@@ -1298,7 +1338,7 @@ defmodule Sipper.Endpoint do
   @spec run_client_effect(t(), map(), Sipper.Transaction.effect()) ::
           :ok | {:error, term()} | {:sipper, reference(), term()}
   defp run_client_effect(state, record, {:send_request, request}) do
-    send_datagram(state, record.conn_key || record.destination, request)
+    write_request(state, record, request, nil)
   end
 
   defp run_client_effect(state, record, {:send_ack, ack}) do
