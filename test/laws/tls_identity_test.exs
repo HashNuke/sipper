@@ -4,6 +4,16 @@ defmodule Sipper.Laws.TLSIdentityTest do
 
   alias Sipper.TLS.Identity
 
+  # RFC 3261 §17.1.2.2. UDP is the only unreliable client transport.
+  laws "SIP stream reliability" do
+    law(stream_uses_reliable_timers(transport),
+      ensures: Sipper.Endpoint.reliable_transport?(transport) == (transport != :udp),
+      proof: ~LEAN"""
+      simp [«stream_uses_reliable_timers:ensures/1», Elixir.Sipper.Endpoint.«reliable_transport?/1», Erlang.erlang.«/=/2»]
+      """
+    )
+  end
+
   # RFC 5630 §5.1.1. A TLS account must resolve and start only TLS endpoints,
   # whether TLS was explicit or inferred from the SIPS address of record.
   laws "managed TLS discovery" do

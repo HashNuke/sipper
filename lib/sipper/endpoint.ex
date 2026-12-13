@@ -644,7 +644,7 @@ defmodule Sipper.Endpoint do
             verify_fun: {&Verify.verify_fun/3, reference}
           ]
 
-      case :ssl.connect(ip, port, tls_opts, 5_000) do
+      case open_tls(ip, port, state.ip, tls_opts, opts[:options_deadline]) do
         {:ok, socket} ->
           {:ok, {_local_ip, local_port}} = :ssl.sockname(socket)
 
@@ -656,21 +656,50 @@ defmodule Sipper.Endpoint do
                port: local_port
            }}
 
-        {:error, reason} ->
-          {:error, tls_connect_error(reason)}
+        {:error, _reason} = error ->
+          error
       end
     else
       {:error, :tls_identity_required}
     end
   end
 
-  @spec tls_connect_error(term()) ::
-          {:tls_identity, :mismatch} | {:transport_error, atom()} | {:tls_handshake, term()}
-  defp tls_connect_error({:bad_cert, :tls_identity}), do: {:tls_identity, :mismatch}
+  # RFC 3263 §4.3. Only TCP setup errors may advance to another candidate.
+  # After TCP connects, even a close or timeout can be a TLS refusal.
+  @spec open_tls(
+          :inet.ip_address(),
+          :inet.port_number(),
+          :inet.ip_address(),
+          list(),
+          integer() | nil
+        ) ::
+          {:ok, :ssl.sslsocket()} | {:error, term()}
+  defp open_tls(ip, port, bind_ip, tls_opts, deadline) do
+    limit = System.monotonic_time(:millisecond) + 5_000
+    cutoff = min(deadline || limit, limit)
+    tcp_opts = [:binary, active: false, ip: bind_ip, nodelay: true]
 
-  defp tls_connect_error(reason)
-       when reason in [:econnrefused, :econnreset, :ehostunreach, :enetunreach, :timeout, :closed],
-       do: {:transport_error, reason}
+    case :gen_tcp.connect(ip, port, tcp_opts, remaining_ms(cutoff)) do
+      {:ok, tcp} ->
+        case :ssl.connect(tcp, tls_opts, remaining_ms(cutoff)) do
+          {:ok, _socket} = ok ->
+            ok
+
+          {:error, reason} ->
+            :gen_tcp.close(tcp)
+            {:error, tls_connect_error(reason)}
+        end
+
+      {:error, reason} ->
+        {:error, {:transport_error, reason}}
+    end
+  end
+
+  @spec remaining_ms(integer()) :: non_neg_integer()
+  defp remaining_ms(cutoff), do: max(0, cutoff - System.monotonic_time(:millisecond))
+
+  @spec tls_connect_error(term()) :: {:tls_identity, :mismatch} | {:tls_handshake, term()}
+  defp tls_connect_error({:bad_cert, :tls_identity}), do: {:tls_identity, :mismatch}
 
   defp tls_connect_error({:tls_alert, {:handshake_failure, message}} = reason) do
     if String.contains?(to_string(message), "tls_identity") do
@@ -881,6 +910,10 @@ defmodule Sipper.Endpoint do
     end
   end
 
+  @doc false
+  @spec reliable_transport?(:udp | :tcp | :tls) :: boolean()
+  def reliable_transport?(transport), do: transport != :udp
+
   @spec do_request_after_size(t(), Sipper.Message.t(), binary(), keyword(), pid(), tuple()) ::
           {{:ok, reference()} | {:error, term()}, t()}
   defp do_request_after_size(state, message, encoded, opts, pid, destination) do
@@ -888,7 +921,7 @@ defmodule Sipper.Endpoint do
       if state.tcp_switch and not fits_transport?(state.transport, byte_size(encoded)) do
         switch_to_tcp(state, message, encoded, destination)
       else
-        {state, message, encoded, state.transport == :tcp, nil}
+        {state, message, encoded, reliable_transport?(state.transport), nil}
       end
 
     message = Message.parse!(encoded, framing: :datagram)
@@ -957,7 +990,7 @@ defmodule Sipper.Endpoint do
         {state, message, encoded, true, socket}
 
       {:error, _reason} ->
-        {state, message, encoded, state.transport == :tcp, nil}
+        {state, message, encoded, reliable_transport?(state.transport), nil}
     end
   end
 
@@ -1272,7 +1305,7 @@ defmodule Sipper.Endpoint do
           t1: state.t1,
           t2: state.t2,
           t4: state.t4,
-          reliable: state.transport == :tcp
+          reliable: reliable_transport?(state.transport)
         )
 
       new_ref = record.ref
@@ -2053,7 +2086,7 @@ defmodule Sipper.Endpoint do
     end
   end
 
-  @spec fail_tcp_socket(t(), port(), term()) :: t()
+  @spec fail_tcp_socket(t(), port() | :ssl.sslsocket(), term()) :: t()
   defp fail_tcp_socket(state, socket, reason) do
     destination =
       Enum.find_value(state.conns, fn {destination, conn} ->
@@ -2066,7 +2099,8 @@ defmodule Sipper.Endpoint do
           state.conns |> Enum.reject(fn {_destination, conn} -> conn == socket end) |> Map.new(),
         inbound:
           state.inbound |> Enum.reject(fn {_peer, conn} -> conn == socket end) |> Map.new(),
-        buffers: Map.delete(state.buffers, socket)
+        buffers: Map.delete(state.buffers, socket),
+        tls_sockets: MapSet.delete(state.tls_sockets, socket)
     }
 
     case destination do

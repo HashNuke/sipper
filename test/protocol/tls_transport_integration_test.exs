@@ -335,6 +335,58 @@ defmodule Sipper.Protocol.TLSTransportIntegrationTest do
     assert :ok = Sipper.close(ua)
   end
 
+  test "TLS never repeats OPTIONS on Timer E while the verified peer is silent", %{
+    cert: cert,
+    key: key,
+    ca: ca
+  } do
+    peer = TLSPeer.start(fn _request -> nil end, cert, key)
+    {:ok, ua} = Sipper.start_link(account: tls_account(peer, ca))
+    {:ok, probe} = Sipper.options(ua, "sips:600@voice.example.test", timeout_ms: 1100)
+
+    assert_receive {:sipper_options, ^probe, {:error, %Error{kind: :options_deadline}}}, 2_500
+    assert length(TLSPeer.requests(peer)) == 1
+    assert :ok = Sipper.close(ua)
+  end
+
+  test "a close after ClientHello is a terminal handshake failure", %{ca: ca} do
+    {:ok, listener} = :gen_tcp.listen(0, [:binary, active: false, ip: {127, 0, 0, 1}])
+    {:ok, port} = :inet.port(listener)
+    {:ok, ua} = Sipper.start_link(account: tls_account(%{port: port}, ca))
+    {:ok, probe} = Sipper.options(ua, "sips:600@voice.example.test")
+    {:ok, socket} = :gen_tcp.accept(listener, 1500)
+    assert {:ok, <<22, _rest::binary>>} = :gen_tcp.recv(socket, 0, 1500)
+    :gen_tcp.close(socket)
+    :gen_tcp.close(listener)
+
+    assert_receive {:sipper_options, ^probe,
+                    {:error, %Error{kind: :tls_handshake, stage: :route}}},
+                   1500
+
+    assert :ok = Sipper.close(ua)
+  end
+
+  test "a closed TLS socket is removed from both connection indexes", %{
+    cert: cert,
+    key: key,
+    ca: ca
+  } do
+    peer = TLSPeer.start(fn request -> Message.response(request, 200, "OK") end, cert, key)
+    {:ok, ua} = Sipper.start_link(account: tls_account(peer, ca))
+    {:ok, probe} = Sipper.options(ua, "sips:600@voice.example.test")
+    assert_receive {:sipper_options, ^probe, {:ok, 200}}, 2000
+    endpoint = :sys.get_state(ua).endpoint
+    TLSPeer.stop(peer)
+
+    assert Enum.any?(1..100, fn _ ->
+             Process.sleep(10)
+             state = :sys.get_state(endpoint)
+             state.conns == %{} and MapSet.size(state.tls_sockets) == 0
+           end)
+
+    assert :ok = Sipper.close(ua)
+  end
+
   test "a SIPS target without TLS is refused at admission" do
     {:ok, ua} = Sipper.start_link(account: [aor: "sip:600@voice.example.test"])
 
