@@ -1,6 +1,6 @@
 defmodule Sipper.Account do
   @moduledoc false
-  # Managed account process. It owns one endpoint, admits operations, tracks
+  # Managed account process. It owns a set of endpoints, admits operations, tracks
   # owner processes and emits typed events from a single sender.
 
   use GenServer
@@ -1092,8 +1092,14 @@ defmodule Sipper.Account do
   end
 
   defp handle_event(ref, pending, :limit, state) do
-    emit(pending, {:error, Error.new(:limit, :options)})
-    {:noreply, drop_pending(state, ref)}
+    routes = size_routes(pending.uri, [hd(pending.tried) | pending.candidates], state)
+
+    if routes == [] do
+      emit(pending, {:error, Error.new(:limit, :options)})
+      {:noreply, drop_pending(state, ref)}
+    else
+      retry_options(ref, %{pending | candidates: routes}, state)
+    end
   end
 
   defp handle_event(ref, pending, {:transport_error, _reason}, state) do
@@ -1158,9 +1164,7 @@ defmodule Sipper.Account do
            attempt
          ) do
       {:ok, new_ref, new_pending} ->
-        old = pending
-        pending = %{new_pending | candidates: rest, tried: [candidate | old.tried]}
-        {:noreply, replace_pending(state, ref, new_ref, old, pending)}
+        {:noreply, replace_pending(state, ref, new_ref, pending, new_pending)}
 
       {:error, %Error{} = error} ->
         emit(pending, {:error, error})
@@ -1215,15 +1219,58 @@ defmodule Sipper.Account do
     Endpoint.request(endpoint, "OPTIONS", uri, opts)
   end
 
+  defp send_options(_uri, [], _owner, _opts, _state, _correlation, _attempt),
+    do: {:error, Error.new(:limit, :options)}
+
   defp send_options(uri, [candidate | rest], owner, opts, state, correlation, attempt) do
     if expired?(attempt.deadline) do
       {:error, Error.new(:options_deadline, :options)}
     else
       emit_route(state, correlation, candidate, attempt.ordinal)
 
-      do_send_options(uri, [candidate | rest], owner, opts, state, correlation, attempt)
+      next = %{attempt | ordinal: attempt.ordinal + 1}
+
+      case do_send_options(uri, [candidate | rest], owner, opts, state, correlation, attempt) do
+        {:error, %Error{kind: :transport}} when rest != [] ->
+          send_options(uri, rest, owner, opts, state, correlation, next)
+
+        {:error, %Error{kind: :limit}} ->
+          routes = size_routes(uri, [candidate | rest], state)
+          send_options(uri, routes, owner, opts, state, correlation, next)
+
+        result ->
+          result
+      end
     end
   end
+
+  # RFC 3261 §18.1.1 and RFC 3263 §§4.1–4.2. Only literal addresses and
+  # explicit ports can change transport in place. Named services use their
+  # actual TCP routes, never a UDP SRV port or a fresh DNS lookup.
+  @spec size_routes(binary(), [map()], t()) :: [map()]
+  defp size_routes(uri, candidates, state) do
+    target = URI.parse(uri)
+    service = state.outbound_proxy || target
+
+    allowed =
+      :tcp in state.supported and service.scheme == "sip" and
+        uri_param(target, "transport") != "udp" and is_nil(uri_param(service, "transport")) and
+        (not is_nil(URI.ip(service)) or not is_nil(service.port))
+
+    candidates
+    |> Enum.flat_map(fn candidate ->
+      case size_transport(candidate.transport, allowed) do
+        nil -> []
+        transport -> [%{candidate | transport: transport}]
+      end
+    end)
+    |> Retry.filter(state.suppressed, System.monotonic_time(:millisecond))
+  end
+
+  @doc false
+  @spec size_transport(transport(), boolean()) :: :tcp | :tls | nil
+  def size_transport(:udp, allowed), do: if(allowed, do: :tcp)
+  def size_transport(stream, _allowed), do: stream
 
   @spec emit_route(t(), reference(), map(), pos_integer()) :: :ok
   defp emit_route(%{bind: %{observer: nil}}, _correlation, _candidate, _ordinal), do: :ok

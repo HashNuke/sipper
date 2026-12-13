@@ -269,6 +269,7 @@ defmodule Sipper.Endpoint do
           listen_port: bound_port,
           port: bound_port,
           ip: ip,
+          advertised: Keyword.get(opts, :advertised),
           user_agent: Keyword.get(opts, :user_agent, "Sipper/0.1"),
           id_source: Keyword.get(opts, :id_source, &default_id/0),
           handler: Keyword.get(opts, :handler),
@@ -605,7 +606,7 @@ defmodule Sipper.Endpoint do
         case :gen_tcp.connect(
                ip,
                port,
-               [:binary, active: true, packet: :raw, nodelay: true],
+               [:binary, active: true, packet: :raw, nodelay: true, ip: state.ip],
                5_000
              ) do
           {:ok, socket} ->

@@ -4,6 +4,18 @@ defmodule Sipper.Laws.OptionsDeadlineTest do
 
   alias Sipper.Endpoint
 
+  laws "OPTIONS size route" do
+    law(only_permitted_udp_upgrade(allowed),
+      requires: is_boolean(allowed),
+      ensures: Sipper.Account.size_transport(:udp, allowed) == if(allowed, do: :tcp, else: nil),
+      proof: ~LEAN"""
+      simp only [«only_permitted_udp_upgrade:requires/1», Erlang.erlang.«is_boolean/1»] at requires
+      split at requires <;> simp_all [«only_permitted_udp_upgrade:ensures/1»,
+        Elixir.Sipper.Account.«size_transport/2», Lynx.Term.true, Lynx.Term.false]
+      """
+    )
+  end
+
   # RFC 3261 §18.1.1 at unknown path MTU. The byte count comes from the
   # serialized message, including any newly generated Digest headers.
   laws "OPTIONS datagram size" do

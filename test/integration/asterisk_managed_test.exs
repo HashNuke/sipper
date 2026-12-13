@@ -26,6 +26,46 @@ defmodule Sipper.Integration.AsteriskManagedTest do
     assert :ok = Sipper.close(ua)
   end
 
+  test "a refused TCP connection advances to the leased UDP peer" do
+    env = env()
+    {:ok, listener} = :gen_tcp.listen(0, [:binary, ip: {127, 0, 0, 1}])
+    {:ok, port} = :inet.port(listener)
+    :ok = :gen_tcp.close(listener)
+
+    host = "proxy.example.test"
+    {:ok, ip} = :inet.parse_address(String.to_charlist(env.host))
+
+    {:ok, zone} =
+      Sipper.Test.DNS.start_link(%{
+        {host, :naptr} => [
+          {:naptr, 1, 1, "s", "SIP+D2T", "", "_sip._tcp." <> host},
+          {:naptr, 1, 2, "s", "SIP+D2U", "", "_sip._udp." <> host}
+        ],
+        {"_sip._tcp." <> host, :srv} => [{:srv, 0, 1, port, "closed.example.test"}],
+        {"_sip._udp." <> host, :srv} => [
+          {:srv, 0, 1, String.to_integer(env.port), "lab.example.test"}
+        ],
+        {"closed.example.test", :a} => [{:a, {127, 0, 0, 1}}],
+        {"lab.example.test", :a} => [{:a, ip}]
+      })
+
+    resolver = Sipper.Discovery.DNS.resolver(nameservers: [Sipper.Test.DNS.address(zone)])
+
+    options =
+      env
+      |> account()
+      |> Keyword.delete(:next_hop)
+      |> Keyword.merge(routing: :rfc3263, outbound_proxy: "sip:" <> host)
+
+    {:ok, ua} = Sipper.Account.start_link([account: options, observer: self()], resolver)
+    assert {:ok, probe} = Sipper.options(ua, target(env, "600"))
+    correlation = Sipper.Probe.correlation(probe)
+    assert_receive {:route, ^correlation, :tcp, 1}, 1_000
+    assert_receive {:route, ^correlation, :udp, 2}, 1_000
+    assert_receive {:sipper_options, ^probe, {:ok, 200}}, 3_000
+    assert :ok = Sipper.close(ua)
+  end
+
   test "an OPTIONS queued at the endpoint cannot write after its operation deadline" do
     env = env()
     {:ok, ua} = Sipper.start_link(account: account(env))
