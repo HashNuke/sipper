@@ -109,6 +109,9 @@ defmodule Sipper.Account do
          resolver: resolver,
          supported: Keyword.get(account, :supported, [transport]),
          transport: transport,
+         tls: tls_options(account),
+         tls_reference: Keyword.get(account, :tls_reference),
+         tls_listen: Keyword.get(account, :tls_listen),
          t1: Keyword.get(account, :t1, 500),
          t2: Keyword.get(account, :t2, 4_000),
          t4: Keyword.get(account, :t4, 5_000)
@@ -135,10 +138,31 @@ defmodule Sipper.Account do
     transport = Keyword.get(account, :transport, if(uri.scheme == "sips", do: :tls, else: :udp))
 
     cond do
-      transport in [:udp, :tcp] -> {:ok, transport}
-      transport == :tls -> {:error, Error.new(:unsupported, :admit, summary: "TLS is not enabled")}
-      true -> {:error, Error.new(:invalid_option, :admit, summary: "unknown transport")}
+      transport in [:udp, :tcp] ->
+        {:ok, transport}
+
+      transport == :tls and is_list(Keyword.get(account, :tls)) ->
+        {:ok, :tls}
+
+      transport == :tls ->
+        {:error, Error.new(:invalid_option, :admit, summary: "TLS configuration is required")}
+
+      true ->
+        {:error, Error.new(:invalid_option, :admit, summary: "unknown transport")}
     end
+  end
+
+  @spec tls_options(keyword()) :: keyword()
+  defp tls_options(account) do
+    account
+    |> Keyword.get(:tls, [])
+    |> Enum.flat_map(fn
+      {:trust, :system} -> []
+      {:trust, {:cacertfile, path}} when is_binary(path) -> [cacertfile: path]
+      {:trust, {:cacerts, certs}} when is_list(certs) -> [cacerts: certs]
+      {:client_identity, {:pem_files, cert, key}} -> [certfile: cert, keyfile: key]
+      other -> [other]
+    end)
   end
 
   @spec validate_routing(keyword()) :: {:ok, routing()} | {:error, Error.t()}
@@ -177,12 +201,16 @@ defmodule Sipper.Account do
 
   @spec start_endpoint(map()) :: {:ok, pid()} | {:error, Error.t()}
   defp start_endpoint(config) do
-    case Endpoint.start_link(
-           transport: config.transport,
-           t1: config.t1,
-           t2: config.t2,
-           t4: config.t4
-         ) do
+    endpoint_opts =
+      [
+        transport: config.transport,
+        t1: config.t1,
+        t2: config.t2,
+        t4: config.t4
+      ] ++
+        Keyword.take(config, [:tls, :tls_reference, :tls_listen])
+
+    case Endpoint.start_link(endpoint_opts) do
       {:ok, endpoint} -> {:ok, endpoint}
       {:error, _reason} -> {:error, Error.new(:unreachable_bind, :admit)}
     end
@@ -297,7 +325,8 @@ defmodule Sipper.Account do
         from_uri: state.aor,
         to_uri: uri,
         user: state.user,
-        credentials: state.credentials
+        credentials: state.credentials,
+        tls_reference: state.tls_reference
       ] ++ carry(opts)
 
     case Endpoint.request(state.endpoint, "OPTIONS", uri, request_opts) do
@@ -340,7 +369,8 @@ defmodule Sipper.Account do
           from_tag: Sipper.Message.from_tag(request),
           from_uri: state.aor,
           to_uri: uri,
-          credentials: state.credentials
+          credentials: state.credentials,
+          tls_reference: state.tls_reference
         ]
 
       _other ->
@@ -370,13 +400,21 @@ defmodule Sipper.Account do
         {ip, port} = destination
 
         {:ok,
-         [%{transport: state.transport, address: ip, port: port, host: format_ip(ip), secure?: false}]}
+         [
+           %{
+             transport: state.transport,
+             address: ip,
+             port: port,
+             host: state.tls_reference || format_ip(ip),
+             secure?: state.transport == :tls
+           }
+         ]}
 
       true ->
         case URI.parse(uri) do
           %URI{} = parsed ->
             cond do
-              parsed.scheme == "sips" ->
+              parsed.scheme == "sips" and state.transport != :tls ->
                 {:error, Error.new(:secure_route_required, :route)}
 
               URI.ip(parsed) != nil ->
