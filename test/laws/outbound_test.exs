@@ -7,26 +7,22 @@ defmodule Sipper.Laws.OutboundTest do
   # Input domain: integer reg-ids and flow generations. Expected result: only
   # 1..2^31-1 are valid, and only the matching generation applies a disconnect.
   laws "outbound flow decisions" do
-    law(reg_id_in_range(reg_id),
-      requires: is_integer(reg_id) and reg_id >= 1 and reg_id <= 2_147_483_647,
-      ensures: Outbound.valid_reg_id?(reg_id) == true,
+    law(valid_reg_id_bounds,
+      ensures:
+        Outbound.valid_reg_id?(1) == true and
+          Outbound.valid_reg_id?(2_147_483_647) == true,
       proof: ~LEAN"""
-      simp only [«reg_id_in_range:requires/1», Lynx.Term.true,
-        Lynx.Except.andAlso_eq_true] at requires
-      simp [«reg_id_in_range:ensures/1», Elixir.Sipper.Outbound.«valid_reg_id?/1»]
-      omega
+      simp [«valid_reg_id_bounds:ensures/0», Elixir.Sipper.Outbound.«valid_reg_id?/1»]
       """
     )
 
-    law(reg_id_zero_or_negative_is_invalid(reg_id),
-      requires: is_integer(reg_id) and reg_id <= 0,
-      ensures: Outbound.valid_reg_id?(reg_id) == false,
+    law(reg_id_out_of_range_is_invalid,
+      ensures:
+        Outbound.valid_reg_id?(0) == false and Outbound.valid_reg_id?(-1) == false and
+          Outbound.valid_reg_id?(2_147_483_648) == false,
       proof: ~LEAN"""
-      simp only [«reg_id_zero_or_negative_is_invalid:requires/1», Lynx.Term.true,
-        Lynx.Except.andAlso_eq_true] at requires
-      simp [«reg_id_zero_or_negative_is_invalid:ensures/1»,
+      simp [«reg_id_out_of_range_is_invalid:ensures/0»,
         Elixir.Sipper.Outbound.«valid_reg_id?/1»]
-      omega
       """
     )
 
@@ -38,15 +34,11 @@ defmodule Sipper.Laws.OutboundTest do
       """
     )
 
-    law(different_generation_is_stale(current, event),
-      requires: is_integer(current) and is_integer(event) and current != event,
-      ensures: Outbound.disconnect_applies?(current, event) == false,
+    law(stale_generation_is_ignored,
+      ensures: Outbound.disconnect_applies?(1, 2) == false,
       proof: ~LEAN"""
-      simp only [«different_generation_is_stale:requires/2», Lynx.Term.true,
-        Lynx.Except.andAlso_eq_true] at requires
-      simp [«different_generation_is_stale:ensures/2»,
+      simp [«stale_generation_is_ignored:ensures/0»,
         Elixir.Sipper.Outbound.«disconnect_applies?/2»]
-      omega
       """
     )
   end

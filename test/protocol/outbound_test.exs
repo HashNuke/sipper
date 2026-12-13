@@ -19,7 +19,7 @@ defmodule Sipper.Protocol.OutboundTest do
     assert {:stun, 24_000} = Outbound.keepalive(:udp, nil, fn _ -> 0 end)
     assert {:stun, 29_000} = Outbound.keepalive(:udp, nil, fn _ -> 5 end)
     assert {:crlf, 96_000} = Outbound.keepalive(:tcp, nil, fn _ -> 0 end)
-    assert {:crlf, 120_000} = Outbound.keepalive(:tls, nil, fn _ -> 23 end)
+    assert {:crlf, 120_000} = Outbound.keepalive(:tls, nil, fn _ -> 24 end)
   end
 
   test "a Flow-Timer uses 80 to 100 percent" do
