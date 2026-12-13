@@ -199,7 +199,7 @@ defmodule Sipper.Protocol.TLSTransportIntegrationTest do
     {:ok, ua} = Sipper.start_link(account: tls_account(bad, wrong_ca))
 
     assert {:ok, bad_probe} = Sipper.options(ua, "sips:600@voice.example.test")
-    assert_receive {:sipper_options, ^bad_probe, {:error, %Error{kind: :tls_handshake}}}, 3_000
+    assert_receive {:sipper_options, ^bad_probe, {:error, %Error{kind: :tls_identity}}}, 3_000
     assert Process.alive?(ua)
 
     good = TLSPeer.start(fn request -> Message.response(request, 200, "OK") end, cert, key)
@@ -268,7 +268,7 @@ defmodule Sipper.Protocol.TLSTransportIntegrationTest do
     {:ok, ua} = Sipper.start_link(account: tls_account(peer, wrong_ca))
 
     assert {:ok, probe} = Sipper.options(ua, "sips:600@voice.example.test")
-    assert_receive {:sipper_options, ^probe, {:error, %Error{kind: :tls_handshake}}}, 3_000
+    assert_receive {:sipper_options, ^probe, {:error, %Error{kind: :tls_identity}}}, 3_000
 
     Process.sleep(100)
     assert TLSPeer.handshake_failures(peer) == 1
@@ -289,6 +289,50 @@ defmodule Sipper.Protocol.TLSTransportIntegrationTest do
     Process.sleep(100)
     assert TLSPeer.handshake_failures(peer) == 1
     assert TLSPeer.bytes_received(peer) == 0
+  end
+
+  test "a public TLS profile rejects passthrough options" do
+    for tls <- [
+          [trust: {:cacerts, []}],
+          [min_version: :tlsv1_2],
+          [verify: :verify_none],
+          [trust: :system, unknown: true]
+        ] do
+      assert {:error, %Error{kind: :invalid_option, stage: :admit}} =
+               Sipper.start_link(
+                 account: [
+                   aor: "sips:600@voice.example.test",
+                   transport: :tls,
+                   tls: tls
+                 ]
+               )
+    end
+  end
+
+  test "SIPS with explicit TCP uses TLS over TCP", %{cert: cert, key: key, ca: ca} do
+    peer = TLSPeer.start(fn request -> Message.response(request, 200, "OK") end, cert, key)
+    {:ok, ua} = Sipper.start_link(account: tls_account(peer, ca))
+
+    assert {:ok, probe} =
+             Sipper.options(ua, "sips:600@voice.example.test;transport=tcp")
+
+    assert_receive {:sipper_options, ^probe, {:ok, 200}}, 3_000
+    assert TLSPeer.protocol(peer) == :"tlsv1.3"
+    assert :ok = Sipper.close(ua)
+  end
+
+  test "a TLS TCP connect failure is transport at options", %{ca: ca} do
+    {:ok, listener} = :gen_tcp.listen(0, [:binary, ip: {127, 0, 0, 1}])
+    {:ok, port} = :inet.port(listener)
+    :gen_tcp.close(listener)
+
+    {:ok, ua} = Sipper.start_link(account: tls_account(%{port: port}, ca))
+    assert {:ok, probe} = Sipper.options(ua, "sips:600@voice.example.test")
+
+    assert_receive {:sipper_options, ^probe, {:error, %Error{kind: :transport, stage: :options}}},
+                   3_000
+
+    assert :ok = Sipper.close(ua)
   end
 
   test "a SIPS target without TLS is refused at admission" do

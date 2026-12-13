@@ -13,6 +13,7 @@ defmodule Sipper.Endpoint do
             socket: nil,
             ip: nil,
             advertised: nil,
+            tls_pool_id: nil,
             port: nil,
             conns: %{},
             listen_socket: nil,
@@ -179,6 +180,7 @@ defmodule Sipper.Endpoint do
       transport: :tls,
       ip: ip,
       advertised: Keyword.get(opts, :advertised),
+      tls_pool_id: Keyword.get(opts, :tls_pool_id),
       port: port,
       listen_port: port,
       tls: Keyword.get(opts, :tls, []),
@@ -270,6 +272,7 @@ defmodule Sipper.Endpoint do
           port: bound_port,
           ip: ip,
           advertised: Keyword.get(opts, :advertised),
+          tls_pool_id: Keyword.get(opts, :tls_pool_id),
           user_agent: Keyword.get(opts, :user_agent, "Sipper/0.1"),
           id_source: Keyword.get(opts, :id_source, &default_id/0),
           handler: Keyword.get(opts, :handler),
@@ -297,6 +300,7 @@ defmodule Sipper.Endpoint do
           socket: socket,
           ip: ip,
           advertised: Keyword.get(opts, :advertised),
+          tls_pool_id: Keyword.get(opts, :tls_pool_id),
           port: bound_port,
           user_agent: Keyword.get(opts, :user_agent, "Sipper/0.1"),
           id_source: Keyword.get(opts, :id_source, &default_id/0),
@@ -592,7 +596,7 @@ defmodule Sipper.Endpoint do
 
   defp ensure_transport(%__MODULE__{transport: :tls} = state, destination, opts) do
     reference = opts[:tls_reference] || state.tls_reference
-    key = {destination, reference}
+    key = {destination, {reference, state.tls_pool_id}}
 
     case Map.get(state.conns, key) do
       nil -> connect_tls(state, destination, opts)
@@ -646,18 +650,36 @@ defmodule Sipper.Endpoint do
           {:ok,
            %{
              state
-             | conns: Map.put(state.conns, {destination, reference}, socket),
+             | conns: Map.put(state.conns, {destination, {reference, state.tls_pool_id}}, socket),
                tls_sockets: MapSet.put(state.tls_sockets, socket),
                port: local_port
            }}
 
         {:error, reason} ->
-          {:error, {:tls_handshake, reason}}
+          {:error, tls_connect_error(reason)}
       end
     else
       {:error, :tls_identity_required}
     end
   end
+
+  @spec tls_connect_error(term()) ::
+          {:tls_identity, :mismatch} | {:transport_error, atom()} | {:tls_handshake, term()}
+  defp tls_connect_error({:bad_cert, :tls_identity}), do: {:tls_identity, :mismatch}
+
+  defp tls_connect_error(reason)
+       when reason in [:econnrefused, :econnreset, :ehostunreach, :enetunreach, :timeout, :closed],
+       do: {:transport_error, reason}
+
+  defp tls_connect_error({:tls_alert, {:handshake_failure, message}} = reason) do
+    if String.contains?(to_string(message), "tls_identity") do
+      {:tls_identity, :mismatch}
+    else
+      {:tls_handshake, reason}
+    end
+  end
+
+  defp tls_connect_error(reason), do: {:tls_handshake, reason}
 
   defp message_destination(state, message, opts) do
     case URI.parse(message.request_uri) do
@@ -829,7 +851,7 @@ defmodule Sipper.Endpoint do
           {:inet.ip_address(), :inet.port_number()}
           | {{:inet.ip_address(), :inet.port_number()}, binary() | nil}
   defp conn_key(%{transport: :tls} = state, destination, opts) do
-    {destination, opts[:tls_reference] || state.tls_reference}
+    {destination, {opts[:tls_reference] || state.tls_reference, state.tls_pool_id}}
   end
 
   defp conn_key(_state, destination, _opts), do: destination

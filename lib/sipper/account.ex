@@ -306,6 +306,7 @@ defmodule Sipper.Account do
          {:ok, next_hop} <- validate_next_hop(account),
          {:ok, outbound_proxy} <- validate_outbound_proxy(account),
          {:ok, credentials} <- validate_credentials(account),
+         :ok <- validate_tls_profile(account, mode),
          :ok <- validate_discovery(account, routing, next_hop) do
       {:ok,
        %{
@@ -323,6 +324,7 @@ defmodule Sipper.Account do
          transports: supported_transports(account, routing, transport),
          transport: transport,
          tls: tls_options(account),
+         tls_pool_id: tls_pool_id(account),
          tls_reference: nil,
          tls_listen: Keyword.get(account, :tls_listen),
          session_timer: Keyword.get(account, :session_timer, :disabled),
@@ -431,6 +433,53 @@ defmodule Sipper.Account do
   end
 
   defp supported_transports(_account, _routing, transport), do: [transport]
+
+  @spec validate_tls_profile(keyword(), :public | :internal) :: :ok | {:error, Error.t()}
+  defp validate_tls_profile(_account, :internal), do: :ok
+
+  defp validate_tls_profile(account, :public) do
+    tls = Keyword.get(account, :tls, [])
+
+    valid? =
+      is_list(tls) and Keyword.keyword?(tls) and
+        Enum.all?(tls, fn
+          {:trust, :system} ->
+            true
+
+          {:trust, {:cacertfile, path}} when is_binary(path) ->
+            true
+
+          {:client_identity, {:pem_files, cert, key}} ->
+            is_binary(cert) and is_binary(key)
+
+          _other ->
+            false
+        end)
+
+    if valid? do
+      :ok
+    else
+      {:error, Error.new(:invalid_option, :admit, summary: "invalid tls profile")}
+    end
+  end
+
+  @spec tls_pool_id(keyword()) :: {term(), term()} | nil
+  defp tls_pool_id(account) do
+    case Keyword.get(account, :tls, []) do
+      [] ->
+        nil
+
+      tls ->
+        trust =
+          case Keyword.get(tls, :trust, :system) do
+            :system -> :system
+            {:cacertfile, path} -> {:cacertfile, path}
+          end
+
+        client = Keyword.get(tls, :client_identity)
+        {trust, client}
+    end
+  end
 
   @spec tls_options(keyword()) :: keyword()
   defp tls_options(account) do
@@ -571,7 +620,11 @@ defmodule Sipper.Account do
         t4: config.t4
       ] ++
         (config |> Map.take([:tls, :tls_reference, :tls_listen]) |> Map.to_list()) ++
-        [handler: self(), advertised: config.bind.advertised]
+        [
+          handler: self(),
+          advertised: config.bind.advertised,
+          tls_pool_id: config.tls_pool_id
+        ]
 
     case Endpoint.start_link(endpoint_opts) do
       {:ok, endpoint} -> {:ok, endpoint}
@@ -732,6 +785,13 @@ defmodule Sipper.Account do
 
       "tls" ->
         Error.new(:invalid_target, :admit, summary: "transport=tls is not a URI parameter")
+
+      "tcp" when parsed.scheme == "sips" ->
+        if :tls in state.supported do
+          nil
+        else
+          Error.new(:invalid_option, :admit, summary: "transport conflicts with the account")
+        end
 
       value when value in ["udp", "tcp"] ->
         if String.to_existing_atom(value) in state.supported do

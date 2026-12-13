@@ -15,7 +15,7 @@ defmodule Sipper.TLS.Verify do
   def verify_fun(cert, :valid_peer, reference) do
     case Identity.authorize(cert, reference) do
       :ok -> {:valid, reference}
-      {:error, :tls_identity} -> {:fail, :handshake_failure}
+      {:error, :tls_identity} -> {:fail, :tls_identity}
     end
   end
 
