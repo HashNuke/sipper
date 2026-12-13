@@ -1138,6 +1138,50 @@ defmodule Sipper.Account do
   end
 
   @spec handle_event(reference(), map(), term(), t()) :: {:noreply, t()}
+  defp handle_event(ref, pending, :tls_ready, state) do
+    # Resume the same attempt, without a second route event or handshake.
+    # Account serialization fences an owner DOWN, close or expired deadline.
+    attempt = %{
+      probe: pending.probe,
+      ordinal: pending.ordinal,
+      deadline: pending.deadline,
+      tls_ready: true
+    }
+
+    candidates = [hd(pending.tried) | pending.candidates]
+    opts = Keyword.merge(pending.opts, pending.carry)
+
+    if Process.alive?(pending.owner) do
+      case do_send_options(
+             pending.uri,
+             candidates,
+             pending.owner,
+             opts,
+             state,
+             pending.correlation,
+             attempt
+           ) do
+        {:ok, next_ref, next} ->
+          {:noreply, replace_pending(state, ref, next_ref, pending, next)}
+
+        {:error, %Error{kind: :transport}} = result ->
+          retry_or_emit(ref, pending, :transport, result, state)
+
+        error ->
+          emit(pending, error)
+          {:noreply, drop_pending(state, ref)}
+      end
+    else
+      {:noreply, drop_pending(state, ref)}
+    end
+  end
+
+  defp handle_event(ref, pending, {:tls_error, kind}, state)
+       when kind in [:tls_identity, :tls_handshake] do
+    emit(pending, {:error, Error.new(kind, :route)})
+    {:noreply, drop_pending(state, ref)}
+  end
+
   defp handle_event(ref, pending, {:response, response}, state) do
     cond do
       response.status < 200 ->
@@ -1392,7 +1436,7 @@ defmodule Sipper.Account do
     endpoint = Map.get(state.endpoints, candidate.transport, state.endpoint)
 
     request_opts =
-      [options_deadline: attempt.deadline] ++
+      [options_deadline: attempt.deadline, options_owner: owner, tls_ready: attempt[:tls_ready]] ++
         request_options(candidate, uri, opts, state, credentials)
 
     case request_with_credentials(state, endpoint, uri, request_opts, credentials) do
