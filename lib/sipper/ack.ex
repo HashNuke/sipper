@@ -12,6 +12,14 @@ defmodule Sipper.Ack do
 
   @type identity :: %{via: binary(), cseq: integer(), branch: binary()}
 
+  @doc false
+  @spec late_action(:fresh | :replay, binary() | nil, binary()) :: :done | :bye
+  def late_action(:replay, _selected, _received), do: :done
+
+  def late_action(:fresh, selected, received) do
+    if selected == received, do: :done, else: :bye
+  end
+
   @doc "Regenerates a colliding ACK branch deterministically."
   @spec fresh_branch(binary(), binary()) :: binary()
   def fresh_branch(ack_branch, invite_branch) do
