@@ -1,7 +1,13 @@
 # Sipper
 
-Elixir project scaffold. `Sipper.Client` is reserved for the future SIP client.
-No SIP operations are implemented.
+A pure Elixir SIP signaling library for building SIP clients and servers, independent of the underlying media stack.
+
+Sipper will handle SIP transactions, registration, dialogs and the timing of
+SDP offers and answers. Your application supplies and receives SDP as binary
+data and chooses how to negotiate codecs, transport media and process audio.
+
+**Project status** — The initial scaffold reserves `Sipper.Client` for the
+first implementation. SIP operations and server support are still planned.
 
 ## Development
 

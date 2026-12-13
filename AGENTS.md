@@ -3,6 +3,14 @@
 The project folder in the shared notes repository is `sipper` (`~/notes/sipper/`).
 Follow `~/notes/AGENTS.md` for labnotes, milestones and internal documentation.
 
+## Library scope
+
+Keep Sipper focused on SIP signaling. Track when an offer or answer is due
+and preserve the application's SDP bytes. Leave SDP interpretation, codec
+selection, RTP, RTCP and media processing to the application. Keep media
+frameworks out of public types and the root Mix dependencies. Use standalone
+integration projects for tests that need a real media pipeline.
+
 ## Protocol decisions
 
 - Start from `~/notes/sipper/milestones/index.md`. On every addition, fix or
