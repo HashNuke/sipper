@@ -9,8 +9,10 @@ defmodule Sipper.Test.TLSPeer do
   @type handler :: (Message.t() -> Message.t() | nil)
   @type t :: %{pid: pid(), port: :inet.port_number(), certfile: binary(), keyfile: binary()}
 
-  @spec generate_cert(binary(), binary(), binary()) :: {binary(), binary(), binary()}
+  @spec generate_cert(binary(), binary(), binary() | [binary()]) :: {binary(), binary(), binary()}
   def generate_cert(dir, common_name, dns_name) do
+    dns_names = List.wrap(dns_name)
+    san = Enum.map_join(dns_names, ",", fn name -> "URI:sip:#{name},DNS:#{name}" end)
     File.mkdir_p!(dir)
     ca_key = Path.join(dir, "ca.key")
     ca_cert = Path.join(dir, "ca.pem")
@@ -64,7 +66,7 @@ defmodule Sipper.Test.TLSPeer do
 
     File.write!(
       ext,
-      "subjectAltName=URI:sip:#{dns_name},DNS:#{dns_name}\n" <>
+      "subjectAltName=#{san}\n" <>
         "basicConstraints=critical,CA:FALSE\n" <>
         "keyUsage=critical,digitalSignature,keyEncipherment\n" <>
         "extendedKeyUsage=serverAuth\n"
@@ -122,7 +124,9 @@ defmodule Sipper.Test.TLSPeer do
           failures: 0,
           buffer: "",
           protocol: nil,
-          sni: nil
+          sni: nil,
+          connections: 0,
+          snis: []
         })
       end)
 
@@ -143,6 +147,12 @@ defmodule Sipper.Test.TLSPeer do
 
   @spec sni(t()) :: binary() | nil
   def sni(peer), do: call(peer, :sni)
+
+  @spec connections(t()) :: non_neg_integer()
+  def connections(peer), do: call(peer, :connections)
+
+  @spec snis(t()) :: [binary()]
+  def snis(peer), do: call(peer, :snis)
 
   @spec stop(t()) :: :ok
   def stop(peer) do
@@ -211,7 +221,13 @@ defmodule Sipper.Test.TLSPeer do
         _other -> nil
       end
 
-    %{state | protocol: protocol, sni: sni}
+    %{
+      state
+      | protocol: protocol,
+        sni: sni,
+        connections: state.connections + 1,
+        snis: if(sni, do: [sni | state.snis], else: state.snis)
+    }
   end
 
   @spec session(term(), term(), handler(), map()) :: :ok
@@ -266,5 +282,7 @@ defmodule Sipper.Test.TLSPeer do
   defp reply(:failures, state), do: state.failures
   defp reply(:protocol, state), do: state.protocol
   defp reply(:sni, state), do: state.sni
+  defp reply(:connections, state), do: state.connections
+  defp reply(:snis, state), do: Enum.reverse(state.snis)
   defp reply(_key, _state), do: nil
 end

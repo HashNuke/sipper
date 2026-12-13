@@ -463,7 +463,10 @@ defmodule Sipper.Endpoint do
     do: {:ok, state}
 
   defp ensure_transport(%__MODULE__{transport: :tls} = state, destination, opts) do
-    case Map.get(state.conns, destination) do
+    reference = opts[:tls_reference] || state.tls_reference
+    key = {destination, reference}
+
+    case Map.get(state.conns, key) do
       nil -> connect_tls(state, destination, opts)
       _socket -> {:ok, state}
     end
@@ -515,7 +518,7 @@ defmodule Sipper.Endpoint do
           {:ok,
            %{
              state
-             | conns: Map.put(state.conns, destination, socket),
+             | conns: Map.put(state.conns, {destination, reference}, socket),
                tls_sockets: MapSet.put(state.tls_sockets, socket),
                port: local_port
            }}
@@ -694,6 +697,15 @@ defmodule Sipper.Endpoint do
           pid(),
           {:inet.ip_address(), :inet.port_number()}
         ) :: {{:ok, reference()} | {:error, term()}, t()}
+  @spec conn_key(t(), {:inet.ip_address(), :inet.port_number()}, keyword()) ::
+          {:inet.ip_address(), :inet.port_number()}
+          | {{:inet.ip_address(), :inet.port_number()}, binary() | nil}
+  defp conn_key(%{transport: :tls} = state, destination, opts) do
+    {destination, opts[:tls_reference] || state.tls_reference}
+  end
+
+  defp conn_key(_state, destination, _opts), do: destination
+
   defp do_request_message(state, message, opts, pid, destination) do
     branch = Message.top_via_branch(message) || new_branch(state)
 
@@ -730,6 +742,7 @@ defmodule Sipper.Endpoint do
       pid: pid,
       request: message,
       destination: destination,
+      conn_key: conn_key(state, destination, opts),
       timer_refs: %{},
       provisional: false,
       cancel_ref: nil,
@@ -740,7 +753,7 @@ defmodule Sipper.Endpoint do
 
     record = sync_timers(record)
 
-    case send_encoded(state, destination, message, socket) do
+    case send_encoded(state, conn_key(state, destination, opts), message, socket) do
       :ok ->
         state = %{
           state
@@ -1123,7 +1136,7 @@ defmodule Sipper.Endpoint do
 
       new_record = sync_timers(new_record)
       old_record = sync_timers(record)
-      send_datagram(state, record.destination, request)
+      send_datagram(state, record.conn_key || record.destination, request)
 
       state = %{
         state
@@ -1201,11 +1214,11 @@ defmodule Sipper.Endpoint do
   @spec run_client_effect(t(), map(), Sipper.Transaction.effect()) ::
           :ok | {:error, term()} | {:sipper, reference(), term()}
   defp run_client_effect(state, record, {:send_request, request}) do
-    send_datagram(state, record.destination, request)
+    send_datagram(state, record.conn_key || record.destination, request)
   end
 
   defp run_client_effect(state, record, {:send_ack, ack}) do
-    send_datagram(state, record.destination, ack)
+    send_datagram(state, record.conn_key || record.destination, ack)
   end
 
   defp run_client_effect(_state, record, {:deliver, message}) do
@@ -1765,12 +1778,30 @@ defmodule Sipper.Endpoint do
   end
 
   defp send_datagram(
+         %__MODULE__{transport: :tls} = state,
+         {{_ip, _port} = destination, reference},
+         message
+       ) do
+    socket = Map.get(state.conns, {destination, reference}) || Map.get(state.inbound, destination)
+
+    case socket do
+      nil -> {:error, :no_connection}
+      socket -> transport_send(state, socket, Message.encode(message))
+    end
+  end
+
+  defp send_datagram(
          %__MODULE__{transport: transport} = state,
          {_ip, _port} = destination,
          message
        )
        when transport in [:tcp, :tls] do
-    socket = Map.get(state.conns, destination) || Map.get(state.inbound, destination)
+    socket =
+      Map.get(state.conns, destination) ||
+        Enum.find_value(state.conns, fn
+          {{^destination, _reference}, socket} -> socket
+          _other -> nil
+        end) || Map.get(state.inbound, destination)
 
     case socket do
       nil -> {:error, :no_connection}
@@ -1801,7 +1832,8 @@ defmodule Sipper.Endpoint do
       destination ->
         state.transactions
         |> Enum.filter(fn {_key, record} ->
-          record.destination == destination and record.transport in [:tcp, :tls] and
+          (record.conn_key || record.destination) == destination and
+            record.transport in [:tcp, :tls] and
             record.tx.state in [:calling, :trying, :proceeding]
         end)
         |> Enum.reduce(state, fn {key, record}, acc ->

@@ -67,6 +67,40 @@ defmodule Sipper.Protocol.TLSTransportIntegrationTest do
     assert output =~ "REQUESTS 2"
   end
 
+  test "a verified TLS connection is bound to the service name" do
+    dir = Path.join(System.tmp_dir!(), "sipper_tls_bind_#{System.unique_integer([:positive])}")
+
+    {cert, key, ca} =
+      TLSPeer.generate_cert(dir, "voice.example.test", [
+        "voice.example.test",
+        "other.example.test"
+      ])
+
+    port = free_port()
+    python = start_python_peer(cert, key, port, ["2", "1"])
+    {:ok, endpoint} = Sipper.Endpoint.start_link(transport: :tls, tls: [cacertfile: ca])
+
+    {:ok, ref1} =
+      Sipper.Endpoint.request(endpoint, "OPTIONS", "sips:600@voice.example.test",
+        destination: {{127, 0, 0, 1}, port},
+        tls_reference: "voice.example.test"
+      )
+
+    assert_receive {:sipper, ^ref1, {:response, %{status: 200}}}, 3_000
+
+    {:ok, ref2} =
+      Sipper.Endpoint.request(endpoint, "OPTIONS", "sips:600@other.example.test",
+        destination: {{127, 0, 0, 1}, port},
+        tls_reference: "other.example.test"
+      )
+
+    assert_receive {:sipper, ^ref2, {:response, %{status: 200}}}, 3_000
+
+    output = collect_peer_output(python, "")
+    assert output =~ "CONNECTIONS 2"
+    assert length(Regex.scan(~r/PROTOCOL TLSv1\.3/, output)) == 2
+  end
+
   test "a TLS 1.2-only peer is refused before any SIP bytes", %{cert: cert, key: key, ca: ca} do
     peer =
       TLSPeer.start(fn request -> Message.response(request, 200, "OK") end, cert, key,
@@ -204,8 +238,8 @@ defmodule Sipper.Protocol.TLSTransportIntegrationTest do
     port
   end
 
-  @spec start_python_peer(binary(), binary(), :inet.port_number()) :: port()
-  defp start_python_peer(cert, key, port) do
+  @spec start_python_peer(binary(), binary(), :inet.port_number(), [binary()]) :: port()
+  defp start_python_peer(cert, key, port, extra \\ []) do
     script = Path.expand("../support/tls_sip_peer.py", __DIR__)
     python = System.find_executable("python3")
 
@@ -213,7 +247,7 @@ defmodule Sipper.Protocol.TLSTransportIntegrationTest do
       Port.open({:spawn_executable, python}, [
         :binary,
         :exit_status,
-        args: [script, cert, key, Integer.to_string(port)]
+        args: [script, cert, key, Integer.to_string(port) | extra]
       ])
 
     assert_receive {^peer, {:data, "READY" <> _}}, 5_000
