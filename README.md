@@ -37,5 +37,7 @@ once that passes on Linux.
 
 ## License
 
+Copyright 2026 Akash Manohar John.
+
 Sipper is licensed under the [Apache License, Version 2.0](LICENSE).
 See [NOTICE](NOTICE) for copyright attribution.
