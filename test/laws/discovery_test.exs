@@ -109,6 +109,19 @@ defmodule Sipper.Laws.DiscoveryTest do
     )
   end
 
+  # RFC 2782 weight ordering and first-socket dedup use these production
+  # predicates. Numeric comparison/draw behavior is covered by ExUnit.
+  laws "srv order and socket first use" do
+    law(zero_weight_precedes(weight),
+      requires: is_integer(weight) and weight >= 0,
+      ensures: Discovery.srv_zero_first?(weight) == (weight == 0),
+      proof: ~LEAN"""
+      simp [«zero_weight_precedes:ensures/1», Elixir.Sipper.Discovery.«srv_zero_first?/1»,
+        Erlang.erlang.«==/2»]
+      """
+    )
+  end
+
   # Single-value boundaries verified as examples, as Lynx recommends for
   # zero-variable laws. The universal branches remain Lean laws above.
   describe "documented failure boundaries" do

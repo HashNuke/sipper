@@ -85,6 +85,52 @@ defmodule Sipper.Discovery do
   def secure_transport_conflict?(true, true), do: true
   def secure_transport_conflict?(_secure_request?, _plaintext_transport?), do: false
 
+  @doc false
+  @spec naptr_order_decision(non_neg_integer(), non_neg_integer()) ::
+          :replace | :retain | :exclude
+  def naptr_order_decision(order, current) when order < current, do: :replace
+  def naptr_order_decision(order, current) when order == current, do: :retain
+  def naptr_order_decision(_order, _current), do: :exclude
+
+  @doc false
+  @spec select_naptr_order([naptr()]) :: [naptr()]
+  def select_naptr_order(naptrs) do
+    naptrs
+    |> Enum.reduce([], &merge_naptr/2)
+    |> Enum.sort_by(& &1.preference)
+  end
+
+  @spec merge_naptr(naptr(), [naptr()]) :: [naptr()]
+  defp merge_naptr(naptr, []), do: [naptr]
+
+  defp merge_naptr(naptr, [first | _rest] = acc) do
+    case naptr_order_decision(naptr.order, first.order) do
+      :replace -> [naptr]
+      :retain -> acc ++ [naptr]
+      :exclude -> acc
+    end
+  end
+
+  @doc false
+  @spec srv_zero_first?(non_neg_integer()) :: boolean()
+  def srv_zero_first?(weight), do: weight == 0
+
+  @doc false
+  @spec srv_weight_selected?(non_neg_integer(), non_neg_integer(), non_neg_integer()) :: boolean()
+  def srv_weight_selected?(running, weight, draw), do: running + weight >= draw
+
+  @doc false
+  @spec valid_draw?(integer(), non_neg_integer()) :: boolean()
+  def valid_draw?(draw, sum), do: is_integer(draw) and draw >= 0 and draw <= sum
+
+  @doc false
+  @spec socket_key(candidate()) :: {transport(), :inet.ip_address(), :inet.port_number()}
+  def socket_key(candidate), do: {candidate.transport, candidate.address, candidate.port}
+
+  @doc false
+  @spec first_socket_use?(boolean()) :: boolean()
+  def first_socket_use?(seen?), do: not seen?
+
   @doc "True for failure classes eligible for RFC 3263 section 4.3 failover."
   @spec eligible_failure?(retry_reason()) :: boolean()
   def eligible_failure?(reason) when reason in [:timer_b, :timer_f, :transport, 503], do: true
@@ -119,7 +165,7 @@ defmodule Sipper.Discovery do
     with %URI{} = uri <- URI.parse(uri_string),
          {:ok, config} <- config(uri, opts, resolution_deadline(opts)),
          {:ok, candidates, temporary?} <- resolve_uri(uri, config) do
-      finish(candidates, temporary?)
+      finish(candidates, temporary?, uri.scheme == "sips")
     else
       nil -> {:error, :invalid_target}
       {:error, reason} -> {:error, reason}
@@ -275,20 +321,41 @@ defmodule Sipper.Discovery do
     if is_integer(operation), do: min(cap, operation), else: cap
   end
 
-  @spec finish([candidate()], boolean()) :: {:ok, [candidate()]} | {:error, error()}
-  defp finish([], true), do: {:error, :dns_unavailable}
-  defp finish([], false), do: {:error, :no_route}
+  @spec finish([candidate()], boolean(), boolean()) ::
+          {:ok, [candidate()]} | {:error, error()}
+  defp finish([], true, _secure?), do: {:error, :dns_unavailable}
+  defp finish([], false, _secure?), do: {:error, :no_route}
 
-  defp finish(candidates, _temporary?) do
-    unique =
-      Enum.uniq_by(candidates, fn candidate ->
-        {candidate.transport, candidate.address, candidate.port}
-      end)
+  defp finish(candidates, _temporary?, secure?) do
+    secure =
+      if secure?,
+        do: Enum.filter(candidates, &candidate_allowed?(true, &1.transport == :tls)),
+        else: candidates
 
-    if within_budget?(:destinations, length(unique)) do
-      {:ok, unique}
+    if secure == [] do
+      {:error, :secure_route_required}
     else
-      {:error, :dns_unavailable}
+      {unique, _seen} = Enum.reduce(secure, {[], MapSet.new()}, &first_socket/2)
+
+      unique = Enum.reverse(unique)
+
+      if within_budget?(:destinations, length(unique)) do
+        {:ok, unique}
+      else
+        {:error, :dns_unavailable}
+      end
+    end
+  end
+
+  @spec first_socket(candidate(), {[candidate()], MapSet.t()}) ::
+          {[candidate()], MapSet.t()}
+  defp first_socket(candidate, {acc, seen}) do
+    key = socket_key(candidate)
+
+    if first_socket_use?(MapSet.member?(seen, key)) do
+      {[candidate | acc], MapSet.put(seen, key)}
+    else
+      {acc, seen}
     end
   end
 
@@ -476,13 +543,12 @@ defmodule Sipper.Discovery do
             &(match?(%{type: :naptr}, &1) and
                 naptr_applicable?(&1, uri.scheme, config.supported))
           )
-          |> Enum.sort_by(&{&1.order, &1.preference})
+          |> select_naptr_order()
 
         if naptrs == [] do
           resolve_srv_fallback(uri, config)
         else
-          lowest = naptrs |> Enum.map(& &1.order) |> Enum.min()
-          resolve_naptr_records(config, Enum.filter(naptrs, &(&1.order == lowest)))
+          resolve_naptr_records(config, naptrs)
         end
 
       {:error, :temporary} ->
@@ -641,7 +707,7 @@ defmodule Sipper.Discovery do
     if srv == [] do
       :absent
     else
-      case weighted(srv, config.draw) do
+      case order_srv(srv, config.draw) do
         {:ok, ordered} -> srv_selection(ordered, transport, config)
         :error -> {:error, :no_route}
       end
@@ -692,13 +758,6 @@ defmodule Sipper.Discovery do
     )
   end
 
-  @spec chain_ttl(non_neg_integer() | nil, [address()]) :: non_neg_integer()
-  defp chain_ttl(srv_ttl, records) do
-    values = Enum.map(records, & &1.ttl)
-    values = if srv_ttl, do: [srv_ttl | values], else: values
-    if values == [], do: 0, else: Enum.min(values)
-  end
-
   @spec combine_addresses(
           {:ok, [address()], boolean(), boolean()},
           {:ok, [address()], boolean(), boolean()},
@@ -733,10 +792,9 @@ defmodule Sipper.Discovery do
         ) ::
           [candidate()]
   defp address_candidates(records, host, transport, port, srv_ttl) do
-    ttl = chain_ttl(srv_ttl, records)
-
     Enum.map(records, fn record ->
-      candidate(transport, host, record.address, port, min(ttl, record.ttl))
+      ttl = if srv_ttl, do: min(srv_ttl, record.ttl), else: record.ttl
+      candidate(transport, host, record.address, port, ttl)
     end)
   end
 
@@ -880,8 +938,9 @@ defmodule Sipper.Discovery do
     }
   end
 
-  @spec weighted([srv()], draw()) :: {:ok, [srv()]} | :error
-  defp weighted(records, draw) do
+  @doc false
+  @spec order_srv([srv()], draw()) :: {:ok, [srv()]} | :error
+  def order_srv(records, draw) do
     records
     |> Enum.group_by(& &1.priority)
     |> Enum.sort_by(fn {priority, _records} -> priority end)
@@ -897,7 +956,7 @@ defmodule Sipper.Discovery do
   defp select_weighted([], _draw), do: {:ok, []}
 
   defp select_weighted(records, draw) do
-    ordered = Enum.sort_by(records, &(&1.weight != 0))
+    ordered = Enum.sort_by(records, &(not srv_zero_first?(&1.weight)))
     sum = Enum.sum(Enum.map(ordered, & &1.weight))
 
     case apply_draw(draw, sum) do
@@ -918,11 +977,7 @@ defmodule Sipper.Discovery do
   defp apply_draw(draw, sum) do
     value = draw.(sum)
 
-    if is_integer(value) and value >= 0 and value <= sum do
-      value
-    else
-      :error
-    end
+    if valid_draw?(value, sum), do: value, else: :error
   end
 
   @spec take_weighted([srv()], non_neg_integer()) :: {srv(), [srv()]}
@@ -932,7 +987,7 @@ defmodule Sipper.Discovery do
   defp take_weighted([record | rest], target, running, seen) do
     next = running + record.weight
 
-    if next >= target do
+    if srv_weight_selected?(running, record.weight, target) do
       {record, Enum.reverse(seen) ++ rest}
     else
       take_weighted(rest, target, next, [record | seen])

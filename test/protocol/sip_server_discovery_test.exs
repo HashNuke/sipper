@@ -933,6 +933,112 @@ defmodule Sipper.Protocol.SIPServerDiscoveryTest do
              Discovery.resolve(uri, resolver: resolver(%{key => [srv(0, 0, 0, ".")]}))
   end
 
+  test "NAPTR selection keeps only the lowest order and sorts equal order by preference" do
+    selected =
+      Discovery.select_naptr_order([
+        naptr(20, 1, "SIP+D2U", "_sip._udp.voice.example.test"),
+        naptr(10, 20, "SIP+D2U", "_sip._udp.voice.example.test"),
+        naptr(10, 5, "SIP+D2U", "_sip._udp.voice.example.test")
+      ])
+
+    assert Enum.map(selected, & &1.order) == [10, 10]
+    assert Enum.map(selected, & &1.preference) == [5, 20]
+  end
+
+  test "SRV order uses zero-first, inclusive draw bounds and removes each winner once" do
+    records = [
+      srv(0, 0, 5060, "zero.example.test"),
+      srv(0, 2, 5061, "two.example.test"),
+      srv(0, 3, 5062, "three.example.test")
+    ]
+
+    assert {:ok, [%{port: 5060} | _]} = Discovery.order_srv(records, fn _sum -> 0 end)
+
+    assert {:ok, selected} =
+             Discovery.order_srv([srv(0, 5, 5061, "only.example.test")], fn sum -> sum end)
+
+    assert Enum.map(selected, & &1.port) == [5061]
+
+    assert {:ok, all_zero} =
+             Discovery.order_srv([srv(0, 0, 5060, "a"), srv(0, 0, 5061, "b")], fn _ -> 0 end)
+
+    assert Enum.map(all_zero, & &1.port) == [5060, 5061]
+    assert :error = Discovery.order_srv(records, fn _ -> 4 end)
+
+    assert {:ok, unique} = Discovery.order_srv(records, fn _ -> 0 end)
+    assert length(unique) == 3
+    assert length(Enum.uniq_by(unique, & &1.port)) == 3
+  end
+
+  test "socket dedup ignores host and TTL but keeps port and transport distinct" do
+    duplicate_hosts =
+      resolver(%{
+        {"voice.example.test", :naptr} => {:error, :nodata},
+        {"_sip._udp.voice.example.test", :srv} => [
+          srv(0, 0, 5060, "first.example.test"),
+          srv(0, 1, 5060, "second.example.test")
+        ],
+        {"_sip._tcp.voice.example.test", :srv} => {:error, :nodata},
+        {"first.example.test", :a} => [a({192, 0, 2, 90})],
+        {"first.example.test", :aaaa} => {:error, :nodata},
+        {"second.example.test", :a} => [a({192, 0, 2, 90})],
+        {"second.example.test", :aaaa} => {:error, :nodata}
+      })
+
+    assert {:ok, [%{address: {192, 0, 2, 90}, port: 5060}]} =
+             Discovery.resolve("sip:600@voice.example.test", resolver: duplicate_hosts)
+
+    distinct_ports =
+      resolver(%{
+        {"voice.example.test", :naptr} => {:error, :nodata},
+        {"_sip._udp.voice.example.test", :srv} => [
+          srv(0, 0, 5060, "edge.example.test"),
+          srv(0, 1, 5061, "edge.example.test")
+        ],
+        {"_sip._tcp.voice.example.test", :srv} => {:error, :nodata},
+        {"edge.example.test", :a} => [a({192, 0, 2, 91})],
+        {"edge.example.test", :aaaa} => {:error, :nodata}
+      })
+
+    assert {:ok, [%{port: 5060}, %{port: 5061}]} =
+             Discovery.resolve("sip:600@voice.example.test",
+               resolver: distinct_ports,
+               draw: fn _sum -> 0 end
+             )
+  end
+
+  test "A and AAAA siblings keep independent TTLs and a zero SRV TTL wins" do
+    sibling_ttls =
+      resolver(%{
+        {"voice.example.test", :naptr} => {:error, :nodata},
+        {"_sip._udp.voice.example.test", :srv} => [
+          %{type: :srv, priority: 0, weight: 0, port: 5060, target: "edge.example.test", ttl: 15}
+        ],
+        {"_sip._tcp.voice.example.test", :srv} => {:error, :nodata},
+        {"edge.example.test", :a} => [%{type: :a, address: {192, 0, 2, 92}, ttl: 60}],
+        {"edge.example.test", :aaaa} => [
+          %{type: :aaaa, address: {8193, 3512, 0, 0, 0, 0, 0, 92}, ttl: 5}
+        ]
+      })
+
+    assert {:ok, [%{ttl: 15}, %{ttl: 5}]} =
+             Discovery.resolve("sip:600@voice.example.test", resolver: sibling_ttls)
+
+    zero_ttl =
+      resolver(%{
+        {"voice.example.test", :naptr} => {:error, :nodata},
+        {"_sip._udp.voice.example.test", :srv} => [
+          %{type: :srv, priority: 0, weight: 0, port: 5060, target: "edge.example.test", ttl: 0}
+        ],
+        {"_sip._tcp.voice.example.test", :srv} => {:error, :nodata},
+        {"edge.example.test", :a} => [%{type: :a, address: {192, 0, 2, 93}, ttl: 60}],
+        {"edge.example.test", :aaaa} => {:error, :nodata}
+      })
+
+    assert {:ok, [%{ttl: 0}]} =
+             Discovery.resolve("sip:600@voice.example.test", resolver: zero_ttl)
+  end
+
   @spec resolver(map(), pid() | nil) :: Discovery.resolver()
   defp resolver(records, parent \\ nil) do
     fn name, type ->
