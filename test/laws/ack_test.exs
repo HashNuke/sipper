@@ -46,5 +46,21 @@ defmodule Sipper.Laws.AckTest do
         Elixir.Sipper.AckFields.«finalize/2»]
       """
     )
+
+    law(cache_choice_nil_uses_fresh(fresh),
+      ensures: Sipper.AckFields.choose(nil, fresh) == fresh,
+      proof: ~LEAN"""
+      simp [«cache_choice_nil_uses_fresh:ensures/1»,
+        Elixir.Sipper.AckFields.«choose/2»]
+      """
+    )
+
+    law(cache_choice_cached_is_verbatim(ack, destination, fresh),
+      ensures: Sipper.AckFields.choose({ack, destination}, fresh) == {ack, destination},
+      proof: ~LEAN"""
+      simp [«cache_choice_cached_is_verbatim:ensures/3»,
+        Elixir.Sipper.AckFields.«choose/2»]
+      """
+    )
   end
 end

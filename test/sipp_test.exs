@@ -138,7 +138,7 @@ defmodule Sipper.SIPp.RaceTest do
     wait_sipp(port, timeout, "")
   end
 
-  @spec wait_sipp(port(), timeout()) :: {integer() | :timeout, binary()}
+  @spec wait_sipp(port(), timeout(), binary()) :: {integer() | :timeout, binary()}
   defp wait_sipp(port, timeout, output) do
     receive do
       {^port, {:data, data}} -> wait_sipp(port, timeout, output <> data)

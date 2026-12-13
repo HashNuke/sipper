@@ -56,7 +56,7 @@ defmodule Sipper.Protocol.DialogTest do
           Message.response(request, 200, "OK", [
             {"Contact", "<sip:600@127.0.0.1:#{port}>"}
           ])
-          |> Message.put("To", "<sip:600@127.0.0.1>;tag=peer")
+          |> Message.put("To", "<sip:600@127.0.0.1>;tag=fork-b")
         else
           {:reply, nil, fn _ -> nil end}
         end
@@ -254,7 +254,7 @@ defmodule Sipper.Protocol.DialogTest do
 
     second =
       Message.response(invite, 200, "OK", [{"Contact", "<sip:600@127.0.0.1:#{port}>"}])
-      |> Message.put("To", "<sip:600@127.0.0.1>;tag=fork-b")
+      |> Message.put("To", "<sip:600@127.0.0.1>;tag=forkb")
 
     :ok = :gen_udp.send(socket, {127, 0, 0, 1}, Client.local_port(client), Message.encode(second))
     assert {:ok, %{status: 200}} = Client.await(ref, 1_000)
@@ -264,7 +264,38 @@ defmodule Sipper.Protocol.DialogTest do
     second_ack = Message.parse!(second_raw, framing: :datagram)
     assert second_raw =~ "\r\nVia:"
     assert Message.top_via_branch(second_ack) != Message.top_via_branch(ack)
-    assert Message.to_tag(second_ack) == "fork-b"
+    assert Message.to_tag(second_ack) == "forkb"
+
+    :ok =
+      :gen_udp.send(socket, {127, 0, 0, 1}, Client.local_port(client), Message.encode(response))
+
+    assert {:ok, {_ip, _port, replay_raw}} = :gen_udp.recv(socket, 0, 1_000)
+    assert replay_raw == ack_raw
+  end
+
+  test "a 486 ACK keeps the original INVITE Via on the raw wire" do
+    {:ok, socket} = :gen_udp.open(0, [:binary, active: false, ip: {127, 0, 0, 1}])
+    {:ok, port} = :inet.port(socket)
+
+    {:ok, client} = Client.start_link(ip: {127, 0, 0, 1})
+    {:ok, ref} = Client.invite(client, "sip:600@127.0.0.1:#{port}", from_uri: "sip:a@127.0.0.1")
+
+    assert {:ok, {_ip, _client_port, invite_raw}} = :gen_udp.recv(socket, 0, 1_000)
+    invite = Message.parse!(invite_raw, framing: :datagram)
+    branch = Message.top_via_branch(invite)
+
+    busy =
+      Message.response(invite, 486, "Busy Here", [])
+      |> Message.put("To", "<sip:600@127.0.0.1>;tag=peer")
+
+    :ok = :gen_udp.send(socket, {127, 0, 0, 1}, Client.local_port(client), Message.encode(busy))
+    assert {:ok, %{status: 486}} = Client.await(ref, 1_000)
+
+    assert {:ok, {_ip, _port, ack_raw}} = :gen_udp.recv(socket, 0, 1_000)
+    assert ack_raw =~ "\r\nVia:"
+    ack = Message.parse!(ack_raw, framing: :datagram)
+    assert Message.top_via_branch(ack) == branch
+    assert Message.get(ack, "CSeq") == "1 ACK"
   end
 
   defp invite_request do

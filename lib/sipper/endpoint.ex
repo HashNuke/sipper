@@ -85,7 +85,7 @@ defmodule Sipper.Endpoint do
   end
 
   @impl true
-  @spec init(term()) :: term()
+  @spec init(keyword()) :: {:ok, t()} | {:stop, term()}
   def init(opts) do
     ip = Keyword.get(opts, :ip, {127, 0, 0, 1})
     port = Keyword.get(opts, :port, 0)
@@ -114,7 +114,7 @@ defmodule Sipper.Endpoint do
   end
 
   @impl true
-  @spec handle_call(term(), term(), term()) :: term()
+  @spec handle_call(term(), GenServer.from(), t()) :: {:reply, term(), t()} | {:noreply, t()}
   def handle_call(:local_port, _from, state), do: {:reply, state.port, state}
   def handle_call(:local_ip, _from, state), do: {:reply, state.ip, state}
 
@@ -201,7 +201,7 @@ defmodule Sipper.Endpoint do
   end
 
   @impl true
-  @spec handle_info(term(), term()) :: term()
+  @spec handle_info(term(), t()) :: {:noreply, t()}
   def handle_info({:udp, socket, ip, port, data}, %{socket: socket} = state) do
     case Message.parse(data, framing: :datagram) do
       {:ok, message, _rest} ->
@@ -261,7 +261,8 @@ defmodule Sipper.Endpoint do
 
   def handle_info(_message, state), do: {:noreply, state}
 
-  @spec message_destination(term(), term()) :: term()
+  @spec message_destination(Sipper.Message.t(), keyword()) ::
+          {:ok, {:inet.ip_address(), :inet.port_number()}} | {:error, atom()}
   defp message_destination(message, opts) do
     case URI.parse(message.request_uri) do
       %URI{scheme: "sips"} -> {:error, :sips_not_supported}
@@ -269,11 +270,12 @@ defmodule Sipper.Endpoint do
     end
   end
 
-  @spec destination_or_error(term()) :: term()
+  @spec destination_or_error({:inet.ip_address(), :inet.port_number()} | nil) ::
+          {:ok, {:inet.ip_address(), :inet.port_number()}} | {:error, atom()}
   defp destination_or_error(nil), do: {:error, :no_destination}
   defp destination_or_error(destination), do: {:ok, destination}
 
-  @spec cancel_transaction(term(), term()) :: term()
+  @spec cancel_transaction(t(), reference()) :: {term(), t()}
   defp cancel_transaction(state, invite_ref) do
     case Map.fetch(state.by_ref, invite_ref) do
       {:ok, record} -> cancel_record(state, record)
@@ -281,7 +283,7 @@ defmodule Sipper.Endpoint do
     end
   end
 
-  @spec cancel_record(term(), term()) :: term()
+  @spec cancel_record(t(), map()) :: {term(), t()}
   defp cancel_record(state, record) do
     case cancellable(record) do
       :ok ->
@@ -298,7 +300,8 @@ defmodule Sipper.Endpoint do
     end
   end
 
-  @spec request_message(term(), term(), term(), term()) :: term()
+  @spec request_message(t(), Sipper.Message.t(), keyword(), pid()) ::
+          {{:ok, reference()} | {:error, term()}, t()}
   defp request_message(state, message, opts, pid) do
     case message_destination(message, opts) do
       {:error, reason} -> {{:error, reason}, state}
@@ -337,7 +340,7 @@ defmodule Sipper.Endpoint do
   defp build_and_send_ack(state, record, dialog, _response, opts, key) do
     invite_branch = Message.top_via_branch(record.request) || ""
 
-    dialog_suffix = String.replace(dialog.remote_tag || "", ~r/[^A-Za-z0-9]/, "")
+    dialog_suffix = Base.url_encode64(dialog.remote_tag || "", padding: false)
     candidate = new_branch(state) <> "-" <> dialog_suffix
 
     identity =
@@ -374,7 +377,13 @@ defmodule Sipper.Endpoint do
 
   # -- client requests ------------------------------------------------------
 
-  @spec do_request_message(term(), term(), term(), term(), term()) :: term()
+  @spec do_request_message(
+          t(),
+          Sipper.Message.t(),
+          keyword(),
+          pid(),
+          {:inet.ip_address(), :inet.port_number()}
+        ) :: {{:ok, reference()} | {:error, term()}, t()}
   defp do_request_message(state, message, opts, pid, destination) do
     branch = Message.top_via_branch(message) || new_branch(state)
 
@@ -423,7 +432,7 @@ defmodule Sipper.Endpoint do
     end
   end
 
-  @spec build_request(term(), term(), term(), term()) :: term()
+  @spec build_request(t(), binary(), binary(), keyword()) :: Sipper.Message.t()
   defp build_request(state, method, target, opts) do
     from_uri = opts[:from_uri] || default_contact_uri(state, opts)
     to_uri = opts[:to_uri] || target
@@ -442,7 +451,7 @@ defmodule Sipper.Endpoint do
     |> add_extra_headers(opts)
   end
 
-  @spec add_contact(term(), term(), term(), term()) :: term()
+  @spec add_contact(Sipper.Message.t(), t(), binary(), keyword()) :: Sipper.Message.t()
   defp add_contact(request, state, method, opts) do
     if opts[:contact] || method in ["REGISTER", "INVITE"] do
       Message.add(request, "Contact", "<#{opts[:contact] || default_contact_uri(state, opts)}>")
@@ -451,7 +460,7 @@ defmodule Sipper.Endpoint do
     end
   end
 
-  @spec add_body(term(), term()) :: term()
+  @spec add_body(Sipper.Message.t(), keyword()) :: Sipper.Message.t()
   defp add_body(request, opts) do
     case opts[:body] do
       nil -> request
@@ -459,20 +468,20 @@ defmodule Sipper.Endpoint do
     end
   end
 
-  @spec add_extra_headers(term(), term()) :: term()
+  @spec add_extra_headers(Sipper.Message.t(), keyword()) :: Sipper.Message.t()
   defp add_extra_headers(request, opts) do
     Enum.reduce(opts[:headers] || [], request, fn {name, value}, acc ->
       Message.add(acc, name, value)
     end)
   end
 
-  @spec default_contact_uri(term(), term()) :: term()
+  @spec default_contact_uri(t(), keyword()) :: binary()
   defp default_contact_uri(state, opts) do
     user = opts[:user] || "sipper"
     "sip:#{user}@#{format_host(state.ip)}:#{state.port}"
   end
 
-  @spec ensure_via(term(), term(), term()) :: term()
+  @spec ensure_via(Sipper.Message.t(), t(), binary()) :: Sipper.Message.t()
   defp ensure_via(message, state, branch) do
     case Message.get(message, "Via") do
       nil ->
@@ -487,12 +496,12 @@ defmodule Sipper.Endpoint do
     end
   end
 
-  @spec ensure_header(term(), term(), term()) :: term()
+  @spec ensure_header(Sipper.Message.t(), binary(), binary()) :: Sipper.Message.t()
   defp ensure_header(message, name, value) do
     if Message.get(message, name), do: message, else: Message.add(message, name, value)
   end
 
-  @spec valid_ack(term(), term()) :: term()
+  @spec valid_ack(map(), Sipper.Message.t()) :: :ok | {:error, atom()}
   defp valid_ack(record, response) do
     dialog = Dialog.from_response(record.request, response)
     {invite_cseq, _} = Message.cseq(record.request)
@@ -521,7 +530,7 @@ defmodule Sipper.Endpoint do
     end
   end
 
-  @spec cancellable(term()) :: term()
+  @spec cancellable(map()) :: :ok | {:error, atom()}
   defp cancellable(%{cancel_ref: ref}) when not is_nil(ref), do: {:error, :cancel_already_sent}
 
   defp cancellable(%{tx: %Transaction{kind: :client_invite, state: state}})
@@ -538,7 +547,7 @@ defmodule Sipper.Endpoint do
 
   defp cancellable(_record), do: {:error, :final_response_received}
 
-  @spec mark_cancel_sent(term(), term(), term()) :: term()
+  @spec mark_cancel_sent(t(), map(), reference()) :: t()
   defp mark_cancel_sent(state, record, cancel_ref) do
     key = {record.tx.branch, record.request.method}
     record = %{record | cancel_ref: cancel_ref}
@@ -552,7 +561,7 @@ defmodule Sipper.Endpoint do
 
   # -- responses ------------------------------------------------------------
 
-  @spec handle_response(term(), term()) :: term()
+  @spec handle_response(t(), Sipper.Message.t()) :: t()
   defp handle_response(state, response) do
     if Message.valid_response?(response) do
       handle_valid_response(state, response)
@@ -561,7 +570,7 @@ defmodule Sipper.Endpoint do
     end
   end
 
-  @spec handle_valid_response(term(), term()) :: term()
+  @spec handle_valid_response(t(), Sipper.Message.t()) :: t()
   defp handle_valid_response(state, response) do
     branch = Message.top_via_branch(response)
     {_number, method} = Message.cseq(response) || {nil, nil}
@@ -577,7 +586,14 @@ defmodule Sipper.Endpoint do
     end
   end
 
-  @spec handle_matching_response(term(), term(), term(), term(), term(), term()) :: term()
+  @spec handle_matching_response(
+          t(),
+          term(),
+          map(),
+          binary() | nil,
+          binary() | nil,
+          Sipper.Message.t()
+        ) :: t()
   defp handle_matching_response(state, key, record, branch, method, response) do
     if Transaction.matches_client?(record.tx, response) do
       {tx, effects} = Transaction.receive_response_at(record.tx, branch, method, response)
@@ -587,7 +603,7 @@ defmodule Sipper.Endpoint do
     end
   end
 
-  @spec mark_provisional(term(), term(), term()) :: term()
+  @spec mark_provisional(map(), Sipper.Transaction.t(), Sipper.Message.t()) :: map()
   defp mark_provisional(record, tx, response) do
     if Message.response?(response) and response.status < 200 and tx.state == :proceeding do
       %{record | tx: tx, provisional: true}
@@ -596,7 +612,8 @@ defmodule Sipper.Endpoint do
     end
   end
 
-  @spec finish_response(term(), term(), term(), term(), term()) :: term()
+  @spec finish_response(t(), term(), map(), Sipper.Message.t(), [Sipper.Transaction.effect()]) ::
+          t()
   defp finish_response(state, key, record, response, effects) do
     case authenticate_retry(state, key, record, response, effects) do
       {:retried, state} ->
@@ -608,7 +625,7 @@ defmodule Sipper.Endpoint do
     end
   end
 
-  @spec auth_context(term()) :: term()
+  @spec auth_context(keyword()) :: map() | nil
   defp auth_context(opts) do
     case opts[:credentials] do
       nil ->
@@ -625,7 +642,8 @@ defmodule Sipper.Endpoint do
     end
   end
 
-  @spec authenticate_retry(term(), term(), term(), term(), term()) :: term()
+  @spec authenticate_retry(t(), term(), map(), Sipper.Message.t(), [Sipper.Transaction.effect()]) ::
+          {:retried, t()} | :no_retry
   defp authenticate_retry(state, key, record, response, effects) do
     with %{attempts: attempts} = auth when not is_nil(auth) <- record.auth,
          true <- active_request?(state, record),
@@ -699,7 +717,7 @@ defmodule Sipper.Endpoint do
     end
   end
 
-  @spec active_request?(term(), term()) :: term()
+  @spec active_request?(t(), map()) :: boolean()
   defp active_request?(state, record) do
     case Map.get(state.by_ref, record.ref) do
       nil -> false
@@ -707,7 +725,7 @@ defmodule Sipper.Endpoint do
     end
   end
 
-  @spec maybe_resend_ack(term(), term(), term()) :: term()
+  @spec maybe_resend_ack(t(), Sipper.Message.t(), Sipper.Transaction.t()) :: t()
   defp maybe_resend_ack(state, response, tx) do
     if Message.success_response?(response) and tx.kind == :client_invite do
       resend_ack(state, response)
@@ -716,19 +734,19 @@ defmodule Sipper.Endpoint do
     end
   end
 
-  @spec resend_ack(term(), term()) :: term()
+  @spec resend_ack(t(), Sipper.Message.t()) :: t()
   defp resend_ack(state, response) do
-    case Sipper.Ack.cached(state.acks, response) do
-      {ack, destination} ->
-        send_datagram(state, destination, ack)
+    case Sipper.AckFields.choose(Sipper.Ack.cached(state.acks, response), :none) do
+      :none ->
         state
 
-      nil ->
+      {ack, destination} ->
+        send_datagram(state, destination, ack)
         state
     end
   end
 
-  @spec apply_client_effects(term(), term(), term(), term()) :: term()
+  @spec apply_client_effects(t(), term(), map(), [Sipper.Transaction.effect()]) :: t()
   defp apply_client_effects(state, key, record, effects) do
     Enum.each(effects, fn effect -> run_client_effect(state, record, effect) end)
 
@@ -756,7 +774,8 @@ defmodule Sipper.Endpoint do
     end
   end
 
-  @spec run_client_effect(term(), term(), term()) :: term()
+  @spec run_client_effect(t(), map(), Sipper.Transaction.effect()) ::
+          :ok | {:error, term()} | {:sipper, reference(), term()}
   defp run_client_effect(state, record, {:send_request, request}) do
     send_datagram(state, record.destination, request)
   end
@@ -778,7 +797,7 @@ defmodule Sipper.Endpoint do
 
   defp run_client_effect(_state, _record, _effect), do: :ok
 
-  @spec sync_timers(term()) :: term()
+  @spec sync_timers(map()) :: map()
   defp sync_timers(record) do
     desired = record.tx.timers
 
@@ -810,13 +829,13 @@ defmodule Sipper.Endpoint do
     %{record | timer_refs: timer_refs}
   end
 
-  @spec schedule(term(), term(), term()) :: term()
+  @spec schedule(map(), atom(), non_neg_integer()) :: reference()
   defp schedule(record, name, milliseconds) do
     key = {Message.top_via_branch(record.request), record.request.method}
     Process.send_after(self(), {:timer, key, name}, milliseconds)
   end
 
-  @spec purge_invite_acks(term(), term()) :: term()
+  @spec purge_invite_acks(t(), map()) :: t()
   defp purge_invite_acks(state, %{tx: %Transaction{kind: :client_invite}} = record) do
     call_id = Message.call_id(record.request)
     cseq = elem(Message.cseq(record.request) || {nil, nil}, 0)
@@ -835,7 +854,7 @@ defmodule Sipper.Endpoint do
 
   # -- server requests ------------------------------------------------------
 
-  @spec handle_request(term(), term(), term()) :: term()
+  @spec handle_request(t(), Sipper.Message.t(), {:inet.ip_address(), :inet.port_number()}) :: t()
   defp handle_request(state, request, source) do
     branch = Message.top_via_branch(request)
 
@@ -849,7 +868,7 @@ defmodule Sipper.Endpoint do
     end
   end
 
-  @spec find_server(term(), term(), term()) :: term()
+  @spec find_server(t(), Sipper.Message.t(), binary() | nil) :: {:ok, term(), map()} | :error
   defp find_server(state, %Message{method: "ACK"} = request, _branch) do
     Enum.find_value(state.servers, :error, fn {key, record} ->
       if record.tx.kind == :server_invite and Transaction.matches_server?(record.tx, request) do
@@ -869,7 +888,12 @@ defmodule Sipper.Endpoint do
     end
   end
 
-  @spec start_server(term(), term(), term(), term()) :: term()
+  @spec start_server(
+          t(),
+          Sipper.Message.t(),
+          {:inet.ip_address(), :inet.port_number()},
+          binary() | nil
+        ) :: t()
   defp start_server(state, %Message{method: "ACK"} = request, _source, _branch) do
     notify_handler(state, {:ack, request})
     state
@@ -931,7 +955,7 @@ defmodule Sipper.Endpoint do
     notify_handler(state, {:request, request, key})
   end
 
-  @spec schedule_trying(term(), term(), term()) :: term()
+  @spec schedule_trying(t(), term(), map()) :: t()
   @spec respond_to_cancel(
           t(),
           Sipper.Message.t(),
@@ -984,7 +1008,8 @@ defmodule Sipper.Endpoint do
     %{state | servers: Map.put(state.servers, key, %{record | trying_ref: ref})}
   end
 
-  @spec respond_to_server(term(), term(), term(), term()) :: term()
+  @spec respond_to_server(t(), term(), map(), Sipper.Message.t()) ::
+          {{:ok, Sipper.Message.t()} | {:error, atom()}, t()}
   defp respond_to_server(state, key, record, response) do
     cond do
       response.status == 408 and record.tx.kind == :server_non_invite ->
@@ -999,13 +1024,14 @@ defmodule Sipper.Endpoint do
     end
   end
 
-  @spec trying_time_reached?(term()) :: term()
+  @spec trying_time_reached?(map()) :: boolean()
   defp trying_time_reached?(record) do
     elapsed = System.monotonic_time(:millisecond) - record.started_at
     Sipper.Responder.trying_allowed?(elapsed, record.tx.reliable, record.tx.t1, record.tx.t2)
   end
 
-  @spec do_respond_to_server(term(), term(), term(), term()) :: term()
+  @spec do_respond_to_server(t(), term(), map(), Sipper.Message.t()) ::
+          {{:ok, Sipper.Message.t()} | {:error, atom()}, t()}
   defp do_respond_to_server(state, key, record, response) do
     response = prepare_response(response, record.request, record.source, record.to_tag)
 
@@ -1022,7 +1048,7 @@ defmodule Sipper.Endpoint do
     end
   end
 
-  @spec cancel_trying(term()) :: term()
+  @spec cancel_trying(map()) :: map()
   defp cancel_trying(%{trying_ref: nil} = record), do: record
 
   defp cancel_trying(record) do
@@ -1060,7 +1086,8 @@ defmodule Sipper.Endpoint do
     end
   end
 
-  @spec send_response(term(), term(), term()) :: term()
+  @spec send_response(t(), {:inet.ip_address(), :inet.port_number()}, Sipper.Message.t()) ::
+          :ok | {:error, term()}
   defp send_response(state, {source_ip, source_port}, response) do
     case UDPTransport.response_destination(response, {source_ip, source_port}) do
       {:ok, destination} -> send_datagram(state, destination, response)
@@ -1068,7 +1095,7 @@ defmodule Sipper.Endpoint do
     end
   end
 
-  @spec apply_server_effects(term(), term(), term(), term()) :: term()
+  @spec apply_server_effects(t(), term(), map(), [Sipper.Transaction.effect()]) :: t()
   defp apply_server_effects(state, key, record, effects) do
     Enum.each(effects, &run_server_effect(state, record, &1))
 
@@ -1084,7 +1111,8 @@ defmodule Sipper.Endpoint do
     end
   end
 
-  @spec run_server_effect(term(), term(), term()) :: term()
+  @spec run_server_effect(t(), map(), Sipper.Transaction.effect()) ::
+          :ok | {:error, term()} | {:sipper_server, term(), term()} | nil
   defp run_server_effect(state, record, {:send_response, response}) do
     send_response(state, record.source, response)
 
@@ -1099,7 +1127,7 @@ defmodule Sipper.Endpoint do
 
   defp run_server_effect(_state, _record, _effect), do: :ok
 
-  @spec sync_server_timers(term(), term()) :: term()
+  @spec sync_server_timers(map(), term()) :: map()
   defp sync_server_timers(record, key) do
     desired = record.tx.timers
 
@@ -1129,12 +1157,12 @@ defmodule Sipper.Endpoint do
     |> then(&%{record | timer_refs: &1})
   end
 
-  @spec schedule_server_timer(term(), term(), term()) :: term()
+  @spec schedule_server_timer(term(), atom(), non_neg_integer()) :: reference()
   defp schedule_server_timer(key, name, milliseconds) do
     Process.send_after(self(), {:server_timer, key, name}, milliseconds)
   end
 
-  @spec notify_handler(term(), term()) :: term()
+  @spec notify_handler(t(), term()) :: t()
   defp notify_handler(state, event) do
     case state.handler do
       nil ->
@@ -1150,7 +1178,7 @@ defmodule Sipper.Endpoint do
     end
   end
 
-  @spec default_handler(term(), term()) :: term()
+  @spec default_handler(t(), term()) :: t()
   @spec default_supported_handler(t(), {:request, Sipper.Message.t(), term()}) :: t()
   defp default_supported_handler(state, {:request, %Message{method: "OPTIONS"} = request, key}) do
     response = Message.response(request, 200, "OK", [{"Allow", "OPTIONS"}])
@@ -1218,7 +1246,7 @@ defmodule Sipper.Endpoint do
     state
   end
 
-  @spec related_dialog?(term(), term()) :: term()
+  @spec related_dialog?(t(), Sipper.Message.t()) :: boolean()
   defp related_dialog?(state, request) do
     key = {Message.call_id(request), Message.to_tag(request), Message.from_tag(request)}
     Map.has_key?(state.dialogs, key)
@@ -1226,7 +1254,8 @@ defmodule Sipper.Endpoint do
 
   # -- destinations and sockets --------------------------------------------
 
-  @spec destination(term(), term()) :: term()
+  @spec destination(binary(), keyword()) ::
+          {:ok, {:inet.ip_address(), :inet.port_number()}} | {:error, atom()}
   defp destination(target, opts) do
     uri = URI.parse(target)
 
@@ -1251,7 +1280,8 @@ defmodule Sipper.Endpoint do
     end
   end
 
-  @spec resolve_message_destination(term()) :: term()
+  @spec resolve_message_destination(Sipper.Message.t()) ::
+          {:inet.ip_address(), :inet.port_number()} | nil
   defp resolve_message_destination(%Message{request_uri: target}) do
     case resolve_uri(target) do
       {:ok, destination} -> destination
@@ -1259,23 +1289,25 @@ defmodule Sipper.Endpoint do
     end
   end
 
-  @spec resolve_uri(term()) :: term()
+  @spec resolve_uri(binary() | nil) ::
+          {:ok, {:inet.ip_address(), :inet.port_number()}} | {:error, atom()}
   defp resolve_uri(target), do: destination(target, [])
 
-  @spec send_datagram(term(), term(), term()) :: term()
+  @spec send_datagram(t(), {:inet.ip_address(), :inet.port_number()}, Sipper.Message.t()) ::
+          :ok | {:error, term()}
   defp send_datagram(state, {ip, port}, message) do
     :gen_udp.send(state.socket, ip, port, Message.encode(message))
   end
 
-  @spec format_host(term()) :: term()
+  @spec format_host(:inet.ip_address() | binary()) :: binary()
   defp format_host({a, b, c, d}), do: Enum.join([a, b, c, d], ".")
   defp format_host(ip) when is_tuple(ip), do: ip |> :inet.ntoa() |> to_string()
   defp format_host(host) when is_binary(host), do: host
 
-  @spec new_branch(term()) :: term()
+  @spec new_branch(t()) :: binary()
   defp new_branch(state), do: "z9hG4bK" <> state.id_source.()
 
-  @spec default_id() :: term()
+  @spec default_id() :: binary()
   defp default_id do
     :crypto.strong_rand_bytes(8) |> Base.encode16(case: :lower)
   end
