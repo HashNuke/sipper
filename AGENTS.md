@@ -34,6 +34,16 @@ integration projects for tests that need a real media pipeline.
   Implement the smallest change that passes, then refactor with the tests green.
 - Keep shared SIP message logic independent of client transport so a future
   server can reuse it. Use loopback peers and ephemeral ports for network tests.
+- For each client behavior Asterisk can exercise, write an opt-in ExUnit test
+  tagged `:asterisk` before implementing it. Confirm `scripts/asterisk status`,
+  then run `scripts/asterisk test path/to/file_test.exs:LINE` against the real
+  peer. Verify the failure comes from missing or incorrect Sipper behavior.
+  A build error, unavailable server, bad fixture or expected Digest challenge
+  does not count. Record the observed SIP exchange or missing client action.
+  Implement the smallest fix, rerun the same test and record the passing
+  exchange with secrets redacted. Keep Asterisk out of default `mix test`
+  and `mix check`. Use scripted peers for cases Asterisk cannot reproduce
+  and document the limitation. Never claim a prior failure for existing code.
 - Use Elixir Lynx for Lean verification of Sipper’s protocol logic as part
   of TDD for every milestone. Before implementing a
   pure protocol rule, add or update a `Lynx.Case` law under `test/laws/`
