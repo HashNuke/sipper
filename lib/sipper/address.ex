@@ -44,6 +44,21 @@ defmodule Sipper.Address do
 
   def parse(_), do: nil
 
+  # RFC 3261 §20.10. A display name or a URI inside angle brackets
+  # can contain a comma. Keep unparseable entries as nil.
+  @doc false
+  @spec parse_list(binary()) :: nonempty_list(t() | nil)
+  def parse_list(value) do
+    case find_unquoted(value, ?,) do
+      nil ->
+        [parse(value)]
+
+      index ->
+        <<first::binary-size(index), ?,, rest::binary>> = value
+        [parse(first) | parse_list(rest)]
+    end
+  end
+
   @spec angle_brackets(binary()) :: {binary(), binary(), binary()} | nil
   defp angle_brackets(value) do
     case find_unquoted(value, ?<) do
@@ -79,6 +94,13 @@ defmodule Sipper.Address do
 
   defp do_find(<<?", rest::binary>>, char, index, quoted) do
     do_find(rest, char, index + 1, not quoted)
+  end
+
+  defp do_find(<<?<, rest::binary>>, ?,, index, false) do
+    case :binary.split(rest, ">") do
+      [uri, tail] -> do_find(tail, ?,, index + byte_size(uri) + 2, false)
+      [_unterminated] -> nil
+    end
   end
 
   defp do_find(<<byte, _rest::binary>>, char, index, false) when byte == char, do: index

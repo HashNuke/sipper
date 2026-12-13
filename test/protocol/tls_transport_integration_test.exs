@@ -233,10 +233,56 @@ defmodule Sipper.Protocol.TLSTransportIntegrationTest do
     {:ok, ua} = Sipper.start_link(account: tls_account(peer, ca))
     assert {:ok, probe} = Sipper.options(ua, "sips:600@voice.example.test")
 
-    assert_receive {:sipper_options, ^probe, {:error, %Error{kind: :sip_final, status: 302}}},
+    correlation = Sipper.Probe.correlation(probe)
+
+    assert_receive {:sipper_options, ^probe,
+                    {:error,
+                     %Error{
+                       kind: :secure_route_required,
+                       stage: :route,
+                       status: 302,
+                       correlation: ^correlation
+                     }}},
                    3_000
 
+    refute_receive {:sipper_options, ^probe, _duplicate}, 50
     assert Sipper.TestLoopbackPeer.requests(plaintext) == []
+    assert [%Message{method: "OPTIONS"}] = TLSPeer.requests(peer)
+    assert :ok = Sipper.close(ua)
+  end
+
+  test "redirects classify the original scheme and all Contacts without replay", fixture do
+    secure = "<sips:callee@voice.example.test;transport=tcp>"
+    plain = ~s("Desk, A" <sip:one,two@voice.example.test>)
+    forced_udp = "<sips:callee@voice.example.test;transport=udp>"
+
+    for {scheme, headers, kind, stage} <- [
+          {"sips", [{"Contact", secure}], :sip_final, :options},
+          {"sips", [{"Contact", plain <> ", " <> secure}], :sip_final, :options},
+          {"sips", [{"Contact", "<sip:a@voice.example.test>"}, {"m", secure}], :sip_final,
+           :options},
+          {"sips", [], :sip_final, :options},
+          {"sip", [{"Contact", plain}], :sip_final, :options},
+          {"SIPS", [{"Contact", plain <> ", " <> forced_udp}], :secure_route_required, :route}
+        ] do
+      peer =
+        TLSPeer.start(
+          fn request -> Message.response(request, 301, "Moved", headers) end,
+          fixture.cert,
+          fixture.key
+        )
+
+      {:ok, ua} = Sipper.start_link(account: tls_account(peer, fixture.ca))
+      assert {:ok, probe} = Sipper.options(ua, scheme <> ":600@voice.example.test")
+
+      assert_receive {:sipper_options, ^probe,
+                      {:error, %Error{kind: ^kind, stage: ^stage, status: 301}}},
+                     3_000
+
+      assert [%Message{method: "OPTIONS"}] = TLSPeer.requests(peer)
+      assert :ok = Sipper.close(ua)
+      TLSPeer.stop(peer)
+    end
   end
 
   test "a handshake failure error is redacted", %{
