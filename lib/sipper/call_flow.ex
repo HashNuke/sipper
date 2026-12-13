@@ -42,7 +42,12 @@ defmodule Sipper.CallFlow do
           transfer: map() | nil,
           tls_reference: binary() | nil,
           account: pid() | nil,
-          ending?: boolean()
+          ending?: boolean(),
+          setup_timeout: pos_integer() | :infinity,
+          ring_timeout: pos_integer() | :infinity,
+          setup_timer: reference() | nil,
+          ring_timer: reference() | nil,
+          ring_started?: boolean()
         }
 
   defstruct endpoint: nil,
@@ -68,7 +73,12 @@ defmodule Sipper.CallFlow do
             transfer: nil,
             tls_reference: nil,
             account: nil,
-            ending?: false
+            ending?: false,
+            setup_timeout: :infinity,
+            ring_timeout: :infinity,
+            setup_timer: nil,
+            ring_timer: nil,
+            ring_started?: false
 
   @spec start(map()) :: GenServer.on_start()
   def start(config) do
@@ -92,7 +102,15 @@ defmodule Sipper.CallFlow do
   @spec init(map()) :: {:ok, t()} | {:stop, Error.t()}
   def init(config) do
     state = struct(__MODULE__, config)
+    state = schedule_setup(state)
     {:ok, state, {:continue, :start}}
+  end
+
+  @spec schedule_setup(t()) :: t()
+  defp schedule_setup(%{setup_timeout: :infinity} = state), do: state
+
+  defp schedule_setup(%{setup_timeout: timeout} = state) when is_integer(timeout) do
+    %{state | setup_timer: Process.send_after(self(), {:call_deadline, :setup}, timeout)}
   end
 
   @impl true
@@ -230,6 +248,14 @@ defmodule Sipper.CallFlow do
 
   def handle_info({:remote_bye, _request}, state) do
     {:noreply, finish(state, :remote, :remote_bye)}
+  end
+
+  def handle_info({:call_deadline, _kind}, %{phase: :ended} = state), do: {:noreply, state}
+
+  def handle_info({:call_deadline, kind}, state) do
+    cause = if kind == :ring, do: :ring_timeout, else: :setup_timeout
+    state = if state.phase == :calling and state.invite_ref, do: abort_invite(state), else: state
+    {:noreply, finish(state, cause, :cancelled)}
   end
 
   def handle_info(_message, state), do: {:noreply, state}
@@ -470,6 +496,7 @@ defmodule Sipper.CallFlow do
 
   @spec handle_provisional(reference(), map(), Message.t(), t()) :: t()
   defp handle_provisional(ref, pending, response, state) do
+    state = maybe_start_ring(state, response)
     leg = Message.to_tag(response)
     state = emit(state, {:progress, leg, response.status})
 
@@ -530,6 +557,23 @@ defmodule Sipper.CallFlow do
     end
   end
 
+  @spec maybe_start_ring(t(), Message.t()) :: t()
+  defp maybe_start_ring(%{ring_started?: true} = state, _response), do: state
+
+  defp maybe_start_ring(%{ring_timeout: :infinity} = state, _response), do: state
+
+  defp maybe_start_ring(state, response) do
+    if response.status == 180 do
+      %{
+        state
+        | ring_started?: true,
+          ring_timer: Process.send_after(self(), {:call_deadline, :ring}, state.ring_timeout)
+      }
+    else
+      state
+    end
+  end
+
   @spec handle_invite_success(reference(), Message.t(), t()) :: t()
   defp handle_invite_success(ref, response, state) do
     case Endpoint.ack(state.endpoint, state.invite_ref, response, []) do
@@ -543,7 +587,9 @@ defmodule Sipper.CallFlow do
             body -> emit(state, {:answer, leg, exchange, :final, body})
           end
 
-        state = %{state | dialog: dialog, phase: :confirmed, committed: state.offer}
+        state =
+          cancel_deadlines(%{state | dialog: dialog, phase: :confirmed, committed: state.offer})
+
         state = %{state | allow_update: allow_update?(response)}
         state = emit(state, {:connected, leg})
         state = notify_call_id(state, response)
@@ -891,7 +937,21 @@ defmodule Sipper.CallFlow do
   defp emit_transfer(state, event), do: emit(state, {:transfer, event})
 
   @spec finish(t(), term(), term(), reference() | nil) :: t()
+  @spec abort_invite(t()) :: t()
+  defp abort_invite(state) do
+    _ = Sipper.Endpoint.abort(state.endpoint, state.invite_ref)
+    state
+  end
+
+  @spec cancel_deadlines(t()) :: t()
+  defp cancel_deadlines(state) do
+    if state.setup_timer, do: Process.cancel_timer(state.setup_timer)
+    if state.ring_timer, do: Process.cancel_timer(state.ring_timer)
+    %{state | setup_timer: nil, ring_timer: nil}
+  end
+
   defp finish(state, cause, cleanup, ref \\ nil) do
+    state = cancel_deadlines(state)
     state = emit_ending(state, cause)
     send(state.owner, {:sipper_call, state.call, {:ended, cause, cleanup}})
     state = %{state | phase: :ended}

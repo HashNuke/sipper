@@ -87,6 +87,45 @@ defmodule Sipper.Protocol.ManagedCallTest do
     assert Enum.any?(requests, &(&1.method == "BYE"))
   end
 
+  test "the setup deadline ends a silent call once" do
+    peer = Peer.start(fn _request -> nil end)
+    {:ok, ua} = Sipper.start_link(account: account(peer))
+
+    assert {:ok, call} =
+             Sipper.call(ua, "sip:600@127.0.0.1", offer: @offer, setup_timeout: 50)
+
+    assert_receive {:sipper_call, ^call, {:ending, :setup_timeout}}, 2_000
+    assert_receive {:sipper_call, ^call, {:ended, :setup_timeout, _}}, 2_000
+    refute_receive {:sipper_call, ^call, {:connected, _}}, 100
+    assert :ok = Sipper.close(ua)
+  end
+
+  test "the ring deadline starts at the first 180 and ends once" do
+    peer =
+      Peer.start(fn request ->
+        if request.method == "INVITE" do
+          to = Message.get(request, "To")
+          to = if String.contains?(to, "tag="), do: to, else: to <> ";tag=peer"
+          request |> Message.response(180, "Ringing") |> Message.put_first("To", to)
+        end
+      end)
+
+    {:ok, ua} = Sipper.start_link(account: account(peer))
+
+    assert {:ok, call} =
+             Sipper.call(ua, "sip:600@127.0.0.1",
+               offer: @offer,
+               setup_timeout: 1_000,
+               ring_timeout: 50
+             )
+
+    assert_receive {:sipper_call, ^call, {:progress, _leg, 180}}, 2_000
+    assert_receive {:sipper_call, ^call, {:ending, :ring_timeout}}, 2_000
+    assert_receive {:sipper_call, ^call, {:ended, :ring_timeout, _}}, 2_000
+    refute_receive {:sipper_call, ^call, {:connected, _}}, 100
+    assert :ok = Sipper.close(ua)
+  end
+
   defp account(peer), do: [aor: "sip:600@127.0.0.1", next_hop: {peer.ip, peer.port}]
 
   defp remember_contact(peer) do

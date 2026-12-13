@@ -1952,14 +1952,29 @@ defmodule Sipper.Account do
 
   @spec validate_call_offer(keyword()) :: :ok | {:error, Error.t()}
   defp validate_call_offer(opts) do
-    offer = opts[:offer]
+    with :ok <- validate_offer(opts[:offer]) do
+      validate_call_timers(opts)
+    end
+  end
+
+  @spec validate_offer(term()) :: :ok | {:error, Error.t()}
+  defp validate_offer(:delayed),
+    do: {:error, Error.new(:unsupported, :admit, summary: "delayed offer is not enabled")}
+
+  defp validate_offer(offer) when is_binary(offer) and offer != "", do: :ok
+  defp validate_offer(_offer), do: {:error, Error.new(:missing_offer, :admit)}
+
+  @spec validate_call_timers(keyword()) :: :ok | {:error, Error.t()}
+  defp validate_call_timers(opts) do
+    setup = Keyword.get(opts, :setup_timeout, 60_000)
+    ring = Keyword.get(opts, :ring_timeout, :infinity)
 
     cond do
-      offer == :delayed ->
-        {:error, Error.new(:unsupported, :admit, summary: "delayed offer is not enabled")}
+      not is_integer(setup) or setup < 1 ->
+        {:error, Error.new(:invalid_option, :admit, summary: "invalid setup_timeout")}
 
-      not is_binary(offer) or offer == "" ->
-        {:error, Error.new(:missing_offer, :admit)}
+      ring != :infinity and (not is_integer(ring) or ring < 1) ->
+        {:error, Error.new(:invalid_option, :admit, summary: "invalid ring_timeout")}
 
       true ->
         :ok
@@ -1994,6 +2009,8 @@ defmodule Sipper.Account do
         candidates: candidates,
         reliable: opts[:reliable] || :disabled,
         session_timer: opts[:session_timer] || state.session_timer,
+        setup_timeout: Keyword.get(opts, :setup_timeout, 60_000),
+        ring_timeout: Keyword.get(opts, :ring_timeout, :infinity),
         tls_reference: state.tls_reference,
         account: self()
       }
