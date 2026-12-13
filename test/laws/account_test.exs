@@ -151,13 +151,31 @@ defmodule Sipper.Laws.AccountTest do
     )
   end
 
-  # RFC 5630 §5.1.1. A redirect never relaxes a secure route; the managed
-  # OPTIONS operation treats every 3xx as terminal.
+  # RFC 5630 §5.1.1 and the managed OPTIONS policy. For each 3xx code
+  # the operation ends with the original status. Parsing the original URI
+  # and classifying the Contact list are covered by the TLS peer tests.
   laws "redirect classification" do
-    law(redirect_is_terminal(secure?, transport),
-      ensures: Account.redirect_outcome(secure?, transport) == :terminal,
+    law(sips_refuses_downgrade(code),
+      ensures:
+        Account.redirect_outcome(true, :insecure_only, code) ==
+          {:secure_route_required, :route, code},
       proof: ~LEAN"""
-      simp [«redirect_is_terminal:ensures/2», Elixir.Sipper.Account.«redirect_outcome/2»]
+      simp [«sips_refuses_downgrade:ensures/1», Elixir.Sipper.Account.«redirect_outcome/3»]
+      """
+    )
+
+    law(other_redirects_are_final(secure?, code),
+      ensures: Account.redirect_outcome(secure?, :other, code) == {:sip_final, :options, code},
+      proof: ~LEAN"""
+      simp [«other_redirects_are_final:ensures/2», Elixir.Sipper.Account.«redirect_outcome/3»]
+      """
+    )
+
+    law(plain_sip_is_terminal(code),
+      ensures:
+        Account.redirect_outcome(false, :insecure_only, code) == {:sip_final, :options, code},
+      proof: ~LEAN"""
+      simp [«plain_sip_is_terminal:ensures/1», Elixir.Sipper.Account.«redirect_outcome/3»]
       """
     )
   end

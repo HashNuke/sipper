@@ -9,6 +9,7 @@ defmodule Sipper.Account do
   alias Sipper.TLS.Identity
 
   alias Sipper.{
+    Address,
     Auth,
     Binding,
     BindingFlow,
@@ -1211,9 +1212,7 @@ defmodule Sipper.Account do
         {:noreply, drop_pending(state, ref)}
 
       response.status in 300..399 ->
-        secure? = String.starts_with?(pending.uri, "sips:")
-        :terminal = redirect_outcome(secure?, state.transport)
-        emit(pending, {:error, sip_error(response, :options)})
+        emit(pending, {:error, redirect_error(pending.uri, response)})
         {:noreply, drop_pending(state, ref)}
 
       true ->
@@ -1781,9 +1780,41 @@ defmodule Sipper.Account do
     end
   end
 
+  # RFC 3261 §8.1.3.4 and RFC 5630 §5.1.1. Managed OPTIONS never
+  # follows a redirect. Report a downgrade only for an original SIPS
+  # target with a nonempty list of exclusively insecure Contacts.
+  @typep redirect_contacts :: :insecure_only | :other
+  @typep redirect_status :: 300..399
+
+  @spec redirect_error(binary(), Message.t()) :: Error.t()
+  defp redirect_error(uri, response) do
+    secure? = match?(%URI{scheme: "sips"}, URI.parse(uri))
+    contacts = Message.get_all(response, "Contact") |> Enum.flat_map(&Address.parse_list/1)
+
+    class =
+      if contacts != [] and Enum.all?(contacts, &insecure_contact?/1),
+        do: :insecure_only,
+        else: :other
+
+    {kind, stage, status} = redirect_outcome(secure?, class, response.status)
+    Error.new(kind, stage, status: status)
+  end
+
+  @spec insecure_contact?(Address.t() | nil) :: boolean()
+  defp insecure_contact?(%Address{uri: %URI{scheme: "sip"}}), do: true
+
+  defp insecure_contact?(%Address{uri: %URI{scheme: "sips"} = uri}),
+    do: uri_param(uri, "transport") == "udp"
+
+  defp insecure_contact?(_unknown), do: false
+
   @doc false
-  @spec redirect_outcome(boolean(), transport()) :: :terminal
-  def redirect_outcome(_secure?, _transport), do: :terminal
+  @spec redirect_outcome(boolean(), redirect_contacts(), redirect_status()) ::
+          {:secure_route_required, :route, redirect_status()}
+          | {:sip_final, :options, redirect_status()}
+  def redirect_outcome(_secure?, :other, status), do: {:sip_final, :options, status}
+  def redirect_outcome(true, :insecure_only, status), do: {:secure_route_required, :route, status}
+  def redirect_outcome(false, :insecure_only, status), do: {:sip_final, :options, status}
 
   @spec sip_error(Sipper.Message.t(), Error.stage()) :: Error.t()
   defp sip_error(response, stage) do
