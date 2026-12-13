@@ -29,6 +29,12 @@ integration projects for tests that need a real media pipeline.
 
 - Use the versions in `.tool-versions` and `lean-toolchain`. Install Elan and run
   `mix setup`. Keep Lynx and its Lean version in sync.
+- Always use explicit Elixir types. Define `@type`, `@typep` or `@opaque` for
+  data structures and protocol states. Write an accurate `@spec` for every
+  public and private function, including error returns. Keep types in sync
+  with the implementation and use them to state the input domains and
+  expected results of Elixir Lynx laws. Make any additional assumptions
+  explicit in the Lean verification.
 - Follow test-driven development. Add a focused ExUnit test that demonstrates
   the required behavior or regression, run it and confirm the expected failure.
   Implement the smallest change that passes, then refactor with the tests green.
