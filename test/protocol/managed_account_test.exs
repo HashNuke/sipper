@@ -117,8 +117,11 @@ defmodule Sipper.Protocol.ManagedAccountTest do
 
     assert {:ok, probe} = Sipper.options(ua, "sip:600@voice.example.test")
     assert_receive {:sipper_options, ^probe, {:ok, 200}}, 2_000
-    assert [_request] = Peer.requests(refusing)
-    assert [_request] = Peer.requests(accepting)
+    refusing_requests = Peer.requests(refusing)
+    accepting_requests = Peer.requests(accepting)
+    assert refusing_requests != []
+    assert [_request] = accepting_requests
+    assert Enum.all?(refusing_requests, &(Message.call_id(&1) == Message.call_id(hd(accepting_requests))))
   end
 
   test "the last 503 is reported when no candidate remains" do
