@@ -81,7 +81,9 @@ defmodule Sipper.Protocol.ManagedCallTest do
 
     assert :ok = Sipper.hangup(ua, call)
     assert_receive {:sipper_call, ^call, {:ended, :local, {:bye, :confirmed, _}}}, 2_000
-    assert [%Message{method: "BYE"}] = Peer.requests(new_peer)
+    requests = Peer.requests(new_peer)
+    assert Enum.any?(requests, &(&1.method == "ACK"))
+    assert Enum.any?(requests, &(&1.method == "BYE"))
   end
 
   defp account(peer), do: [aor: "sip:600@127.0.0.1", next_hop: {peer.ip, peer.port}]

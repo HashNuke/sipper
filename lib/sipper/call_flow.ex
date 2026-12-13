@@ -250,8 +250,9 @@ defmodule Sipper.CallFlow do
         credentials: state.opts[:credentials] || [],
         body: body,
         content_type: content_type,
-        tls_reference: state.tls_reference
-      ] ++ reliable_headers(state) ++ timer_headers(state)
+        tls_reference: state.tls_reference,
+        headers: reliable_headers(state) ++ timer_headers(state)
+      ]
 
     case Endpoint.request(state.endpoint, "INVITE", state.uri, request_opts) do
       {:ok, ref} ->
@@ -530,7 +531,8 @@ defmodule Sipper.CallFlow do
     case Endpoint.ack(state.endpoint, ref, response, []) do
       {:ok, %{dialog: dialog}} ->
         target = Dialog.remote_target(response)
-        {dialog, changed?} = refresh_target(state.dialog, dialog, target)
+        changed? = target != nil and state.dialog.remote_target != target
+        dialog = %{dialog | remote_target: target || dialog.remote_target}
         state = %{state | dialog: dialog, committed: {content_type(state.committed), pending.body}}
         state = emit(state, {:change, Message.to_tag(response), pending.exchange, :committed})
         state = maybe_emit_target(state, changed?, Message.to_tag(response))
@@ -549,7 +551,8 @@ defmodule Sipper.CallFlow do
 
   defp handle_change_success(ref, %{kind: :update} = pending, response, state) do
     target = Dialog.remote_target(response)
-    {dialog, changed?} = refresh_target(state.dialog, nil, target)
+    changed? = target != nil and state.dialog.remote_target != target
+    dialog = %{state.dialog | remote_target: target || state.dialog.remote_target}
 
     state =
       case pending.body do
