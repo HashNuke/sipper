@@ -166,6 +166,51 @@ defmodule Sipper.Protocol.ManagedAccountTest do
     assert Message.get(second, "Authorization") == nil
   end
 
+  test "a failed destination is suppressed for the next probe" do
+    refusing = Peer.start(fn request -> Message.response(request, 503, "Service Unavailable") end)
+    accepting = Peer.start(fn request -> Message.response(request, 200, "OK") end)
+    resolver = two_candidate_resolver([refusing, accepting])
+
+    {:ok, ua} = Sipper.start_link(account: resolver_account(resolver, t1: 10))
+
+    assert {:ok, probe} = Sipper.options(ua, "sip:600@voice.example.test")
+    assert_receive {:sipper_options, ^probe, {:ok, 200}}, 2_000
+
+    first_ids =
+      refusing
+      |> Peer.requests()
+      |> Enum.map(&Message.call_id/1)
+      |> Enum.uniq()
+
+    assert first_ids != []
+
+    assert {:ok, probe2} = Sipper.options(ua, "sip:600@voice.example.test")
+    assert_receive {:sipper_options, ^probe2, {:ok, 200}}, 2_000
+
+    later_ids =
+      refusing
+      |> Peer.requests()
+      |> Enum.map(&Message.call_id/1)
+      |> Enum.uniq()
+
+    assert later_ids -- first_ids == []
+  end
+
+  test "all suppressed destinations report targets_exhausted" do
+    refusing = Peer.start(fn request -> Message.response(request, 503, "Service Unavailable") end)
+    resolver = two_candidate_resolver([refusing])
+
+    {:ok, ua} = Sipper.start_link(account: resolver_account(resolver, t1: 10))
+
+    assert {:ok, probe} = Sipper.options(ua, "sip:600@voice.example.test")
+
+    assert_receive {:sipper_options, ^probe, {:error, %Error{kind: :sip_final, status: 503}}},
+                   2_000
+
+    assert {:error, %Error{kind: :targets_exhausted}} =
+             Sipper.options(ua, "sip:600@voice.example.test")
+  end
+
   test "the last 503 is reported when no candidate remains" do
     refusing = Peer.start(fn request -> Message.response(request, 503, "Service Unavailable") end)
     resolver = two_candidate_resolver([refusing])

@@ -18,6 +18,7 @@ defmodule Sipper.Account do
     Message,
     Outbound,
     Probe,
+    Retry,
     URI
   }
 
@@ -39,6 +40,8 @@ defmodule Sipper.Account do
           pending: %{reference() => map()},
           calls: %{reference() => map()},
           bindings: %{reference() => map()},
+          suppressed: Retry.t(),
+          suppress_ttl: pos_integer(),
           session_timer: keyword() | atom()
         }
 
@@ -64,7 +67,9 @@ defmodule Sipper.Account do
             closing: false,
             pending: %{},
             calls: %{},
-            bindings: %{}
+            bindings: %{},
+            suppressed: %{},
+            suppress_ttl: 30_000
 
   @spec start_link(keyword()) :: GenServer.on_start()
   def start_link(opts) do
@@ -187,6 +192,7 @@ defmodule Sipper.Account do
          registrar: Keyword.get(account, :registrar, "sip:#{uri.host}"),
          outbound: Keyword.get(account, :outbound),
          session_timer: Keyword.get(account, :session_timer, :disabled),
+         suppress_ttl: Keyword.get(account, :suppress_ttl, 30_000),
          t1: Keyword.get(account, :t1, 500),
          t2: Keyword.get(account, :t2, 4_000),
          t4: Keyword.get(account, :t4, 5_000)
@@ -413,6 +419,7 @@ defmodule Sipper.Account do
     if Discovery.retry_after_failure?(pending.seen_response?, reason) and pending.candidates != [] do
       retry_options(ref, pending, state)
     else
+      state = suppress_failed_candidate(state, pending)
       emit(pending, result)
       {:noreply, drop_pending(state, ref)}
     end
@@ -425,11 +432,35 @@ defmodule Sipper.Account do
       |> Keyword.merge(pending.carry)
       |> Keyword.put(:credentials, [])
 
+    state = suppress_failed_candidate(state, pending)
+
     if System.monotonic_time(:millisecond) >= pending.deadline do
       emit(pending, {:error, Error.new(:timer_f, :options)})
       {:noreply, drop_pending(state, ref)}
     else
       retry_candidate(ref, pending, pending.candidates, opts, state)
+    end
+  end
+
+  @spec suppress_failed_candidate(t(), map()) :: t()
+  defp suppress_failed_candidate(state, pending) do
+    case pending.tried do
+      [candidate | _rest] ->
+        now = System.monotonic_time(:millisecond)
+
+        %{
+          state
+          | suppressed:
+              Retry.suppress(
+                state.suppressed,
+                {candidate.address, candidate.port},
+                now,
+                state.suppress_ttl
+              )
+        }
+
+      [] ->
+        state
     end
   end
 
@@ -537,11 +568,29 @@ defmodule Sipper.Account do
 
   @spec candidates(binary(), keyword(), t()) :: {:ok, [map()]} | {:error, Error.t()}
   defp candidates(uri, opts, state) do
-    case state.routing do
-      :direct -> direct_candidates(uri, opts, state)
-      :rfc3263 -> discovery_candidates(uri, state)
+    result =
+      case state.routing do
+        :direct -> direct_candidates(uri, opts, state)
+        :rfc3263 -> discovery_candidates(uri, state)
+      end
+
+    apply_suppression(result, state)
+  end
+
+  @spec apply_suppression({:ok, [map()]} | {:error, Error.t()}, t()) ::
+          {:ok, [map()]} | {:error, Error.t()}
+  defp apply_suppression({:ok, candidates}, state) do
+    now = System.monotonic_time(:millisecond)
+    suppressed = Retry.prune(state.suppressed, now)
+    available = Retry.filter(candidates, suppressed, now)
+
+    case available do
+      [] -> {:error, Error.new(:targets_exhausted, :route)}
+      available -> {:ok, available}
     end
   end
+
+  defp apply_suppression({:error, error}, _state), do: {:error, error}
 
   @spec direct_candidates(binary(), keyword(), t()) :: {:ok, [map()]} | {:error, Error.t()}
   defp direct_candidates(uri, opts, state) do
