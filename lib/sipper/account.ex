@@ -1,0 +1,462 @@
+defmodule Sipper.Account do
+  @moduledoc false
+  # Managed account process. It owns one endpoint, admits operations, tracks
+  # owner processes and emits typed events from a single sender.
+
+  use GenServer
+
+  alias Sipper.{Discovery, Endpoint, Error, Probe, URI}
+
+  @type transport :: :udp | :tcp
+  @type routing :: :direct | :rfc3263
+
+  @type t :: %__MODULE__{
+          endpoint: pid(),
+          incarnation: reference(),
+          aor: binary(),
+          user: binary(),
+          credentials: list(),
+          routing: routing(),
+          next_hop: {:inet.ip_address(), :inet.port_number()} | nil,
+          resolver: Discovery.resolver() | nil,
+          supported: [Discovery.transport()],
+          transport: transport(),
+          closing: boolean(),
+          pending: %{reference() => map()}
+        }
+
+  defstruct endpoint: nil,
+            incarnation: nil,
+            aor: nil,
+            user: nil,
+            credentials: [],
+            routing: :direct,
+            next_hop: nil,
+            resolver: nil,
+            supported: [:udp],
+            transport: :udp,
+            closing: false,
+            pending: %{}
+
+  @spec start_link(keyword()) :: GenServer.on_start()
+  def start_link(opts) do
+    {name, opts} = Keyword.pop(opts, :name)
+    server_opts = if name, do: [name: name], else: []
+    GenServer.start_link(__MODULE__, opts, server_opts)
+  end
+
+  @spec options(GenServer.server(), binary(), keyword()) ::
+          {:ok, Probe.t()} | {:error, Error.t()}
+  def options(account, uri, opts \\ []) do
+    GenServer.call(account, {:options, uri, opts, self()}, :infinity)
+  end
+
+  @spec close(GenServer.server(), timeout()) :: :ok | {:error, Error.t()}
+  def close(account, timeout) do
+    GenServer.call(account, :close, timeout)
+  end
+
+  @spec monitor(GenServer.server()) :: reference() | nil
+  def monitor(account) do
+    case GenServer.whereis(account) do
+      nil -> nil
+      pid -> Process.monitor(pid)
+    end
+  end
+
+  @impl true
+  @spec init(keyword()) :: {:ok, t()} | {:stop, Error.t()}
+  def init(opts) do
+    with {:ok, config} <- validate(opts),
+         {:ok, endpoint} <- start_endpoint(config) do
+      state =
+        struct(__MODULE__,
+          Map.merge(config, %{
+            endpoint: endpoint,
+            incarnation: make_ref(),
+            closing: false,
+            pending: %{}
+          })
+        )
+
+      {:ok, state}
+    else
+      {:error, %Error{} = error} -> {:stop, error}
+    end
+  end
+
+  @spec validate(keyword()) :: {:ok, map()} | {:error, Error.t()}
+  defp validate(opts) do
+    account = Keyword.get(opts, :account, opts)
+
+    with {:ok, aor, uri} <- validate_aor(account),
+         {:ok, transport} <- validate_transport(account, uri),
+         {:ok, routing} <- validate_routing(account),
+         {:ok, next_hop} <- validate_next_hop(account),
+         {:ok, resolver} <- validate_resolver(account, routing) do
+      {:ok,
+       %{
+         aor: aor,
+         user: uri.user,
+         credentials: Keyword.get(account, :credentials, []),
+         routing: routing,
+         next_hop: next_hop,
+         resolver: resolver,
+         supported: Keyword.get(account, :supported, [transport]),
+         transport: transport,
+         t1: Keyword.get(account, :t1, 500),
+         t2: Keyword.get(account, :t2, 4_000),
+         t4: Keyword.get(account, :t4, 5_000)
+       }}
+    end
+  end
+
+  @spec validate_aor(keyword()) :: {:ok, binary(), URI.t()} | {:error, Error.t()}
+  defp validate_aor(account) do
+    aor = Keyword.get(account, :aor)
+
+    case is_binary(aor) && URI.parse(aor) do
+      %URI{user: user, host: host} = uri
+      when is_binary(user) and user != "" and is_binary(host) and host != "" ->
+        {:ok, aor, uri}
+
+      _other ->
+        {:error, Error.new(:invalid_option, :admit, summary: "account aor is required")}
+    end
+  end
+
+  @spec validate_transport(keyword(), URI.t()) :: {:ok, transport()} | {:error, Error.t()}
+  defp validate_transport(account, uri) do
+    transport = Keyword.get(account, :transport, if(uri.scheme == "sips", do: :tls, else: :udp))
+
+    cond do
+      transport in [:udp, :tcp] -> {:ok, transport}
+      transport == :tls -> {:error, Error.new(:unsupported, :admit, summary: "TLS is not enabled")}
+      true -> {:error, Error.new(:invalid_option, :admit, summary: "unknown transport")}
+    end
+  end
+
+  @spec validate_routing(keyword()) :: {:ok, routing()} | {:error, Error.t()}
+  defp validate_routing(account) do
+    case Keyword.get(account, :routing, :direct) do
+      routing when routing in [:direct, :rfc3263] -> {:ok, routing}
+      _other -> {:error, Error.new(:invalid_option, :admit, summary: "unknown routing")}
+    end
+  end
+
+  @spec validate_next_hop(keyword()) ::
+          {:ok, {:inet.ip_address(), :inet.port_number()} | nil} | {:error, Error.t()}
+  defp validate_next_hop(account) do
+    case Keyword.get(account, :next_hop) do
+      nil ->
+        {:ok, nil}
+
+      {ip, port} when is_tuple(ip) and is_integer(port) and port in 1..65_535 ->
+        {:ok, {ip, port}}
+
+      _other ->
+        {:error, Error.new(:invalid_option, :admit, summary: "invalid next_hop")}
+    end
+  end
+
+  @spec validate_resolver(keyword(), routing()) ::
+          {:ok, Discovery.resolver() | nil} | {:error, Error.t()}
+  defp validate_resolver(account, :rfc3263) do
+    case Keyword.get(account, :resolver) do
+      resolver when is_function(resolver, 2) -> {:ok, resolver}
+      _other -> {:error, Error.new(:invalid_option, :admit, summary: "routing needs resolver")}
+    end
+  end
+
+  defp validate_resolver(_account, :direct), do: {:ok, nil}
+
+  @spec start_endpoint(map()) :: {:ok, pid()} | {:error, Error.t()}
+  defp start_endpoint(config) do
+    case Endpoint.start_link(
+           transport: config.transport,
+           t1: config.t1,
+           t2: config.t2,
+           t4: config.t4
+         ) do
+      {:ok, endpoint} -> {:ok, endpoint}
+      {:error, _reason} -> {:error, Error.new(:unreachable_bind, :admit)}
+    end
+  end
+
+  @impl true
+  @spec handle_call(term(), GenServer.from(), t()) :: {:reply, term(), t()} | {:stop, term(), term(), t()}
+  def handle_call({:options, _uri, _opts, _owner}, _from, %{closing: true} = state) do
+    {:reply, {:error, Error.new(:closing, :admit)}, state}
+  end
+
+  def handle_call({:options, uri, opts, owner}, _from, state) do
+    with {:ok, candidates} <- candidates(uri, opts, state),
+         {:ok, ref, pending} <- send_options(uri, candidates, owner, opts, state) do
+      {:reply, {:ok, pending.probe}, %{state | pending: Map.put(state.pending, ref, pending)}}
+    else
+      {:error, %Error{} = error} -> {:reply, {:error, error}, state}
+    end
+  end
+
+  def handle_call(:close, _from, state) do
+    stop_endpoint(state.endpoint)
+    {:stop, :normal, :ok, %{state | closing: true}}
+  end
+
+  @impl true
+  @spec handle_info(term(), t()) :: {:noreply, t()}
+  def handle_info({:sipper, ref, event}, state) do
+    case Map.fetch(state.pending, ref) do
+      :error -> {:noreply, state}
+      {:ok, pending} -> handle_event(ref, pending, event, state)
+    end
+  end
+
+  def handle_info(_message, state), do: {:noreply, state}
+
+  @spec handle_event(reference(), map(), term(), t()) :: {:noreply, t()}
+  defp handle_event(ref, pending, {:response, response}, state) do
+    cond do
+      response.status < 200 ->
+        {:noreply, update_pending(state, ref, %{pending | seen_response?: true})}
+
+      response.status in 200..299 ->
+        emit(pending, {:ok, response.status})
+        {:noreply, drop_pending(state, ref)}
+
+      response.status == 503 ->
+        retry_or_emit(ref, pending, 503, {:error, sip_error(response, :options)}, state)
+
+      response.status in [401, 407] ->
+        emit(pending, {:error, auth_error(response, pending)})
+        {:noreply, drop_pending(state, ref)}
+
+      true ->
+        emit(pending, {:error, sip_error(response, :options)})
+        {:noreply, drop_pending(state, ref)}
+    end
+  end
+
+  defp handle_event(ref, pending, {:timeout, reason}, state) do
+    retry_or_emit(ref, pending, reason, {:error, Error.new(timer_kind(reason, pending), :options)}, state)
+  end
+
+  defp handle_event(ref, pending, {:transport_error, _reason}, state) do
+    retry_or_emit(ref, pending, :transport, {:error, Error.new(:transport, :options)}, state)
+  end
+
+  defp handle_event(ref, pending, _other, state) do
+    {:noreply, drop_pending(state, ref)}
+  end
+
+  @spec retry_or_emit(reference(), map(), term(), {:ok, integer()} | {:error, Error.t()}, t()) ::
+          {:noreply, t()}
+  defp retry_or_emit(ref, pending, reason, result, state) do
+    if Discovery.retry_after_failure?(pending.seen_response?, reason) and pending.candidates != [] do
+      retry_options(ref, pending, state)
+    else
+      emit(pending, result)
+      {:noreply, drop_pending(state, ref)}
+    end
+  end
+
+  @spec retry_options(reference(), map(), t()) :: {:noreply, t()}
+  defp retry_options(ref, pending, state) do
+    [candidate | rest] = pending.candidates
+    opts = Keyword.merge(pending.opts, pending.carry)
+
+    case send_options(pending.uri, [candidate | rest], pending.owner, opts, state) do
+      {:ok, new_ref, new_pending} ->
+        pending = %{new_pending | candidates: rest, tried: [candidate | pending.tried]}
+
+        state = state |> drop_pending(ref) |> put_pending(new_ref, pending)
+        {:noreply, state}
+
+      {:error, %Error{} = error} ->
+        emit(pending, {:error, error})
+        {:noreply, drop_pending(state, ref)}
+    end
+  end
+
+  @spec send_options(binary(), [map()], pid(), keyword(), t()) ::
+          {:ok, reference(), map()} | {:error, Error.t()}
+  defp send_options(uri, [candidate | rest], owner, opts, state) do
+    request_opts =
+      [
+        destination: {candidate.address, candidate.port},
+        from_uri: state.aor,
+        to_uri: uri,
+        user: state.user,
+        credentials: state.credentials
+      ] ++ carry(opts)
+
+    case Endpoint.request(state.endpoint, "OPTIONS", uri, request_opts) do
+      {:ok, ref} ->
+        probe = Probe.new(self(), state.incarnation, ref)
+        carry = request_carry(state, ref, uri, opts)
+
+        {:ok, ref,
+         %{
+           probe: probe,
+           owner: owner,
+           uri: uri,
+           opts: opts,
+           carry: carry,
+           candidates: rest,
+           tried: [candidate],
+           seen_response?: false,
+           had_credentials: state.credentials != [],
+           started_at: System.monotonic_time(:millisecond)
+         }}
+
+      {:error, reason} ->
+        {:error, Error.new(:transport, :options, summary: "request rejected: #{inspect(reason)}")}
+    end
+  end
+
+  defp send_options(_uri, [], _owner, _opts, _state) do
+    {:error, Error.new(:no_route, :route)}
+  end
+
+  @spec request_carry(t(), reference(), binary(), keyword()) :: keyword()
+  defp request_carry(state, ref, uri, opts) do
+    case Endpoint.request_info(state.endpoint, ref) do
+      {:ok, %{request: request}} ->
+        {cseq, _method} = Sipper.Message.cseq(request)
+
+        [
+          call_id: Sipper.Message.call_id(request),
+          cseq: cseq,
+          from_tag: Sipper.Message.from_tag(request),
+          from_uri: state.aor,
+          to_uri: uri,
+          credentials: state.credentials
+        ]
+
+      _other ->
+        carry(opts)
+    end
+  end
+
+  @spec carry(keyword()) :: keyword()
+  defp carry(opts) do
+    Keyword.take(opts, [:call_id, :cseq, :from_tag, :from_uri, :to_uri, :credentials])
+  end
+
+  @spec candidates(binary(), keyword(), t()) :: {:ok, [map()]} | {:error, Error.t()}
+  defp candidates(uri, opts, state) do
+    case state.routing do
+      :direct -> direct_candidates(uri, opts, state)
+      :rfc3263 -> discovery_candidates(uri, state)
+    end
+  end
+
+  @spec direct_candidates(binary(), keyword(), t()) :: {:ok, [map()]} | {:error, Error.t()}
+  defp direct_candidates(uri, opts, state) do
+    destination = opts[:destination] || state.next_hop
+
+    cond do
+      destination != nil ->
+        {ip, port} = destination
+
+        {:ok,
+         [%{transport: state.transport, address: ip, port: port, host: format_ip(ip), secure?: false}]}
+
+      true ->
+        case URI.parse(uri) do
+          %URI{} = parsed ->
+            cond do
+              parsed.scheme == "sips" ->
+                {:error, Error.new(:secure_route_required, :route)}
+
+              URI.ip(parsed) != nil ->
+                port = parsed.port || if(state.transport == :tls, do: 5061, else: 5060)
+
+                {:ok,
+                 [
+                   %{
+                     transport: state.transport,
+                     address: URI.ip(parsed),
+                     port: port,
+                     host: parsed.host,
+                     secure?: false
+                   }
+                 ]}
+
+              true ->
+                {:error, Error.new(:no_route, :route)}
+            end
+
+          nil ->
+            {:error, Error.new(:invalid_target, :route)}
+        end
+    end
+  end
+
+  @spec discovery_candidates(binary(), t()) :: {:ok, [map()]} | {:error, Error.t()}
+  defp discovery_candidates(uri, state) do
+    case Discovery.resolve(uri, resolver: state.resolver, supported: state.supported) do
+      {:ok, candidates} ->
+        supported = Enum.filter(candidates, &(&1.transport == state.transport))
+
+        if supported == [] do
+          {:error, Error.new(:no_route, :route)}
+        else
+          {:ok, supported}
+        end
+
+      {:error, reason} ->
+        {:error, Error.new(reason, :route)}
+    end
+  end
+
+  @spec sip_error(Sipper.Message.t(), Error.stage()) :: Error.t()
+  defp sip_error(response, stage) do
+    Error.new(:sip_final, stage, status: response.status)
+  end
+
+  @spec auth_error(Sipper.Message.t(), map()) :: Error.t()
+  defp auth_error(response, pending) do
+    kind = if pending.had_credentials, do: :auth_rejected, else: :auth_required
+    Error.new(kind, :authenticate, status: response.status)
+  end
+
+  @spec timer_kind(atom(), map()) :: Error.kind()
+  defp timer_kind(:timer_b, _pending), do: :timer_b
+  defp timer_kind(:timer_f, _pending), do: :timer_f
+  defp timer_kind(_reason, _pending), do: :timer_f
+
+  @spec emit(map(), {:ok, integer()} | {:error, Error.t()}) :: :ok
+  defp emit(pending, result) do
+    send(pending.owner, {:sipper_options, pending.probe, result})
+    :ok
+  end
+
+  @spec update_pending(t(), reference(), map()) :: t()
+  defp update_pending(state, ref, pending) do
+    %{state | pending: Map.put(state.pending, ref, pending)}
+  end
+
+  @spec put_pending(t(), reference(), map()) :: t()
+  defp put_pending(state, ref, pending) do
+    %{state | pending: Map.put(state.pending, ref, pending)}
+  end
+
+  @spec drop_pending(t(), reference()) :: t()
+  defp drop_pending(state, ref) do
+    %{state | pending: Map.delete(state.pending, ref)}
+  end
+
+  @spec stop_endpoint(pid() | nil) :: :ok
+  defp stop_endpoint(nil), do: :ok
+
+  defp stop_endpoint(endpoint) do
+    if Process.alive?(endpoint), do: GenServer.stop(endpoint)
+    :ok
+  catch
+    :exit, _reason -> :ok
+  end
+
+  @spec format_ip(:inet.ip_address()) :: binary()
+  defp format_ip(ip), do: ip |> :inet.ntoa() |> to_string()
+end

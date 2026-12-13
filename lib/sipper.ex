@@ -3,7 +3,68 @@ defmodule Sipper do
   A pure Elixir SIP signaling library for building SIP clients and servers,
   independent of the underlying media stack.
 
-  Applications own media processing and provide their own SDP bodies.
-  The client API is planned first, with server support to follow.
+  The managed API supervises one account process per identity. Applications
+  monitor the account, own their calls and receive typed events from a single
+  sender. Applications provide and interpret all SDP bytes and keep media
+  processing outside Sipper.
   """
+
+  alias Sipper.{Account, Error, Probe}
+
+  @type ua :: GenServer.server()
+  @type start_option ::
+          {:name, atom()}
+          | {:account, keyword()}
+          | {:account, keyword(), term()}
+
+  @doc """
+  Starts a supervised managed account.
+
+  The `:account` keyword requires `:aor` and may set `:credentials`,
+  `:routing`, `:next_hop`, `:resolver`, `:supported`, `:transport`, `:ip` and
+  `:port`. Invalid configuration is rejected before a socket is opened.
+  """
+  @spec start_link(keyword()) :: GenServer.on_start()
+  def start_link(opts) do
+    Account.start_link(opts)
+  end
+
+  @doc "Returns a child specification for `start_link/1`."
+  @spec child_spec(keyword()) :: Supervisor.child_spec()
+  def child_spec(opts) do
+    %{
+      id: Keyword.get(opts, :name, __MODULE__),
+      start: {__MODULE__, :start_link, [opts]},
+      type: :worker,
+      restart: :transient,
+      shutdown: 65_000
+    }
+  end
+
+  @doc """
+  Sends an OPTIONS probe and returns an opaque handle.
+
+  Exactly one `{:sipper_options, probe, {:ok, status} | {:error, error}}`
+  arrives at the calling owner. Only 2xx is success. Local admission errors are
+  returned synchronously; network and peer failures arrive on the operation.
+  """
+  @spec options(ua(), binary(), keyword()) :: {:ok, Probe.t()} | {:error, Error.t()}
+  def options(ua, uri, opts \\ []) do
+    Account.options(ua, uri, opts)
+  end
+
+  @doc "Monitors the exact account process."
+  @spec monitor(ua()) :: reference() | nil
+  def monitor(ua), do: Account.monitor(ua)
+
+  @doc """
+  Stops admissions, releases the transport and stops the account.
+
+  Pending operations receive no new events after the stop. The caller must use
+  its monitor for the terminal fallback.
+  """
+  @spec close(ua(), timeout()) :: :ok | {:error, Error.t()}
+  def close(ua, timeout \\ 65_000) do
+    Account.close(ua, timeout)
+  end
 end
