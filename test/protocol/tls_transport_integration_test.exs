@@ -42,6 +42,116 @@ defmodule Sipper.Protocol.TLSTransportIntegrationTest do
 
     assert [%Message{method: "OPTIONS"}, %Message{method: "OPTIONS"}] = TLSPeer.requests(peer)
     assert TLSPeer.bytes_received(peer) > 0
+    assert TLSPeer.protocol(peer) == :"tlsv1.3"
+    assert TLSPeer.sni(peer) == "voice.example.test"
+  end
+
+  test "an independent Python/OpenSSL TLS peer negotiates TLS 1.3", %{
+    cert: cert,
+    key: key,
+    ca: ca
+  } do
+    port = free_port()
+    python = start_python_peer(cert, key, port)
+    {:ok, ua} = Sipper.start_link(account: tls_account(%{port: port}, ca))
+
+    assert {:ok, probe1} = Sipper.options(ua, "sips:600@voice.example.test")
+    assert_receive {:sipper_options, ^probe1, {:ok, 200}}, 3_000
+
+    assert {:ok, probe2} = Sipper.options(ua, "sips:600@voice.example.test")
+    assert_receive {:sipper_options, ^probe2, {:ok, 200}}, 3_000
+
+    output = collect_peer_output(python, "")
+    assert output =~ "PROTOCOL TLSv1.3"
+    assert output =~ "REQUESTS 2"
+  end
+
+  test "a TLS 1.2-only peer is refused before any SIP bytes", %{cert: cert, key: key, ca: ca} do
+    peer =
+      TLSPeer.start(fn request -> Message.response(request, 200, "OK") end, cert, key,
+        versions: [:"tlsv1.2"]
+      )
+
+    {:ok, ua} = Sipper.start_link(account: tls_account(peer, ca))
+
+    assert {:ok, probe} = Sipper.options(ua, "sips:600@voice.example.test")
+    assert_receive {:sipper_options, ^probe, {:error, %Error{kind: :tls_handshake}}}, 3_000
+
+    Process.sleep(100)
+    assert TLSPeer.handshake_failures(peer) == 1
+    assert TLSPeer.bytes_received(peer) == 0
+  end
+
+  test "a failed handshake leaves the account alive for a later good probe", %{
+    cert: cert,
+    key: key,
+    ca: ca,
+    wrong_cert: wrong_cert,
+    wrong_key: wrong_key,
+    wrong_ca: wrong_ca
+  } do
+    bad =
+      TLSPeer.start(fn request -> Message.response(request, 200, "OK") end, wrong_cert, wrong_key)
+
+    {:ok, ua} = Sipper.start_link(account: tls_account(bad, wrong_ca))
+
+    assert {:ok, bad_probe} = Sipper.options(ua, "sips:600@voice.example.test")
+    assert_receive {:sipper_options, ^bad_probe, {:error, %Error{kind: :tls_handshake}}}, 3_000
+    assert Process.alive?(ua)
+
+    good = TLSPeer.start(fn request -> Message.response(request, 200, "OK") end, cert, key)
+
+    endpoint = :sys.get_state(ua).endpoint
+    :sys.replace_state(endpoint, fn state -> %{state | tls: [cacertfile: ca]} end)
+
+    :sys.replace_state(ua, fn state ->
+      %{state | next_hop: {{127, 0, 0, 1}, good.port}, tls: [cacertfile: ca]}
+    end)
+
+    assert {:ok, good_probe} = Sipper.options(ua, "sips:600@voice.example.test")
+    assert_receive {:sipper_options, ^good_probe, {:ok, 200}}, 3_000
+  end
+
+  test "a redirect to a plaintext Contact is not followed", %{cert: cert, key: key, ca: ca} do
+    plaintext =
+      Sipper.TestLoopbackPeer.start(fn request -> Message.response(request, 200, "OK") end)
+
+    peer =
+      TLSPeer.start(
+        fn request ->
+          Message.response(request, 302, "Moved Temporarily", [
+            {"Contact", "<sip:600@127.0.0.1:#{plaintext.port}>"}
+          ])
+        end,
+        cert,
+        key
+      )
+
+    {:ok, ua} = Sipper.start_link(account: tls_account(peer, ca))
+    assert {:ok, probe} = Sipper.options(ua, "sips:600@voice.example.test")
+
+    assert_receive {:sipper_options, ^probe, {:error, %Error{kind: :sip_final, status: 302}}},
+                   3_000
+
+    assert Sipper.TestLoopbackPeer.requests(plaintext) == []
+  end
+
+  test "a handshake failure error is redacted", %{
+    wrong_cert: wrong_cert,
+    wrong_key: wrong_key,
+    wrong_ca: wrong_ca
+  } do
+    peer =
+      TLSPeer.start(fn request -> Message.response(request, 200, "OK") end, wrong_cert, wrong_key)
+
+    {:ok, ua} = Sipper.start_link(account: tls_account(peer, wrong_ca))
+
+    assert {:ok, probe} = Sipper.options(ua, "sips:600@voice.example.test")
+    assert_receive {:sipper_options, ^probe, {:error, error}}, 3_000
+    text = inspect(error, limit: :infinity, printable_limit: :infinity)
+    refute text =~ "BEGIN"
+    refute text =~ "PRIVATE KEY"
+    refute text =~ "password"
   end
 
   test "an identity mismatch fails the handshake with zero SIP bytes", %{
@@ -83,6 +193,40 @@ defmodule Sipper.Protocol.TLSTransportIntegrationTest do
 
     assert {:error, %Error{kind: :secure_route_required}} =
              Sipper.options(ua, "sips:600@voice.example.test")
+  end
+
+  @spec free_port() :: :inet.port_number()
+  defp free_port do
+    {:ok, socket} = :gen_tcp.listen(0, [])
+    {:ok, port} = :inet.port(socket)
+    :gen_tcp.close(socket)
+    port
+  end
+
+  @spec start_python_peer(binary(), binary(), :inet.port_number()) :: port()
+  defp start_python_peer(cert, key, port) do
+    script = Path.expand("../support/tls_sip_peer.py", __DIR__)
+    python = System.find_executable("python3")
+
+    peer =
+      Port.open({:spawn_executable, python}, [
+        :binary,
+        :exit_status,
+        args: [script, cert, key, Integer.to_string(port)]
+      ])
+
+    assert_receive {^peer, {:data, "READY" <> _}}, 5_000
+    peer
+  end
+
+  @spec collect_peer_output(port(), binary()) :: binary()
+  defp collect_peer_output(peer, acc) do
+    receive do
+      {^peer, {:data, data}} -> collect_peer_output(peer, acc <> data)
+      {^peer, {:exit_status, _status}} -> acc
+    after
+      5_000 -> acc
+    end
   end
 
   @spec tls_account(TLSPeer.t(), binary()) :: keyword()

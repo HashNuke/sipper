@@ -501,6 +501,7 @@ defmodule Sipper.Endpoint do
           [
             :binary,
             active: true,
+            versions: [:"tlsv1.3"],
             verify: :verify_peer,
             server_name_indication: String.to_charlist(reference),
             customize_hostname_check: [match_fun: fn _reference, _presented -> true end],

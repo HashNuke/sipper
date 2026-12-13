@@ -96,8 +96,8 @@ defmodule Sipper.Test.TLSPeer do
     {cert, key, ca_cert}
   end
 
-  @spec start(handler(), binary(), binary()) :: t()
-  def start(handler, certfile, keyfile) do
+  @spec start(handler(), binary(), binary(), keyword()) :: t()
+  def start(handler, certfile, keyfile, opts \\ []) do
     :ok = :ssl.start()
 
     {:ok, listen} =
@@ -108,6 +108,7 @@ defmodule Sipper.Test.TLSPeer do
         ip: {127, 0, 0, 1},
         certfile: certfile,
         keyfile: keyfile,
+        versions: Keyword.get(opts, :versions, [:"tlsv1.3"]),
         verify: :verify_none
       ])
 
@@ -115,7 +116,14 @@ defmodule Sipper.Test.TLSPeer do
 
     pid =
       spawn_link(fn ->
-        serve(listen, handler, %{requests: [], bytes: 0, failures: 0, buffer: ""})
+        serve(listen, handler, %{
+          requests: [],
+          bytes: 0,
+          failures: 0,
+          buffer: "",
+          protocol: nil,
+          sni: nil
+        })
       end)
 
     %{pid: pid, port: port, certfile: certfile, keyfile: keyfile}
@@ -129,6 +137,12 @@ defmodule Sipper.Test.TLSPeer do
 
   @spec handshake_failures(t()) :: non_neg_integer()
   def handshake_failures(peer), do: call(peer, :failures)
+
+  @spec protocol(t()) :: atom() | nil
+  def protocol(peer), do: call(peer, :protocol)
+
+  @spec sni(t()) :: binary() | nil
+  def sni(peer), do: call(peer, :sni)
 
   @spec stop(t()) :: :ok
   def stop(peer) do
@@ -164,6 +178,7 @@ defmodule Sipper.Test.TLSPeer do
           {:ok, transport_socket} ->
             case :ssl.handshake(transport_socket, 5_000) do
               {:ok, socket} ->
+                state = connection_info(socket, state)
                 session(socket, listen, handler, state)
 
               {:error, _reason} ->
@@ -180,6 +195,23 @@ defmodule Sipper.Test.TLSPeer do
             serve(listen, handler, state)
         end
     end
+  end
+
+  @spec connection_info(term(), map()) :: map()
+  defp connection_info(socket, state) do
+    protocol =
+      case :ssl.connection_information(socket, [:protocol]) do
+        {:ok, [protocol: protocol]} -> protocol
+        _other -> nil
+      end
+
+    sni =
+      case :ssl.connection_information(socket, [:sni_hostname]) do
+        {:ok, [sni_hostname: sni]} -> to_string(sni)
+        _other -> nil
+      end
+
+    %{state | protocol: protocol, sni: sni}
   end
 
   @spec session(term(), term(), handler(), map()) :: :ok
@@ -232,5 +264,7 @@ defmodule Sipper.Test.TLSPeer do
   defp reply(:requests, state), do: Enum.reverse(state.requests)
   defp reply(:bytes, state), do: state.bytes
   defp reply(:failures, state), do: state.failures
+  defp reply(:protocol, state), do: state.protocol
+  defp reply(:sni, state), do: state.sni
   defp reply(_key, _state), do: nil
 end
