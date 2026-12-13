@@ -1,0 +1,230 @@
+defmodule Sipper.Protocol.SIPServerDiscoveryTest do
+  use ExUnit.Case, async: true
+
+  alias Sipper.Discovery
+
+  @ttl 60
+
+  test "literal targets use UDP 5060 for sip and TLS 5061 for sips" do
+    assert {:ok, [%{transport: :udp, address: {127, 0, 0, 1}, port: 5060}]} =
+             Discovery.resolve("sip:600@127.0.0.1", resolver: resolver(%{}))
+
+    assert {:ok, [%{transport: :tls, address: {127, 0, 0, 1}, port: 5061, secure?: true}]} =
+             Discovery.resolve("sips:600@127.0.0.1", resolver: resolver(%{}))
+  end
+
+  test "an explicit port resolves addresses without NAPTR or SRV" do
+    resolver =
+      resolver(%{
+        {"voice.example.test", :a} => [{:a, {192, 0, 2, 10}}],
+        {"voice.example.test", :aaaa} => [{:aaaa, {8193, 3512, 0, 0, 0, 0, 0, 10}}]
+      })
+
+    assert {:ok,
+            [
+              %{transport: :udp, port: 5070, address: {192, 0, 2, 10}},
+              %{transport: :udp, port: 5070, address: {8193, 3512, 0, 0, 0, 0, 0, 10}}
+            ]} = Discovery.resolve("sip:600@voice.example.test:5070", resolver: resolver)
+  end
+
+  test "an explicit transport queries its SRV service and skips NAPTR" do
+    parent = self()
+
+    resolver = fn name, type ->
+      send(parent, {:query, name, type})
+
+      case {name, type} do
+        {"_sip._tcp.voice.example.test", :srv} -> {:ok, [srv(0, 1, 5060, "edge.example.test")]}
+        {"edge.example.test", :a} -> {:ok, [a({192, 0, 2, 20})]}
+        _other -> {:error, :nodata}
+      end
+    end
+
+    assert {:ok, [%{transport: :tcp, port: 5060}]} =
+             Discovery.resolve("sip:600@voice.example.test;transport=tcp", resolver: resolver)
+
+    assert_received {:query, "_sip._tcp.voice.example.test", :srv}
+    refute_received {:query, "voice.example.test", :naptr}
+  end
+
+  test "NAPTR order selects the SRV replacement" do
+    resolver =
+      resolver(%{
+        {"voice.example.test", :naptr} => [
+          naptr(20, 10, "SIP+D2U", "_sip._udp.voice.example.test"),
+          naptr(10, 20, "SIP+D2T", "_sip._tcp.voice.example.test")
+        ],
+        {"_sip._tcp.voice.example.test", :srv} => [srv(0, 1, 5060, "tcp.example.test")],
+        {"_sip._udp.voice.example.test", :srv} => [srv(0, 1, 5060, "udp.example.test")],
+        {"tcp.example.test", :a} => [a({192, 0, 2, 31})],
+        {"udp.example.test", :a} => [a({192, 0, 2, 32})]
+      })
+
+    assert {:ok, [%{transport: :tcp}, %{transport: :udp}]} =
+             Discovery.resolve("sip:600@voice.example.test", resolver: resolver)
+  end
+
+  test "sips discards non-SIPS services even when they sort first" do
+    resolver =
+      resolver(%{
+        {"voice.example.test", :naptr} => [
+          naptr(10, 10, "SIP+D2U", "_sip._udp.voice.example.test"),
+          naptr(20, 10, "SIPS+D2T", "_sips._tcp.voice.example.test")
+        ],
+        {"_sip._udp.voice.example.test", :srv} => [srv(0, 1, 5060, "plain.example.test")],
+        {"_sips._tcp.voice.example.test", :srv} => [srv(0, 1, 5061, "secure.example.test")],
+        {"plain.example.test", :a} => [a({192, 0, 2, 41})],
+        {"secure.example.test", :a} => [a({192, 0, 2, 42})]
+      })
+
+    assert {:ok, [%{transport: :tls, port: 5061, secure?: true}]} =
+             Discovery.resolve("sips:600@voice.example.test", resolver: resolver)
+  end
+
+  test "sip keeps SIPS services when TLS is supported" do
+    resolver =
+      resolver(%{
+        {"voice.example.test", :naptr} => [
+          naptr(10, 10, "SIPS+D2T", "_sips._tcp.voice.example.test"),
+          naptr(20, 10, "SIP+D2U", "_sip._udp.voice.example.test")
+        ],
+        {"_sips._tcp.voice.example.test", :srv} => [srv(0, 1, 5061, "secure.example.test")],
+        {"_sip._udp.voice.example.test", :srv} => [srv(0, 1, 5060, "plain.example.test")],
+        {"secure.example.test", :a} => [a({192, 0, 2, 51})],
+        {"plain.example.test", :a} => [a({192, 0, 2, 52})]
+      })
+
+    assert {:ok, [%{transport: :tls}, %{transport: :udp}]} =
+             Discovery.resolve("sip:600@voice.example.test", resolver: resolver)
+  end
+
+  test "no NAPTR falls back to SRV and then A/AAAA" do
+    srv_resolver =
+      resolver(%{
+        {"voice.example.test", :naptr} => {:error, :nxdomain},
+        {"_sip._udp.voice.example.test", :srv} => {:error, :nxdomain},
+        {"_sip._tcp.voice.example.test", :srv} => [srv(0, 1, 5060, "tcp.example.test")],
+        {"tcp.example.test", :a} => [a({192, 0, 2, 61})]
+      })
+
+    assert {:ok, [%{transport: :tcp, address: {192, 0, 2, 61}}]} =
+             Discovery.resolve("sip:600@voice.example.test", resolver: srv_resolver)
+
+    address_resolver =
+      resolver(%{
+        {"voice.example.test", :naptr} => {:error, :nodata},
+        {"_sip._udp.voice.example.test", :srv} => {:error, :nodata},
+        {"_sip._tcp.voice.example.test", :srv} => {:error, :nodata},
+        {"voice.example.test", :a} => [a({192, 0, 2, 71})],
+        {"voice.example.test", :aaaa} => [aaaa({8193, 3512, 0, 0, 0, 0, 0, 71})]
+      })
+
+    assert {:ok, [%{port: 5060, address: {192, 0, 2, 71}}, %{port: 5060, address: {8193, 3512, 0, 0, 0, 0, 0, 71}}]} =
+             Discovery.resolve("sip:600@voice.example.test", resolver: address_resolver)
+  end
+
+  test "SRV priority sorts before weight and draw selects within a priority" do
+    resolver =
+      resolver(%{
+        {"voice.example.test", :naptr} => {:error, :nxdomain},
+        {"_sip._udp.voice.example.test", :srv} => [
+          srv(10, 1, 5062, "backup.example.test"),
+          srv(0, 0, 5060, "zero.example.test"),
+          srv(0, 10, 5061, "primary.example.test")
+        ],
+        {"zero.example.test", :a} => [a({192, 0, 2, 81})],
+        {"primary.example.test", :a} => [a({192, 0, 2, 82})],
+        {"backup.example.test", :a} => [a({192, 0, 2, 83})]
+      })
+
+    assert {:ok, [%{port: 5060}, %{port: 5061}, %{port: 5062}]} =
+             Discovery.resolve("sip:600@voice.example.test",
+               resolver: resolver,
+               draw: fn _sum -> 0 end
+             )
+
+    assert {:ok, [%{port: 5061}, %{port: 5060}, %{port: 5062}]} =
+             Discovery.resolve("sip:600@voice.example.test",
+               resolver: resolver,
+               draw: fn sum -> min(1, sum) end
+             )
+  end
+
+  test "a dot SRV target denies service" do
+    resolver =
+      resolver(%{
+        {"voice.example.test", :naptr} => [
+          naptr(10, 10, "SIP+D2U", "_sip._udp.voice.example.test")
+        ],
+        {"_sip._udp.voice.example.test", :srv} => [srv(0, 1, 5060, ".")]
+      })
+
+    assert {:error, :no_route} =
+             Discovery.resolve("sip:600@voice.example.test", resolver: resolver)
+  end
+
+  test "the secure branch never falls back to plaintext" do
+    resolver =
+      resolver(%{
+        {"voice.example.test", :naptr} => [
+          naptr(10, 10, "SIPS+D2T", "_sips._tcp.voice.example.test"),
+          naptr(20, 10, "SIP+D2U", "_sip._udp.voice.example.test")
+        ],
+        {"_sips._tcp.voice.example.test", :srv} => {:error, :temporary},
+        {"_sip._udp.voice.example.test", :srv} => [srv(0, 1, 5060, "plain.example.test")],
+        {"plain.example.test", :a} => [a({192, 0, 2, 91})]
+      })
+
+    assert {:error, :dns_unavailable} =
+             Discovery.resolve("sips:600@voice.example.test", resolver: resolver)
+  end
+
+  test "transport=tls is rejected as a URI parameter" do
+    assert {:error, :invalid_target} =
+             Discovery.resolve("sip:600@voice.example.test;transport=tls", resolver: resolver(%{}))
+  end
+
+  test "temporary failure is distinct from an empty answer" do
+    resolver = fn _name, _type -> {:error, :temporary} end
+
+    assert {:error, :dns_unavailable} =
+             Discovery.resolve("sip:600@voice.example.test", resolver: resolver)
+  end
+
+  @spec resolver(map()) ::
+          (binary(), atom() -> {:ok, [map()]} | {:error, :nodata | :nxdomain | :temporary})
+  defp resolver(records) do
+    fn name, type ->
+      case Map.fetch(records, {name, type}) do
+        {:ok, {:error, _reason} = error} -> error
+        {:ok, result} -> {:ok, result}
+        :error -> {:error, :nxdomain}
+      end
+    end
+  end
+
+  @spec naptr(non_neg_integer(), non_neg_integer(), binary(), binary()) :: map()
+  defp naptr(order, preference, service, replacement) do
+    %{
+      type: :naptr,
+      order: order,
+      preference: preference,
+      flags: "s",
+      services: service,
+      regexp: "",
+      replacement: replacement,
+      ttl: @ttl
+    }
+  end
+
+  @spec srv(non_neg_integer(), non_neg_integer(), :inet.port_number(), binary()) :: map()
+  defp srv(priority, weight, port, target) do
+    %{type: :srv, priority: priority, weight: weight, port: port, target: target, ttl: @ttl}
+  end
+
+  @spec a(:inet.ip4_address()) :: map()
+  defp a(address), do: %{type: :a, address: address, ttl: @ttl}
+
+  @spec aaaa(:inet.ip6_address()) :: map()
+  defp aaaa(address), do: %{type: :aaaa, address: address, ttl: @ttl}
+end
