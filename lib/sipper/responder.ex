@@ -13,8 +13,7 @@ defmodule Sipper.Responder do
 
   @doc "Only 100 Trying is a legal provisional response to a non-INVITE."
   @spec provisional_allowed?(integer()) :: boolean()
-  def provisional_allowed?(100), do: true
-  def provisional_allowed?(_status), do: false
+  def provisional_allowed?(status), do: status == 100
 
   @doc """
   Elapsed milliseconds until a non-INVITE client's Timer E is reset to T2.
@@ -50,7 +49,5 @@ defmodule Sipper.Responder do
 
   @doc "408 is a local timeout report, never a response for a non-INVITE."
   @spec final_status_allowed?(integer()) :: boolean()
-  def final_status_allowed?(408), do: false
-  def final_status_allowed?(status) when status in 200..699, do: true
-  def final_status_allowed?(_status), do: false
+  def final_status_allowed?(status), do: status != 408 and status >= 200 and status <= 699
 end

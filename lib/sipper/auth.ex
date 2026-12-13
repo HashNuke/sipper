@@ -318,7 +318,7 @@ defmodule Sipper.Auth do
 
   @doc "True while another authenticated retry is within the bounded budget."
   @spec retry_allowed?(non_neg_integer()) :: boolean()
-  def retry_allowed?(attempts), do: attempts < @max_retries
+  def retry_allowed?(attempts), do: attempts < 3
 
   @doc "Maximum authenticated retries for one request chain."
   @spec max_retries() :: non_neg_integer()
