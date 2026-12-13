@@ -144,6 +144,21 @@ defmodule Sipper.Account do
   def refresh(_account, %Binding{flow: flow}) when is_pid(flow), do: BindingFlow.refresh(flow)
   def refresh(_account, _binding), do: {:error, Error.new(:stale_handle, :register)}
 
+  @doc """
+  True when a secure request must be refused on a plaintext transport.
+
+  RFC 5630 section 5.1.1: SIPS never downgrades. The caller still checks the
+  configured policy before sending.
+  """
+  @spec secure_refusal?(boolean(), boolean()) :: boolean()
+  def secure_refusal?(true, false), do: true
+  def secure_refusal?(_secure_request?, _secure_transport?), do: false
+
+  @doc "True when a SIPS proxy route must be refused on a plaintext transport."
+  @spec proxy_refusal?(boolean(), boolean()) :: boolean()
+  def proxy_refusal?(true, false), do: true
+  def proxy_refusal?(_secure?, _secure_transport?), do: false
+
   @spec close(GenServer.server(), timeout()) :: :ok | {:error, Error.t()}
   def close(account, timeout) do
     GenServer.call(account, :close, timeout)
@@ -698,13 +713,13 @@ defmodule Sipper.Account do
 
   @spec direct_secure(binary(), t()) :: {:ok, [map()]} | {:error, Error.t()}
   defp direct_secure(uri, state) do
-    if state.transport == :tls do
+    if secure_refusal?(true, state.transport == :tls) do
+      {:error, Error.new(:secure_route_required, :route)}
+    else
       case URI.parse(uri) do
         %URI{} = parsed -> direct_address(parsed, state)
         nil -> {:error, Error.new(:invalid_target, :route)}
       end
-    else
-      {:error, Error.new(:secure_route_required, :route)}
     end
   end
 
