@@ -11,6 +11,15 @@ defmodule Sipper.Integration.AsteriskManagedTest do
 
   @moduletag :asterisk
 
+  test "managed discovery starts without a resolver override and reaches the numeric lab peer" do
+    env = env()
+    options = env |> account() |> Keyword.delete(:next_hop) |> Keyword.put(:routing, :rfc3263)
+    assert {:ok, ua} = Sipper.start_link(account: options)
+    assert {:ok, probe} = Sipper.options(ua, target(env, "600"))
+    assert_receive {:sipper_options, ^probe, {:ok, 200}}, 3_000
+    assert :ok = Sipper.close(ua)
+  end
+
   test "managed OPTIONS completes with 200" do
     env = env()
     {:ok, ua} = Sipper.start_link(account: account(env))

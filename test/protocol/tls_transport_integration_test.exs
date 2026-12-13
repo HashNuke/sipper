@@ -333,8 +333,7 @@ defmodule Sipper.Protocol.TLSTransportIntegrationTest do
       aor: "sips:600@voice.example.test",
       transport: :tls,
       tls: [trust: {:cacertfile, ca_file}],
-      next_hop: {{127, 0, 0, 1}, peer.port},
-      supported: [:tls]
+      next_hop: {{127, 0, 0, 1}, peer.port}
     ]
   end
 end

@@ -31,6 +31,35 @@ defmodule Sipper.Laws.AccountTest do
     )
   end
 
+  # RFC 3263 §§4.1–4.2 and API-001. A proxy changes the service being
+  # resolved, independent of the request target retained by the operation.
+  laws "managed discovery service" do
+    law(resolve_target_without_proxy(target),
+      ensures: Account.discovery_service(target, nil) == target,
+      proof: ~LEAN"""
+      simp [«resolve_target_without_proxy:ensures/1», Elixir.Sipper.Account.«discovery_service/2»]
+      """
+    )
+
+    law(resolve_proxy_when_present(target, proxy),
+      requires: is_binary(proxy),
+      ensures: Account.discovery_service(target, proxy) == proxy,
+      proof: ~LEAN"""
+      simp only [«resolve_proxy_when_present:requires/2»] at requires
+      cases proxy <;> simp [Erlang.erlang.«is_binary/1», Lynx.Term.true, Lynx.Term.false] at requires
+      simp [«resolve_proxy_when_present:ensures/2», Elixir.Sipper.Account.«discovery_service/2»]
+      """
+    )
+
+    law(discovery_forbids_fixed_hop,
+      ensures: not Account.route_compatible?(:rfc3263, true),
+      proof: ~LEAN"""
+      simp [«discovery_forbids_fixed_hop:ensures/0», Elixir.Sipper.Account.«route_compatible?/2»,
+        Erlang.erlang.«not/1», Lynx.Term.true, Lynx.Term.false]
+      """
+    )
+  end
+
   # Input domain: any boolean secure-request flag and any transport security.
   # Expected result: a secure request is refused on a plaintext transport and
   # allowed on a secure one; a plain request is never refused by this rule.
