@@ -14,6 +14,10 @@ The test command runs `mix test --only asterisk` in the calling worktree. Extra 
 
 The server stays up for other worktrees. Use `scripts/asterisk stop` to remove the container once all runs have finished. Start it again to rebuild after editing the fixture. The local image and accounts persist.
 
+## Continuous integration
+
+The [Check workflow](../../.github/workflows/check.yml) runs the commands above in a separate Asterisk integration job on pull requests and manual runs. The job stops its container after testing, including on failure. Local `mix check` and the ordinary check job run without Asterisk.
+
 ## Morse audio check
 
 Install uv and run `scripts/asterisk audio` explicitly. The command uses the standalone [Morse project](../morse) and the same account leases. If the running fixture predates extension 602, stop and start it once when no other tests are active.

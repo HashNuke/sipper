@@ -6,16 +6,38 @@ jobs:
   check:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: erlef/setup-beam@v1
+      - &checkout
+        uses: actions/checkout@v4
+      - &setup-beam
+        uses: erlef/setup-beam@v1
         with:
           version-file: .tool-versions
           version-type: strict
-      - name: Install Elan
+      - &install-elan
+        name: Install Elan
         run: |
           sudo apt-get update
           sudo apt-get install -y elan
           elan toolchain install "$(cat lean-toolchain)"
-      - run: mix local.hex --force
-      - run: mix setup
+      - &install-hex
+        run: mix local.hex --force
+      - &mix-setup
+        run: mix setup
       - run: mix check
+
+  asterisk:
+    name: Asterisk integration
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - *checkout
+      - *setup-beam
+      - *install-elan
+      - *install-hex
+      - *mix-setup
+      - id: start
+        run: scripts/asterisk start
+      - run: scripts/asterisk status
+      - run: scripts/asterisk test
+      - if: always() && steps.start.outcome != 'skipped'
+        run: scripts/asterisk stop
