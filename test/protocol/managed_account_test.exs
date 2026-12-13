@@ -1410,6 +1410,27 @@ defmodule Sipper.Protocol.ManagedAccountTest do
     end
   end
 
+  test "managed TLS rejects public cacerts and min_version before binding" do
+    base = [aor: "sips:600@voice.example.test", transport: :tls]
+
+    for tls <- [[trust: {:cacerts, []}], [min_version: :tlsv1_3], [verify: :verify_none]] do
+      assert {:error, %Error{kind: :invalid_option, stage: :admit}} =
+               Sipper.start_link(account: base ++ [tls: tls])
+    end
+  end
+
+  test "managed TLS system trust loads the actual system roots" do
+    {:ok, ua} =
+      Sipper.start_link(
+        account: [aor: "sips:600@voice.example.test", transport: :tls, tls: [trust: :system]]
+      )
+
+    state = :sys.get_state(ua)
+    assert is_list(state.tls[:cacerts])
+    assert state.tls[:cacerts] != []
+    assert :ok = Sipper.close(ua)
+  end
+
   @spec direct_account(Peer.t(), keyword()) :: keyword()
   defp direct_account(peer, opts \\ []) do
     [
