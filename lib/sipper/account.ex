@@ -739,10 +739,11 @@ defmodule Sipper.Account do
     }
 
     account = self()
+    deadline = pending.started_at + timeout_ms(pending)
 
     {:ok, task} =
       Task.start(fn ->
-        send(account, {:probe_resolved, correlation, resolve_for_options(uri, state)})
+        send(account, {:probe_resolved, correlation, resolve_for_options(uri, state, deadline)})
       end)
 
     task_monitor = Process.monitor(task)
@@ -756,11 +757,18 @@ defmodule Sipper.Account do
   def discovery_service(target, nil), do: target
   def discovery_service(_target, proxy), do: proxy
 
-  @spec resolve_for_options(binary(), t()) :: {:ok, [map()]} | {:error, Error.t()}
-  defp resolve_for_options(uri, state) do
+  @spec resolve_for_options(binary(), t(), integer()) ::
+          {:ok, [map()]} | {:error, Error.t()}
+  defp resolve_for_options(uri, state, deadline) do
     proxy = state.outbound_proxy && URI.to_string(state.outbound_proxy)
-    discovery_candidates(discovery_service(uri, proxy), state)
+    discovery_candidates(discovery_service(uri, proxy), state, deadline)
   end
+
+  @spec timeout_ms(map()) :: pos_integer()
+  defp timeout_ms(pending), do: Keyword.get(pending.opts, :timeout_ms, 65_000)
+
+  @spec pending_deadline(map()) :: integer()
+  defp pending_deadline(pending), do: pending.started_at + timeout_ms(pending)
 
   @spec install_pending(t(), term(), map()) :: t()
   defp install_pending(state, key, pending) do
@@ -873,12 +881,22 @@ defmodule Sipper.Account do
   end
 
   @spec continue_resolved(t(), term(), map(), term()) :: t()
-  defp continue_resolved(state, key, pending, {:error, %Error{} = error}) do
+  defp continue_resolved(state, key, pending, result) do
+    if expired?(pending_deadline(pending)) do
+      emit(pending, {:error, Error.new(:options_deadline, :options)})
+      drop_pending(state, key)
+    else
+      continue_before_deadline(state, key, pending, result)
+    end
+  end
+
+  @spec continue_before_deadline(t(), term(), map(), term()) :: t()
+  defp continue_before_deadline(state, key, pending, {:error, %Error{} = error}) do
     emit(pending, {:error, error})
     drop_pending(state, key)
   end
 
-  defp continue_resolved(state, key, pending, {:ok, candidates}) do
+  defp continue_before_deadline(state, key, pending, {:ok, candidates}) do
     now = System.monotonic_time(:millisecond)
     suppressed = Sipper.Retry.prune(state.suppressed, now)
     state = %{state | suppressed: suppressed}
@@ -1388,8 +1406,15 @@ defmodule Sipper.Account do
   end
 
   @spec discovery_candidates(binary(), t()) :: {:ok, [map()]} | {:error, Error.t()}
-  defp discovery_candidates(uri, state) do
-    case Discovery.resolve(uri, resolver: state.resolver, supported: state.supported) do
+  defp discovery_candidates(uri, state), do: discovery_candidates(uri, state, nil)
+
+  @spec discovery_candidates(binary(), t(), integer() | nil) ::
+          {:ok, [map()]} | {:error, Error.t()}
+  defp discovery_candidates(uri, state, deadline) do
+    opts = [resolver: state.resolver, supported: state.supported]
+    opts = if is_integer(deadline), do: Keyword.put(opts, :deadline_ms, deadline), else: opts
+
+    case Discovery.resolve(uri, opts) do
       {:ok, candidates} ->
         supported = Enum.filter(candidates, &(&1.transport == state.transport))
 

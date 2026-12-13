@@ -13,12 +13,13 @@ defmodule Sipper.Test.DNS do
 
   use GenServer
 
-  @type rr_type :: :naptr | :srv | :a | :aaaa
+  @type rr_type :: :naptr | :srv | :a | :aaaa | :cname
   @type zrecord ::
           {:naptr, non_neg_integer(), non_neg_integer(), binary(), binary(), binary(), binary()}
           | {:srv, non_neg_integer(), non_neg_integer(), :inet.port_number(), binary()}
           | {:a, :inet.ip4_address()}
           | {:aaaa, :inet.ip6_address()}
+          | {:cname, binary()}
   @type zone :: %{{binary(), rr_type()} => [zrecord()]}
   @type question :: {binary(), rr_type()}
   @type t :: pid()
@@ -59,6 +60,7 @@ defmodule Sipper.Test.DNS do
        acceptor: acceptor,
        address: {{127, 0, 0, 1}, port},
        zone: zone,
+       extra: Keyword.get(opts, :extra, []),
        truncate: Keyword.get(opts, :truncate, false),
        queries: [],
        log: []
@@ -124,7 +126,14 @@ defmodule Sipper.Test.DNS do
           {binary(), [{:udp | :tcp, binary(), rr_type()}]}
   defp response({:dns_rec, header, questions, _an, _ns, _ar}, state, truncate?, transport) do
     responses = Enum.map(questions, &answer(&1, state.zone))
-    answers = if truncate?, do: [], else: Enum.flat_map(responses, &elem(&1, 0))
+
+    answers =
+      if truncate? do
+        []
+      else
+        Enum.flat_map(responses, &elem(&1, 0)) ++ extras(state.extra)
+      end
+
     rcode = if Enum.any?(responses, &(elem(&1, 1) == :nxdomain)), do: 3, else: 0
 
     response_header =
@@ -138,6 +147,11 @@ defmodule Sipper.Test.DNS do
     body = {:dns_rec, response_header, questions, answers, [], []}
     logged = Enum.map(questions, &{transport, to_string(elem(&1, 1)), elem(&1, 2)})
     {:inet_dns.encode(body), logged}
+  end
+
+  @spec extras([{binary(), rr_type(), zrecord()}]) :: [tuple()]
+  defp extras(records) do
+    Enum.map(records, fn {owner, type, record} -> rr(owner, type, :in, record) end)
   end
 
   @spec accept_loop(pid(), :gen_tcp.socket()) :: :ok
@@ -220,6 +234,7 @@ defmodule Sipper.Test.DNS do
 
   defp data(:a, {:a, ip}), do: ip
   defp data(:aaaa, {:aaaa, ip}), do: ip
+  defp data(:cname, {:cname, target}), do: to_charlist(target)
 
   @spec normalize(charlist()) :: binary()
   defp normalize(name) do

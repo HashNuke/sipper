@@ -60,6 +60,8 @@ defmodule Sipper.Discovery do
   @type retry_reason :: :timer_b | :timer_f | :transport | 503
 
   @default_supported [:udp, :tcp, :tls]
+  @question_timeout_ms 2_000
+  @resolution_timeout_ms 5_000
 
   # API-001 resource policy for RFC 3263 §§4.1–4.2. A destination is
   # distinct by transport, address and port, independent of DNS priority.
@@ -116,7 +118,7 @@ defmodule Sipper.Discovery do
   @spec resolve(binary(), keyword()) :: {:ok, [candidate()]} | {:error, error()}
   def resolve(uri_string, opts) when is_binary(uri_string) and is_list(opts) do
     with %URI{} = uri <- URI.parse(uri_string),
-         {:ok, config} <- config(uri, opts),
+         {:ok, config} <- config(uri, opts, resolution_deadline(opts)),
          {:ok, candidates, temporary?} <- resolve_uri(uri, config) do
       finish(candidates, temporary?)
     else
@@ -129,19 +131,49 @@ defmodule Sipper.Discovery do
 
   # One counter per resolve/2, shared by every branch of this lookup.
   # Abort before issuing an excess question, even with usable siblings.
-  @spec bounded_resolver(resolver()) :: resolver()
-  defp bounded_resolver(resolver) do
+  @spec bounded_resolver(resolver(), integer()) :: resolver()
+  defp bounded_resolver(resolver, deadline) do
     counter = :atomics.new(1, [])
 
     fn name, type ->
       count = :atomics.add_get(counter, 1, 1)
 
       if within_budget?(:questions, count) do
-        resolver.(name, type)
+        bounded_question(resolver, name, type, deadline)
       else
         throw({__MODULE__, :question_limit})
       end
     end
+  end
+
+  # API-001: one question gets at most 2,000 ms and the whole resolution at
+  # most 5,000 ms, both clipped to the operation deadline. A worker crash or
+  # timeout is a temporary resolver error.
+  @spec bounded_question(resolver(), binary(), rr_type(), integer()) :: term()
+  defp bounded_question(resolver, name, type, deadline) do
+    remaining = deadline - System.monotonic_time(:millisecond)
+
+    if remaining <= 0 do
+      {:error, :temporary}
+    else
+      task = Task.async(fn -> resolver.(name, type) end)
+      timeout = min(@question_timeout_ms, remaining)
+
+      case Task.yield(task, timeout) || Task.shutdown(task, :brutal_kill) do
+        {:ok, result} -> result
+        {:exit, _reason} -> {:error, :temporary}
+        nil -> {:error, :temporary}
+      end
+    end
+  end
+
+  @spec resolution_deadline(keyword()) :: integer()
+  defp resolution_deadline(opts) do
+    now = System.monotonic_time(:millisecond)
+    operation = opts[:deadline_ms]
+    cap = now + @resolution_timeout_ms
+
+    if is_integer(operation), do: min(cap, operation), else: cap
   end
 
   @spec finish([candidate()], boolean()) :: {:ok, [candidate()]} | {:error, error()}
@@ -161,8 +193,8 @@ defmodule Sipper.Discovery do
     end
   end
 
-  @spec config(URI.t(), keyword()) :: {:ok, map()} | {:error, error()}
-  defp config(uri, opts) do
+  @spec config(URI.t(), keyword(), integer()) :: {:ok, map()} | {:error, error()}
+  defp config(uri, opts, deadline) do
     resolver = opts[:resolver]
 
     supported =
@@ -173,19 +205,25 @@ defmodule Sipper.Discovery do
       |> Enum.uniq()
 
     draw = opts[:draw] || fn sum -> :rand.uniform(sum + 1) - 1 end
-    validate_config(uri, resolver, explicit_transport(uri), supported, draw)
+    validate_config(uri, resolver, explicit_transport(uri), supported, draw, deadline)
   end
 
-  @spec validate_config(URI.t(), term(), transport() | nil | :invalid, [transport()], draw()) ::
-          {:ok, map()} | {:error, error()}
-  defp validate_config(_uri, resolver, _transport, _supported, _draw)
+  @spec validate_config(
+          URI.t(),
+          term(),
+          transport() | nil | :invalid,
+          [transport()],
+          draw(),
+          integer()
+        ) :: {:ok, map()} | {:error, error()}
+  defp validate_config(_uri, resolver, _transport, _supported, _draw, _deadline)
        when not is_function(resolver, 2),
        do: {:error, :invalid_target}
 
-  defp validate_config(_uri, _resolver, :invalid, _supported, _draw),
+  defp validate_config(_uri, _resolver, :invalid, _supported, _draw, _deadline),
     do: {:error, :invalid_target}
 
-  defp validate_config(uri, resolver, transport, supported, draw) do
+  defp validate_config(uri, resolver, transport, supported, draw, deadline) do
     original_transport = transport
     transport = effective_transport(uri.scheme, transport)
 
@@ -206,7 +244,7 @@ defmodule Sipper.Discovery do
       true ->
         {:ok,
          %{
-           resolver: bounded_resolver(resolver),
+           resolver: bounded_resolver(resolver, deadline),
            draw: draw,
            supported: supported,
            transport: transport,

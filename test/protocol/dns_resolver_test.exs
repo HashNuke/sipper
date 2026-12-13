@@ -32,6 +32,22 @@ defmodule Sipper.Protocol.DNSResolverTest do
            ]
   end
 
+  test "an unrelated answer owner is ignored" do
+    {:ok, server} =
+      Sipper.Test.DNS.start_link(
+        %{{"voice.example.test", :a} => [{:a, {127, 0, 0, 1}}]},
+        extra: [{"poison.example.test", :a, {:a, {192, 0, 2, 9}}}]
+      )
+
+    assert {:ok, [record]} =
+             DNS.resolve("voice.example.test", :a,
+               nameservers: [Sipper.Test.DNS.address(server)],
+               timeout: 500
+             )
+
+    assert record.address == {127, 0, 0, 1}
+  end
+
   test "a truncated UDP answer is requeried over TCP and tracked" do
     {:ok, server} =
       Sipper.Test.DNS.start_link(

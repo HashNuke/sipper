@@ -891,4 +891,26 @@ defmodule Sipper.Protocol.SIPServerDiscoveryTest do
 
   @spec aaaa(:inet.ip6_address()) :: Discovery.record()
   defp aaaa(address), do: %{type: :aaaa, address: address, ttl: @ttl}
+
+  test "a resolver question is clipped to the remaining operation budget" do
+    parent = self()
+
+    resolver = fn _name, _type ->
+      send(parent, :resolver_started)
+      Process.sleep(500)
+      {:error, :nodata}
+    end
+
+    started = System.monotonic_time(:millisecond)
+
+    assert {:error, :dns_unavailable} =
+             Discovery.resolve("sip:600@voice.example.test",
+               resolver: resolver,
+               supported: [:udp],
+               deadline_ms: started + 60
+             )
+
+    assert_receive :resolver_started, 200
+    assert System.monotonic_time(:millisecond) - started < 400
+  end
 end

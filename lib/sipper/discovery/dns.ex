@@ -38,9 +38,7 @@ defmodule Sipper.Discovery.DNS do
 
     case :inet_res.resolve(String.to_charlist(name), :in, type, query_opts) do
       {:ok, {:dns_rec, _header, _questions, answers, _authority, _additional}} ->
-        records = Enum.flat_map(answers, &record(&1, type))
-
-        if records == [], do: {:error, :nodata}, else: {:ok, records}
+        answer_records(name, type, answers)
 
       {:error, :nxdomain} ->
         {:error, :nxdomain}
@@ -60,6 +58,70 @@ defmodule Sipper.Discovery.DNS do
       {:error, _other} ->
         {:error, :temporary}
     end
+  end
+
+  @spec answer_records(binary(), Discovery.rr_type(), [tuple()]) ::
+          {:ok, [Discovery.record()]} | {:error, :nodata | :temporary}
+  defp answer_records(name, type, answers) do
+    case authorized_names(name, answers) do
+      {:ok, authorized} ->
+        records =
+          answers
+          |> Enum.filter(&(owner(&1) in authorized))
+          |> Enum.flat_map(&record(&1, type))
+
+        if records == [], do: {:error, :nodata}, else: {:ok, records}
+
+      :cycle ->
+        {:error, :temporary}
+    end
+  end
+
+  # API-001: accept only answers for the question or an authorized CNAME
+  # chain. Additional records and unrelated owners are ignored. A cycle is a
+  # temporary resolver failure.
+  @spec authorized_names(binary(), [tuple()]) :: {:ok, MapSet.t()} | :cycle
+  defp authorized_names(name, answers) do
+    aliases =
+      Enum.flat_map(answers, fn
+        {:dns_rr, owner, :cname, _class, _count, _ttl, target, _tm, _bm, _func} ->
+          [{normalize_name(owner), normalize_name(target)}]
+
+        _other ->
+          []
+      end)
+
+    follow_alias(normalize_name(name), aliases, MapSet.new([normalize_name(name)]))
+  end
+
+  @spec follow_alias(binary(), [{binary(), binary()}], MapSet.t()) ::
+          {:ok, MapSet.t()} | :cycle
+  defp follow_alias(current, aliases, seen) do
+    case List.keyfind(aliases, current, 0) do
+      nil ->
+        {:ok, seen}
+
+      {_owner, target} ->
+        if MapSet.member?(seen, target) do
+          :cycle
+        else
+          follow_alias(target, aliases, MapSet.put(seen, target))
+        end
+    end
+  end
+
+  @spec owner(tuple()) :: binary()
+  defp owner({:dns_rr, owner, _type, _class, _count, _ttl, _data, _tm, _bm, _func}),
+    do: normalize_name(owner)
+
+  defp owner(_rr), do: ""
+
+  @spec normalize_name(charlist() | binary()) :: binary()
+  defp normalize_name(name) do
+    name
+    |> to_string()
+    |> String.trim_trailing(".")
+    |> String.downcase()
   end
 
   @spec record(tuple(), Discovery.rr_type()) :: [Discovery.record()]
