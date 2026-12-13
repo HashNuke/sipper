@@ -42,8 +42,8 @@ defmodule Sipper.Discovery do
           required(:ttl) => non_neg_integer()
         }
   @type record :: naptr() | srv() | address()
-  @type resolver ::
-          (name(), rr_type() -> {:ok, [record()]} | {:error, :nodata | :nxdomain | :temporary})
+  @type answer :: {:ok, nonempty_list(record())} | {:error, :nodata | :nxdomain | :temporary}
+  @type resolver :: (name(), rr_type() -> answer())
   @type draw :: (non_neg_integer() -> integer())
 
   @type candidate :: %{
@@ -126,6 +126,7 @@ defmodule Sipper.Discovery do
     end
   catch
     {__MODULE__, :question_limit} -> {:error, :dns_unavailable}
+    {__MODULE__, :invalid_answer} -> {:error, :dns_unavailable}
   end
 
   # One counter per resolve/2, shared by every branch of this lookup.
@@ -148,7 +149,7 @@ defmodule Sipper.Discovery do
   # API-001: one question gets at most 2,000 ms and the whole resolution at
   # most 5,000 ms, both clipped to the operation deadline. A worker crash or
   # timeout is a temporary resolver error.
-  @spec bounded_question(resolver(), binary(), rr_type(), integer()) :: term()
+  @spec bounded_question(resolver(), binary(), rr_type(), integer()) :: answer()
   defp bounded_question(resolver, name, type, deadline) do
     remaining = deadline - System.monotonic_time(:millisecond)
 
@@ -159,46 +160,92 @@ defmodule Sipper.Discovery do
       timeout = min(@question_timeout_ms, remaining)
 
       case Task.yield(task, timeout) || Task.shutdown(task, :brutal_kill) do
-        {:ok, result} -> validate_answer(result)
+        {:ok, result} -> validate_answer(result, type)
         {:exit, _reason} -> {:error, :temporary}
         nil -> {:error, :temporary}
       end
     end
   end
 
-  @spec validate_answer(term()) :: term()
-  defp validate_answer({:ok, records}) when is_list(records) do
-    if Enum.all?(records, &valid_record?/1), do: {:ok, records}, else: {:error, :temporary}
+  # Invalid resolver output is a failure of the whole operation. Only a
+  # genuine temporary lookup failure may be masked by a usable sibling.
+  @spec validate_answer(term(), rr_type()) :: answer()
+  defp validate_answer({:error, reason} = result, _type)
+       when reason in [:nodata, :nxdomain, :temporary], do: result
+
+  defp validate_answer({:ok, [_ | _] = records} = result, type) do
+    if valid_records?(records, type),
+      do: result,
+      else: throw({__MODULE__, :invalid_answer})
   end
 
-  defp validate_answer(result), do: result
+  defp validate_answer(_result, _type), do: throw({__MODULE__, :invalid_answer})
 
-  @spec valid_record?(term()) :: boolean()
-  defp valid_record?(%{type: :a, address: address, ttl: ttl}) do
-    valid_ttl?(ttl) and tuple_size(address) == 4 and
-      Enum.all?(Tuple.to_list(address), &(&1 in 0..255))
+  @spec valid_records?(term(), rr_type()) :: boolean()
+  defp valid_records?([], _type), do: true
+
+  defp valid_records?([record | rest], type),
+    do: valid_record?(type, record) and valid_records?(rest, type)
+
+  defp valid_records?(_improper, _type), do: false
+
+  @spec valid_record?(rr_type(), term()) :: boolean()
+  defp valid_record?(:a, %{type: :a, address: address, ttl: ttl}),
+    do: valid_ttl?(ttl) and :inet.is_ipv4_address(address)
+
+  defp valid_record?(:aaaa, %{type: :aaaa, address: address, ttl: ttl}),
+    do: valid_ttl?(ttl) and :inet.is_ipv6_address(address)
+
+  defp valid_record?(:srv, %{
+         type: :srv,
+         priority: p,
+         weight: w,
+         port: port,
+         target: target,
+         ttl: ttl
+       }) do
+    valid_ttl?(ttl) and u16?(p) and u16?(w) and u16?(port) and
+      (target == "." or (port > 0 and valid_name?(target)))
   end
 
-  defp valid_record?(%{type: :aaaa, address: address, ttl: ttl}) do
-    valid_ttl?(ttl) and tuple_size(address) == 8 and
-      Enum.all?(Tuple.to_list(address), &(&1 in 0..65_535))
+  defp valid_record?(:naptr, %{
+         type: :naptr,
+         ttl: ttl,
+         order: order,
+         preference: pref,
+         flags: flags,
+         services: services,
+         regexp: regexp,
+         replacement: replacement
+       }) do
+    valid_ttl?(ttl) and u16?(order) and u16?(pref) and
+      Enum.all?([flags, services, regexp], &(is_binary(&1) and byte_size(&1) <= 255)) and
+      is_binary(replacement)
   end
 
-  defp valid_record?(%{type: :srv, priority: p, weight: w, port: port, target: target, ttl: ttl}) do
-    valid_ttl?(ttl) and is_integer(p) and p >= 0 and is_integer(w) and w >= 0 and
-      is_integer(port) and port in 1..65_535 and is_binary(target) and target != ""
-  end
-
-  defp valid_record?(%{type: :naptr, ttl: ttl} = naptr) do
-    valid_ttl?(ttl) and is_integer(naptr.order) and naptr.order >= 0 and
-      is_integer(naptr.preference) and naptr.preference >= 0 and is_binary(naptr.services) and
-      is_binary(naptr.regexp) and is_binary(naptr.replacement)
-  end
-
-  defp valid_record?(_record), do: false
+  defp valid_record?(_type, _record), do: false
 
   @spec valid_ttl?(term()) :: boolean()
-  defp valid_ttl?(ttl), do: is_integer(ttl) and ttl >= 0
+  defp valid_ttl?(ttl), do: ttl in 0..2_147_483_647
+
+  @spec u16?(term()) :: boolean()
+  defp u16?(value), do: is_integer(value) and valid_u16?(value)
+
+  @doc false
+  @spec valid_u16?(integer()) :: boolean()
+  def valid_u16?(n), do: n >= 0 and n <= 65_535
+
+  @spec valid_name?(term()) :: boolean()
+  defp valid_name?(name) when is_binary(name) do
+    bare = String.replace_suffix(name, ".", "")
+
+    byte_size(bare) in 1..253 and
+      Enum.all?(String.split(bare, "."), fn label ->
+        byte_size(label) in 1..63 and Regex.match?(~r/\A[a-zA-Z0-9_][-a-zA-Z0-9_]*\z/, label)
+      end)
+  end
+
+  defp valid_name?(_name), do: false
 
   @spec resolution_deadline(keyword()) :: integer()
   defp resolution_deadline(opts) do
@@ -750,7 +797,7 @@ defmodule Sipper.Discovery do
   defp valid_replacement?("."), do: false
 
   defp valid_replacement?(replacement),
-    do: is_binary(replacement) and String.trim(replacement) != ""
+    do: valid_name?(replacement)
 
   @spec naptr_transport(naptr()) :: transport() | nil
   defp naptr_transport(%{services: services}) do

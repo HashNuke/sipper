@@ -4,6 +4,19 @@ defmodule Sipper.Laws.DiscoveryTest do
 
   alias Sipper.Discovery
 
+  # RFC 2782 and RFC 3403 §4.1 use unsigned, two-octet ordering fields.
+  laws "record validation" do
+    law(ordering_field(n),
+      requires: is_integer(n),
+      ensures: Discovery.valid_u16?(n) == (n >= 0 and n <= 65_535),
+      proof: ~LEAN"""
+      simp [«ordering_field:ensures/1», Elixir.Sipper.Discovery.«valid_u16?/1»,
+        Erlang.erlang.«==/2», Erlang.erlang.«=</2», Erlang.erlang.«>=/2»]
+      split <;> simp_all
+      """
+    )
+  end
+
   # API-001 counts actual resolver invocations and deduplicated destinations
   # per resolution. The limits are local policy for RFC 3263 §§4.1–4.2.
   laws "discovery capacity" do
