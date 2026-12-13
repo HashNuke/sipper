@@ -590,6 +590,32 @@ defmodule Sipper.Protocol.ManagedAccountTest do
              )
   end
 
+  test "a queued admission past one second is rejected before allocation" do
+    peer = Peer.start(fn request -> Message.response(request, 200, "OK") end)
+    {:ok, ua} = Sipper.start_link(account: direct_account(peer))
+    parent = self()
+
+    :ok = :sys.suspend(ua)
+
+    caller =
+      spawn(fn ->
+        send(parent, {:suspended_result, Sipper.options(ua, "sip:600@127.0.0.1")})
+      end)
+
+    caller_monitor = Process.monitor(caller)
+    Process.sleep(1_150)
+    :ok = :sys.resume(ua)
+
+    assert_receive {:suspended_result,
+                    {:error, %Error{kind: :admission_unknown, correlation: correlation}}},
+                   2_000
+
+    assert is_reference(correlation)
+    assert_receive {:DOWN, ^caller_monitor, :process, ^caller, _reason}, 1_000
+    Process.sleep(100)
+    assert Peer.requests(peer) == []
+  end
+
   @spec direct_account(Peer.t(), keyword()) :: keyword()
   defp direct_account(peer, opts \\ []) do
     [
