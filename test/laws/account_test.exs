@@ -50,32 +50,6 @@ defmodule Sipper.Laws.AccountTest do
       simp [«resolve_proxy_when_present:ensures/2», Elixir.Sipper.Account.«discovery_service/2»]
       """
     )
-
-    law(discovery_forbids_fixed_hop,
-      ensures: not Account.route_compatible?(:rfc3263, true),
-      proof: ~LEAN"""
-      simp [«discovery_forbids_fixed_hop:ensures/0», Elixir.Sipper.Account.«route_compatible?/2»,
-        Erlang.erlang.«not/1», Lynx.Term.true]
-      """
-    )
-  end
-
-  # API-000 classifies failures by when delivery was possible. OTP
-  # message ordering and correlation propagation are covered by ExUnit.
-  laws "OPTIONS admission uncertainty" do
-    law(loss_at_lookup,
-      ensures: Account.admission_loss(:lookup) == :ua_down,
-      proof: ~LEAN"""
-      simp [«loss_at_lookup:ensures/0», Elixir.Sipper.Account.«admission_loss/1»]
-      """
-    )
-
-    law(loss_after_submission,
-      ensures: Account.admission_loss(:submitted) == :admission_unknown,
-      proof: ~LEAN"""
-      simp [«loss_after_submission:ensures/0», Elixir.Sipper.Account.«admission_loss/1»]
-      """
-    )
   end
 
   # API-000 fixed socket admission. OTP validates the address tuple.
@@ -104,21 +78,21 @@ defmodule Sipper.Laws.AccountTest do
   # API-000. A destination must share the local bind's address family before
   # any packet is written.
   laws "bind compatibility" do
-    law(ipv4_bind_accepts_ipv4,
-      ensures: Account.bind_compatible?({127, 0, 0, 1}, {192, 0, 2, 1}) == true,
+    law(ipv4_bind_accepts_ipv4(a, b, c, d, e, f, g, h),
+      ensures: Account.bind_compatible?({a, b, c, d}, {e, f, g, h}) == true,
       proof: ~LEAN"""
-      simp [«ipv4_bind_accepts_ipv4:ensures/0»,
+      simp [«ipv4_bind_accepts_ipv4:ensures/8»,
         Elixir.Sipper.Account.«bind_compatible?/2», Erlang.erlang.«tuple_size/1»,
-        Erlang.erlang.«==/2», Lynx.Term.integer, Lynx.Term.true]
+        Erlang.erlang.«==/2», Lynx.Term.true]
       """
     )
 
-    law(ipv4_bind_rejects_ipv6,
-      ensures: Account.bind_compatible?({127, 0, 0, 1}, {0, 0, 0, 0, 0, 0, 0, 1}) == false,
+    law(mixed_bind_family_is_rejected(a, b, c, d, e, f, g, h),
+      ensures: Account.bind_compatible?({a, b, c, d}, {e, f, g, h, e, f, g, h}) == false,
       proof: ~LEAN"""
-      simp [«ipv4_bind_rejects_ipv6:ensures/0»,
+      simp [«mixed_bind_family_is_rejected:ensures/8»,
         Elixir.Sipper.Account.«bind_compatible?/2», Erlang.erlang.«tuple_size/1»,
-        Erlang.erlang.«==/2», Lynx.Term.integer, Lynx.Term.true, Lynx.Term.false]
+        Erlang.erlang.«==/2», Lynx.Term.true, Lynx.Term.false]
       """
     )
   end
@@ -145,45 +119,11 @@ defmodule Sipper.Laws.AccountTest do
   # Expected result: a secure request is refused on a plaintext transport and
   # allowed on a secure one; a plain request is never refused by this rule.
   laws "direct account admission decisions" do
-    law(secure_request_refuses_plaintext,
-      ensures: Account.secure_refusal?(true, false),
-      proof: ~LEAN"""
-      simp [«secure_request_refuses_plaintext:ensures/0»,
-        Elixir.Sipper.Account.«secure_refusal?/2»]
-      """
-    )
-
-    law(secure_request_allows_secure_transport,
-      ensures: not Account.secure_refusal?(true, true),
-      proof: ~LEAN"""
-      simp [«secure_request_allows_secure_transport:ensures/0»,
-        Elixir.Sipper.Account.«secure_refusal?/2», Erlang.erlang.«not/1»,
-        Lynx.Term.true]
-      """
-    )
-
     law(plain_request_is_never_refused(secure_transport?),
       ensures: not Account.secure_refusal?(false, secure_transport?),
       proof: ~LEAN"""
       simp [«plain_request_is_never_refused:ensures/1»,
         Elixir.Sipper.Account.«secure_refusal?/2», Erlang.erlang.«not/1»,
-        Lynx.Term.true]
-      """
-    )
-
-    law(sips_proxy_refuses_plaintext,
-      ensures: Account.proxy_refusal?(true, false),
-      proof: ~LEAN"""
-      simp [«sips_proxy_refuses_plaintext:ensures/0»,
-        Elixir.Sipper.Account.«proxy_refusal?/2»]
-      """
-    )
-
-    law(sips_proxy_allows_tls,
-      ensures: not Account.proxy_refusal?(true, true),
-      proof: ~LEAN"""
-      simp [«sips_proxy_allows_tls:ensures/0»,
-        Elixir.Sipper.Account.«proxy_refusal?/2», Erlang.erlang.«not/1»,
         Lynx.Term.true]
       """
     )
@@ -194,32 +134,6 @@ defmodule Sipper.Laws.AccountTest do
       simp [«sip_proxy_is_never_refused:ensures/1»,
         Elixir.Sipper.Account.«proxy_refusal?/2», Erlang.erlang.«not/1»,
         Lynx.Term.true]
-      """
-    )
-
-    law(disabled_auth_is_required_for_401_and_407,
-      ensures:
-        Account.auth_outcome(401, :none, true, false, true) == :auth_required and
-          Account.auth_outcome(407, :none, true, false, true) == :auth_required,
-      proof: ~LEAN"""
-      simp [«disabled_auth_is_required_for_401_and_407:ensures/0»,
-        Elixir.Sipper.Account.«auth_outcome/5»]
-      """
-    )
-
-    law(no_proxy_407_is_scope,
-      ensures: Account.auth_outcome(407, :account, false, false, true) == :auth_scope,
-      proof: ~LEAN"""
-      simp [«no_proxy_407_is_scope:ensures/0»,
-        Elixir.Sipper.Account.«auth_outcome/5»]
-      """
-    )
-
-    law(filtered_service_is_scope,
-      ensures: Account.auth_outcome(401, :account, true, true, true) == :auth_scope,
-      proof: ~LEAN"""
-      simp [«filtered_service_is_scope:ensures/0»,
-        Elixir.Sipper.Account.«auth_outcome/5»]
       """
     )
   end
@@ -254,5 +168,45 @@ defmodule Sipper.Laws.AccountTest do
       rfl
       """
     )
+  end
+
+  # Single-value boundaries verified as examples, as Lynx recommends for
+  # zero-variable laws. The universal branches remain Lean laws above.
+  describe "documented admission boundaries" do
+    test "discovery routing forbids a fixed hop" do
+      refute Account.route_compatible?(:rfc3263, true)
+    end
+
+    test "a lookup loss is a down account and a submitted loss is unknown" do
+      assert Account.admission_loss(:lookup) == :ua_down
+      assert Account.admission_loss(:submitted) == :admission_unknown
+    end
+
+    test "a secure request is refused on plaintext and allowed on TLS" do
+      assert Account.secure_refusal?(true, false)
+      refute Account.secure_refusal?(true, true)
+      refute Account.secure_refusal?(false, true)
+      refute Account.secure_refusal?(false, false)
+    end
+
+    test "a SIPS proxy is refused on plaintext and allowed on TLS" do
+      assert Account.proxy_refusal?(true, false)
+      refute Account.proxy_refusal?(true, true)
+      refute Account.proxy_refusal?(false, true)
+      refute Account.proxy_refusal?(false, false)
+    end
+
+    test "a filtered service is out of scope" do
+      assert Account.auth_outcome(401, :account, true, true, true) == :auth_scope
+    end
+
+    test "disabled authentication requires a challenge for 401 and 407" do
+      assert Account.auth_outcome(401, :none, true, false, true) == :auth_required
+      assert Account.auth_outcome(407, :none, true, false, true) == :auth_required
+    end
+
+    test "a 407 without a configured proxy is out of scope" do
+      assert Account.auth_outcome(407, :account, false, false, true) == :auth_scope
+    end
   end
 end

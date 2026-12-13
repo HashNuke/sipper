@@ -25,28 +25,18 @@ defmodule Sipper.Laws.TLSIdentityTest do
     )
   end
 
-  # Input domain: whether the request requires a secure route. Expected result:
-  # a secure request accepts only TLS; a plain request adds no restriction.
-  laws "secure route admission" do
-    law(secure_request_accepts_tls,
-      ensures: Identity.secure_route?(true, :tls) == true,
-      proof: ~LEAN"""
-      simp [«secure_request_accepts_tls:ensures/0», Elixir.Sipper.TLS.Identity.«secure_route?/2»]
-      """
-    )
+  # Single-value boundaries verified as examples, as Lynx recommends.
+  describe "secure route boundaries" do
+    test "a secure route accepts TLS and rejects plaintext transports" do
+      assert Identity.secure_route?(true, :tls)
+      refute Identity.secure_route?(true, :udp)
+      refute Identity.secure_route?(true, :tcp)
+    end
 
-    law(secure_request_rejects_udp,
-      ensures: Identity.secure_route?(true, :udp) == false,
-      proof: ~LEAN"""
-      simp [«secure_request_rejects_udp:ensures/0», Elixir.Sipper.TLS.Identity.«secure_route?/2»]
-      """
-    )
-
-    law(secure_request_rejects_tcp,
-      ensures: Identity.secure_route?(true, :tcp) == false,
-      proof: ~LEAN"""
-      simp [«secure_request_rejects_tcp:ensures/0», Elixir.Sipper.TLS.Identity.«secure_route?/2»]
-      """
-    )
+    test "a plain route adds no transport restriction" do
+      assert Identity.secure_route?(false, :tls)
+      assert Identity.secure_route?(false, :udp)
+      assert Identity.secure_route?(false, :tcp)
+    end
   end
 end

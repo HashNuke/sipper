@@ -7,25 +7,6 @@ defmodule Sipper.Laws.OutboundTest do
   # Input domain: integer reg-ids and flow generations. Expected result: only
   # 1..2^31-1 are valid, and only the matching generation applies a disconnect.
   laws "outbound flow decisions" do
-    law(valid_reg_id_bounds,
-      ensures:
-        Outbound.valid_reg_id?(1) == true and
-          Outbound.valid_reg_id?(2_147_483_647) == true,
-      proof: ~LEAN"""
-      simp [«valid_reg_id_bounds:ensures/0», Elixir.Sipper.Outbound.«valid_reg_id?/1»]
-      """
-    )
-
-    law(reg_id_out_of_range_is_invalid,
-      ensures:
-        Outbound.valid_reg_id?(0) == false and Outbound.valid_reg_id?(-1) == false and
-          Outbound.valid_reg_id?(2_147_483_648) == false,
-      proof: ~LEAN"""
-      simp [«reg_id_out_of_range_is_invalid:ensures/0»,
-        Elixir.Sipper.Outbound.«valid_reg_id?/1»]
-      """
-    )
-
     law(same_generation_applies(generation),
       requires: is_integer(generation),
       ensures: Outbound.disconnect_applies?(generation, generation) == true,
@@ -33,13 +14,23 @@ defmodule Sipper.Laws.OutboundTest do
       simp [«same_generation_applies:ensures/1», Elixir.Sipper.Outbound.«disconnect_applies?/2»]
       """
     )
+  end
 
-    law(stale_generation_is_ignored,
-      ensures: Outbound.disconnect_applies?(1, 2) == false,
-      proof: ~LEAN"""
-      simp [«stale_generation_is_ignored:ensures/0»,
-        Elixir.Sipper.Outbound.«disconnect_applies?/2»]
-      """
-    )
+  # Single-value boundaries verified as examples, as Lynx recommends.
+  describe "documented reg-id boundaries" do
+    test "the inclusive reg-id bounds are valid" do
+      assert Outbound.valid_reg_id?(1)
+      assert Outbound.valid_reg_id?(2_147_483_647)
+    end
+
+    test "out-of-range reg-ids are invalid" do
+      refute Outbound.valid_reg_id?(0)
+      refute Outbound.valid_reg_id?(-1)
+      refute Outbound.valid_reg_id?(2_147_483_648)
+    end
+
+    test "a stale generation ignores a disconnect" do
+      refute Outbound.disconnect_applies?(1, 2)
+    end
   end
 end

@@ -17,14 +17,6 @@ defmodule Sipper.Laws.AuthTest do
       """
     )
 
-    law(retry_stops_at_budget,
-      ensures: not Auth.retry_allowed?(3),
-      proof: ~LEAN"""
-      simp [«retry_stops_at_budget:ensures/0», Elixir.Sipper.Auth.«retry_allowed?/1»,
-        Erlang.erlang.«not/1», Lynx.Term.true, Lynx.Term.false]
-      """
-    )
-
     law(origin_cannot_sign_proxy(other),
       requires: other == :proxy,
       ensures: not Auth.scope_allows?(:origin, other),
@@ -46,5 +38,11 @@ defmodule Sipper.Laws.AuthTest do
       split <;> simp_all
       """
     )
+  end
+
+  # Single-value boundary verified as an example, as Lynx recommends.
+  test "retries stop at the configured budget" do
+    refute Auth.retry_allowed?(3)
+    assert Auth.retry_allowed?(2)
   end
 end

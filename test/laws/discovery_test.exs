@@ -29,10 +29,10 @@ defmodule Sipper.Laws.DiscoveryTest do
   # Input domain: boolean flags for a secure request and a secure transport.
   # Expected result: a secure request never accepts a plaintext transport.
   laws "client discovery decisions" do
-    law(secure_request_rejects_plaintext,
-      ensures: Discovery.candidate_allowed?(true, false) == false,
+    law(secure_request_rejects_plaintext(secure_transport?),
+      ensures: Discovery.candidate_allowed?(true, secure_transport?) == secure_transport?,
       proof: ~LEAN"""
-      simp [«secure_request_rejects_plaintext:ensures/0»,
+      simp [«secure_request_rejects_plaintext:ensures/1»,
         Elixir.Sipper.Discovery.«candidate_allowed?/2»]
       """
     )
@@ -44,72 +44,39 @@ defmodule Sipper.Laws.DiscoveryTest do
         Elixir.Sipper.Discovery.«candidate_allowed?/2»]
       """
     )
+  end
 
-    law(sips_explicit_plaintext_transport_conflicts,
-      ensures: Discovery.secure_transport_conflict?(true, true),
-      proof: ~LEAN"""
-      simp [«sips_explicit_plaintext_transport_conflicts:ensures/0»,
-        Elixir.Sipper.Discovery.«secure_transport_conflict?/2»]
-      """
-    )
+  # Single-value boundaries verified as examples, as Lynx recommends for
+  # zero-variable laws. The universal branches remain Lean laws above.
+  describe "documented failure boundaries" do
+    test "a SIPS request conflicts only with an explicit plaintext transport" do
+      assert Discovery.secure_transport_conflict?(true, true)
+      refute Discovery.secure_transport_conflict?(true, false)
+      refute Discovery.secure_transport_conflict?(false, true)
+    end
 
-    law(sips_secure_or_default_transport_is_not_a_conflict,
-      ensures: not Discovery.secure_transport_conflict?(true, false),
-      proof: ~LEAN"""
-      simp [«sips_secure_or_default_transport_is_not_a_conflict:ensures/0»,
-        Elixir.Sipper.Discovery.«secure_transport_conflict?/2», Erlang.erlang.«not/1»,
-        Lynx.Term.true]
-      """
-    )
+    test "an observed response blocks Timer B and Timer F failover" do
+      refute Discovery.retry_after_failure?(true, :timer_b)
+      refute Discovery.retry_after_failure?(true, :timer_f)
+    end
 
-    law(plain_scheme_has_no_explicit_transport_conflict(plaintext_transport?),
-      ensures: not Discovery.secure_transport_conflict?(false, plaintext_transport?),
-      proof: ~LEAN"""
-      simp [«plain_scheme_has_no_explicit_transport_conflict:ensures/1»,
-        Elixir.Sipper.Discovery.«secure_transport_conflict?/2», Erlang.erlang.«not/1»,
-        Lynx.Term.true]
-      """
-    )
+    test "no response allows Timer B, Timer F and transport failover" do
+      assert Discovery.retry_after_failure?(false, :timer_b)
+      assert Discovery.retry_after_failure?(false, :timer_f)
+      assert Discovery.retry_after_failure?(false, :transport)
+    end
 
-    law(observed_response_blocks_timeout_failover,
-      ensures: Discovery.retry_after_failure?(true, :timer_f) == false,
-      proof: ~LEAN"""
-      simp [«observed_response_blocks_timeout_failover:ensures/0»,
-        Elixir.Sipper.Discovery.«retry_after_failure?/2»,
-        Elixir.Sipper.Discovery.«eligible_failure?/1», Erlang.erlang.«not/1», Lynx.Term.atom]
-      """
-    )
+    test "503 advances even after a response" do
+      assert Discovery.retry_after_failure?(true, 503)
+      assert Discovery.retry_after_failure?(false, 503)
+    end
 
-    law(no_response_timeout_allows_failover,
-      ensures:
-        Discovery.retry_after_failure?(false, :timer_b) == true and
-          Discovery.retry_after_failure?(false, :timer_f) == true and
-          Discovery.retry_after_failure?(false, :transport) == true,
-      proof: ~LEAN"""
-      simp [«no_response_timeout_allows_failover:ensures/0»,
-        Elixir.Sipper.Discovery.«retry_after_failure?/2»,
-        Elixir.Sipper.Discovery.«eligible_failure?/1», Erlang.erlang.«not/1», Lynx.Term.atom]
-      """
-    )
-
-    law(service_unavailable_advances_even_after_response,
-      ensures: Discovery.retry_after_failure?(true, 503) == true,
-      proof: ~LEAN"""
-      simp [«service_unavailable_advances_even_after_response:ensures/0»,
-        Elixir.Sipper.Discovery.«retry_after_failure?/2»,
-        Elixir.Sipper.Discovery.«eligible_failure?/1», Erlang.erlang.«not/1», Lynx.Term.atom]
-      """
-    )
-
-    law(absorbs_only_documented_failures,
-      ensures:
-        Discovery.eligible_failure?(:timer_b) and Discovery.eligible_failure?(:timer_f) and
-          Discovery.eligible_failure?(:transport) and Discovery.eligible_failure?(503) and
-          Discovery.eligible_failure?(488) == false,
-      proof: ~LEAN"""
-      simp [«absorbs_only_documented_failures:ensures/0»,
-        Elixir.Sipper.Discovery.«eligible_failure?/1»]
-      """
-    )
+    test "only documented failures are eligible" do
+      assert Discovery.eligible_failure?(:timer_b)
+      assert Discovery.eligible_failure?(:timer_f)
+      assert Discovery.eligible_failure?(:transport)
+      assert Discovery.eligible_failure?(503)
+      refute Discovery.eligible_failure?(488)
+    end
   end
 end

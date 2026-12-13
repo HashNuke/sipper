@@ -16,12 +16,10 @@ defmodule Sipper.Laws.DigestTest do
       simp [requires.2]
       """
     )
+  end
 
-    law(nonce_count_exhausted,
-      ensures: Digest.next_nonce_count(4_294_967_295) == {:error, :nonce_count_exhausted},
-      proof: ~LEAN"""
-      simp [«nonce_count_exhausted:ensures/0», Elixir.Sipper.Digest.«next_nonce_count/1»]
-      """
-    )
+  # Single-value boundary verified as an example, as Lynx recommends.
+  test "the maximum nonce count is exhausted" do
+    assert Digest.next_nonce_count(4_294_967_295) == {:error, :nonce_count_exhausted}
   end
 end
