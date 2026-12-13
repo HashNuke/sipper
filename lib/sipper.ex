@@ -29,15 +29,24 @@ defmodule Sipper do
     Account.start_link(opts)
   end
 
-  @doc "Returns a child specification for `start_link/1`."
+  @doc """
+  Returns a child specification for `start_link/1`.
+
+  A supervised account requires an explicit local `:admin` process so that
+  shutdown authority never follows a supervisor or script caller implicitly.
+  """
   @spec child_spec(keyword()) :: Supervisor.child_spec()
   def child_spec(opts) do
+    unless Keyword.has_key?(opts, :admin) do
+      raise ArgumentError, "managed child_spec requires an explicit :admin PID"
+    end
+
     %{
       id: Keyword.get(opts, :name, __MODULE__),
       start: {__MODULE__, :start_link, [opts]},
       type: :worker,
       restart: :transient,
-      shutdown: 65_000
+      shutdown: 70_000
     }
   end
 
@@ -52,7 +61,6 @@ defmodule Sipper do
   def options(ua, uri, opts \\ []) do
     Account.options(ua, uri, opts)
   end
-
 
   @doc """
   Starts a managed outbound call with an application-supplied offer.

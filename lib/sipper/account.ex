@@ -46,23 +46,81 @@ defmodule Sipper.Account do
             session_timer: :disabled,
             closing: false,
             pending: %{},
-            calls: %{}
+            calls: %{},
+            monitors: %{},
+            admin: nil,
+            max_probes: 128
+
+  @max_probes 128
 
   @spec start_link(keyword()) :: GenServer.on_start()
   def start_link(opts) do
     {name, opts} = Keyword.pop(opts, :name)
+    admin = Keyword.get(opts, :admin, self())
     server_opts = if name, do: [name: name], else: []
 
     case validate(opts) do
-      {:ok, config} -> GenServer.start_link(__MODULE__, {:config, config}, server_opts)
-      {:error, %Error{} = error} -> {:error, error}
+      {:ok, config} ->
+        GenServer.start_link(
+          __MODULE__,
+          {:config, Map.merge(config, %{admin: admin, max_probes: @max_probes})},
+          server_opts
+        )
+
+      {:error, %Error{} = error} ->
+        {:error, error}
     end
   end
 
   @spec options(GenServer.server(), binary(), keyword()) ::
           {:ok, Probe.t()} | {:error, Error.t()}
   def options(account, uri, opts \\ []) do
-    GenServer.call(account, {:options, uri, opts, self()}, :infinity)
+    correlation = make_ref()
+    deadline = System.monotonic_time(:millisecond) + 1_000
+
+    case resolve_account(account, correlation) do
+      {:ok, pid} ->
+        call_options(pid, uri, opts, correlation, deadline)
+
+      {:error, %Error{} = error} ->
+        {:error, error}
+    end
+  end
+
+  @spec call_options(pid(), binary(), keyword(), reference(), integer()) ::
+          {:ok, Probe.t()} | {:error, Error.t()}
+  defp call_options(pid, uri, opts, correlation, deadline) do
+    GenServer.call(pid, {:options, uri, opts, self(), correlation, deadline}, 1_000)
+  catch
+    :exit, {:noproc, _} ->
+      {:error, Error.new(:ua_down, :admit, correlation: correlation)}
+
+    :exit, {:timeout, _} ->
+      {:error, Error.new(:admission_unknown, :admit, correlation: correlation)}
+
+    :exit, _reason ->
+      {:error, Error.new(:admission_unknown, :admit, correlation: correlation)}
+  end
+
+  @spec resolve_account(GenServer.server(), reference()) ::
+          {:ok, pid()} | {:error, Error.t()}
+  defp resolve_account(account, correlation) when is_pid(account) do
+    if Process.alive?(account) do
+      {:ok, account}
+    else
+      {:error, Error.new(:ua_down, :admit, correlation: correlation)}
+    end
+  end
+
+  defp resolve_account(account, correlation) when is_atom(account) do
+    case GenServer.whereis(account) do
+      nil -> {:error, Error.new(:ua_down, :admit, correlation: correlation)}
+      pid -> {:ok, pid}
+    end
+  end
+
+  defp resolve_account(_account, correlation) do
+    {:error, Error.new(:invalid_option, :admit, correlation: correlation)}
   end
 
   @spec call(GenServer.server(), binary(), keyword()) :: {:ok, Call.t()} | {:error, Error.t()}
@@ -76,7 +134,9 @@ defmodule Sipper.Account do
 
   @spec reoffer(GenServer.server(), Call.t(), binary()) ::
           {:ok, reference()} | {:error, Error.t()}
-  def reoffer(_account, %Call{flow: flow}, body) when is_pid(flow), do: CallFlow.reoffer(flow, body)
+  def reoffer(_account, %Call{flow: flow}, body) when is_pid(flow),
+    do: CallFlow.reoffer(flow, body)
+
   def reoffer(_account, _call, _body), do: {:error, Error.new(:stale_handle, :negotiate)}
 
   @spec update(GenServer.server(), Call.t(), term(), keyword()) ::
@@ -88,7 +148,9 @@ defmodule Sipper.Account do
 
   @spec refer(GenServer.server(), Call.t(), binary()) ::
           {:ok, reference()} | {:error, Error.t()}
-  def refer(_account, %Call{flow: flow}, target) when is_pid(flow), do: CallFlow.refer(flow, target)
+  def refer(_account, %Call{flow: flow}, target) when is_pid(flow),
+    do: CallFlow.refer(flow, target)
+
   def refer(_account, _call, _target), do: {:error, Error.new(:stale_handle, :refer)}
 
   @spec close(GenServer.server(), timeout()) :: :ok | {:error, Error.t()}
@@ -110,7 +172,8 @@ defmodule Sipper.Account do
     case start_endpoint(config) do
       {:ok, endpoint} ->
         state =
-          struct(__MODULE__,
+          struct(
+            __MODULE__,
             Map.merge(config, %{
               endpoint: endpoint,
               incarnation: make_ref(),
@@ -255,17 +318,20 @@ defmodule Sipper.Account do
   end
 
   @impl true
-  @spec handle_call(term(), GenServer.from(), t()) :: {:reply, term(), t()} | {:stop, term(), term(), t()}
-  def handle_call({:options, _uri, _opts, _owner}, _from, %{closing: true} = state) do
-    {:reply, {:error, Error.new(:closing, :admit)}, state}
+  @spec handle_call(term(), GenServer.from(), t()) ::
+          {:reply, term(), t()} | {:stop, term(), term(), t()}
+  def handle_call(
+        {:options, _uri, _opts, _owner, correlation, _deadline},
+        _from,
+        %{closing: true} = state
+      ) do
+    {:reply, {:error, Error.new(:closing, :admit, correlation: correlation)}, state}
   end
 
-  def handle_call({:options, uri, opts, owner}, _from, state) do
-    with {:ok, candidates} <- candidates(uri, opts, state),
-         {:ok, ref, pending} <- send_options(uri, candidates, owner, opts, state) do
-      {:reply, {:ok, pending.probe}, %{state | pending: Map.put(state.pending, ref, pending)}}
-    else
-      {:error, %Error{} = error} -> {:reply, {:error, error}, state}
+  def handle_call({:options, uri, opts, owner, correlation, deadline}, _from, state) do
+    case admit_options(uri, opts, owner, state, correlation, deadline) do
+      {:ok, probe, state} -> {:reply, {:ok, probe}, state}
+      {:error, %Error{} = error, state} -> {:reply, {:error, error}, state}
     end
   end
 
@@ -280,13 +346,256 @@ defmodule Sipper.Account do
     end
   end
 
-  def handle_call(:close, _from, state) do
-    stop_endpoint(state.endpoint)
-    {:stop, :normal, :ok, %{state | closing: true}}
+  def handle_call(:close, {caller, _tag}, state) do
+    if caller == state.admin do
+      stop_endpoint(state.endpoint)
+      {:stop, :normal, :ok, %{state | closing: true}}
+    else
+      {:reply, {:error, Error.new(:not_owner, :drain)}, state}
+    end
   end
+
+  @doc false
+  @spec secure_refusal?(boolean(), boolean()) :: boolean()
+  def secure_refusal?(true, true), do: false
+  def secure_refusal?(true, false), do: true
+  def secure_refusal?(false, _secure_transport?), do: false
+
+  @doc false
+  @spec admission_open?(integer(), integer()) :: boolean()
+  def admission_open?(now, deadline) when is_integer(now) and is_integer(deadline),
+    do: now < deadline
+
+  @spec expired?(integer()) :: boolean()
+  defp expired?(deadline),
+    do: not admission_open?(System.monotonic_time(:millisecond), deadline)
+
+  @spec probe_options(keyword(), reference()) :: {:ok, keyword()} | {:error, Error.t()}
+  defp probe_options(opts, correlation) when is_list(opts) do
+    allowed = [:auth, :timeout_ms]
+    unknown = Keyword.keys(opts) -- allowed
+    auth = Keyword.get(opts, :auth, :account)
+    timeout = Keyword.get(opts, :timeout_ms, 65_000)
+
+    cond do
+      unknown != [] or not Keyword.keyword?(opts) ->
+        {:error, Error.new(:invalid_option, :admit, correlation: correlation)}
+
+      auth not in [:account, :none] ->
+        {:error, Error.new(:invalid_option, :admit, correlation: correlation)}
+
+      not is_integer(timeout) or timeout < 1 or timeout > 120_000 ->
+        {:error, Error.new(:invalid_option, :admit, correlation: correlation)}
+
+      true ->
+        {:ok, [auth: auth, timeout_ms: timeout]}
+    end
+  end
+
+  defp probe_options(_opts, correlation),
+    do: {:error, Error.new(:invalid_option, :admit, correlation: correlation)}
+
+  @spec prepare_options(binary(), keyword(), t(), reference()) ::
+          {:ok, {:direct, [map()]} | :resolve} | {:error, Error.t()}
+  defp prepare_options(uri, opts, state, correlation) when is_binary(uri) do
+    case URI.parse(uri) do
+      %URI{} = parsed -> validate_parsed_options(parsed, uri, opts, state, correlation)
+      nil -> {:error, Error.new(:invalid_target, :admit, correlation: correlation)}
+    end
+  end
+
+  defp prepare_options(_uri, _opts, _state, correlation),
+    do: {:error, Error.new(:invalid_target, :admit, correlation: correlation)}
+
+  @spec validate_parsed_options(URI.t(), binary(), keyword(), t(), reference()) ::
+          {:ok, {:direct, [map()]} | :resolve} | {:error, Error.t()}
+  defp validate_parsed_options(parsed, uri, opts, state, correlation) do
+    cond do
+      parsed.scheme not in ["sip", "sips"] ->
+        {:error, Error.new(:invalid_target, :admit, correlation: correlation)}
+
+      parsed.password != nil or parsed.headers != [] ->
+        {:error, Error.new(:invalid_target, :admit, correlation: correlation)}
+
+      secure_refusal?(parsed.scheme == "sips", state.transport == :tls) ->
+        {:error, Error.new(:secure_route_required, :admit, correlation: correlation)}
+
+      state.routing == :direct ->
+        with {:ok, candidates} <- direct_candidates(uri, opts, state) do
+          {:ok, {:direct, candidates}}
+        end
+
+      true ->
+        {:ok, :resolve}
+    end
+  end
+
+  @spec admit_options(binary(), keyword(), pid(), t(), reference(), integer()) ::
+          {:ok, Probe.t(), t()} | {:error, Error.t(), t()}
+  defp admit_options(uri, opts, owner, state, correlation, deadline) do
+    cond do
+      map_size(state.pending) >= state.max_probes ->
+        {:error, Error.new(:limit, :admit, correlation: correlation), state}
+
+      expired?(deadline) ->
+        {:error, Error.new(:admission_unknown, :admit, correlation: correlation), state}
+
+      true ->
+        do_admit_options(uri, opts, owner, state, correlation)
+    end
+  end
+
+  @spec do_admit_options(binary(), keyword(), pid(), t(), reference()) ::
+          {:ok, Probe.t(), t()} | {:error, Error.t(), t()}
+  defp do_admit_options(uri, opts, owner, state, correlation) do
+    with {:ok, opts} <- probe_options(opts, correlation),
+         {:ok, prepared} <- prepare_options(uri, opts, state, correlation) do
+      case prepared do
+        {:direct, candidates} ->
+          admit_direct(uri, candidates, owner, opts, state, correlation)
+
+        :resolve ->
+          admit_resolving(uri, owner, opts, state, correlation)
+      end
+    else
+      {:error, %Error{} = error} ->
+        {:error, put_correlation(error, correlation), state}
+    end
+  end
+
+  @spec admit_direct(binary(), [map()], pid(), keyword(), t(), reference()) ::
+          {:ok, Probe.t(), t()} | {:error, Error.t(), t()}
+  defp admit_direct(uri, candidates, owner, opts, state, correlation) do
+    case send_options(uri, candidates, owner, opts, state, correlation) do
+      {:ok, ref, pending} ->
+        state = install_pending(state, ref, pending)
+        {:ok, pending.probe, state}
+
+      {:error, %Error{} = error} ->
+        {:error, put_correlation(error, correlation), state}
+    end
+  end
+
+  @spec admit_resolving(binary(), pid(), keyword(), t(), reference()) ::
+          {:ok, Probe.t(), t()} | {:error, Error.t(), t()}
+  defp admit_resolving(uri, owner, opts, state, correlation) do
+    probe = Probe.new(self(), state.incarnation, correlation)
+
+    pending = %{
+      probe: probe,
+      correlation: correlation,
+      owner: owner,
+      uri: uri,
+      opts: opts,
+      carry: [],
+      candidates: [],
+      tried: [],
+      seen_response?: false,
+      had_credentials: state.credentials != [],
+      started_at: System.monotonic_time(:millisecond),
+      phase: :resolving
+    }
+
+    state = install_pending(state, correlation, pending)
+    account = self()
+
+    Task.start(fn ->
+      send(account, {:probe_resolved, correlation, resolve_for_options(uri, state)})
+    end)
+
+    {:ok, probe, state}
+  end
+
+  @spec resolve_for_options(binary(), t()) :: {:ok, [map()]} | {:error, Error.t()}
+  defp resolve_for_options(uri, state) do
+    discovery_candidates(uri, state)
+  end
+
+  @spec install_pending(t(), term(), map()) :: t()
+  defp install_pending(state, key, pending) do
+    monitor = Process.monitor(pending.owner)
+    timeout = Keyword.get(pending.opts, :timeout_ms, 65_000)
+
+    timer =
+      Process.send_after(
+        self(),
+        {:probe_deadline, pending.correlation},
+        max(timeout - (System.monotonic_time(:millisecond) - pending.started_at), 0)
+      )
+
+    pending = Map.merge(pending, %{monitor: monitor, timer: timer})
+
+    %{
+      state
+      | pending: Map.put(state.pending, key, pending),
+        monitors: Map.put(state.monitors, monitor, pending.correlation)
+    }
+  end
+
+  @spec put_correlation(Error.t(), reference()) :: Error.t()
+  defp put_correlation(%Error{} = error, correlation), do: %{error | correlation: correlation}
 
   @impl true
   @spec handle_info(term(), t()) :: {:noreply, t()}
+  def handle_info({:probe_resolved, correlation, result}, state) do
+    case find_pending(state, correlation) do
+      {:ok, key, pending} ->
+        state = drop_pending(state, key)
+        {:noreply, continue_resolved(pending, result, state)}
+
+      :error ->
+        {:noreply, state}
+    end
+  end
+
+  @spec continue_resolved(map(), term(), t()) :: t()
+  defp continue_resolved(pending, {:error, %Error{} = error}, state) do
+    emit(pending, {:error, error})
+    state
+  end
+
+  defp continue_resolved(pending, {:ok, candidates}, state) do
+    supported = Enum.filter(candidates, &(&1.transport == state.transport))
+
+    if supported == [] do
+      emit(pending, {:error, Error.new(:no_route, :route)})
+      state
+    else
+      resume_resolved(pending, supported, state)
+    end
+  end
+
+  @spec resume_resolved(map(), [map()], t()) :: t()
+  defp resume_resolved(pending, supported, state) do
+    case send_options(
+           pending.uri,
+           supported,
+           pending.owner,
+           pending.opts,
+           state,
+           pending.correlation,
+           pending.probe
+         ) do
+      {:ok, ref, next} ->
+        install_pending(state, ref, next)
+
+      {:error, %Error{} = error} ->
+        emit(pending, {:error, error})
+        state
+    end
+  end
+
+  def handle_info({:probe_deadline, correlation}, state) do
+    case find_pending(state, correlation) do
+      {:ok, key, pending} ->
+        emit(pending, {:error, Error.new(:options_deadline, :options)})
+        {:noreply, drop_pending(state, key)}
+
+      :error ->
+        {:noreply, state}
+    end
+  end
+
   def handle_info({:sipper, ref, event}, state) do
     case Map.fetch(state.pending, ref) do
       :error -> {:noreply, state}
@@ -304,9 +613,21 @@ defmodule Sipper.Account do
     {:noreply, %{state | calls: calls}}
   end
 
-  def handle_info({:DOWN, _monitor, :process, flow, _reason}, state) do
+  def handle_info({:DOWN, monitor, :process, flow, _reason}, state) do
     calls = state.calls |> Enum.reject(fn {_ref, call} -> call.flow == flow end) |> Map.new()
-    {:noreply, %{state | calls: calls}}
+
+    case Map.pop(state.monitors, monitor) do
+      {nil, _monitors} ->
+        {:noreply, %{state | calls: calls}}
+
+      {correlation, monitors} ->
+        state = %{state | calls: calls, monitors: monitors}
+
+        case find_pending(state, correlation) do
+          {:ok, key, _pending} -> {:noreply, drop_pending(state, key)}
+          :error -> {:noreply, state}
+        end
+    end
   end
 
   def handle_info({:sipper_server, {:request, request, key}}, state) do
@@ -339,7 +660,13 @@ defmodule Sipper.Account do
   end
 
   defp handle_event(ref, pending, {:timeout, reason}, state) do
-    retry_or_emit(ref, pending, reason, {:error, Error.new(timer_kind(reason, pending), :options)}, state)
+    retry_or_emit(
+      ref,
+      pending,
+      reason,
+      {:error, Error.new(timer_kind(reason, pending), :options)},
+      state
+    )
   end
 
   defp handle_event(ref, pending, {:transport_error, _reason}, state) do
@@ -366,7 +693,15 @@ defmodule Sipper.Account do
     [candidate | rest] = pending.candidates
     opts = Keyword.merge(pending.opts, pending.carry)
 
-    case send_options(pending.uri, [candidate | rest], pending.owner, opts, state) do
+    case send_options(
+           pending.uri,
+           [candidate | rest],
+           pending.owner,
+           opts,
+           state,
+           pending.correlation,
+           pending.probe
+         ) do
       {:ok, new_ref, new_pending} ->
         pending = %{
           new_pending
@@ -384,27 +719,32 @@ defmodule Sipper.Account do
     end
   end
 
-  @spec send_options(binary(), [map()], pid(), keyword(), t()) ::
+  @spec send_options(binary(), [map()], pid(), keyword(), t(), reference(), Probe.t() | nil) ::
           {:ok, reference(), map()} | {:error, Error.t()}
-  defp send_options(uri, [candidate | rest], owner, opts, state) do
+  defp send_options(uri, candidates, owner, opts, state, correlation, probe \\ nil)
+
+  defp send_options(uri, [candidate | rest], owner, opts, state, correlation, probe) do
+    credentials = if opts[:auth] == :none, do: nil, else: state.credentials
+
     request_opts =
       [
         destination: {candidate.address, candidate.port},
         from_uri: state.aor,
         to_uri: uri,
         user: state.user,
-        credentials: state.credentials,
+        credentials: credentials,
         tls_reference: state.tls_reference
       ] ++ carry(opts)
 
     case Endpoint.request(state.endpoint, "OPTIONS", uri, request_opts) do
       {:ok, ref} ->
-        probe = Probe.new(self(), state.incarnation, ref)
+        probe = probe || Probe.new(self(), state.incarnation, correlation)
         carry = request_carry(state, ref, uri, opts)
 
         {:ok, ref,
          %{
            probe: probe,
+           correlation: correlation,
            owner: owner,
            uri: uri,
            opts: opts,
@@ -412,7 +752,7 @@ defmodule Sipper.Account do
            candidates: rest,
            tried: [candidate],
            seen_response?: false,
-           had_credentials: state.credentials != [],
+           had_credentials: opts[:auth] != :none and state.credentials != [],
            started_at: System.monotonic_time(:millisecond)
          }}
 
@@ -427,7 +767,7 @@ defmodule Sipper.Account do
     end
   end
 
-  defp send_options(_uri, [], _owner, _opts, _state) do
+  defp send_options(_uri, [], _owner, _opts, _state, _correlation, _probe) do
     {:error, Error.new(:no_route, :route)}
   end
 
@@ -469,7 +809,19 @@ defmodule Sipper.Account do
   defp direct_candidates(uri, opts, state) do
     destination = opts[:destination] || state.next_hop
 
+    case URI.parse(uri) do
+      %URI{} = parsed -> direct_uri_candidate(parsed, destination, state)
+      nil -> {:error, Error.new(:invalid_target, :admit)}
+    end
+  end
+
+  @spec direct_uri_candidate(URI.t(), tuple() | nil, t()) ::
+          {:ok, [map()]} | {:error, Error.t()}
+  defp direct_uri_candidate(parsed, destination, state) do
     cond do
+      secure_refusal?(parsed.scheme == "sips", state.transport == :tls) ->
+        {:error, Error.new(:secure_route_required, :admit)}
+
       destination != nil ->
         {ip, port} = destination
 
@@ -484,35 +836,28 @@ defmodule Sipper.Account do
            }
          ]}
 
+      URI.ip(parsed) != nil ->
+        literal_candidate(parsed, state)
+
       true ->
-        case URI.parse(uri) do
-          %URI{} = parsed ->
-            cond do
-              parsed.scheme == "sips" and state.transport != :tls ->
-                {:error, Error.new(:secure_route_required, :route)}
-
-              URI.ip(parsed) != nil ->
-                port = parsed.port || if(state.transport == :tls, do: 5061, else: 5060)
-
-                {:ok,
-                 [
-                   %{
-                     transport: state.transport,
-                     address: URI.ip(parsed),
-                     port: port,
-                     host: parsed.host,
-                     secure?: false
-                   }
-                 ]}
-
-              true ->
-                {:error, Error.new(:no_route, :route)}
-            end
-
-          nil ->
-            {:error, Error.new(:invalid_target, :route)}
-        end
+        {:error, Error.new(:no_route, :admit)}
     end
+  end
+
+  @spec literal_candidate(URI.t(), t()) :: {:ok, [map()]}
+  defp literal_candidate(parsed, state) do
+    port = parsed.port || if(state.transport == :tls, do: 5061, else: 5060)
+
+    {:ok,
+     [
+       %{
+         transport: state.transport,
+         address: URI.ip(parsed),
+         port: port,
+         host: parsed.host,
+         secure?: false
+       }
+     ]}
   end
 
   @spec discovery_candidates(binary(), t()) :: {:ok, [map()]} | {:error, Error.t()}
@@ -549,8 +894,14 @@ defmodule Sipper.Account do
   defp timer_kind(_reason, _pending), do: :timer_f
 
   @spec emit(map(), {:ok, integer()} | {:error, Error.t()}) :: :ok
-  defp emit(pending, result) do
-    send(pending.owner, {:sipper_options, pending.probe, result})
+  defp emit(pending, {:error, %Error{} = error}) do
+    error = %{error | correlation: pending.correlation}
+    send(pending.owner, {:sipper_options, pending.probe, {:error, error}})
+    :ok
+  end
+
+  defp emit(pending, {:ok, status}) do
+    send(pending.owner, {:sipper_options, pending.probe, {:ok, status}})
     :ok
   end
 
@@ -564,9 +915,29 @@ defmodule Sipper.Account do
     %{state | pending: Map.put(state.pending, ref, pending)}
   end
 
-  @spec drop_pending(t(), reference()) :: t()
-  defp drop_pending(state, ref) do
-    %{state | pending: Map.delete(state.pending, ref)}
+  @spec find_pending(t(), reference()) :: {:ok, term(), map()} | :error
+  defp find_pending(state, correlation) do
+    Enum.find_value(state.pending, :error, fn {key, pending} ->
+      if pending.correlation == correlation, do: {:ok, key, pending}
+    end)
+  end
+
+  @spec drop_pending(t(), term()) :: t()
+  defp drop_pending(state, key) do
+    case Map.pop(state.pending, key) do
+      {nil, _pending} ->
+        state
+
+      {pending, pending_map} ->
+        if pending[:timer], do: Process.cancel_timer(pending.timer)
+        if pending[:monitor], do: Process.demonitor(pending.monitor, [:flush])
+
+        %{
+          state
+          | pending: pending_map,
+            monitors: Map.delete(state.monitors, pending[:monitor])
+        }
+    end
   end
 
   @spec stop_endpoint(pid() | nil) :: :ok
@@ -581,6 +952,13 @@ defmodule Sipper.Account do
 
   @spec admit_call(binary(), keyword(), pid(), t()) :: {:ok, Call.t(), t()} | {:error, Error.t()}
   defp admit_call(uri, opts, owner, state) do
+    with :ok <- validate_call_offer(opts) do
+      start_call(uri, opts, owner, state)
+    end
+  end
+
+  @spec validate_call_offer(keyword()) :: :ok | {:error, Error.t()}
+  defp validate_call_offer(opts) do
     offer = opts[:offer]
 
     cond do
@@ -591,51 +969,53 @@ defmodule Sipper.Account do
         {:error, Error.new(:missing_offer, :admit)}
 
       true ->
-        case candidates(uri, opts, state) do
-          {:ok, candidates} ->
-            call = %Call{
-              account: self(),
-              incarnation: state.incarnation,
-              ref: make_ref(),
-              account_aor: state.aor
-            }
+        :ok
+    end
+  end
 
-            config = %{
-              endpoint: state.endpoint,
-              call: call,
-              owner: owner,
-              uri: uri,
-              offer: {opts[:content_type] || "application/sdp", offer},
-              opts: opts,
-              candidates: candidates,
-              reliable: opts[:reliable] || :disabled,
-              session_timer: opts[:session_timer] || state.session_timer,
-              tls_reference: state.tls_reference,
-              account: self()
-            }
+  @spec start_call(binary(), keyword(), pid(), t()) ::
+          {:ok, Call.t(), t()} | {:error, Error.t()}
+  defp start_call(uri, opts, owner, state) do
+    with {:ok, candidates} <- candidates(uri, opts, state) do
+      call = %Call{
+        account: self(),
+        incarnation: state.incarnation,
+        ref: make_ref(),
+        account_aor: state.aor
+      }
 
-            case CallFlow.start(config) do
-              {:ok, flow} ->
-                call = %{call | flow: flow}
-                monitor = Process.monitor(flow)
+      config = %{
+        endpoint: state.endpoint,
+        call: call,
+        owner: owner,
+        uri: uri,
+        offer: {opts[:content_type] || "application/sdp", opts[:offer]},
+        opts: opts,
+        candidates: candidates,
+        reliable: opts[:reliable] || :disabled,
+        session_timer: opts[:session_timer] || state.session_timer,
+        tls_reference: state.tls_reference,
+        account: self()
+      }
 
-                record = %{
-                  flow: flow,
-                  owner: owner,
-                  call: call,
-                  call_id: nil,
-                  monitor: monitor
-                }
+      case CallFlow.start(config) do
+        {:ok, flow} ->
+          call = %{call | flow: flow}
+          monitor = Process.monitor(flow)
 
-                {:ok, call, %{state | calls: Map.put(state.calls, call.ref, record)}}
+          record = %{
+            flow: flow,
+            owner: owner,
+            call: call,
+            call_id: nil,
+            monitor: monitor
+          }
 
-              {:error, reason} ->
-                {:error, Error.new(:protocol, :admit, summary: inspect(reason))}
-            end
+          {:ok, call, %{state | calls: Map.put(state.calls, call.ref, record)}}
 
-          {:error, error} ->
-            {:error, error}
-        end
+        {:error, reason} ->
+          {:error, Error.new(:protocol, :admit, summary: inspect(reason))}
+      end
     end
   end
 
@@ -665,12 +1045,24 @@ defmodule Sipper.Account do
   end
 
   defp handle_server_request(%Message{method: "OPTIONS"} = request, key, state) do
-    respond(state, key, Message.response(request, 200, "OK", [{"Allow", "OPTIONS, INVITE, BYE, UPDATE, PRACK, REFER, NOTIFY"}]))
+    respond(
+      state,
+      key,
+      Message.response(request, 200, "OK", [
+        {"Allow", "OPTIONS, INVITE, BYE, UPDATE, PRACK, REFER, NOTIFY"}
+      ])
+    )
+
     state
   end
 
   defp handle_server_request(%Message{method: "INVITE"} = request, key, state) do
-    respond(state, key, Message.response(request, 405, "Method Not Allowed", [{"Allow", "OPTIONS"}]))
+    respond(
+      state,
+      key,
+      Message.response(request, 405, "Method Not Allowed", [{"Allow", "OPTIONS"}])
+    )
+
     state
   end
 

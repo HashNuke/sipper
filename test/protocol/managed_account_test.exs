@@ -57,6 +57,15 @@ defmodule Sipper.Protocol.ManagedAccountTest do
     assert {:error, %Error{kind: :invalid_option}} = Sipper.start_link(account: [])
   end
 
+  test "a managed child spec requires an explicit admin" do
+    assert_raise ArgumentError, ~r/explicit :admin PID/, fn ->
+      Sipper.child_spec(account: [aor: "sip:600@127.0.0.1"])
+    end
+
+    spec = Sipper.child_spec(account: [aor: "sip:600@127.0.0.1"], admin: self())
+    assert spec.shutdown == 70_000
+  end
+
   test "a registered name addresses the account" do
     name = :"sipper_account_#{System.unique_integer([:positive])}"
     peer = Peer.start(fn request -> Message.response(request, 200, "OK") end)
@@ -121,7 +130,11 @@ defmodule Sipper.Protocol.ManagedAccountTest do
     accepting_requests = Peer.requests(accepting)
     assert refusing_requests != []
     assert [_request] = accepting_requests
-    assert Enum.all?(refusing_requests, &(Message.call_id(&1) == Message.call_id(hd(accepting_requests))))
+
+    assert Enum.all?(
+             refusing_requests,
+             &(Message.call_id(&1) == Message.call_id(hd(accepting_requests)))
+           )
   end
 
   test "the last 503 is reported when no candidate remains" do
@@ -133,6 +146,151 @@ defmodule Sipper.Protocol.ManagedAccountTest do
 
     assert_receive {:sipper_options, ^probe, {:error, %Error{kind: :sip_final, status: 503}}},
                    2_000
+  end
+
+  test "a dead account PID returns ua_down with a local correlation" do
+    pid = spawn(fn -> :ok end)
+    monitor = Process.monitor(pid)
+    assert_receive {:DOWN, ^monitor, :process, ^pid, _reason}
+
+    assert {:error, %Error{kind: :ua_down, stage: :admit, correlation: correlation}} =
+             Sipper.options(pid, "sip:600@127.0.0.1")
+
+    assert is_reference(correlation)
+  end
+
+  test "admission returns before resolver work finishes" do
+    parent = self()
+
+    resolver = fn _name, _type ->
+      send(parent, :resolver_started)
+      Process.sleep(300)
+      {:error, :nodata}
+    end
+
+    {:ok, ua} =
+      Sipper.start_link(
+        account: [
+          aor: "sip:600@voice.example.test",
+          routing: :rfc3263,
+          resolver: resolver,
+          supported: [:udp]
+        ]
+      )
+
+    started = System.monotonic_time(:millisecond)
+    assert {:ok, probe} = Sipper.options(ua, "sip:600@voice.example.test")
+    assert System.monotonic_time(:millisecond) - started < 100
+    assert_receive :resolver_started, 1_000
+    assert_receive {:sipper_options, ^probe, {:error, %Error{kind: :no_route}}}, 2_000
+  end
+
+  test "a fixed insecure hop cannot carry a sips request" do
+    peer = Peer.start(fn request -> Message.response(request, 200, "OK") end)
+
+    {:ok, ua} =
+      Sipper.start_link(
+        account: [
+          aor: "sip:600@127.0.0.1",
+          next_hop: {peer.ip, peer.port}
+        ]
+      )
+
+    assert {:error, %Error{kind: :secure_route_required, stage: :admit}} =
+             Sipper.options(ua, "sips:600@voice.example.test")
+
+    assert Peer.requests(peer) == []
+  end
+
+  test "a probe error carries the handle correlation" do
+    peer = Peer.start(fn request -> Message.response(request, 404, "Not Found") end)
+    {:ok, ua} = Sipper.start_link(account: direct_account(peer))
+
+    assert {:ok, probe} = Sipper.options(ua, "sip:600@127.0.0.1")
+
+    assert_receive {:sipper_options, ^probe, {:error, %Error{correlation: correlation}}},
+                   2_000
+
+    assert correlation == Sipper.Probe.correlation(probe)
+  end
+
+  test "timeout_ms bounds the whole operation" do
+    peer = Peer.start(fn _request -> nil end)
+    {:ok, ua} = Sipper.start_link(account: direct_account(peer, t1: 60_000))
+
+    assert {:ok, probe} =
+             Sipper.options(ua, "sip:600@127.0.0.1", timeout_ms: 50)
+
+    assert_receive {:sipper_options, ^probe,
+                    {:error, %Error{kind: :options_deadline, stage: :options}}},
+                   2_000
+  end
+
+  test "invalid probe options are rejected before sending" do
+    peer = Peer.start(fn request -> Message.response(request, 200, "OK") end)
+    {:ok, ua} = Sipper.start_link(account: direct_account(peer))
+
+    assert {:error, %Error{kind: :invalid_option, stage: :admit}} =
+             Sipper.options(ua, "sip:600@127.0.0.1", timeout_ms: 0)
+
+    assert {:error, %Error{kind: :invalid_option, stage: :admit}} =
+             Sipper.options(ua, "sip:600@127.0.0.1", destination: {127, 0, 0, 1})
+
+    assert Peer.requests(peer) == []
+  end
+
+  test "auth none refuses a challenge without using account credentials" do
+    peer =
+      Peer.start(fn request ->
+        Message.response(request, 401, "Unauthorized", [
+          {"WWW-Authenticate", "Digest realm=\"lab\", nonce=\"abc\""}
+        ])
+      end)
+
+    account =
+      direct_account(peer) ++
+        [credentials: [%{scope: :origin, realm: "lab", username: "600", password: "secret"}]]
+
+    {:ok, ua} = Sipper.start_link(account: account)
+
+    assert {:ok, probe} = Sipper.options(ua, "sip:600@127.0.0.1", auth: :none)
+
+    assert_receive {:sipper_options, ^probe, {:error, %Error{kind: :auth_required}}},
+                   2_000
+  end
+
+  test "owner death drops its probe and keeps the account alive" do
+    peer = Peer.start(fn _request -> nil end)
+    {:ok, ua} = Sipper.start_link(account: direct_account(peer, t1: 60_000))
+    monitor = Process.monitor(ua)
+
+    owner =
+      spawn(fn ->
+        {:ok, _probe} = Sipper.options(ua, "sip:600@127.0.0.1", timeout_ms: 60_000)
+        :ok
+      end)
+
+    owner_monitor = Process.monitor(owner)
+    assert_receive {:DOWN, ^owner_monitor, :process, ^owner, _reason}, 1_000
+
+    assert {:ok, _probe} = Sipper.options(ua, "sip:600@127.0.0.1")
+    refute_receive {:DOWN, ^monitor, :process, ^ua, _reason}, 100
+    assert :ok = Sipper.close(ua)
+  end
+
+  test "only the configured admin may close the account" do
+    peer = Peer.start(fn request -> Message.response(request, 200, "OK") end)
+    {:ok, ua} = Sipper.start_link(account: direct_account(peer))
+
+    parent = self()
+
+    spawn(fn ->
+      send(parent, {:close_result, Sipper.close(ua, 1_000)})
+    end)
+
+    assert_receive {:close_result, {:error, %Error{kind: :not_owner, stage: :drain}}}, 1_000
+    refute_received {:close_result, :ok}
+    assert :ok = Sipper.close(ua)
   end
 
   @spec direct_account(Peer.t(), keyword()) :: keyword()
