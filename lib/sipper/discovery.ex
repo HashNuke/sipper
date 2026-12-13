@@ -56,8 +56,34 @@ defmodule Sipper.Discovery do
         }
 
   @type error :: :no_route | :dns_unavailable | :invalid_target | :secure_route_required
+  @type retry_reason :: :timer_b | :timer_f | :transport | 503
 
   @default_supported [:udp, :tcp, :tls]
+
+  @doc """
+  True when a transport is acceptable for a secure request.
+
+  RFC 3263 section 4.1 and RFC 5630 section 5.1.1: a SIPS request never uses a
+  plaintext hop, even after every secure candidate fails.
+  """
+  @spec candidate_allowed?(boolean(), boolean()) :: boolean()
+  def candidate_allowed?(true, secure_transport?), do: secure_transport?
+  def candidate_allowed?(false, _secure_transport?), do: true
+
+  @doc "True when a response or provisional was received on the attempt."
+  @spec eligible_failure?(retry_reason()) :: boolean()
+  def eligible_failure?(reason) when reason in [:timer_b, :timer_f, :transport, 503], do: true
+  def eligible_failure?(_reason), do: false
+
+  @doc """
+  True when a failed attempt may advance to the next candidate.
+
+  RFC 3263 section 4.3: fail over on a 503, a transport failure, or timer B/F
+  expiry only when no response at all, including no provisional, was received.
+  """
+  @spec retry_allowed?(boolean(), boolean()) :: boolean()
+  def retry_allowed?(false, true), do: true
+  def retry_allowed?(_response_seen?, _eligible?), do: false
 
   @doc """
   Resolves `uri` to ordered next-hop candidates.
@@ -380,7 +406,8 @@ defmodule Sipper.Discovery do
         insecure_scheme? = scheme == "sips" and not secure_service?
 
         transport in supported and not insecure_scheme? and
-          (scheme != "sips" or secure_service?) and String.downcase(naptr.flags) == "s"
+          (scheme != "sips" or secure_service?) and String.downcase(naptr.flags) == "s" and
+          candidate_allowed?(scheme == "sips", transport == :tls)
     end
   end
 
