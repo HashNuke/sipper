@@ -79,7 +79,7 @@ defmodule Sipper.Protocol.TLSIdentityTest do
           "subjectAltName=URI:sip:voice.example.test,DNS:voice.example.test",
           "-addext",
           "extendedKeyUsage=serverAuth"
-        ])
+        ], stderr_to_stdout: true)
 
       der = cert |> File.read!() |> :public_key.pem_decode() |> hd() |> elem(1)
 
@@ -112,7 +112,7 @@ defmodule Sipper.Protocol.TLSIdentityTest do
           "1",
           "-subj",
           "/CN=voice.example.test"
-        ])
+        ], stderr_to_stdout: true)
 
       der = cert |> File.read!() |> :public_key.pem_decode() |> hd() |> elem(1)
 

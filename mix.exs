@@ -29,7 +29,7 @@ defmodule Sipper.MixProject do
 
   def application do
     [
-      extra_applications: [:logger],
+      extra_applications: [:logger, :ssl],
       mod: {Sipper.Application, []}
     ]
   end
