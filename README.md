@@ -31,7 +31,7 @@ authentication, retransmissions, dialogs, and when an SDP offer or answer is due
 | TCP | Basic transport and stream framing available. Broader interoperability verification is open. |
 | SDP offer and answer | Available for initial outbound calls, including delayed offers. The application supplies SDP (RFC 3264). |
 | TLS and SIPS | In progress. Managed TLS 1.3 transport, SIP SAN identity checks, no CN fallback and SIPS refusal have focused and independent TLS-peer coverage. The TLS execution review gate is open. |
-| DNS service discovery | In progress. RFC 3263 candidate selection, secure filtering and managed OPTIONS failover are implemented for the reviewed API-001 scope. Resolver prerequisites, truncation and suppression checks are open. |
+| DNS service discovery | Available for the reviewed API-001 scope. RFC 3263 candidate selection, secure filtering/refusal, bounded lookup and managed OPTIONS failover (503 and Timer F) are covered. Broader resolver prerequisites and dialog pinning remain open (RFC 3263). |
 | Target refresh and re-INVITE | In progress. Managed re-INVITE, committed-change, rejection and target-refresh events are covered by loopback and Asterisk cases. The call review gate is open. |
 | Reliable provisional responses and PRACK | In progress. Reliable 183, RAck correlation and duplicate suppression are covered. The call review gate is open. |
 | UPDATE | In progress. Offer, bodyless refresh and 491 glare are covered. The call review gate is open. |
