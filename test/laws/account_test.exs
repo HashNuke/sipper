@@ -55,6 +55,26 @@ defmodule Sipper.Laws.AccountTest do
   # API-000 fixed socket admission. OTP validates the address tuple.
   # A valid IP still requires a usable, nonzero port.
   laws "managed fixed sockets" do
+    law(wildcard_v4_is_never_advertised(port),
+      requires: is_integer(port),
+      ensures: not Account.advertised_allowed?({:ok, {0, 0, 0, 0}}, port),
+      proof: ~LEAN"""
+      simp [«wildcard_v4_is_never_advertised:ensures/1», Elixir.Sipper.Account.«advertised_allowed?/2»,
+        Elixir.Sipper.Account.«wildcard?/1», Elixir.Sipper.Account.«fixed_socket_allowed?/2»,
+        Erlang.erlang.«not/1», Lynx.Term.true, Lynx.Term.false]
+      """
+    )
+
+    law(wildcard_v6_is_never_advertised(port),
+      requires: is_integer(port),
+      ensures: not Account.advertised_allowed?({:ok, {0, 0, 0, 0, 0, 0, 0, 0}}, port),
+      proof: ~LEAN"""
+      simp [«wildcard_v6_is_never_advertised:ensures/1», Elixir.Sipper.Account.«advertised_allowed?/2»,
+        Elixir.Sipper.Account.«wildcard?/1», Elixir.Sipper.Account.«fixed_socket_allowed?/2»,
+        Erlang.erlang.«not/1», Lynx.Term.true, Lynx.Term.false]
+      """
+    )
+
     law(invalid_ip_refused(port),
       requires: is_integer(port),
       ensures: not Account.fixed_socket_allowed?(false, port),

@@ -15,14 +15,20 @@ defmodule Sipper do
   @type start_option ::
           {:name, atom()}
           | {:account, keyword()}
-          | {:account, keyword(), term()}
+          | {:admin, pid()}
+          | {:observer, pid()}
+          | {:ip, :inet.ip_address()}
+          | {:port, :inet.port_number()}
+          | {:advertised, {binary(), 1..65_535}}
 
   @doc """
   Starts a supervised managed account.
 
   The `:account` keyword requires `:aor` and may set `:credentials`,
-  `:routing`, `:next_hop`, `:resolver`, `:supported`, `:transport`, `:ip` and
-  `:port`. Invalid configuration is rejected before a socket is opened.
+  `:routing`, `:next_hop` and `:transport`. Pass `:ip`, `:port`, `:observer` and
+  `:advertised` at the top level. A wildcard bind requires an advertised
+  host and port. Supply an IPv6 host without brackets. Discovery uses
+  the built-in resolver.
   """
   @spec start_link(keyword()) :: GenServer.on_start()
   def start_link(opts) do

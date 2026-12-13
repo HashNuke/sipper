@@ -5,6 +5,20 @@ defmodule Sipper.Laws.AuthTest do
   alias Sipper.Auth
 
   laws "authentication retry budget" do
+    law(exhausted_budget(n),
+      requires: is_integer(n) and n >= 3,
+      ensures: not Auth.retry_allowed?(n),
+      proof: ~LEAN"""
+      simp only [«exhausted_budget:requires/1», Lynx.Term.true,
+        Lynx.Except.andAlso_eq_true] at requires
+      cases n <;> simp [Erlang.erlang.«is_integer/1», Lynx.Term.true, Lynx.Term.false] at requires
+      simp [«exhausted_budget:ensures/1», Elixir.Sipper.Auth.«retry_allowed?/1»,
+        Erlang.erlang.«not/1», Erlang.erlang.«</2», Lynx.Term.true, Lynx.Term.false]
+      split <;> simp_all
+      exact (Int.compare_ne_lt.mpr requires) (by assumption)
+      """
+    )
+
     law(retry_below_budget(n),
       requires: is_integer(n) and n >= 0 and n < 3,
       ensures: Auth.retry_allowed?(n),

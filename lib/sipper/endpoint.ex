@@ -269,6 +269,7 @@ defmodule Sipper.Endpoint do
           listen_port: bound_port,
           port: bound_port,
           ip: ip,
+          advertised: Keyword.get(opts, :advertised),
           user_agent: Keyword.get(opts, :user_agent, "Sipper/0.1"),
           id_source: Keyword.get(opts, :id_source, &default_id/0),
           handler: Keyword.get(opts, :handler),
@@ -605,7 +606,7 @@ defmodule Sipper.Endpoint do
         case :gen_tcp.connect(
                ip,
                port,
-               [:binary, active: true, packet: :raw, nodelay: true],
+               [:binary, active: true, packet: :raw, nodelay: true, ip: state.ip],
                5_000
              ) do
           {:ok, socket} ->
@@ -833,6 +834,12 @@ defmodule Sipper.Endpoint do
 
   defp conn_key(_state, destination, _opts), do: destination
 
+  # RFC 3261 §18.1.1 at unknown path MTU. Count the bytes after signing too.
+  @doc false
+  @spec fits_transport?(:udp | :tcp | :tls, non_neg_integer()) :: boolean()
+  def fits_transport?(:udp, bytes), do: bytes <= 1_300
+  def fits_transport?(_stream, _bytes), do: true
+
   defp do_request_message(state, message, opts, pid, destination) do
     branch = Message.top_via_branch(message) || new_branch(state)
 
@@ -844,8 +851,7 @@ defmodule Sipper.Endpoint do
 
     encoded = IO.iodata_to_binary(Message.encode(message))
 
-    if state.transport == :udp and not state.tcp_switch and
-         byte_size(encoded) > Keyword.get(opts, :max_datagram, 1_300) do
+    if not state.tcp_switch and not fits_transport?(state.transport, byte_size(encoded)) do
       {{:error, :limit}, state}
     else
       do_request_after_size(state, message, encoded, opts, pid, destination)
@@ -856,7 +862,7 @@ defmodule Sipper.Endpoint do
           {{:ok, reference()} | {:error, term()}, t()}
   defp do_request_after_size(state, message, encoded, opts, pid, destination) do
     {state, _message, encoded, reliable, socket} =
-      if state.tcp_switch and state.transport == :udp and byte_size(encoded) > 1_300 do
+      if state.tcp_switch and not fits_transport?(state.transport, byte_size(encoded)) do
         switch_to_tcp(state, message, encoded, destination)
       else
         {state, message, encoded, state.transport == :tcp, nil}
@@ -1021,7 +1027,11 @@ defmodule Sipper.Endpoint do
   end
 
   @spec advertised_host(t()) :: binary()
-  defp advertised_host(%{advertised: {host, _port}}), do: to_string(host)
+  defp advertised_host(%{advertised: {host, _port}}) do
+    if String.contains?(host, ":"), do: "[" <> host <> "]", else: host
+  end
+
+  defp advertised_host(%{ip: ip}) when tuple_size(ip) == 8, do: "[" <> format_host(ip) <> "]"
   defp advertised_host(state), do: format_host(state.ip)
 
   @spec advertised_port(t()) :: :inet.port_number()
@@ -1203,10 +1213,12 @@ defmodule Sipper.Endpoint do
         nil
 
       credentials ->
+        {attempts, counts} = Keyword.get(opts, :auth_progress, {0, %{}})
+
         %{
           credentials: credentials,
-          attempts: 0,
-          counts: %{},
+          attempts: attempts,
+          counts: counts,
           signed: %{},
           rejected: MapSet.new()
         }
@@ -1230,15 +1242,16 @@ defmodule Sipper.Endpoint do
            ),
          challenge_key = {scope, challenge.realm},
          true <- challenge.stale or not MapSet.member?(auth.rejected, challenge_key),
-         true <- Sipper.Auth.retry_allowed?(attempts),
-         counts = Map.merge(auth.counts, state.nonce_counts),
+         :ok <- retry_budget(attempts),
+         counts = Map.merge(auth.counts, state.nonce_counts, fn _key, a, b -> max(a, b) end),
          {:ok, request, counts, _meta} <-
            Sipper.Auth.retry_request(record.request, response, auth.credentials,
              branch: new_branch(state),
              counts: counts,
              prior: auth.signed,
              body: record.request.body
-           ) do
+           ),
+         :ok <- check_signed_size(record, request) do
       Enum.each(effects, fn
         {:deliver, _response} -> :ok
         effect -> run_client_effect(state, record, effect)
@@ -1282,6 +1295,7 @@ defmodule Sipper.Endpoint do
 
       new_record = sync_timers(new_record)
       old_record = sync_timers(record)
+      notify_signed(new_record)
       write_request(state, record, request, nil)
 
       state = %{
@@ -1296,8 +1310,59 @@ defmodule Sipper.Endpoint do
 
       {:retried, state}
     else
-      _ -> :no_retry
+      {:error, :limit} ->
+        finish_retry(state, key, record, effects, :limit)
+
+      {:error, reason}
+      when reason in [:nonce_count_exhausted, :retry_exhausted] and
+             is_integer(record.options_deadline) ->
+        finish_retry(state, key, record, effects, {:auth_exhausted, response.status})
+
+      _ ->
+        :no_retry
     end
+  end
+
+  @spec retry_budget(non_neg_integer()) :: :ok | {:error, :retry_exhausted}
+  defp retry_budget(attempts) do
+    if Sipper.Auth.retry_allowed?(attempts), do: :ok, else: {:error, :retry_exhausted}
+  end
+
+  @spec finish_retry(
+          t(),
+          term(),
+          map(),
+          [Transaction.effect()],
+          :limit | {:auth_exhausted, 401 | 407}
+        ) :: {:retried, t()}
+  defp finish_retry(state, key, record, effects, event) do
+    send(record.pid, {:sipper, record.ref, event})
+    remaining = Enum.reject(effects, &match?({:deliver, _}, &1))
+    {:retried, apply_client_effects(state, key, record, remaining)}
+  end
+
+  @spec notify_signed(map()) :: :ok
+  defp notify_signed(%{options_deadline: nil}), do: :ok
+
+  defp notify_signed(record) do
+    {cseq, _} = Message.cseq(record.request)
+    auth = record.auth
+
+    keys =
+      Enum.map(auth.signed, fn {scope, challenge} -> {scope, challenge.realm, challenge.nonce} end)
+
+    counts = Map.take(auth.counts, keys)
+    send(record.pid, {:sipper, record.ref, {:signed, cseq, auth.attempts, counts}})
+    :ok
+  end
+
+  @spec check_signed_size(map(), Message.t()) :: :ok | {:error, :limit}
+  defp check_signed_size(%{options_deadline: nil}, _request), do: :ok
+
+  defp check_signed_size(record, request) do
+    if fits_transport?(record.transport, IO.iodata_length(Message.encode(request))),
+      do: :ok,
+      else: {:error, :limit}
   end
 
   @spec active_request?(t(), map()) :: boolean()
