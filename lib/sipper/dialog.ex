@@ -94,9 +94,17 @@ defmodule Sipper.Dialog do
 
       [first | rest] ->
         if loose_route?(first) do
-          %{request_uri: target, route_set: routes, destination: first}
+          %{
+            request_uri: target,
+            route_set: Enum.map(routes, &"<#{&1}>"),
+            destination: first
+          }
         else
-          %{request_uri: first, route_set: rest ++ ["<#{target}>"], destination: first}
+          %{
+            request_uri: first,
+            route_set: Enum.map(rest, &"<#{&1}>") ++ ["<#{target}>"],
+            destination: first
+          }
         end
     end
   end

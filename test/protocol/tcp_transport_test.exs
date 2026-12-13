@@ -95,7 +95,7 @@ defmodule Sipper.Protocol.TCPTransportTest do
       :gen_tcp.close(socket)
     end)
 
-    {:ok, client} = Client.start_link(ip: {127, 0, 0, 1}, t1: 40)
+    {:ok, client} = Client.start_link(ip: {127, 0, 0, 1}, t1: 40, tcp_switch: true)
     body = String.duplicate("x", 1_400)
 
     {:ok, ref} =

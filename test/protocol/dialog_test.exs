@@ -18,8 +18,8 @@ defmodule Sipper.Protocol.DialogTest do
     assert Dialog.routing(dialog).destination == "sip:127.0.0.1:7002;lr"
 
     assert Dialog.routing(dialog).route_set == [
-             "sip:127.0.0.1:7002;lr",
-             "sip:127.0.0.1:7001;lr"
+             "<sip:127.0.0.1:7002;lr>",
+             "<sip:127.0.0.1:7001;lr>"
            ]
   end
 
@@ -42,7 +42,7 @@ defmodule Sipper.Protocol.DialogTest do
 
     assert bye.request_uri == "sip:600@127.0.0.1:15060"
     assert Message.get(bye, "CSeq") == "2 BYE"
-    assert Message.get(bye, "Route") == "sip:127.0.0.1:7001;lr"
+    assert Message.get(bye, "Route") == "<sip:127.0.0.1:7001;lr>"
   end
 
   test "ACK guard rejects unrelated responses and copies INVITE credentials" do

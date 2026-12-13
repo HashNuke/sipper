@@ -8,6 +8,7 @@ defmodule Sipper.Endpoint do
   @opaque t :: %__MODULE__{}
 
   defstruct transport: :udp,
+            tcp_switch: false,
             socket: nil,
             ip: nil,
             port: nil,
@@ -150,7 +151,8 @@ defmodule Sipper.Endpoint do
           handler: Keyword.get(opts, :handler),
           t1: Keyword.get(opts, :t1, 500),
           t2: Keyword.get(opts, :t2, 4_000),
-          t4: Keyword.get(opts, :t4, 5_000)
+          t4: Keyword.get(opts, :t4, 5_000),
+          tcp_switch: Keyword.get(opts, :tcp_switch, false)
         }
 
         {:ok, state}
@@ -176,7 +178,8 @@ defmodule Sipper.Endpoint do
           handler: Keyword.get(opts, :handler),
           t1: Keyword.get(opts, :t1, 500),
           t2: Keyword.get(opts, :t2, 4_000),
-          t4: Keyword.get(opts, :t4, 5_000)
+          t4: Keyword.get(opts, :t4, 5_000),
+          tcp_switch: Keyword.get(opts, :tcp_switch, false)
         }
 
         {:ok, state}
@@ -561,7 +564,7 @@ defmodule Sipper.Endpoint do
     encoded = IO.iodata_to_binary(Message.encode(message))
 
     {state, _message, encoded, reliable, socket} =
-      if state.transport == :udp and byte_size(encoded) > 1_300 do
+      if state.tcp_switch and state.transport == :udp and byte_size(encoded) > 1_300 do
         switch_to_tcp(state, message, encoded, destination)
       else
         {state, message, encoded, state.transport == :tcp, nil}
@@ -588,6 +591,7 @@ defmodule Sipper.Endpoint do
       timer_refs: %{},
       provisional: false,
       cancel_ref: nil,
+      transport: if(socket, do: :tcp, else: state.transport),
       auth: auth_context(opts)
     }
 
@@ -1617,7 +1621,7 @@ defmodule Sipper.Endpoint do
       destination ->
         state.transactions
         |> Enum.filter(fn {_key, record} ->
-          record.destination == destination and
+          record.destination == destination and record.transport == :tcp and
             record.tx.state in [:calling, :trying, :proceeding]
         end)
         |> Enum.reduce(state, fn {key, record}, acc ->
