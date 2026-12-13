@@ -21,19 +21,28 @@ authentication, retransmissions, dialogs, and when an SDP offer or answer is due
 
 ## Protocol support
 
-| Area | Implemented client behavior |
+| SIP feature | Support |
 | --- | --- |
-| SIP user agent | OPTIONS, REGISTER, INVITE, ACK, CANCEL, and BYE (RFC 3261) |
-| Transactions | Non-INVITE and successful INVITE corrections (RFC 4320 and RFC 6026) |
-| Transport | UDP, symmetric response routing with `rport` (RFC 3581), and basic TCP |
-| Authentication | SIP Digest challenges (RFC 7616 and RFC 8760) |
-| Offer and answer | SDP sequencing, delayed answers, and rollback (RFC 3264) |
+| OPTIONS and outbound call control | Available. INVITE, ACK, CANCEL, and BYE against a configured peer (RFC 3261). |
+| Registration | Available. REGISTER with explicit refresh and removal (RFC 3261). |
+| SIP Digest | Available. Asterisk verifies origin Digest with MD5. Proxy challenges and SHA variants have scripted coverage (RFC 7616, RFC 8760). |
+| SIP transactions | Available in the first client profile. Retransmissions, timeouts, forked responses, and late responses (RFC 3261, RFC 4320, RFC 6026). |
+| UDP and symmetric response routing | Available. Supports `rport` (RFC 3581). |
+| TCP | Basic transport and stream framing available. Broader interoperability verification is open. |
+| SDP offer and answer | Available for initial outbound calls, including delayed offers. The application supplies SDP (RFC 3264). |
+| TLS and SIPS | Planned. |
+| DNS service discovery | Planned. Direct host resolution is available. NAPTR/SRV discovery is open (RFC 3263). |
+| Target refresh and re-INVITE | Planned (RFC 3261, RFC 6141). |
+| Reliable provisional responses and PRACK | Planned (RFC 3262). |
+| UPDATE | Planned (RFC 3311). |
+| Session timers | Planned (RFC 4028). |
+| SIP Outbound and flow recovery | Planned (RFC 5626). |
+| Call transfer via REFER | Planned (RFC 3515). |
+| Inbound calling | Lab responder available. A production incoming-call API is open. |
 
-Asterisk verifies the UDP client for registration and call control. SIPp
-covers forked calls and cancellation races. The
+Asterisk verifies UDP registration and outbound call control. SIPp covers
+forked calls and cancellation races. The
 [Morse audio example](dev/morse/README.md) verifies audio across a bridged call.
-SIP over TLS is unavailable. Carrier interoperability varies by peer and
-configuration.
 
 ## Quick start
 
@@ -43,12 +52,11 @@ Add Sipper to your Mix project's dependencies. It requires Elixir 1.19 or later.
 {:sipper, github: "HashNuke/sipper"}
 ```
 
-In `iex -S mix`, use a local Asterisk SIP account to call extension 600.
-Set `SIPPER_ASTERISK_USER` and `SIPPER_ASTERISK_PASSWORD` to the account’s
-credentials before starting IEx. This example uses a synthetic
-PCMU offer for signaling. In a calling app, supply the offer from your media
-stack and pass the returned answer back to it. The
-[Asterisk setup](dev/asterisk/README.md) describes the peer and credentials.
+### Check your SIP peer
+
+In `iex -S mix`, use a local SIP account to send OPTIONS. Set
+`SIPPER_ASTERISK_USER` and `SIPPER_ASTERISK_PASSWORD` before starting IEx.
+The [Asterisk setup](dev/asterisk/README.md) describes the local peer.
 
 ```elixir
 alias Sipper.Client
@@ -60,34 +68,14 @@ credentials = [username: user, password: password]
 
 {:ok, client} = Client.start_link(ip: {127, 0, 0, 1})
 
-offer =
-  Enum.join(
-    [
-      "v=0",
-      "o=sipper 1 1 IN IP4 127.0.0.1",
-      "s=Sipper demo",
-      "c=IN IP4 127.0.0.1",
-      "t=0 0",
-      "m=audio 40000 RTP/AVP 0",
-      "a=rtpmap:0 PCMU/8000",
-      "a=inactive",
-      ""
-    ],
-    "\r\n"
-  )
-
-{:ok, %{dialog: dialog, answer: answer}} =
-  Client.dial(client, "sip:600@#{peer}",
+{:ok, ref} =
+  Client.options(client, "sip:600@#{peer}",
     from_uri: "sip:#{user}@#{peer}",
     user: user,
-    credentials: credentials,
-    body: offer
+    credentials: credentials
   )
 
-IO.puts(answer)
-
-{:ok, bye_ref} = Client.bye(client, dialog, credentials: credentials)
-{:ok, %{status: 200}} = Client.await(bye_ref)
+{:ok, %{status: 200}} = Client.await(ref)
 ```
 
 ### Register with a SIP peer
@@ -109,6 +97,29 @@ Use `Client.refresh/3` to renew the contact and `Client.unregister/3` to
 remove it. To see the call and registration flows run as tests, start the
 fixture with `scripts/asterisk start` and run `scripts/asterisk test` from this
 repository.
+
+### Place a call
+
+Pass the SDP offer produced by your application’s media stack as `offer_sdp`.
+`dial/3` completes the initial SIP handshake and returns the peer’s answer.
+Give `answer_sdp` to your media stack to start the audio.
+
+```elixir
+{:ok, %{dialog: dialog, answer: answer_sdp}} =
+  Client.dial(client, "sip:600@#{peer}",
+    from_uri: "sip:#{user}@#{peer}",
+    user: user,
+    credentials: credentials,
+    body: offer_sdp
+  )
+```
+
+When the call is finished, end the dialog.
+
+```elixir
+{:ok, ref} = Client.bye(client, dialog, credentials: credentials)
+{:ok, %{status: 200}} = Client.await(ref)
+```
 
 ## Development
 
