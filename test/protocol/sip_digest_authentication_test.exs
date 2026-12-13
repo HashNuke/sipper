@@ -307,6 +307,41 @@ defmodule Sipper.Protocol.SIPDigestAuthenticationTest do
   end
 
   @spec challenge(binary(), binary()) :: Sipper.Digest.t()
+  test "proxy SHA-256 and SHA-512-256 challenges are answered and verified" do
+    for algorithm <- ["SHA-256", "SHA-512-256"] do
+      challenge = %Digest{
+        realm: "lab",
+        nonce: "nonce-#{algorithm}",
+        algorithm: algorithm,
+        qop: ["auth"]
+      }
+
+      peer =
+        TestLoopbackPeer.start(fn request ->
+          if authenticated?(request, challenge, @proxy, "Proxy-Authorization") do
+            Message.response(request, 200, "OK", [])
+          else
+            challenge_response(request, 407, "Proxy-Authenticate", challenge)
+          end
+        end)
+
+      {:ok, client} = Client.start_link(ip: {127, 0, 0, 1})
+
+      {:ok, ref} =
+        Client.options(client, "sip:600@127.0.0.1:#{peer.port}",
+          from_uri: "sip:proxy@127.0.0.1",
+          credentials: [@proxy]
+        )
+
+      assert {:ok, %{status: 200}} = Client.await(ref, 2_000)
+
+      [request] =
+        TestLoopbackPeer.requests(peer) |> Enum.filter(&(&1.method == "OPTIONS")) |> Enum.take(-1)
+
+      assert Message.get(request, "Proxy-Authorization") =~ "algorithm=#{algorithm}"
+    end
+  end
+
   defp challenge(realm, nonce) do
     %Digest{realm: realm, nonce: nonce, algorithm: "MD5", qop: ["auth"]}
   end

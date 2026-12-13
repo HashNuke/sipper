@@ -77,6 +77,40 @@ defmodule Sipper.Protocol.ClientResponderTest do
 
   @spec incoming(binary(), :inet.port_number(), :inet.port_number(), binary(), integer()) ::
           Sipper.Message.t()
+  test "an INVITE may send 180, 183 and 200 after the automatic 100" do
+    {:ok, client} = Client.start_link(ip: {127, 0, 0, 1}, handler: self())
+    port = Client.local_port(client)
+    {:ok, socket, local_port} = udp_socket()
+
+    invite = incoming("INVITE", port, local_port, "z9hG4bK-invite-progress", 9)
+    :ok = :gen_udp.send(socket, {127, 0, 0, 1}, port, Message.encode(invite))
+
+    assert {:ok, trying} = recv_response(socket, 1_000)
+    assert trying.status == 100
+    assert_receive {:sipper_server, {:request, request, key}}, 1_000
+
+    for status <- [180, 183] do
+      {:ok, _response} =
+        Client.respond(
+          client,
+          key,
+          Message.response(request, status, Message.reason_phrase(status), [])
+        )
+
+      assert {:ok, sent} = recv_response(socket, 1_000)
+      assert sent.status == status
+    end
+
+    ok =
+      Message.response(request, 200, "OK", [
+        {"Contact", "<sip:client@127.0.0.1:#{port}>"}
+      ])
+
+    {:ok, _response} = Client.respond(client, key, ok)
+    assert {:ok, final} = recv_response(socket, 1_000)
+    assert final.status == 200
+  end
+
   defp incoming(method, client_port, local_port, branch, cseq) do
     Message.request(method, "sip:client@127.0.0.1:#{client_port}")
     |> Message.add("Via", "SIP/2.0/UDP 127.0.0.1:#{local_port};rport;branch=#{branch}")

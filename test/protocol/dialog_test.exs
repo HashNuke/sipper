@@ -89,8 +89,7 @@ defmodule Sipper.Protocol.DialogTest do
     assert Message.get(ack, "Authorization") == authorization
     assert Message.get(ack, "CSeq") == "1 ACK"
 
-    Process.sleep(50)
-    assert Enum.any?(TestLoopbackPeer.requests(peer), &(&1.method == "ACK"))
+    wait_for_method(peer, "ACK")
   end
 
   test "2xx ACK uses a fresh z9hG4bK branch and replays the same bytes" do
@@ -297,6 +296,21 @@ defmodule Sipper.Protocol.DialogTest do
     ack = Message.parse!(ack_raw, framing: :datagram)
     assert Message.top_via_branch(ack) == branch
     assert Message.get(ack, "CSeq") == "1 ACK"
+  end
+
+  defp wait_for_method(peer, method, attempts \\ 40)
+
+  defp wait_for_method(peer, method, attempts) do
+    if Enum.any?(TestLoopbackPeer.requests(peer), &(&1.method == method)) do
+      true
+    else
+      if attempts == 0 do
+        flunk("timed out waiting for #{method}")
+      else
+        Process.sleep(25)
+        wait_for_method(peer, method, attempts - 1)
+      end
+    end
   end
 
   defp invite_request do

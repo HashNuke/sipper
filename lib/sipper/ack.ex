@@ -23,10 +23,20 @@ defmodule Sipper.Ack do
   """
   @spec identity(binary(), binary(), integer(), binary(), :inet.port_number()) :: identity()
   def identity(ack_branch, invite_branch, cseq, host, port) do
+    identity(ack_branch, invite_branch, cseq, host, port, :udp)
+  end
+
+  @spec identity(binary(), binary(), integer(), binary(), :inet.port_number(), :udp | :tcp) ::
+          identity()
+  def identity(ack_branch, invite_branch, cseq, host, port, transport) do
+    transport = if transport == :tcp, do: "TCP", else: "UDP"
+    rport = if transport == "TCP", do: "", else: ";rport"
+
     %{
       via:
-        "SIP/2.0/UDP " <>
-          host <> ":" <> Integer.to_string(port) <> ";rport;branch=" <> ack_branch,
+        "SIP/2.0/" <>
+          transport <>
+          " " <> host <> ":" <> Integer.to_string(port) <> rport <> ";branch=" <> ack_branch,
       cseq: cseq,
       branch: if(ack_branch == invite_branch, do: invite_branch, else: ack_branch)
     }

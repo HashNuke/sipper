@@ -49,6 +49,7 @@ defmodule Sipper.Transaction do
           | {:send_ack, Message.t()}
           | {:deliver, Message.t()}
           | {:timeout, atom()}
+          | {:transport_error, term()}
           | :terminated
   @type t :: %__MODULE__{
           kind: kind(),
@@ -515,9 +516,9 @@ defmodule Sipper.Transaction do
 
   @doc "Marks a client transaction failed by a transport error."
   @spec transport_error(t(), term()) :: {t(), [effect()]}
-  def transport_error(%__MODULE__{kind: kind} = tx, _reason)
+  def transport_error(%__MODULE__{kind: kind} = tx, reason)
       when kind in [:client_invite, :client_non_invite] do
-    {%{tx | state: :terminated, timers: %{}}, [{:timeout, :transport_error}]}
+    {%{tx | state: :terminated, timers: %{}}, [{:transport_error, reason}]}
   end
 
   def transport_error(tx, _reason), do: {tx, []}

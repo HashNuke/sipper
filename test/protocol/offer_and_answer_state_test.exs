@@ -380,6 +380,8 @@ defmodule Sipper.Protocol.OfferAndAnswerStateTest do
     assert {:error, {:timeout, %{ref: ref, cancel: {:ok, _cancel_ref}}}} =
              Client.dial(client, "sip:600@127.0.0.1:#{peer.port}",
                from_uri: "sip:sipper@127.0.0.1",
+               body: @offer,
+               content_type: "application/sdp",
                timeout: 1_000
              )
 
