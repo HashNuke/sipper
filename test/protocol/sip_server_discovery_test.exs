@@ -945,6 +945,32 @@ defmodule Sipper.Protocol.SIPServerDiscoveryTest do
     assert Enum.map(selected, & &1.preference) == [5, 20]
   end
 
+  test "the SRV traversal uses the proved priority comparison before drawing weights" do
+    low = srv(0, 0, 5060, "low.example.test")
+    high = srv(65_535, 65_535, 5061, "high.example.test")
+
+    # The same ordering can pass all wire examples with a detached Lynx law.
+    # Observe only this task and this function on two synthetic SRV records.
+    Code.ensure_loaded!(Discovery)
+    session = :trace.session_create(__MODULE__, self(), [])
+
+    try do
+      :trace.function(session, {Discovery, :srv_priority_before?, 2}, true, [:local])
+
+      task =
+        Task.async(fn ->
+          :trace.process(session, self(), true, [:call])
+          Discovery.order_srv([high, low], fn sum -> sum end)
+        end)
+
+      assert {:ok, [^low, ^high]} = Task.await(task)
+      pid = task.pid
+      assert_receive {:trace, ^pid, :call, {Discovery, :srv_priority_before?, [_, _]}}, 1_000
+    after
+      :trace.session_destroy(session)
+    end
+  end
+
   test "SRV order uses zero-first, inclusive draw bounds and removes each winner once" do
     records = [
       srv(0, 0, 5060, "zero.example.test"),
@@ -963,7 +989,29 @@ defmodule Sipper.Protocol.SIPServerDiscoveryTest do
              Discovery.order_srv([srv(0, 0, 5060, "a"), srv(0, 0, 5061, "b")], fn _ -> 0 end)
 
     assert Enum.map(all_zero, & &1.port) == [5060, 5061]
+
+    for invalid <- [-1, 0.5, 6] do
+      assert :error = Discovery.order_srv(records, fn _ -> invalid end)
+    end
+
+    # Four is valid only on the first draw. The next total is two.
     assert :error = Discovery.order_srv(records, fn _ -> 4 end)
+
+    parent = self()
+
+    for {draw, winner, remaining} <- [{2, 5061, 3}, {3, 5062, 2}, {5, 5062, 2}] do
+      assert {:ok, [%{port: ^winner}, %{port: 5060}, _]} =
+               Discovery.order_srv(records, fn sum ->
+                 send(parent, {:sum, sum})
+                 if sum == 5, do: draw, else: 0
+               end)
+
+      assert_received {:sum, first}
+      assert_received {:sum, second}
+      assert_received {:sum, third}
+      assert [first, second, third] == [5, remaining, remaining]
+      refute_received {:sum, _}
+    end
 
     assert {:ok, unique} = Discovery.order_srv(records, fn _ -> 0 end)
     assert length(unique) == 3
@@ -978,15 +1026,28 @@ defmodule Sipper.Protocol.SIPServerDiscoveryTest do
           srv(0, 0, 5060, "first.example.test"),
           srv(0, 1, 5060, "second.example.test")
         ],
-        {"_sip._tcp.voice.example.test", :srv} => {:error, :nodata},
-        {"first.example.test", :a} => [a({192, 0, 2, 90})],
+        {"_sip._tcp.voice.example.test", :srv} => [srv(0, 0, 5060, "first.example.test")],
+        {"first.example.test", :a} => [%{a({192, 0, 2, 90}) | ttl: 30}],
         {"first.example.test", :aaaa} => {:error, :nodata},
-        {"second.example.test", :a} => [a({192, 0, 2, 90})],
+        {"second.example.test", :a} => [%{a({192, 0, 2, 90}) | ttl: 5}],
         {"second.example.test", :aaaa} => {:error, :nodata}
       })
 
-    assert {:ok, [%{address: {192, 0, 2, 90}, port: 5060}]} =
-             Discovery.resolve("sip:600@voice.example.test", resolver: duplicate_hosts)
+    assert {:ok, [udp, tcp]} =
+             Discovery.resolve("sip:600@voice.example.test",
+               resolver: duplicate_hosts,
+               draw: fn _ -> 0 end
+             )
+
+    assert %{
+             transport: :udp,
+             host: "first.example.test",
+             ttl: 30,
+             address: {192, 0, 2, 90},
+             port: 5060
+           } = udp
+
+    assert tcp == %{udp | transport: :tcp}
 
     distinct_ports =
       resolver(%{

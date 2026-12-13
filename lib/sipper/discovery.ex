@@ -952,10 +952,11 @@ defmodule Sipper.Discovery do
   @doc false
   @spec order_srv([srv()], draw()) :: {:ok, [srv()]} | :error
   def order_srv(records, draw) do
+    # RFC 2782. Stable priority order preserves the input order within each draw group.
     records
-    |> Enum.group_by(& &1.priority)
-    |> Enum.sort_by(fn {priority, _records} -> priority end)
-    |> Enum.reduce_while({:ok, []}, fn {_priority, group}, {:ok, acc} ->
+    |> Enum.sort(&srv_priority_before?/2)
+    |> Enum.chunk_by(& &1.priority)
+    |> Enum.reduce_while({:ok, []}, fn group, {:ok, acc} ->
       case select_weighted(group, draw) do
         {:ok, selected} -> {:cont, {:ok, acc ++ selected}}
         :error -> {:halt, :error}
