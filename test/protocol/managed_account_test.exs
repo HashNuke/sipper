@@ -520,6 +520,76 @@ defmodule Sipper.Protocol.ManagedAccountTest do
                    2_000
   end
 
+  test "a 503 with credentials is a probe error, not an account crash" do
+    variable = "SIPPER_TEST_503_#{System.unique_integer([:positive])}"
+    System.put_env(variable, "secret-canary")
+    on_exit(fn -> System.delete_env(variable) end)
+
+    credential =
+      Sipper.Credential.new!(
+        scope: :origin,
+        realm: "lab",
+        username: "600",
+        service: "sip:127.0.0.1",
+        source: {:env, variable}
+      )
+
+    peer = Peer.start(fn request -> Message.response(request, 503, "Service Unavailable") end)
+    {:ok, ua} = Sipper.start_link(account: direct_account(peer) ++ [credentials: [credential]])
+
+    assert {:ok, probe} = Sipper.options(ua, "sip:600@127.0.0.1")
+
+    assert_receive {:sipper_options, ^probe, {:error, %Error{kind: :sip_final, status: 503}}},
+                   2_000
+
+    assert Process.alive?(ua)
+  end
+
+  test "a challenged then 503 exchange keeps the account alive" do
+    variable = "SIPPER_TEST_401_503_#{System.unique_integer([:positive])}"
+    System.put_env(variable, "secret-canary")
+    on_exit(fn -> System.delete_env(variable) end)
+
+    credential =
+      Sipper.Credential.new!(
+        scope: :origin,
+        realm: "lab",
+        username: "600",
+        service: "sip:127.0.0.1",
+        source: {:env, variable}
+      )
+
+    peer =
+      Peer.start(fn request ->
+        if Message.get(request, "Authorization") do
+          Message.response(request, 503, "Service Unavailable")
+        else
+          Message.response(request, 401, "Unauthorized", [
+            {"WWW-Authenticate", "Digest realm=\"lab\", nonce=\"abc\", qop=\"auth\""}
+          ])
+        end
+      end)
+
+    {:ok, ua} = Sipper.start_link(account: direct_account(peer) ++ [credentials: [credential]])
+    assert {:ok, probe} = Sipper.options(ua, "sip:600@127.0.0.1")
+
+    assert_receive {:sipper_options, ^probe, {:error, %Error{kind: :sip_final, status: 503}}},
+                   2_000
+
+    assert Process.alive?(ua)
+  end
+
+  test "a malformed credential service is rejected" do
+    assert {:error, :invalid_credential} =
+             Sipper.Credential.new(
+               scope: :origin,
+               realm: "lab",
+               username: "600",
+               service: "malformed",
+               source: {:env, "SIPPER_TEST_NONE"}
+             )
+  end
+
   @spec direct_account(Peer.t(), keyword()) :: keyword()
   defp direct_account(peer, opts \\ []) do
     [

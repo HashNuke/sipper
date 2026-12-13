@@ -31,7 +31,8 @@ defmodule Sipper.Credential do
          scope when scope in [:origin, :proxy] <- Map.get(opts, :scope),
          realm when is_binary(realm) and realm != "" <- Map.get(opts, :realm),
          username when is_binary(username) and username != "" <- Map.get(opts, :username),
-         service when is_binary(service) and service != "" <- Map.get(opts, :service),
+         service when is_binary(service) <- Map.get(opts, :service),
+         true <- valid_service?(service),
          {:env, variable} when is_binary(variable) and variable != "" <-
            Map.get(opts, :source) do
       {:ok,
@@ -48,6 +49,18 @@ defmodule Sipper.Credential do
   end
 
   def new(_opts), do: {:error, :invalid_credential}
+
+  @spec valid_service?(binary()) :: boolean()
+  defp valid_service?(service) do
+    case Sipper.URI.parse(service) do
+      %Sipper.URI{scheme: scheme, host: host, password: nil, headers: []}
+      when scheme in ["sip", "sips"] and host != "" ->
+        true
+
+      _other ->
+        false
+    end
+  end
 
   @spec new!(keyword() | map()) :: t()
   def new!(opts) do

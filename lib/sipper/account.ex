@@ -982,6 +982,7 @@ defmodule Sipper.Account do
       seen_response?: false,
       had_credentials: opts[:auth] != :none and state.credentials != [],
       scope_filtered?: context.scope_filtered?,
+      signed?: false,
       started_at: System.monotonic_time(:millisecond)
     }
   end
