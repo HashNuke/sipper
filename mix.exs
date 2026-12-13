@@ -24,14 +24,14 @@ defmodule Sipper.MixProject do
 
   def application do
     [
-      extra_applications: [:logger, :crypto],
+      extra_applications: [:logger],
       mod: {Sipper.Application, []}
     ]
   end
 
   defp deps do
     [
-      {:lynx, "~> 0.3.0", only: [:dev, :test], runtime: false},
+      {:lynx, "~> 0.2.0", only: :test},
       {:credo, "~> 1.7", only: [:dev, :test], runtime: false}
     ]
   end

@@ -14,8 +14,8 @@ Follow `~/notes/AGENTS.md` for labnotes, milestones and internal documentation.
   server can reuse it. Use loopback peers and ephemeral ports for network tests.
 - Verify protocol invariants with Elixir Lynx. Add or update laws under
   `test/laws/` using `Lynx.Case`. State the input domain and expected result.
-  Run the relevant proof file (e.g. `mix test test/laws/status_test.exs`).
-  Consult `mix help Lynx` when debugging failures.
+  Run the relevant proof file (e.g. `mix test test/laws/lynx_test.exs`).
+  Consult `MIX_ENV=test mix help Lynx` when debugging failures.
   Never bypass proofs with placeholders, exclusions or weaker assertions.
   Document which properties were proved and which rely on integration tests.
 - During milestone work, run only focused tests and Lynx proofs for the change.
