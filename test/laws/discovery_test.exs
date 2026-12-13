@@ -23,6 +23,32 @@ defmodule Sipper.Laws.DiscoveryTest do
       """
     )
 
+    law(sips_explicit_plaintext_transport_conflicts,
+      ensures: Discovery.secure_transport_conflict?(true, true),
+      proof: ~LEAN"""
+      simp [«sips_explicit_plaintext_transport_conflicts:ensures/0»,
+        Elixir.Sipper.Discovery.«secure_transport_conflict?/2»]
+      """
+    )
+
+    law(sips_secure_or_default_transport_is_not_a_conflict,
+      ensures: not Discovery.secure_transport_conflict?(true, false),
+      proof: ~LEAN"""
+      simp [«sips_secure_or_default_transport_is_not_a_conflict:ensures/0»,
+        Elixir.Sipper.Discovery.«secure_transport_conflict?/2», Erlang.erlang.«not/1»,
+        Lynx.Term.true]
+      """
+    )
+
+    law(plain_scheme_has_no_explicit_transport_conflict(plaintext_transport?),
+      ensures: not Discovery.secure_transport_conflict?(false, plaintext_transport?),
+      proof: ~LEAN"""
+      simp [«plain_scheme_has_no_explicit_transport_conflict:ensures/1»,
+        Elixir.Sipper.Discovery.«secure_transport_conflict?/2», Erlang.erlang.«not/1»,
+        Lynx.Term.true]
+      """
+    )
+
     law(observed_response_blocks_timeout_failover,
       ensures: Discovery.retry_after_failure?(true, :timer_f) == false,
       proof: ~LEAN"""

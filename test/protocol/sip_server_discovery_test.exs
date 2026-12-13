@@ -342,6 +342,77 @@ defmodule Sipper.Protocol.SIPServerDiscoveryTest do
              )
   end
 
+  test "sips with an explicit tcp transport is refused before any lookup" do
+    parent = self()
+    resolver = resolver(%{}, parent)
+
+    assert {:error, :secure_route_required} =
+             Discovery.resolve("sips:600@voice.example.test:5070;transport=tcp",
+               resolver: resolver
+             )
+
+    refute_received {:query, _name, _type}
+  end
+
+  test "a sips request never selects a plain NAPTR service" do
+    resolver =
+      resolver(%{
+        {"voice.example.test", :naptr} => [
+          naptr(10, 10, "SIP+D2U", "_sip._udp.voice.example.test"),
+          naptr(10, 20, "SIP+D2T", "_sip._tcp.voice.example.test")
+        ],
+        {"_sips._tcp.voice.example.test", :srv} => {:error, :nodata},
+        {"voice.example.test", :a} => {:error, :nodata},
+        {"voice.example.test", :aaaa} => {:error, :nodata}
+      })
+
+    assert {:error, :no_route} =
+             Discovery.resolve("sips:600@voice.example.test", resolver: resolver)
+  end
+
+  test "candidate TTL is the minimum address record TTL" do
+    resolver =
+      resolver(%{
+        {"voice.example.test", :naptr} => {:error, :nodata},
+        {"_sip._udp.voice.example.test", :srv} => [srv(0, 1, 5060, "edge.example.test")],
+        {"edge.example.test", :a} => [%{type: :a, address: {192, 0, 2, 38}, ttl: 30}],
+        {"edge.example.test", :aaaa} => {:error, :nodata}
+      })
+
+    assert {:ok, [%{ttl: 30}]} =
+             Discovery.resolve("sip:600@voice.example.test", resolver: resolver)
+  end
+
+  test "duplicate SRV and address records do not duplicate candidates" do
+    resolver =
+      resolver(%{
+        {"voice.example.test", :naptr} => {:error, :nodata},
+        {"_sip._udp.voice.example.test", :srv} => [
+          srv(0, 1, 5060, "edge.example.test"),
+          srv(0, 1, 5060, "edge.example.test")
+        ],
+        {"edge.example.test", :a} => [
+          a({192, 0, 2, 39}),
+          a({192, 0, 2, 39})
+        ],
+        {"edge.example.test", :aaaa} => {:error, :nodata}
+      })
+
+    assert {:ok, [%{address: {192, 0, 2, 39}}]} =
+             Discovery.resolve("sip:600@voice.example.test", resolver: resolver)
+  end
+
+  test "a provisional response blocks timer failover" do
+    refute Discovery.retry_after_failure?(true, :timer_f)
+    refute Discovery.retry_after_failure?(true, :transport)
+    assert Discovery.retry_after_failure?(true, 503)
+    assert Discovery.retry_after_failure?(false, :timer_f)
+    assert Discovery.retry_after_failure?(false, :timer_b)
+    assert Discovery.retry_after_failure?(false, :transport)
+    assert Discovery.retry_after_failure?(false, 503)
+    refute Discovery.retry_after_failure?(false, 404)
+  end
+
   @spec resolver(map(), pid() | nil) :: Discovery.resolver()
   defp resolver(records, parent \\ nil) do
     fn name, type ->
