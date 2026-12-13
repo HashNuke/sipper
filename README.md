@@ -30,7 +30,7 @@ authentication, retransmissions, dialogs, and when an SDP offer or answer is due
 | UDP and symmetric response routing | Available. Supports `rport` (RFC 3581). |
 | TCP | Basic transport and stream framing available. Broader interoperability verification is open. |
 | SDP offer and answer | Available for initial outbound calls, including delayed offers. The application supplies SDP (RFC 3264). |
-| TLS and SIPS | In progress. Managed TLS 1.3 transport, SIP SAN identity checks, no CN fallback and SIPS refusal have focused and independent TLS-peer coverage. The TLS execution review gate is open. |
+| TLS and SIPS | In progress. Managed OPTIONS over TLS 1.3 is accepted for the reviewed identity, trust, redirect, lifecycle and failover scope. Calls, registration and other TLS application flows remain gated. |
 | DNS service discovery | In progress. RFC 3263 managed OPTIONS discovery, UDP/TCP failover, secure filtering/refusal, Retry-After suppression and bounded lookup are approved for the API-001 scope (managed OPTIONS only). Dialog routing and the wider resolver prerequisites remain open. |
 | Target refresh and re-INVITE | In progress. Managed re-INVITE, committed-change, rejection and target-refresh events are covered by loopback and Asterisk cases. The call review gate is open. |
 | Reliable provisional responses and PRACK | In progress. Reliable 183, RAck correlation and duplicate suppression are covered. The call review gate is open. |
