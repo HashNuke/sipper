@@ -133,6 +133,21 @@ defmodule Sipper.Integration.AsteriskManagedTest do
     assert_receive {:DOWN, ^ref, :process, ^holder, :normal}, 500
   end
 
+  test "managed 600 refuses ambiguous call options without sending an INVITE" do
+    env = env()
+    {:ok, ua} = Sipper.start_link(account: account(env))
+    socket = :sys.get_state(:sys.get_state(ua).endpoint).socket
+    offer = pcmu_offer(1, 40_000)
+
+    for opts <- [[offer: offer, offer: offer], [offer: offer, content_type: "application/sdp\n"]] do
+      assert {:error, %Sipper.Error{kind: :invalid_option, stage: :admit}} =
+               Sipper.call(ua, target(env, "600"), opts)
+    end
+
+    assert {:ok, [send_cnt: 0]} = :inet.getstat(socket, [:send_cnt])
+    assert :ok = Sipper.close(ua)
+  end
+
   test "managed OPTIONS completes with 200" do
     env = env()
     {:ok, ua} = Sipper.start_link(account: account(env))

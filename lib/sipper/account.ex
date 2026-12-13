@@ -1971,7 +1971,9 @@ defmodule Sipper.Account do
 
   @spec validate_call_keys(term()) :: :ok | {:error, Error.t()}
   defp validate_call_keys(opts) do
-    if Keyword.keyword?(opts) and Enum.all?(Keyword.keys(opts), &(&1 in @allowed_call_options)) do
+    if Keyword.keyword?(opts) and Enum.all?(Keyword.keys(opts), &(&1 in @allowed_call_options)) and
+         Enum.uniq_by(opts, &elem(&1, 0)) == opts and
+         Sipper.CallContentType.valid?(Keyword.get(opts, :content_type, "application/sdp")) do
       :ok
     else
       {:error, Error.new(:invalid_option, :admit, summary: "invalid call option")}
