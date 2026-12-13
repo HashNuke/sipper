@@ -1,0 +1,89 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+root=$(cd "$(dirname "$0")/.." && pwd)
+state="${XDG_STATE_HOME:-$HOME/.local/state}/sipper/asterisk"
+name=sipper-asterisk
+image=$name:local
+install -d -m 700 "$state"
+
+cli() {
+  docker exec "$name" /usr/sbin/asterisk -rx "$1"
+}
+
+ready() {
+  cli 'module show like chan_pjsip.so' 2>/dev/null | grep -q Running &&
+    cli 'pjsip show transports' 2>/dev/null | grep -q '127.0.0.1:15060' &&
+    cli 'pjsip show endpoints' 2>/dev/null | grep -q 'sipper16'
+}
+
+# Serialize provisioning across worktrees. Never stop a running test.
+exec 8>"$state/server.lock"
+case ${1:-} in
+  start|stop) flock -n -x 8 || { echo 'Asterisk fixture in use' >&2; exit 1; } ;;
+  test|status) flock -s 8 ;;
+esac
+
+case ${1:-} in
+  start)
+    if docker container inspect "$name" >/dev/null 2>&1; then
+      docker start "$name"
+    else
+      docker build -t "$image" "$root/dev/asterisk"
+      if [[ ! -s "$state/accounts.conf" ]]; then
+        accounts=$(mktemp "$state/accounts.XXXXXX")
+        for slot in {1..16}; do
+          user=sipper$slot
+          cat >>"$accounts" <<ACCOUNT
+[$user](lab-endpoint)
+auth=auth-$user
+aors=$user
+
+[$user](lab-aor)
+
+[auth-$user]
+type=auth
+auth_type=userpass
+username=$user
+password=$(openssl rand -hex 16)
+
+ACCOUNT
+        done
+        # Container UID differs from the host. The enclosing directory is private.
+        chmod 644 "$accounts"
+        mv "$accounts" "$state/accounts.conf"
+      fi
+      docker run -d --name "$name" --network host --cap-drop ALL \
+        --security-opt no-new-privileges \
+        -v "$state/accounts.conf:/etc/asterisk/accounts.conf:ro" "$image"
+    fi
+    for attempt in {1..30}; do
+      if ready; then cli 'core show version'; exit 0; fi
+      sleep 0.3
+    done
+    docker logs --tail 30 "$name" >&2
+    exit 1
+    ;;
+  stop) docker rm -f "$name" ;;
+  status) cli 'core show version'; cli 'pjsip show transports'; ready ;;
+  test)
+    shift
+    ready || { echo 'Start the shared fixture with scripts/asterisk start' >&2; exit 1; }
+    for slot in {1..16}; do
+      exec 9>"$state/slot-$slot.lock"
+      flock -n 9 || continue
+      export SIPPER_ASTERISK_HOST=127.0.0.1 SIPPER_ASTERISK_PORT=15060
+      export SIPPER_ASTERISK_USER=sipper$slot
+      SIPPER_ASTERISK_PASSWORD=$(awk -F= -v user="$SIPPER_ASTERISK_USER" \
+        '$1=="username" {match_user=($2==user)} match_user && $1=="password" {print $2; exit}' "$state/accounts.conf")
+      : "${SIPPER_ASTERISK_PASSWORD:?Missing lab credentials}"
+      export SIPPER_ASTERISK_PASSWORD
+      cd "$root"
+      mix test --only asterisk "$@"
+      exit 0
+    done
+    echo 'All 16 Asterisk accounts are busy' >&2
+    exit 1
+    ;;
+  *) echo 'Usage: scripts/asterisk {start|status|test [mix test args]|stop}' >&2; exit 2 ;;
+esac
