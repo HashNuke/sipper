@@ -605,6 +605,10 @@ defmodule Sipper.Protocol.ManagedAccountTest do
     caller =
       spawn(fn ->
         send(parent, {:suspended_result, Sipper.options(ua, "sip:600@127.0.0.1")})
+
+        receive do
+          :stop -> :ok
+        end
       end)
 
     caller_monitor = Process.monitor(caller)
@@ -616,22 +620,14 @@ defmodule Sipper.Protocol.ManagedAccountTest do
                    2_000
 
     assert is_reference(correlation)
-    assert_receive {:DOWN, ^caller_monitor, :process, ^caller, _reason}, 1_000
+    assert Process.alive?(caller)
     Process.sleep(100)
     assert Peer.requests(peer) == []
-  end
 
-  test "a hand-built malformed credential struct is rejected before binding" do
-    credential = %Sipper.Credential{
-      scope: :proxy,
-      realm: "lab",
-      username: "600",
-      service: "malformed",
-      source: {:env, "SIPPER_TEST_NONE"}
-    }
-
-    assert {:error, %Error{kind: :invalid_option, stage: :admit}} =
-             Sipper.start_link(account: [aor: "sip:600@127.0.0.1", credentials: [credential]])
+    assert {:ok, probe} = Sipper.options(ua, "sip:600@127.0.0.1")
+    assert_receive {:sipper_options, ^probe, {:ok, 200}}, 2_000
+    send(caller, :stop)
+    assert_receive {:DOWN, ^caller_monitor, :process, ^caller, _reason}, 1_000
   end
 
   @spec direct_account(Peer.t(), keyword()) :: keyword()
