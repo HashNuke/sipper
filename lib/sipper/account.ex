@@ -354,6 +354,12 @@ defmodule Sipper.Account do
            started_at: System.monotonic_time(:millisecond)
          }}
 
+      {:error, {:tls_handshake, _reason}} ->
+        {:error, Error.new(:tls_handshake, :route)}
+
+      {:error, {:tls_identity, _reason}} ->
+        {:error, Error.new(:tls_identity, :route)}
+
       {:error, reason} ->
         {:error, Error.new(:transport, :options, summary: "request rejected: #{inspect(reason)}")}
     end
