@@ -71,6 +71,32 @@ defmodule Sipper.Integration.AsteriskTest do
     assert response.status == 200
   end
 
+  test "a case-mismatched Asterisk realm is outside the configured scope" do
+    env = env()
+
+    credential =
+      Sipper.Credential.new!(
+        scope: :origin,
+        realm: "ASTERISK",
+        username: env.user,
+        service: "sip:#{env.host}:#{env.port}",
+        source: {:env, "SIPPER_ASTERISK_PASSWORD"}
+      )
+
+    {:ok, ua} =
+      Sipper.start_link(
+        account: [
+          aor: "sip:#{env.user}@#{env.host}:#{env.port}",
+          credentials: [credential]
+        ]
+      )
+
+    assert {:ok, probe} = Sipper.options(ua, target(env, "600"))
+    assert_receive {:sipper_options, ^probe, {:error, %Sipper.Error{} = error}}, 3_000
+    assert {error.kind, error.stage, error.status} == {:auth_scope, :authenticate, 401}
+    assert :ok = Sipper.close(ua)
+  end
+
   test "registers, refreshes and removes a contact" do
     env = env()
     {:ok, client} = Client.start_link(ip: {127, 0, 0, 1})

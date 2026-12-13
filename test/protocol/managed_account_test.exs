@@ -525,6 +525,45 @@ defmodule Sipper.Protocol.ManagedAccountTest do
                    2_000
   end
 
+  test "an unsigned challenge outside the role, realm or algorithm is a scope error" do
+    variable = "SIPPER_TEST_SCOPE_#{System.unique_integer([:positive])}"
+    System.put_env(variable, "test-only")
+    on_exit(fn -> System.delete_env(variable) end)
+
+    for {role, realm, algorithm, expected, signed?} <- [
+          {:origin, "LAB", "MD5", :auth_scope, false},
+          {:proxy, "lab", "MD5", :auth_scope, false},
+          {:origin, "lab", "unsupported", :auth_scope, false},
+          {:origin, "lab", "MD5", :auth_rejected, true}
+        ] do
+      credential =
+        Sipper.Credential.new!(
+          scope: role,
+          realm: realm,
+          username: "600",
+          service: "sip:127.0.0.1",
+          source: {:env, variable}
+        )
+
+      peer =
+        Peer.start(fn request ->
+          Message.response(request, 401, "Unauthorized", [
+            {"WWW-Authenticate", ~s(Digest realm="lab", nonce="test", algorithm=#{algorithm})}
+          ])
+        end)
+
+      {:ok, ua} = Sipper.start_link(account: direct_account(peer, credentials: [credential]))
+      assert {:ok, probe} = Sipper.options(ua, "sip:600@127.0.0.1")
+      assert_receive {:sipper_options, ^probe, {:error, %Error{} = error}}, 2_000
+      assert {error.kind, error.stage, error.status} == {expected, :authenticate, 401}
+
+      assert Enum.any?(Peer.requests(peer), &is_binary(Message.get(&1, "Authorization"))) ==
+               signed?
+
+      assert :ok = Sipper.close(ua)
+    end
+  end
+
   test "a 503 with credentials is a probe error, not an account crash" do
     variable = "SIPPER_TEST_503_#{System.unique_integer([:positive])}"
     System.put_env(variable, "secret-canary")
