@@ -1,0 +1,187 @@
+defmodule Sipper.Test.TLSPeer do
+  @moduledoc false
+  # Minimal TLS SIP peer for integration tests. It records parsed requests,
+  # application bytes received after a successful handshake and failed
+  # handshakes.
+
+  alias Sipper.Message
+
+  @type handler :: (Message.t() -> Message.t() | nil)
+  @type t :: %{pid: pid(), port: :inet.port_number(), certfile: binary(), keyfile: binary()}
+
+  @spec generate_cert(binary(), binary(), binary()) :: {binary(), binary()}
+  def generate_cert(dir, common_name, dns_name) do
+    File.mkdir_p!(dir)
+    cert = Path.join(dir, "cert.pem")
+    key = Path.join(dir, "key.pem")
+
+    {_output, 0} =
+      System.cmd(
+        "openssl",
+        [
+          "req",
+          "-x509",
+          "-newkey",
+          "rsa:2048",
+          "-nodes",
+          "-keyout",
+          key,
+          "-out",
+          cert,
+          "-days",
+          "1",
+          "-subj",
+          "/CN=#{common_name}",
+          "-addext",
+          "basicConstraints=critical,CA:TRUE",
+          "-addext",
+          "keyUsage=critical,digitalSignature,keyEncipherment,keyCertSign",
+          "-addext",
+          "extendedKeyUsage=serverAuth",
+          "-addext",
+          "subjectAltName=URI:sip:#{dns_name},DNS:#{dns_name}"
+        ],
+        stderr_to_stdout: true
+      )
+
+    {cert, key}
+  end
+
+  @spec start(handler(), binary(), binary()) :: t()
+  def start(handler, certfile, keyfile) do
+    :ok = :ssl.start()
+
+    {:ok, listen} =
+      :ssl.listen(0, [
+        :binary,
+        active: false,
+        reuseaddr: true,
+        ip: {127, 0, 0, 1},
+        certfile: certfile,
+        keyfile: keyfile,
+        verify: :verify_none
+      ])
+
+    {:ok, {_ip, port}} = :ssl.sockname(listen)
+
+    pid =
+      spawn_link(fn ->
+        serve(listen, handler, %{requests: [], bytes: 0, failures: 0, buffer: ""})
+      end)
+
+    %{pid: pid, port: port, certfile: certfile, keyfile: keyfile}
+  end
+
+  @spec requests(t()) :: [Message.t()]
+  def requests(peer), do: call(peer, :requests)
+
+  @spec bytes_received(t()) :: non_neg_integer()
+  def bytes_received(peer), do: call(peer, :bytes)
+
+  @spec handshake_failures(t()) :: non_neg_integer()
+  def handshake_failures(peer), do: call(peer, :failures)
+
+  @spec stop(t()) :: :ok
+  def stop(peer) do
+    send(peer.pid, :stop)
+    :ok
+  end
+
+  @spec call(t(), atom()) :: term()
+  defp call(peer, key) do
+    ref = make_ref()
+    send(peer.pid, {key, self(), ref})
+
+    receive do
+      {^ref, value} -> value
+    after
+      1_000 -> nil
+    end
+  end
+
+  @spec serve(term(), handler(), map()) :: :ok
+  defp serve(listen, handler, state) do
+    receive do
+      {key, from, ref} ->
+        send(from, {ref, reply(key, state)})
+        serve(listen, handler, state)
+
+      :stop ->
+        :ssl.close(listen)
+        :ok
+    after
+      0 ->
+        case :ssl.transport_accept(listen, 50) do
+          {:ok, transport_socket} ->
+            case :ssl.handshake(transport_socket, 5_000) do
+              {:ok, socket} ->
+                session(socket, listen, handler, state)
+
+              {:error, _reason} ->
+                serve(listen, handler, %{state | failures: state.failures + 1})
+            end
+
+          {:error, :timeout} ->
+            serve(listen, handler, state)
+
+          {:error, :closed} ->
+            :ok
+
+          {:error, _reason} ->
+            serve(listen, handler, state)
+        end
+    end
+  end
+
+  @spec session(term(), term(), handler(), map()) :: :ok
+  defp session(socket, listen, handler, state) do
+    receive do
+      {key, from, ref} ->
+        send(from, {ref, reply(key, state)})
+        session(socket, listen, handler, state)
+
+      :stop ->
+        :ssl.close(socket)
+        :ssl.close(listen)
+        :ok
+    after
+      0 ->
+        case :ssl.recv(socket, 0, 50) do
+          {:ok, data} ->
+            state = %{state | bytes: state.bytes + byte_size(data)}
+            consume(socket, listen, handler, state.buffer <> data, state)
+
+          {:error, :timeout} ->
+            session(socket, listen, handler, state)
+
+          {:error, _reason} ->
+            :ssl.close(socket)
+            serve(listen, handler, %{state | buffer: ""})
+        end
+    end
+  end
+
+  @spec consume(term(), term(), handler(), binary(), map()) :: :ok
+  defp consume(socket, listen, handler, buffer, state) do
+    case Message.parse(buffer, framing: :stream) do
+      {:ok, message, rest} ->
+        state = %{state | requests: [message | state.requests]}
+        reply = handler.(message)
+        if reply, do: :ssl.send(socket, Message.encode(reply))
+        consume(socket, listen, handler, rest, state)
+
+      {:incomplete, _needed} ->
+        session(socket, listen, handler, %{state | buffer: buffer})
+
+      {:error, _reason} ->
+        :ssl.close(socket)
+        serve(listen, handler, %{state | buffer: ""})
+    end
+  end
+
+  @spec reply(atom(), map()) :: term()
+  defp reply(:requests, state), do: Enum.reverse(state.requests)
+  defp reply(:bytes, state), do: state.bytes
+  defp reply(:failures, state), do: state.failures
+  defp reply(_key, _state), do: nil
+end
