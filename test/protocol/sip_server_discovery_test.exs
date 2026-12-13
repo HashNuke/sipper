@@ -13,6 +13,14 @@ defmodule Sipper.Protocol.SIPServerDiscoveryTest do
              Discovery.resolve("sips:600@127.0.0.1", resolver: resolver(%{}))
   end
 
+  test "bracketed IPv6 literals keep the scheme transport and port" do
+    assert {:ok, [%{transport: :udp, port: 5060, address: {8193, 3512, 0, 0, 0, 0, 0, 1}}]} =
+             Discovery.resolve("sip:600@[2001:db8::1]", resolver: resolver(%{}))
+
+    assert {:ok, [%{transport: :tls, port: 5061, address: {8193, 3512, 0, 0, 0, 0, 0, 1}}]} =
+             Discovery.resolve("sips:600@[2001:db8::1]", resolver: resolver(%{}))
+  end
+
   test "an explicit port resolves addresses without NAPTR or SRV" do
     resolver =
       resolver(%{
@@ -169,6 +177,31 @@ defmodule Sipper.Protocol.SIPServerDiscoveryTest do
                resolver: resolver,
                draw: fn sum -> min(1, sum) end
              )
+  end
+
+  test "unsupported lower NAPTR orders are skipped rather than resolved" do
+    resolver =
+      resolver(%{
+        {"voice.example.test", :naptr} => [
+          naptr(5, 10, "SIP+D2S", "_sip._sctp.voice.example.test"),
+          naptr(10, 10, "SIP+D2U", "_sip._udp.voice.example.test")
+        ],
+        {"_sip._udp.voice.example.test", :srv} => [srv(0, 1, 5060, "udp.example.test")],
+        {"udp.example.test", :a} => [a({192, 0, 2, 36})]
+      })
+
+    assert {:ok, [%{transport: :udp, address: {192, 0, 2, 36}}]} =
+             Discovery.resolve("sip:600@voice.example.test", resolver: resolver)
+  end
+
+  test "a NAPTR replacement of dot denies the service" do
+    resolver =
+      resolver(%{
+        {"voice.example.test", :naptr} => [naptr(10, 10, "SIP+D2U", ".")]
+      })
+
+    assert {:error, :no_route} =
+             Discovery.resolve("sip:600@voice.example.test", resolver: resolver)
   end
 
   test "a dot SRV target denies service" do

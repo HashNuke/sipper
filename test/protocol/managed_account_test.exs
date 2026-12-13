@@ -128,6 +128,44 @@ defmodule Sipper.Protocol.ManagedAccountTest do
            )
   end
 
+  test "managed NXDOMAIN is a local no_route admission error" do
+    resolver = fn _name, _type -> {:error, :nxdomain} end
+    {:ok, ua} = Sipper.start_link(account: resolver_account(resolver, t1: 10))
+
+    assert {:error, %Error{kind: :no_route}} =
+             Sipper.options(ua, "sip:600@voice.example.test")
+  end
+
+  test "a candidate advance strips authorization" do
+    challenged =
+      Peer.start(fn request ->
+        case Process.get(:challenged_stage, 0) do
+          0 ->
+            Process.put(:challenged_stage, 1)
+
+            Message.response(request, 401, "Unauthorized", [
+              {"WWW-Authenticate", "Digest realm=\"lab\", nonce=\"abc\", qop=\"auth\""}
+            ])
+
+          _ ->
+            Message.response(request, 503, "Service Unavailable")
+        end
+      end)
+
+    accepting = Peer.start(fn request -> Message.response(request, 200, "OK") end)
+    resolver = two_candidate_resolver([challenged, accepting])
+
+    account =
+      resolver_account(resolver, t1: 10) ++ [credentials: [username: "u", password: "p"]]
+
+    {:ok, ua} = Sipper.start_link(account: account)
+    assert {:ok, probe} = Sipper.options(ua, "sip:600@voice.example.test")
+    assert_receive {:sipper_options, ^probe, {:ok, 200}}, 2_000
+
+    second = accepting |> Peer.requests() |> hd()
+    assert Message.get(second, "Authorization") == nil
+  end
+
   test "the last 503 is reported when no candidate remains" do
     refusing = Peer.start(fn request -> Message.response(request, 503, "Service Unavailable") end)
     resolver = two_candidate_resolver([refusing])
