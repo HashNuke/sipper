@@ -129,6 +129,43 @@ defmodule Sipper.Protocol.ManagedAccountTest do
     assert :ok = Sipper.close(ua)
   end
 
+  test "signing can exceed the UDP budget even when the initial OPTIONS fits" do
+    variable = "SIPPER_TEST_LIMIT_#{System.unique_integer([:positive])}"
+    System.put_env(variable, "test-secret")
+    on_exit(fn -> System.delete_env(variable) end)
+
+    credential =
+      Sipper.Credential.new!(
+        scope: :origin,
+        realm: "lab",
+        username: "600",
+        service: "sip:127.0.0.1",
+        source: {:env, variable}
+      )
+
+    peer =
+      Peer.start(fn request ->
+        if Message.get(request, "Authorization") do
+          Message.response(request, 200, "Unexpected")
+        else
+          Message.response(request, 401, "Unauthorized", [
+            {"WWW-Authenticate", ~s(Digest realm="lab", nonce="abc", qop="auth")}
+          ])
+        end
+      end)
+
+    {:ok, ua} = Sipper.start_link(account: direct_account(peer) ++ [credentials: [credential]])
+    uri = "sip:600@127.0.0.1;pad=" <> String.duplicate("a", 390)
+    assert {:ok, probe} = Sipper.options(ua, uri)
+
+    assert_receive {:sipper_options, ^probe, {:error, %Error{kind: :limit, stage: :options}}},
+                   2_000
+
+    refute_receive {:sipper_options, ^probe, _duplicate}, 50
+    assert length(Peer.requests(peer)) == 1
+    assert :ok = Sipper.close(ua)
+  end
+
   test "a loopback bind refuses an off-host numeric destination" do
     {:ok, ua} =
       Sipper.start_link(account: [aor: "sip:600@127.0.0.1", next_hop: {{192, 0, 2, 1}, 5060}])

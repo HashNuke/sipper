@@ -11,6 +11,21 @@ defmodule Sipper.Integration.AsteriskManagedTest do
 
   @moduletag :asterisk
 
+  test "a Digest retry over 1300 bytes stops after the unsigned OPTIONS" do
+    env = env()
+    {:ok, ua} = Sipper.start_link(account: account(env))
+    socket = :sys.get_state(:sys.get_state(ua).endpoint).socket
+    uri = target(env, "600") <> ";pad=" <> String.duplicate("a", 390)
+    assert {:ok, probe} = Sipper.options(ua, uri)
+
+    assert_receive {:sipper_options, ^probe,
+                    {:error, %Sipper.Error{kind: :limit, stage: :options}}},
+                   3_000
+
+    assert {:ok, [send_cnt: 1]} = :inet.getstat(socket, [:send_cnt])
+    assert :ok = Sipper.close(ua)
+  end
+
   test "an OPTIONS queued at the endpoint cannot write after its operation deadline" do
     env = env()
     {:ok, ua} = Sipper.start_link(account: account(env))

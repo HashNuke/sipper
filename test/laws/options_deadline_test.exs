@@ -4,6 +4,27 @@ defmodule Sipper.Laws.OptionsDeadlineTest do
 
   alias Sipper.Endpoint
 
+  # RFC 3261 §18.1.1 at unknown path MTU. The byte count comes from the
+  # serialized message, including any newly generated Digest headers.
+  laws "OPTIONS datagram size" do
+    law(udp_limit(bytes),
+      requires: is_integer(bytes),
+      ensures: Endpoint.fits_transport?(:udp, bytes) == bytes <= 1_300,
+      proof: ~LEAN"""
+      simp [«udp_limit:ensures/1», Elixir.Sipper.Endpoint.«fits_transport?/2»,
+        Erlang.erlang.«==/2», Erlang.erlang.«=</2»]
+      """
+    )
+
+    law(tcp_is_a_stream(bytes),
+      requires: is_integer(bytes),
+      ensures: Endpoint.fits_transport?(:tcp, bytes) == true,
+      proof: ~LEAN"""
+      simp [«tcp_is_a_stream:ensures/1», Elixir.Sipper.Endpoint.«fits_transport?/2»]
+      """
+    )
+  end
+
   # API-000 and API-001 use absolute monotonic milliseconds, which may be
   # negative. A raw transaction has no managed OPTIONS deadline.
   laws "OPTIONS write boundary" do

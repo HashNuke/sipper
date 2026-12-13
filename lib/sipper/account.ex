@@ -1091,6 +1091,11 @@ defmodule Sipper.Account do
     )
   end
 
+  defp handle_event(ref, pending, :limit, state) do
+    emit(pending, {:error, Error.new(:limit, :options)})
+    {:noreply, drop_pending(state, ref)}
+  end
+
   defp handle_event(ref, pending, {:transport_error, _reason}, state) do
     retry_or_emit(ref, pending, :transport, {:error, Error.new(:transport, :options)}, state)
   end
@@ -1235,7 +1240,7 @@ defmodule Sipper.Account do
     endpoint = Map.get(state.endpoints, candidate.transport, state.endpoint)
 
     request_opts =
-      [options_deadline: attempt.deadline, max_datagram: 1_300] ++
+      [options_deadline: attempt.deadline] ++
         request_options(candidate, uri, opts, state, credentials)
 
     case request_with_credentials(state, endpoint, uri, request_opts, credentials) do
