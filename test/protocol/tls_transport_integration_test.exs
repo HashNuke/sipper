@@ -335,6 +335,130 @@ defmodule Sipper.Protocol.TLSTransportIntegrationTest do
     assert :ok = Sipper.close(ua)
   end
 
+  test "TLS never repeats OPTIONS on Timer E while the verified peer is silent", %{
+    cert: cert,
+    key: key,
+    ca: ca
+  } do
+    peer = TLSPeer.start(fn _request -> nil end, cert, key)
+    {:ok, ua} = Sipper.start_link(account: tls_account(peer, ca))
+    {:ok, probe} = Sipper.options(ua, "sips:600@voice.example.test", timeout_ms: 1100)
+
+    assert_receive {:sipper_options, ^probe, {:error, %Error{kind: :options_deadline}}}, 2_500
+    assert length(TLSPeer.requests(peer)) == 1
+    assert :ok = Sipper.close(ua)
+  end
+
+  test "a close after ClientHello is a terminal handshake failure", %{ca: ca} do
+    {:ok, listener} = :gen_tcp.listen(0, [:binary, active: false, ip: {127, 0, 0, 1}])
+    {:ok, port} = :inet.port(listener)
+    {:ok, ua} = Sipper.start_link(account: tls_account(%{port: port}, ca))
+    {:ok, probe} = Sipper.options(ua, "sips:600@voice.example.test")
+    {:ok, socket} = :gen_tcp.accept(listener, 1500)
+    assert {:ok, <<22, _rest::binary>>} = :gen_tcp.recv(socket, 0, 1500)
+    :gen_tcp.close(socket)
+    :gen_tcp.close(listener)
+
+    assert_receive {:sipper_options, ^probe,
+                    {:error, %Error{kind: :tls_handshake, stage: :route}}},
+                   1500
+
+    assert :ok = Sipper.close(ua)
+  end
+
+  test "a closed TLS socket is removed from both connection indexes", %{
+    cert: cert,
+    key: key,
+    ca: ca
+  } do
+    peer = TLSPeer.start(fn request -> Message.response(request, 200, "OK") end, cert, key)
+    {:ok, ua} = Sipper.start_link(account: tls_account(peer, ca))
+    {:ok, probe} = Sipper.options(ua, "sips:600@voice.example.test")
+    assert_receive {:sipper_options, ^probe, {:ok, 200}}, 2000
+    endpoint = :sys.get_state(ua).endpoint
+    TLSPeer.stop(peer)
+
+    assert Enum.any?(1..100, fn _ ->
+             Process.sleep(10)
+             state = :sys.get_state(endpoint)
+             state.conns == %{} and MapSet.size(state.tls_sockets) == 0
+           end)
+
+    assert :ok = Sipper.close(ua)
+  end
+
+  test "a dead probe owner cannot send after a paused TLS handshake", fixture do
+    {ua, listener} = paused_handshake(fixture)
+    test = self()
+
+    {owner, monitor} =
+      spawn_monitor(fn ->
+        {:ok, _probe} = Sipper.options(ua, "sips:600@voice.example.test")
+        send(test, :admitted)
+
+        receive do
+          :finish -> :ok
+        end
+      end)
+
+    assert_receive :admitted, 1_000
+    {:ok, incoming} = :ssl.transport_accept(listener, 1500)
+    send(owner, :finish)
+    assert_receive {:DOWN, ^monitor, :process, ^owner, :normal}, 1000
+
+    case :ssl.handshake(incoming, 1500) do
+      {:ok, socket} ->
+        wrote? = match?({:ok, _}, :ssl.recv(socket, 0, 300))
+        :ssl.close(socket)
+        refute wrote?
+
+      {:error, reason} ->
+        assert reason in [:closed, :econnreset]
+    end
+
+    assert :ok = Sipper.close(ua)
+    :ssl.close(listener)
+  end
+
+  test "close completes while a TLS handshake is paused", fixture do
+    {ua, listener} = paused_handshake(fixture)
+    {:ok, probe} = Sipper.options(ua, "sips:600@voice.example.test")
+    {:ok, incoming} = :ssl.transport_accept(listener, 1500)
+    assert :ok = Sipper.close(ua, 500)
+    assert_receive {:sipper_options, ^probe, {:error, %Error{kind: :closing}}}
+    refute_received {:sipper_options, ^probe, _}
+    :ssl.close(incoming)
+    :ssl.close(listener)
+  end
+
+  test "a paused handshake does not outlive the operation deadline", fixture do
+    {ua, listener} = paused_handshake(fixture)
+    {:ok, probe} = Sipper.options(ua, "sips:600@voice.example.test", timeout_ms: 200)
+    {:ok, incoming} = :ssl.transport_accept(listener, 1500)
+    assert_receive {:sipper_options, ^probe, {:error, %Error{kind: :options_deadline}}}, 1000
+    assert :ok = Sipper.close(ua, 500)
+    :ssl.close(incoming)
+    :ssl.close(listener)
+  end
+
+  @spec paused_handshake(%{cert: binary(), key: binary(), ca: binary()}) ::
+          {pid(), :ssl.sslsocket()}
+  defp paused_handshake(%{cert: cert, key: key, ca: ca}) do
+    {:ok, listener} =
+      :ssl.listen(0, [
+        :binary,
+        active: false,
+        ip: {127, 0, 0, 1},
+        certfile: cert,
+        keyfile: key,
+        versions: [:"tlsv1.3"]
+      ])
+
+    {:ok, {_, port}} = :ssl.sockname(listener)
+    {:ok, ua} = Sipper.start_link(account: tls_account(%{port: port}, ca))
+    {ua, listener}
+  end
+
   test "a SIPS target without TLS is refused at admission" do
     {:ok, ua} = Sipper.start_link(account: [aor: "sip:600@voice.example.test"])
 

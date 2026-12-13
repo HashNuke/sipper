@@ -14,6 +14,7 @@ defmodule Sipper.Endpoint do
             ip: nil,
             advertised: nil,
             tls_pool_id: nil,
+            tls_dials: %{},
             port: nil,
             conns: %{},
             listen_socket: nil,
@@ -337,6 +338,7 @@ defmodule Sipper.Endpoint do
       {reply, state} = do_request_message(state, message, opts, pid, destination)
       {:reply, reply, state}
     else
+      {:dial, destination} -> begin_tls_dial(state, destination, opts, pid)
       {:error, reason} -> {:reply, {:error, reason}, state}
     end
   end
@@ -352,6 +354,8 @@ defmodule Sipper.Endpoint do
   end
 
   def handle_call({:abort, ref}, _from, state) do
+    state = cancel_tls_dial(state, ref)
+
     case Map.fetch(state.by_ref, ref) do
       {:ok, record} ->
         Enum.each(record.timer_refs, fn {_name, {_ms, timer}} -> Process.cancel_timer(timer) end)
@@ -535,6 +539,31 @@ defmodule Sipper.Endpoint do
     end
   end
 
+  def handle_info({:tls_dialed, ref, result}, state) do
+    case Map.pop(state.tls_dials, ref) do
+      {nil, _} ->
+        if match?({:ok, _}, result), do: :ssl.close(elem(result, 1))
+        {:noreply, state}
+
+      {dial, rest} ->
+        Process.demonitor(dial.monitor, [:flush])
+        {event, state} = finish_tls_dial(state, dial.key, result)
+        send(dial.account, {:sipper, ref, event})
+        {:noreply, %{state | tls_dials: rest}}
+    end
+  end
+
+  def handle_info({:DOWN, monitor, :process, _pid, _reason}, state) do
+    case Enum.find(state.tls_dials, fn {_ref, dial} -> dial.monitor == monitor end) do
+      nil ->
+        {:noreply, state}
+
+      {ref, dial} ->
+        send(dial.account, {:sipper, ref, {:tls_error, :tls_handshake}})
+        {:noreply, %{state | tls_dials: Map.delete(state.tls_dials, ref)}}
+    end
+  end
+
   def handle_info(_message, state), do: {:noreply, state}
 
   @impl true
@@ -547,7 +576,8 @@ defmodule Sipper.Endpoint do
   defp redact_status(state) do
     %{
       state
-      | transactions: redact_records(state.transactions),
+      | tls: :redacted,
+        transactions: redact_records(state.transactions),
         by_ref: redact_records(state.by_ref),
         servers: redact_records(state.servers),
         acks: redact_acks(state.acks)
@@ -590,17 +620,22 @@ defmodule Sipper.Endpoint do
   @spec message_destination(t(), Sipper.Message.t(), keyword()) ::
           {:ok, {:inet.ip_address(), :inet.port_number()}} | {:error, atom()}
   @spec ensure_transport(t(), {:inet.ip_address(), :inet.port_number()}, keyword()) ::
-          {:ok, t()} | {:error, term()}
+          {:ok, t()} | {:error, term()} | {:dial, {:inet.ip_address(), :inet.port_number()}}
   defp ensure_transport(%__MODULE__{transport: :udp} = state, _destination, _opts),
     do: {:ok, state}
 
   defp ensure_transport(%__MODULE__{transport: :tls} = state, destination, opts) do
-    reference = opts[:tls_reference] || state.tls_reference
-    key = {destination, {reference, state.tls_pool_id}}
+    case Map.get(state.conns, conn_key(state, destination, opts)) do
+      nil ->
+        cond do
+          opts[:tls_ready] -> {:error, {:transport_error, :closed}}
+          opts[:options_owner] -> {:dial, destination}
+          true -> connect_tls(state, destination, opts)
+        end
 
-    case Map.get(state.conns, key) do
-      nil -> connect_tls(state, destination, opts)
-      _socket -> {:ok, state}
+      socket ->
+        with {:ok, {_, local_port}} <- :ssl.sockname(socket),
+             do: {:ok, %{state | port: local_port}}
     end
   end
 
@@ -625,51 +660,152 @@ defmodule Sipper.Endpoint do
     end
   end
 
-  @spec connect_tls(t(), {:inet.ip_address(), :inet.port_number()}, keyword()) ::
-          {:ok, t()} | {:error, term()}
-  defp connect_tls(state, {ip, port} = destination, opts) do
-    reference = opts[:tls_reference] || state.tls_reference
+  # Only the endpoint can install a socket. The worker performs the blocking
+  # handshake and hands off a passive connection. It never writes SIP.
+  @typep tls_key ::
+           {{:inet.ip_address(), :inet.port_number()}, {binary() | nil, reference() | nil}}
+  @typep tls_result :: {:ok, :ssl.sslsocket()} | {:error, term()}
+  @spec begin_tls_dial(t(), {:inet.ip_address(), :inet.port_number()}, keyword(), pid()) ::
+          {:reply, {:ok, reference()}, t()}
+  defp begin_tls_dial(state, destination, opts, account) do
+    endpoint = self()
+    ref = make_ref()
+    key = conn_key(state, destination, opts)
+    config = {state.ip, state.tls, opts[:options_deadline]}
 
-    if is_binary(reference) do
-      tls_opts =
-        state.tls ++
-          [
-            :binary,
-            active: true,
-            versions: [:"tlsv1.3"],
-            verify: :verify_peer,
-            server_name_indication: String.to_charlist(reference),
-            customize_hostname_check: [match_fun: fn _reference, _presented -> true end],
-            verify_fun: {&Verify.verify_fun/3, reference}
-          ]
+    {worker, monitor} =
+      spawn_monitor(fn ->
+        result =
+          with {:ok, socket} <- dial_tls(key, config),
+               :ok <- :ssl.controlling_process(socket, endpoint) do
+            {:ok, socket}
+          end
 
-      case :ssl.connect(ip, port, tls_opts, 5_000) do
-        {:ok, socket} ->
-          {:ok, {_local_ip, local_port}} = :ssl.sockname(socket)
+        send(endpoint, {:tls_dialed, ref, result})
+      end)
 
-          {:ok,
-           %{
-             state
-             | conns: Map.put(state.conns, {destination, {reference, state.tls_pool_id}}, socket),
-               tls_sockets: MapSet.put(state.tls_sockets, socket),
-               port: local_port
-           }}
+    dial = %{worker: worker, monitor: monitor, account: account, key: key}
+    {:reply, {:ok, ref}, %{state | tls_dials: Map.put(state.tls_dials, ref, dial)}}
+  end
 
-        {:error, reason} ->
-          {:error, tls_connect_error(reason)}
-      end
-    else
-      {:error, :tls_identity_required}
+  @spec cancel_tls_dial(t(), reference()) :: t()
+  defp cancel_tls_dial(state, ref) do
+    case Map.pop(state.tls_dials, ref) do
+      {nil, _rest} ->
+        state
+
+      {dial, rest} ->
+        Process.demonitor(dial.monitor, [:flush])
+        Process.exit(dial.worker, :kill)
+        %{state | tls_dials: rest}
     end
   end
 
-  @spec tls_connect_error(term()) ::
-          {:tls_identity, :mismatch} | {:transport_error, atom()} | {:tls_handshake, term()}
-  defp tls_connect_error({:bad_cert, :tls_identity}), do: {:tls_identity, :mismatch}
+  @spec finish_tls_dial(t(), tls_key(), tls_result()) ::
+          {:tls_ready
+           | {:transport_error, :closed}
+           | {:tls_error, :tls_identity | :tls_handshake}, t()}
+  defp finish_tls_dial(state, key, {:ok, socket}) do
+    case install_tls(state, key, socket) do
+      {:ok, next} -> {:tls_ready, next}
+      {:error, _reason} -> {{:transport_error, :closed}, state}
+    end
+  end
 
-  defp tls_connect_error(reason)
-       when reason in [:econnrefused, :econnreset, :ehostunreach, :enetunreach, :timeout, :closed],
-       do: {:transport_error, reason}
+  defp finish_tls_dial(state, _key, {:error, {:transport_error, _reason}}),
+    do: {{:transport_error, :closed}, state}
+
+  defp finish_tls_dial(state, _key, {:error, {:tls_identity, _reason}}),
+    do: {{:tls_error, :tls_identity}, state}
+
+  defp finish_tls_dial(state, _key, {:error, _reason}), do: {{:tls_error, :tls_handshake}, state}
+
+  @spec connect_tls(t(), {:inet.ip_address(), :inet.port_number()}, keyword()) ::
+          {:ok, t()} | {:error, term()}
+  defp connect_tls(state, destination, opts) do
+    key = conn_key(state, destination, opts)
+
+    with {:ok, socket} <- dial_tls(key, {state.ip, state.tls, opts[:options_deadline]}) do
+      install_tls(state, key, socket)
+    end
+  end
+
+  @spec dial_tls(tls_key(), {:inet.ip_address(), keyword(), integer() | nil}) :: tls_result()
+  defp dial_tls({{ip, port}, {reference, _profile}}, {bind_ip, tls, deadline})
+       when is_binary(reference) do
+    tls_opts =
+      tls ++
+        [
+          :binary,
+          active: false,
+          versions: [:"tlsv1.3"],
+          session_tickets: :disabled,
+          verify: :verify_peer,
+          server_name_indication: String.to_charlist(reference),
+          customize_hostname_check: [match_fun: fn _reference, _presented -> true end],
+          verify_fun: {&Verify.verify_fun/3, reference}
+        ]
+
+    open_tls(ip, port, bind_ip, tls_opts, deadline)
+  end
+
+  defp dial_tls(_key, _config), do: {:error, :tls_identity_required}
+
+  @spec install_tls(t(), tls_key(), :ssl.sslsocket()) :: {:ok, t()} | {:error, term()}
+  defp install_tls(state, key, socket) do
+    with false <- Map.has_key?(state.conns, key),
+         {:ok, {_, local_port}} <- :ssl.sockname(socket),
+         :ok <- :ssl.setopts(socket, active: true) do
+      {:ok,
+       %{
+         state
+         | conns: Map.put(state.conns, key, socket),
+           tls_sockets: MapSet.put(state.tls_sockets, socket),
+           port: local_port
+       }}
+    else
+      duplicate_or_error ->
+        :ssl.close(socket)
+        if duplicate_or_error == true, do: {:ok, state}, else: duplicate_or_error
+    end
+  end
+
+  # RFC 3263 §4.3. Only TCP setup errors may advance to another candidate.
+  # After TCP connects, even a close or timeout can be a TLS refusal.
+  @spec open_tls(
+          :inet.ip_address(),
+          :inet.port_number(),
+          :inet.ip_address(),
+          list(),
+          integer() | nil
+        ) ::
+          {:ok, :ssl.sslsocket()} | {:error, term()}
+  defp open_tls(ip, port, bind_ip, tls_opts, deadline) do
+    limit = System.monotonic_time(:millisecond) + 5_000
+    cutoff = min(deadline || limit, limit)
+    tcp_opts = [:binary, active: false, ip: bind_ip, nodelay: true]
+
+    case :gen_tcp.connect(ip, port, tcp_opts, remaining_ms(cutoff)) do
+      {:ok, tcp} ->
+        case :ssl.connect(tcp, tls_opts, remaining_ms(cutoff)) do
+          {:ok, _socket} = ok ->
+            ok
+
+          {:error, reason} ->
+            :gen_tcp.close(tcp)
+            {:error, tls_connect_error(reason)}
+        end
+
+      {:error, reason} ->
+        {:error, {:transport_error, reason}}
+    end
+  end
+
+  @spec remaining_ms(integer()) :: non_neg_integer()
+  defp remaining_ms(cutoff), do: max(0, cutoff - System.monotonic_time(:millisecond))
+
+  @spec tls_connect_error(term()) :: {:tls_identity, :mismatch} | {:tls_handshake, term()}
+  defp tls_connect_error({:bad_cert, :tls_identity}), do: {:tls_identity, :mismatch}
 
   defp tls_connect_error({:tls_alert, {:handshake_failure, message}} = reason) do
     if String.contains?(to_string(message), "tls_identity") do
@@ -848,8 +984,7 @@ defmodule Sipper.Endpoint do
           {:inet.ip_address(), :inet.port_number()}
         ) :: {{:ok, reference()} | {:error, term()}, t()}
   @spec conn_key(t(), {:inet.ip_address(), :inet.port_number()}, keyword()) ::
-          {:inet.ip_address(), :inet.port_number()}
-          | {{:inet.ip_address(), :inet.port_number()}, binary() | nil}
+          {:inet.ip_address(), :inet.port_number()} | tls_key()
   defp conn_key(%{transport: :tls} = state, destination, opts) do
     {destination, {opts[:tls_reference] || state.tls_reference, state.tls_pool_id}}
   end
@@ -880,6 +1015,10 @@ defmodule Sipper.Endpoint do
     end
   end
 
+  @doc false
+  @spec reliable_transport?(:udp | :tcp | :tls) :: boolean()
+  def reliable_transport?(transport), do: transport != :udp
+
   @spec do_request_after_size(t(), Sipper.Message.t(), binary(), keyword(), pid(), tuple()) ::
           {{:ok, reference()} | {:error, term()}, t()}
   defp do_request_after_size(state, message, encoded, opts, pid, destination) do
@@ -887,7 +1026,7 @@ defmodule Sipper.Endpoint do
       if state.tcp_switch and not fits_transport?(state.transport, byte_size(encoded)) do
         switch_to_tcp(state, message, encoded, destination)
       else
-        {state, message, encoded, state.transport == :tcp, nil}
+        {state, message, encoded, reliable_transport?(state.transport), nil}
       end
 
     message = Message.parse!(encoded, framing: :datagram)
@@ -915,6 +1054,7 @@ defmodule Sipper.Endpoint do
       transport: if(socket, do: :tcp, else: state.transport),
       auth: auth_context(opts),
       options_deadline: opts[:options_deadline],
+      options_owner: opts[:options_owner],
       notify_request?: Keyword.get(opts, :notify_request, false)
     }
 
@@ -956,7 +1096,7 @@ defmodule Sipper.Endpoint do
         {state, message, encoded, true, socket}
 
       {:error, _reason} ->
-        {state, message, encoded, state.transport == :tcp, nil}
+        {state, message, encoded, reliable_transport?(state.transport), nil}
     end
   end
 
@@ -989,10 +1129,14 @@ defmodule Sipper.Endpoint do
   # signing. Timer E and Digest retries must use the original cutoff too.
   @spec write_request(t(), map(), Message.t(), port() | nil) :: :ok | {:error, term()}
   defp write_request(state, record, message, socket) do
-    with :ok <- check_write(record.options_deadline) do
+    with :ok <- check_write(record.options_deadline),
+         true <- is_nil(record[:options_owner]) or Process.alive?(record.options_owner) do
       if socket,
         do: transport_send(state, socket, Message.encode(message)),
         else: send_datagram(state, record.conn_key || record.destination, message)
+    else
+      false -> {:error, :options_deadline}
+      error -> error
     end
   end
 
@@ -1271,7 +1415,7 @@ defmodule Sipper.Endpoint do
           t1: state.t1,
           t2: state.t2,
           t4: state.t4,
-          reliable: state.transport == :tcp
+          reliable: reliable_transport?(state.transport)
         )
 
       new_ref = record.ref
@@ -2052,7 +2196,7 @@ defmodule Sipper.Endpoint do
     end
   end
 
-  @spec fail_tcp_socket(t(), port(), term()) :: t()
+  @spec fail_tcp_socket(t(), port() | :ssl.sslsocket(), term()) :: t()
   defp fail_tcp_socket(state, socket, reason) do
     destination =
       Enum.find_value(state.conns, fn {destination, conn} ->
@@ -2065,7 +2209,8 @@ defmodule Sipper.Endpoint do
           state.conns |> Enum.reject(fn {_destination, conn} -> conn == socket end) |> Map.new(),
         inbound:
           state.inbound |> Enum.reject(fn {_peer, conn} -> conn == socket end) |> Map.new(),
-        buffers: Map.delete(state.buffers, socket)
+        buffers: Map.delete(state.buffers, socket),
+        tls_sockets: MapSet.delete(state.tls_sockets, socket)
     }
 
     case destination do
