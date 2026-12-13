@@ -562,7 +562,14 @@ defmodule Sipper.CallFlow do
       end
 
     state = %{state | dialog: dialog}
-    state = emit(state, {:change, Message.to_tag(response), pending.exchange, :committed})
+
+    state =
+      if pending.body == :none do
+        state
+      else
+        emit(state, {:change, Message.to_tag(response), pending.exchange, :committed})
+      end
+
     state = maybe_emit_target(state, changed?, Message.to_tag(response))
     renew_session(state)
     drop_pending(state, ref)
@@ -801,26 +808,6 @@ defmodule Sipper.CallFlow do
   @spec early_dialog(t(), Message.t(), Message.t()) :: Dialog.t()
   defp early_dialog(_state, invite, response) do
     Dialog.from_response(invite, response)
-  end
-
-  @spec refresh_target(Dialog.t() | nil, Dialog.t() | nil, binary() | nil) ::
-          {Dialog.t() | nil, boolean()}
-  defp refresh_target(current, response_dialog, target) do
-    dialog = response_dialog || current
-
-    cond do
-      dialog == nil ->
-        {nil, false}
-
-      target == nil ->
-        {dialog, false}
-
-      dialog.remote_target == target ->
-        {dialog, false}
-
-      true ->
-        {%{dialog | remote_target: target}, true}
-    end
   end
 
   @spec maybe_emit_target(t(), boolean(), binary() | nil) :: t()
