@@ -2,7 +2,7 @@
 """Minimal independent TLS SIP peer for Sipper acceptance tests.
 
 Usage: tls_sip_peer.py CERT KEY PORT [CONNECTIONS] [REQUESTS_PER_CONNECTION]
-Prints READY with the bound port, then SNI/PROTOCOL/EARLY per connection, then BYTES, REQUESTS and
+Prints PORT and READY, then SNI/PROTOCOL/EARLY per connection, then BYTES, REQUESTS and
 CONNECTIONS. Answers each request with 200 OK and exits after the configured
 number of connections.
 """
@@ -26,7 +26,8 @@ listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
 listener.bind(("127.0.0.1", port))
 listener.listen(connections)
 listener.settimeout(8)
-print("READY", listener.getsockname()[1], flush=True)
+print("PORT", listener.getsockname()[1], flush=True)
+print("READY", flush=True)
 
 total_bytes = 0
 total_requests = 0

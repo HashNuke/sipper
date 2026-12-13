@@ -311,7 +311,8 @@ defmodule Sipper.Protocol.TLSTransportIntegrationTest do
         args: [script, cert, key, "0" | extra]
       ])
 
-    assert_receive {^peer, {:data, {:eol, "READY " <> port}}}, 5_000
+    assert_receive {^peer, {:data, {:eol, "PORT " <> port}}}, 5_000
+    assert_receive {^peer, {:data, {:eol, "READY"}}}, 5_000
     {peer, String.to_integer(port)}
   end
 
