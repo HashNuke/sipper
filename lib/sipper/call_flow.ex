@@ -5,7 +5,7 @@ defmodule Sipper.CallFlow do
 
   use GenServer
 
-  alias Sipper.{CallCancellation, Dialog, Endpoint, Error, Message}
+  alias Sipper.{Call, CallCancellation, Dialog, Endpoint, Error, Message}
 
   @type phase :: :calling | :confirmed | :ending | :ended
   @type reliable :: :disabled | :supported | :required
@@ -95,25 +95,38 @@ defmodule Sipper.CallFlow do
     GenServer.start(__MODULE__, config)
   end
 
-  @spec hangup(GenServer.server(), pid()) :: :ok | {:error, Error.t()}
-  def hangup(flow, caller \\ self()), do: GenServer.call(flow, {:hangup, caller}, 65_000)
+  @type command ::
+          :hangup | {:reoffer, binary()} | {:update, term(), keyword()} | {:refer, binary()}
+  @type result :: :ok | {:ok, reference()} | {:error, Error.t()}
 
-  @spec reoffer(GenServer.server(), binary(), pid()) ::
-          {:ok, reference()} | {:error, Error.t()}
-  def reoffer(flow, body, caller \\ self()), do: GenServer.call(flow, {:reoffer, caller, body})
+  @spec command(GenServer.server(), Call.t(), command()) :: result()
+  def command(account, %Call{account: pinned, flow: flow} = call, action)
+      when (is_pid(account) or is_atom(account)) and is_pid(pinned) and is_pid(flow) do
+    if GenServer.whereis(account) == pinned and Process.alive?(pinned) and Process.alive?(flow) do
+      timeout = if action == :hangup, do: 65_000, else: 5_000
+      GenServer.call(flow, {:command, call, action}, timeout)
+    else
+      {:error, Error.new(:stale_handle, command_stage(action))}
+    end
+  catch
+    # Loss after submission cannot prove whether the command took effect.
+    :exit, _ -> {:error, Error.new(:admission_unknown, command_stage(action))}
+  end
 
-  @spec update(GenServer.server(), term(), keyword(), pid()) ::
-          {:ok, reference()} | {:error, Error.t()}
-  def update(flow, leg, opts, caller \\ self()),
-    do: GenServer.call(flow, {:update, caller, leg, opts})
+  def command(_account, _call, action),
+    do: {:error, Error.new(:stale_handle, command_stage(action))}
 
-  @spec refer(GenServer.server(), binary(), pid()) :: {:ok, reference()} | {:error, Error.t()}
-  def refer(flow, target, caller \\ self()), do: GenServer.call(flow, {:refer, caller, target})
+  @spec command_stage(command()) :: :bye | :negotiate | :update | :refer
+  defp command_stage(:hangup), do: :bye
+  defp command_stage({:reoffer, _}), do: :negotiate
+  defp command_stage({:update, _, _}), do: :update
+  defp command_stage({:refer, _}), do: :refer
 
   @impl true
   @spec init(map()) :: {:ok, t(), {:continue, :start}}
   def init(config) do
     state = struct(__MODULE__, config)
+    state = %{state | call: %{state.call | flow: self()}}
     state = monitor_account(state)
     state = schedule_setup(state)
     {:ok, state, {:continue, :start}}
@@ -135,39 +148,43 @@ defmodule Sipper.CallFlow do
   end
 
   @impl true
-  @spec handle_continue(:start, t()) :: {:noreply, t()}
+  @spec handle_continue(:start, t()) :: {:noreply, t()} | {:stop, :normal, t()}
   def handle_continue(:start, state) do
     case send_invite(state) do
       {:ok, state} -> {:noreply, state}
-      {:error, error} -> finish(state, {:failed, error}, :no_request)
+      {:error, error} -> {:stop, :normal, finish(state, {:failed, error}, :no_request)}
     end
   catch
     :exit, _reason ->
-      {:noreply, finish(state, {:failed, Error.new(:ua_down, :call)}, :no_request)}
+      {:stop, :normal, finish(state, {:failed, Error.new(:ua_down, :invite)}, :no_request)}
   end
 
   @impl true
-  @spec handle_call(term(), GenServer.from(), t()) :: {:reply, term(), t()}
-  def handle_call({:hangup, caller}, _from, %{owner: owner} = state) when caller != owner,
-    do: {:reply, {:error, Error.new(:not_owner, :bye)}, state}
+  @spec handle_call({:command, Call.t(), command()}, GenServer.from(), t()) ::
+          {:reply, result(), t()}
+  def handle_call({:command, %Call{} = call, action}, {caller, _tag}, state) do
+    current = if state.phase != :ended, do: state.call
 
-  def handle_call({:hangup, _caller}, _from, %{phase: :confirmed} = state) do
+    case Call.authorize(current, call, caller, state.owner) do
+      :ok -> dispatch(action, state)
+      reason -> {:reply, {:error, Error.new(reason, command_stage(action))}, state}
+    end
+  end
+
+  @spec dispatch(command(), t()) :: {:reply, result(), t()}
+  defp dispatch(:hangup, %{phase: :confirmed} = state) do
     {:noreply, state} = send_bye(state, :local)
     {:reply, :ok, state}
   end
 
-  def handle_call({:hangup, _caller}, _from, %{phase: :calling} = state) do
+  defp dispatch(:hangup, %{phase: :calling} = state) do
     {:reply, :ok, begin_cancel(state, :local)}
   end
 
-  def handle_call({:hangup, _caller}, _from, state), do: {:reply, :ok, state}
+  defp dispatch(:hangup, state), do: {:reply, :ok, state}
 
-  def handle_call({:reoffer, caller, _body}, _from, %{owner: owner} = state)
-      when caller != owner,
-      do: {:reply, {:error, Error.new(:not_owner, :negotiate)}, state}
-
-  def handle_call({:reoffer, _caller, body}, _from, %{phase: :confirmed} = state)
-      when is_binary(body) and body != "" do
+  defp dispatch({:reoffer, body}, %{phase: :confirmed} = state)
+       when is_binary(body) and body != "" do
     if busy?(state) do
       {:reply, {:error, Error.new(:busy, :negotiate)}, state}
     else
@@ -184,24 +201,20 @@ defmodule Sipper.CallFlow do
     end
   end
 
-  def handle_call({:reoffer, _caller, _body}, _from, state) do
+  defp dispatch({:reoffer, _body}, state) do
     {:reply, {:error, Error.new(:invalid_target, :negotiate)}, state}
   end
 
-  def handle_call({:update, caller, _leg, _opts}, _from, %{owner: owner} = state)
-      when caller != owner,
-      do: {:reply, {:error, Error.new(:not_owner, :update)}, state}
-
-  def handle_call({:update, _caller, _leg, _opts}, _from, %{phase: phase} = state)
-      when phase != :confirmed do
+  defp dispatch({:update, _leg, _opts}, %{phase: phase} = state)
+       when phase != :confirmed do
     {:reply, {:error, Error.new(:update_disallowed, :update)}, state}
   end
 
-  def handle_call({:update, _caller, _leg, _opts}, _from, %{allow_update: false} = state) do
+  defp dispatch({:update, _leg, _opts}, %{allow_update: false} = state) do
     {:reply, {:error, Error.new(:update_disallowed, :update)}, state}
   end
 
-  def handle_call({:update, _caller, _leg, opts}, _from, state) do
+  defp dispatch({:update, _leg, opts}, state) do
     if busy?(state) do
       {:reply, {:error, Error.new(:busy, :update)}, state}
     else
@@ -212,12 +225,8 @@ defmodule Sipper.CallFlow do
     end
   end
 
-  def handle_call({:refer, caller, _target}, _from, %{owner: owner} = state)
-      when caller != owner,
-      do: {:reply, {:error, Error.new(:not_owner, :refer)}, state}
-
-  def handle_call({:refer, _caller, target}, _from, %{phase: :confirmed} = state)
-      when is_binary(target) do
+  defp dispatch({:refer, target}, %{phase: :confirmed} = state)
+       when is_binary(target) do
     if state.transfer != nil do
       {:reply, {:error, Error.new(:busy, :refer)}, state}
     else
@@ -240,14 +249,15 @@ defmodule Sipper.CallFlow do
     end
   end
 
-  def handle_call({:refer, _caller, _target}, _from, state) do
+  defp dispatch({:refer, _target}, state) do
     {:reply, {:error, Error.new(:protocol, :refer)}, state}
   end
 
   @impl true
-  @spec format_status(term(), [term()]) :: [term()]
+  @spec format_status(:normal | :terminate, [list() | t()]) ::
+          [%{state: :redacted, phase: phase(), call_ref: reference(), owner: pid()}]
   def format_status(_reason, [_pdict, state]) do
-    [%{state: :redacted, phase: state.phase, call: state.call, owner: state.owner}]
+    [%{state: :redacted, phase: state.phase, call_ref: state.call.ref, owner: state.owner}]
   end
 
   @impl true
@@ -343,8 +353,6 @@ defmodule Sipper.CallFlow do
 
     case Endpoint.request(state.endpoint, "INVITE", state.uri, request_opts) do
       {:ok, ref} ->
-        call = %{state.call | flow: self()}
-
         {invite, invite_cseq} =
           case Endpoint.request_info(state.endpoint, ref) do
             {:ok, %{request: request}} ->
@@ -365,12 +373,14 @@ defmodule Sipper.CallFlow do
         {:ok,
          %{
            state
-           | call: call,
-             invite: invite,
+           | invite: invite,
              invite_ref: ref,
              invite_cseq: invite_cseq,
              pending: Map.put(state.pending, ref, pending)
          }}
+
+      {:error, :limit} ->
+        {:error, Error.new(:limit, :invite)}
 
       {:error, _reason} ->
         {:error, Error.new(:transport, :invite, summary: "INVITE rejected")}

@@ -18,6 +18,16 @@ defmodule Sipper.Call do
           }
 
   @doc false
+  @spec authorize(t() | nil, t(), pid(), pid()) :: :ok | :stale_handle | :not_owner
+  def authorize(current, submitted, caller, owner) do
+    cond do
+      current != submitted -> :stale_handle
+      caller != owner -> :not_owner
+      true -> :ok
+    end
+  end
+
+  @doc false
   @spec new(pid(), reference(), reference()) :: t()
   def new(account, incarnation, ref),
     do: %__MODULE__{account: account, incarnation: incarnation, ref: ref}

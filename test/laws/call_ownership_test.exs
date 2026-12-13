@@ -1,0 +1,40 @@
+defmodule Sipper.Laws.CallOwnershipTest do
+  use ExUnit.Case, async: true
+  use Lynx.Case
+
+  alias Sipper.Call
+
+  # Production uses opaque live handles (nil after end) and local PIDs.
+  # The equality decisions hold over arbitrary terms. Process lookup,
+  # OTP caller identity and wire effects are exercised separately.
+  laws "managed call command ownership" do
+    law(owner_on_current_call(handle, owner),
+      ensures: Call.authorize(handle, handle, owner, owner) == :ok,
+      proof: ~LEAN"""
+      simp [«owner_on_current_call:ensures/2», Elixir.Sipper.Call.«authorize/4», Erlang.erlang.«/=/2», Lynx.Term.true, Lynx.Term.false]
+      """
+    )
+
+    law(wrong_handle(current, submitted, caller, owner),
+      requires: current != submitted,
+      ensures: Call.authorize(current, submitted, caller, owner) == :stale_handle,
+      proof: ~LEAN"""
+      simp [«wrong_handle:requires/4», «wrong_handle:ensures/4»,
+        Elixir.Sipper.Call.«authorize/4», Erlang.erlang.«==/2», Erlang.erlang.«/=/2»,
+        Lynx.Term.true, Lynx.Term.false] at *
+      split <;> simp_all
+      """
+    )
+
+    law(wrong_owner(handle, caller, owner),
+      requires: caller != owner,
+      ensures: Call.authorize(handle, handle, caller, owner) == :not_owner,
+      proof: ~LEAN"""
+      simp [«wrong_owner:requires/3», «wrong_owner:ensures/3»,
+        Elixir.Sipper.Call.«authorize/4», Erlang.erlang.«==/2», Erlang.erlang.«/=/2»,
+        Lynx.Term.true, Lynx.Term.false] at *
+      split <;> simp_all
+      """
+    )
+  end
+end
