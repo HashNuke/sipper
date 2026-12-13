@@ -1027,7 +1027,11 @@ defmodule Sipper.Endpoint do
   end
 
   @spec advertised_host(t()) :: binary()
-  defp advertised_host(%{advertised: {host, _port}}), do: to_string(host)
+  defp advertised_host(%{advertised: {host, _port}}) do
+    if String.contains?(host, ":"), do: "[" <> host <> "]", else: host
+  end
+
+  defp advertised_host(%{ip: ip}) when tuple_size(ip) == 8, do: "[" <> format_host(ip) <> "]"
   defp advertised_host(state), do: format_host(state.ip)
 
   @spec advertised_port(t()) :: :inet.port_number()

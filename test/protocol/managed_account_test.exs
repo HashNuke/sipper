@@ -112,6 +112,44 @@ defmodule Sipper.Protocol.ManagedAccountTest do
     assert :ok = Sipper.close(ua)
   end
 
+  test "only a valid reachable advertised host can become a SIP sent-by" do
+    for host <- ["0.0.0.0", "::", "example.test:5060", "bad host", "edge.test\r\nX-Test: value"] do
+      assert {:error, %Error{kind: :invalid_option, stage: :admit}} =
+               Sipper.start_link(account: [aor: "sip:600@127.0.0.1"], advertised: {host, 5060})
+    end
+  end
+
+  test "an advertised IPv6 address has brackets on the wire" do
+    peer = Peer.start(fn req -> Message.response(req, 200, "OK") end)
+    {:ok, ua} = Sipper.start_link(account: direct_account(peer), advertised: {"::1", 5099})
+    assert {:ok, probe} = Sipper.options(ua, "sip:600@127.0.0.1")
+    assert_receive {:sipper_options, ^probe, {:ok, 200}}, 1_000
+    assert Message.get(hd(Peer.requests(peer)), "Via") =~ "SIP/2.0/UDP [::1]:5099"
+    assert :ok = Sipper.close(ua)
+  end
+
+  test "top-level public timers and conflicting duplicate binds are rejected" do
+    for extra <- [[t1: 10], [t2: 15], [t4: 20], [port: 0, port: 5060]] do
+      assert {:error, %Error{kind: :invalid_option, stage: :admit}} =
+               Sipper.start_link([account: [aor: "sip:600@127.0.0.1"]] ++ extra)
+    end
+  end
+
+  test "observer death clears only the monitored route feed" do
+    peer = Peer.start(fn req -> Message.response(req, 200, "OK") end)
+    observer = spawn(fn -> Process.sleep(:infinity) end)
+    on_exit(fn -> Process.exit(observer, :kill) end)
+    {:ok, ua} = Sipper.start_link(account: direct_account(peer), observer: observer)
+    assert {:process, observer} in elem(Process.info(ua, :monitors), 1)
+    monitor = Process.monitor(observer)
+    Process.exit(observer, :kill)
+    assert_receive {:DOWN, ^monitor, :process, ^observer, _reason}
+    assert {:ok, probe} = Sipper.options(ua, "sip:600@127.0.0.1")
+    assert_receive {:sipper_options, ^probe, {:ok, 200}}, 1_000
+    assert is_nil(:sys.get_state(ua).bind.observer)
+    assert :ok = Sipper.close(ua)
+  end
+
   test "an oversized OPTIONS is refused before a UDP write" do
     peer = Peer.start(fn request -> Message.response(request, 200, "OK") end)
     {:ok, ua} = Sipper.start_link(account: direct_account(peer))
