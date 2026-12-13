@@ -327,6 +327,11 @@ defmodule Sipper.Account do
     end
   end
 
+  @doc false
+  @spec fixed_socket_allowed?(boolean(), integer()) :: boolean()
+  def fixed_socket_allowed?(false, _port), do: false
+  def fixed_socket_allowed?(true, port), do: port >= 1 and port <= 65_535
+
   @spec validate_next_hop(keyword()) ::
           {:ok, {:inet.ip_address(), :inet.port_number()} | nil} | {:error, Error.t()}
   defp validate_next_hop(account) do
@@ -334,8 +339,12 @@ defmodule Sipper.Account do
       nil ->
         {:ok, nil}
 
-      {ip, port} when is_tuple(ip) and is_integer(port) and port in 1..65_535 ->
-        {:ok, {ip, port}}
+      {ip, port} when is_integer(port) ->
+        if fixed_socket_allowed?(:inet.is_ip_address(ip), port) do
+          {:ok, {ip, port}}
+        else
+          {:error, Error.new(:invalid_option, :admit, summary: "invalid next_hop")}
+        end
 
       _other ->
         {:error, Error.new(:invalid_option, :admit, summary: "invalid next_hop")}
