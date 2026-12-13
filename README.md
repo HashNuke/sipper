@@ -1,13 +1,26 @@
 # Sipper
 
-A pure Elixir SIP signaling library for building SIP clients and servers, independent of the underlying media stack.
+[![Elixir 1.19+](https://img.shields.io/badge/Elixir-1.19%2B-4B275F)](mix.exs)
+[![GitHub Actions](https://github.com/HashNuke/sipper/actions/workflows/check.yml/badge.svg)](https://github.com/HashNuke/sipper/actions/workflows/check.yml)
+[![Apache 2.0](https://img.shields.io/badge/License-Apache%202.0-blue)](LICENSE)
 
-Sipper will handle SIP transactions, registration, dialogs and the timing of
-SDP offers and answers. Your application supplies and receives SDP as binary
-data and chooses how to negotiate codecs, transport media and process audio.
+**Add SIP calling to your Elixir application.**
 
-**Project status** — The initial scaffold reserves `Sipper.Client` for the
-first implementation. SIP operations and server support are still planned.
+Sipper is a pure Elixir SIP signaling library for building calling applications
+with Membrane or your preferred media stack. Register with a SIP peer, place
+calls, cancel while ringing, and end established calls. Sipper handles Digest
+authentication, retransmissions, dialogs, and when an SDP offer or answer is due.
+
+Your application supplies and receives SDP as binary data and handles codecs and
+audio. Use `Sipper.Client.register/2` to register, `Sipper.Client.dial/3` to
+establish an outgoing call, and `Sipper.Client.bye/3` to end it.
+
+The UDP client has been exercised against Asterisk for registration and call
+control, with SIPp covering forked calls and cancellation races. A standalone
+[Morse audio test](dev/morse/README.md) sends a known waveform through Asterisk
+and checks what arrives at a separate endpoint. Provider interoperability and
+SIP over TLS are outside the verified client profile. The library requires
+Elixir 1.19 or later.
 
 ## Development
 
