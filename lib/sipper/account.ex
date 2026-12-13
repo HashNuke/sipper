@@ -26,6 +26,10 @@ defmodule Sipper.Account do
   }
 
   @type transport :: :udp | :tcp | :tls
+
+  # API-000 default: bind UDP to loopback port 0. Every direct and resolved
+  # destination must share this address family before any packet is sent.
+  @bind_ip {127, 0, 0, 1}
   @type routing :: :direct | :rfc3263
 
   @type t :: %__MODULE__{
@@ -430,6 +434,7 @@ defmodule Sipper.Account do
     endpoint_opts =
       [
         transport: config.transport,
+        ip: @bind_ip,
         t1: config.t1,
         t2: config.t2,
         t4: config.t4
@@ -878,16 +883,25 @@ defmodule Sipper.Account do
     suppressed = Sipper.Retry.prune(state.suppressed, now)
     state = %{state | suppressed: suppressed}
 
-    supported =
-      candidates
-      |> Enum.filter(&(&1.transport == state.transport))
-      |> Sipper.Retry.filter(suppressed, now)
+    routed = Enum.filter(candidates, &(&1.transport == state.transport))
+    bound = Enum.filter(routed, &bind_compatible?(@bind_ip, &1.address))
+    supported = Sipper.Retry.filter(bound, suppressed, now)
 
-    if supported == [] do
-      emit(pending, {:error, Error.new(:targets_exhausted, :route)})
-      drop_pending(state, key)
-    else
-      start_pending(state, key, %{pending | candidates: supported, phase: :sending})
+    cond do
+      routed == [] ->
+        emit(pending, {:error, Error.new(:no_route, :route)})
+        drop_pending(state, key)
+
+      bound == [] ->
+        emit(pending, {:error, Error.new(:unreachable_bind, :route)})
+        drop_pending(state, key)
+
+      supported == [] ->
+        emit(pending, {:error, Error.new(:targets_exhausted, :route)})
+        drop_pending(state, key)
+
+      true ->
+        start_pending(state, key, %{pending | candidates: supported, phase: :sending})
     end
   end
 
@@ -1254,17 +1268,39 @@ defmodule Sipper.Account do
     if secure_refusal?(parsed.scheme == "sips", state.transport == :tls) do
       {:error, Error.new(:secure_route_required, :admit)}
     else
-      case route_destination(state, destination) do
-        {:ok, {ip, port}, host} -> {:ok, [candidate(state, ip, port, host)]}
-        :none -> literal_or_no_route(parsed, state)
-        {:error, %Error{} = error} -> {:error, error}
-      end
+      direct_destination(parsed, destination, state)
+    end
+  end
+
+  @spec direct_destination(URI.t(), tuple() | nil, t()) ::
+          {:ok, [map()]} | {:error, Error.t()}
+  defp direct_destination(parsed, destination, state) do
+    case route_destination(state, destination) do
+      {:ok, {ip, port}, host} -> bound_candidate(state, ip, port, host)
+      :none -> literal_or_no_route(parsed, state)
+      {:error, %Error{} = error} -> {:error, error}
+    end
+  end
+
+  @spec bound_candidate(t(), :inet.ip_address(), :inet.port_number(), binary()) ::
+          {:ok, [map()]} | {:error, Error.t()}
+  defp bound_candidate(state, ip, port, host) do
+    if bind_compatible?(@bind_ip, ip) do
+      {:ok, [candidate(state, ip, port, host)]}
+    else
+      {:error, Error.new(:unreachable_bind, :admit)}
     end
   end
 
   # RFC 3261 §8.1.2 and API-000. Check security before applying a
   # socket pin. The logical proxy remains the authentication authority.
   @typep socket_address :: {:inet.ip_address(), :inet.port_number()}
+
+  @doc false
+  @spec bind_compatible?(:inet.ip_address(), :inet.ip_address()) :: boolean()
+  def bind_compatible?(bind, destination) do
+    tuple_size(bind) == tuple_size(destination)
+  end
 
   @doc false
   @spec proxy_socket(boolean(), socket_address() | nil) :: :refuse | socket_address() | nil

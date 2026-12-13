@@ -236,6 +236,46 @@ defmodule Sipper.Protocol.ManagedAccountTest do
     assert length(Peer.requests(peer)) == before
   end
 
+  test "an IPv6 numeric destination on the IPv4 bind fails locally" do
+    {:ok, ua} =
+      Sipper.start_link(
+        account: [
+          aor: "sip:600@127.0.0.1",
+          next_hop: {{0, 0, 0, 0, 0, 0, 0, 1}, 5060}
+        ]
+      )
+
+    assert {:error, %Error{kind: :unreachable_bind, stage: :admit, correlation: correlation}} =
+             Sipper.options(ua, "sip:600@origin.example.test")
+
+    assert is_reference(correlation)
+    assert :ok = Sipper.close(ua)
+  end
+
+  test "a resolved IPv6-only destination on the IPv4 bind fails locally" do
+    {:ok, zone} =
+      Sipper.Test.DNS.start_link(%{
+        {"voice.example.test", :naptr} => [
+          {:naptr, 10, 10, "s", "SIP+D2U", "", "_sip._udp.voice.example.test"}
+        ],
+        {"_sip._udp.voice.example.test", :srv} => [
+          {:srv, 0, 1, 5060, "edge.example.test"}
+        ],
+        {"edge.example.test", :aaaa} => [{:aaaa, {0, 0, 0, 0, 0, 0, 0, 1}}]
+      })
+
+    resolver = DNS.resolver(nameservers: [Sipper.Test.DNS.address(zone)], timeout: 500)
+    {:ok, ua} = start_discovery(resolver, [])
+
+    assert {:ok, probe} = Sipper.options(ua, "sip:600@voice.example.test")
+
+    assert_receive {:sipper_options, ^probe,
+                    {:error, %Error{kind: :unreachable_bind, stage: :route}}},
+                   2_000
+
+    assert :ok = Sipper.close(ua)
+  end
+
   test "an options deadline kills the resolver worker" do
     parent = self()
 

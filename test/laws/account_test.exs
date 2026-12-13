@@ -101,6 +101,28 @@ defmodule Sipper.Laws.AccountTest do
     )
   end
 
+  # API-000. A destination must share the local bind's address family before
+  # any packet is written.
+  laws "bind compatibility" do
+    law(ipv4_bind_accepts_ipv4,
+      ensures: Account.bind_compatible?({127, 0, 0, 1}, {192, 0, 2, 1}) == true,
+      proof: ~LEAN"""
+      simp [«ipv4_bind_accepts_ipv4:ensures/0»,
+        Elixir.Sipper.Account.«bind_compatible?/2», Erlang.erlang.«tuple_size/1»,
+        Erlang.erlang.«==/2», Lynx.Term.integer, Lynx.Term.true]
+      """
+    )
+
+    law(ipv4_bind_rejects_ipv6,
+      ensures: Account.bind_compatible?({127, 0, 0, 1}, {0, 0, 0, 0, 0, 0, 0, 1}) == false,
+      proof: ~LEAN"""
+      simp [«ipv4_bind_rejects_ipv6:ensures/0»,
+        Elixir.Sipper.Account.«bind_compatible?/2», Erlang.erlang.«tuple_size/1»,
+        Erlang.erlang.«==/2», Lynx.Term.integer, Lynx.Term.true, Lynx.Term.false]
+      """
+    )
+  end
+
   # RFC 3261 §8.1.2 and API-000. A direct proxy's socket override must
   # survive selection exactly, but never override secure route refusal.
   laws "direct proxy sockets" do
