@@ -15,6 +15,13 @@ class SignalTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             analyze(waveform(600))
 
+    def test_timing_error_even_when_text_is_correct(self):
+        samples = waveform()
+        # Insert 60 ms of silence in the first letter gap (still decodes as T).
+        samples[RATE // 3:RATE // 3] = [0] * (RATE * 60 // 1000)
+        with self.assertRaisesRegex(ValueError, "THE QUICK.*60 ms"):
+            analyze(samples)
+
     def test_missing_first_dash(self):
         samples = waveform()
         samples[: RATE // 4] = [0] * (RATE // 4)

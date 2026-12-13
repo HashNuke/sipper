@@ -58,6 +58,9 @@ def run(directory):
     cfg.logConfig.level = 0
     cfg.medConfig.clockRate = cfg.medConfig.sndClockRate = RATE
     cfg.medConfig.noVad = True
+    # Keep playout latency stable across the phrase despite scheduler jitter.
+    cfg.medConfig.jbInit = cfg.medConfig.jbMinPre = cfg.medConfig.jbMaxPre = 120
+    cfg.medConfig.jbMax = 300
     endpoint.libInit(cfg)
     transport = pj.TransportConfig()
     transport.boundAddress = transport.publicAddress = "127.0.0.1"

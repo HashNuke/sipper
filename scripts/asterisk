@@ -11,10 +11,11 @@ cli() {
   docker exec "$name" /usr/sbin/asterisk -rx "$1"
 }
 
+# Drain docker exec output. An early grep exit can cause SIGPIPE under pipefail.
 ready() {
-  cli 'module show like chan_pjsip.so' 2>/dev/null | grep -q Running &&
-    cli 'pjsip show transports' 2>/dev/null | grep -q '127.0.0.1:15060' &&
-    cli 'pjsip show endpoints' 2>/dev/null | grep -q 'sipper16'
+  cli 'module show like chan_pjsip.so' 2>/dev/null | grep -F Running >/dev/null &&
+    cli 'pjsip show transports' 2>/dev/null | grep -F '127.0.0.1:15060' >/dev/null &&
+    cli 'pjsip show endpoints' 2>/dev/null | grep -F 'sipper16' >/dev/null
 }
 
 # Serialize provisioning across worktrees. Never stop a running test.
@@ -81,7 +82,7 @@ ACCOUNT
       export SIPPER_ASTERISK_PASSWORD
       cd "$root"
       if [[ "$action" == audio ]]; then
-        cli 'dialplan show 602@sipper' | grep -q 'Dial(PJSIP/' || {
+        cli 'dialplan show 602@sipper' | grep -F 'Dial(PJSIP/' >/dev/null || {
           echo 'Missing extension 602. Rebuild the fixture with stop and start when idle.' >&2
           exit 1
         }
