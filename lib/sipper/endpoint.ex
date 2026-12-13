@@ -4,6 +4,7 @@ defmodule Sipper.Endpoint do
 
   alias Sipper.{Dialog, Message, Transaction, URI}
   alias Sipper.Transport.UDP, as: UDPTransport
+  alias Sipper.TLS.Identity
 
   @opaque t :: %__MODULE__{}
 
@@ -28,7 +29,10 @@ defmodule Sipper.Endpoint do
             acks: %{},
             dialogs: %{},
             nonce_counts: %{},
-            handler: nil
+            handler: nil,
+            tls: [],
+            tls_reference: nil,
+            tls_sockets: MapSet.new()
 
   @spec start_link(keyword()) :: GenServer.on_start()
   def start_link(opts \\ []) do
@@ -117,10 +121,72 @@ defmodule Sipper.Endpoint do
     port = Keyword.get(opts, :port, 0)
     transport = Keyword.get(opts, :transport, :udp)
 
-    if transport == :tcp do
-      start_tcp(ip, port, opts)
-    else
-      start_udp(ip, port, opts)
+    cond do
+      transport == :tcp -> start_tcp(ip, port, opts)
+      transport == :tls -> start_tls(ip, port, opts)
+      true -> start_udp(ip, port, opts)
+    end
+  end
+
+  @spec start_tls(:inet.ip_address(), :inet.port_number(), keyword()) ::
+          {:ok, t()} | {:stop, term()}
+  defp start_tls(ip, port, opts) do
+    state = %__MODULE__{
+      transport: :tls,
+      ip: ip,
+      port: port,
+      listen_port: port,
+      tls: Keyword.get(opts, :tls, []),
+      tls_reference: Keyword.get(opts, :tls_reference),
+      user_agent: Keyword.get(opts, :user_agent, "Sipper/0.1"),
+      id_source: Keyword.get(opts, :id_source, &default_id/0),
+      handler: Keyword.get(opts, :handler),
+      t1: Keyword.get(opts, :t1, 500),
+      t2: Keyword.get(opts, :t2, 4_000),
+      t4: Keyword.get(opts, :t4, 5_000)
+    }
+
+    case Keyword.get(opts, :tls_listen) do
+      nil ->
+        {:ok, state}
+
+      listen_opts ->
+        socket_opts = [:binary, active: false, packet: :raw, reuseaddr: true, ip: ip]
+
+        case :ssl.listen(port, socket_opts ++ listen_opts) do
+          {:ok, listen_socket} ->
+            {:ok, {_listen_ip, bound}} = :ssl.sockname(listen_socket)
+            parent = self()
+            spawn_link(fn -> tls_accept_loop(listen_socket, parent) end)
+
+            {:ok,
+             %{state | socket: listen_socket, listen_socket: listen_socket, listen_port: bound, port: bound}}
+
+          {:error, reason} ->
+            {:stop, reason}
+        end
+    end
+  end
+
+  @spec tls_accept_loop(:ssl.sslsocket() | port(), pid()) :: :ok
+  defp tls_accept_loop(listen_socket, parent) do
+    case :ssl.transport_accept(listen_socket) do
+      {:ok, transport_socket} ->
+        case :ssl.handshake(transport_socket, 5_000) do
+          {:ok, socket} ->
+            :ssl.controlling_process(socket, parent)
+            send(parent, {:tls_accepted, socket})
+            tls_accept_loop(listen_socket, parent)
+
+          {:error, _reason} ->
+            tls_accept_loop(listen_socket, parent)
+        end
+
+      {:error, :closed} ->
+        :ok
+
+      {:error, _reason} ->
+        tls_accept_loop(listen_socket, parent)
     end
   end
 
@@ -191,7 +257,7 @@ defmodule Sipper.Endpoint do
 
   @impl true
   @spec handle_call(term(), GenServer.from(), t()) :: {:reply, term(), t()} | {:noreply, t()}
-  def handle_call(:local_port, _from, %{transport: :tcp} = state) do
+  def handle_call(:local_port, _from, %{transport: transport} = state) when transport in [:tcp, :tls] do
     {:reply, state.listen_port || state.port, state}
   end
 
@@ -201,7 +267,7 @@ defmodule Sipper.Endpoint do
 
   def handle_call({:request, method, target, opts, pid}, _from, state) do
     with {:ok, destination} <- destination(target, opts),
-         {:ok, state} <- ensure_transport(state, destination) do
+         {:ok, state} <- ensure_transport(state, destination, opts) do
       message = build_request(state, method, target, opts)
       {reply, state} = do_request_message(state, message, opts, pid, destination)
       {:reply, reply, state}
@@ -287,6 +353,26 @@ defmodule Sipper.Endpoint do
     {:noreply, %{state | inbound: Map.put(state.inbound, peer, socket)}}
   end
 
+  def handle_info({:tls_accepted, socket}, state) do
+    :ssl.setopts(socket, active: true)
+    peer = tcp_peer(socket)
+    tls_sockets = MapSet.put(state.tls_sockets, socket)
+    {:noreply, %{state | inbound: Map.put(state.inbound, peer, socket), tls_sockets: tls_sockets}}
+  end
+
+  def handle_info({:ssl, socket, data}, state) do
+    buffer = Map.get(state.buffers, socket, "") <> data
+    {:noreply, consume_tcp(state, socket, buffer)}
+  end
+
+  def handle_info({:ssl_closed, socket}, state) do
+    {:noreply, fail_tcp_socket(state, socket, :closed)}
+  end
+
+  def handle_info({:ssl_error, socket, reason}, state) do
+    {:noreply, fail_tcp_socket(state, socket, reason)}
+  end
+
   def handle_info({:tcp, socket, data}, state) do
     buffer = Map.get(state.buffers, socket, "") <> data
     {:noreply, consume_tcp(state, socket, buffer)}
@@ -361,11 +447,50 @@ defmodule Sipper.Endpoint do
 
   @spec message_destination(Sipper.Message.t(), keyword()) ::
           {:ok, {:inet.ip_address(), :inet.port_number()}} | {:error, atom()}
-  @spec ensure_transport(t(), {:inet.ip_address(), :inet.port_number()}) ::
+  @spec ensure_transport(t(), {:inet.ip_address(), :inet.port_number()}, keyword()) ::
           {:ok, t()} | {:error, term()}
-  defp ensure_transport(%__MODULE__{transport: :udp} = state, _destination), do: {:ok, state}
+  defp ensure_transport(%__MODULE__{transport: :udp} = state, _destination, _opts), do: {:ok, state}
 
-  defp ensure_transport(%__MODULE__{transport: :tcp} = state, {ip, port} = destination) do
+  defp ensure_transport(%__MODULE__{transport: :tls} = state, {ip, port} = destination, opts) do
+    case Map.get(state.conns, destination) do
+      nil ->
+        reference = opts[:tls_reference] || state.tls_reference
+
+        if is_binary(reference) do
+          tls_opts =
+            state.tls ++
+              [
+                verify: :verify_peer,
+                server_name_indication: String.to_charlist(reference),
+                customize_hostname_check: [match_fun: fn _reference, _presented -> true end],
+                verify_fun: {Sipper.TLS.Verify, reference}
+              ]
+
+          case :ssl.connect(ip, port, tls_opts, 5_000) do
+            {:ok, socket} ->
+              {:ok, {_local_ip, local_port}} = :ssl.sockname(socket)
+
+              {:ok,
+               %{
+                 state
+                 | conns: Map.put(state.conns, destination, socket),
+                   tls_sockets: MapSet.put(state.tls_sockets, socket),
+                   port: local_port
+               }}
+
+            {:error, reason} ->
+              {:error, {:tls_handshake, reason}}
+          end
+        else
+          {:error, :tls_identity_required}
+        end
+
+      _socket ->
+        {:ok, state}
+    end
+  end
+
+  defp ensure_transport(%__MODULE__{transport: :tcp} = state, {ip, port} = destination, _opts) do
     case Map.get(state.conns, destination) do
       nil ->
         case :gen_tcp.connect(
@@ -386,9 +511,9 @@ defmodule Sipper.Endpoint do
     end
   end
 
-  defp message_destination(message, opts) do
+  defp message_destination(state, message, opts) do
     case URI.parse(message.request_uri) do
-      %URI{scheme: "sips"} -> {:error, :sips_not_supported}
+      %URI{scheme: "sips"} when state.transport != :tls -> {:error, :sips_not_supported}
       _ -> destination_or_error(opts[:destination] || resolve_message_destination(message))
     end
   end
@@ -426,8 +551,8 @@ defmodule Sipper.Endpoint do
   @spec request_message(t(), Sipper.Message.t(), keyword(), pid()) ::
           {{:ok, reference()} | {:error, term()}, t()}
   defp request_message(state, message, opts, pid) do
-    with {:ok, destination} <- message_destination(message, opts),
-         {:ok, state} <- ensure_transport(state, destination) do
+    with {:ok, destination} <- message_destination(state, message, opts),
+         {:ok, state} <- ensure_transport(state, destination, opts) do
       do_request_message(state, message, opts, pid, destination)
     else
       {:error, reason} -> {{:error, reason}, state}
@@ -444,7 +569,7 @@ defmodule Sipper.Endpoint do
         ) ::
           {term(), t()}
   defp send_bye(state, request, opts, pid, destination, dialog) do
-    case ensure_transport(state, destination) do
+    case ensure_transport(state, destination, opts) do
       {:ok, state} ->
         {reply, state} = do_request_message(state, request, opts, pid, destination)
         state = if match?({:ok, _}, reply), do: remove_dialog(state, dialog), else: state
@@ -669,8 +794,17 @@ defmodule Sipper.Endpoint do
   defp send_encoded(state, destination, message, nil),
     do: send_datagram(state, destination, message)
 
-  defp send_encoded(_state, _destination, message, socket) do
-    :gen_tcp.send(socket, Message.encode(message))
+  defp send_encoded(state, _destination, message, socket) do
+    transport_send(state, socket, Message.encode(message))
+  end
+
+  @spec transport_send(t(), port() | :ssl.sslsocket(), iodata()) :: :ok | {:error, term()}
+  defp transport_send(state, socket, data) do
+    if MapSet.member?(state.tls_sockets, socket) do
+      :ssl.send(socket, data)
+    else
+      :gen_tcp.send(socket, data)
+    end
   end
 
   @spec build_request(t(), binary(), binary(), keyword()) :: Sipper.Message.t()
@@ -719,16 +853,19 @@ defmodule Sipper.Endpoint do
   @spec default_contact_uri(t(), keyword()) :: binary()
   defp default_contact_uri(state, opts) do
     user = opts[:user] || "sipper"
-    transport = if state.transport == :tcp, do: ";transport=tcp", else: ""
-    "sip:#{user}@#{format_host(state.ip)}:#{state.port}#{transport}"
+    cond do
+      state.transport == :tls -> "sips:#{user}@#{format_host(state.ip)}:#{state.port}"
+      state.transport == :tcp -> "sip:#{user}@#{format_host(state.ip)}:#{state.port};transport=tcp"
+      true -> "sip:#{user}@#{format_host(state.ip)}:#{state.port}"
+    end
   end
 
   @spec ensure_via(Sipper.Message.t(), t(), binary()) :: Sipper.Message.t()
   defp ensure_via(message, state, branch) do
     case Message.get(message, "Via") do
       nil ->
-        transport = if state.transport == :tcp, do: "TCP", else: "UDP"
-        rport = if state.transport == :tcp, do: "", else: ";rport"
+        transport = if state.transport == :tcp, do: "TCP", else: if(state.transport == :tls, do: "TLS", else: "UDP")
+        rport = if state.transport in [:tcp, :tls], do: "", else: ";rport"
 
         Message.add(
           message,
@@ -1592,12 +1729,13 @@ defmodule Sipper.Endpoint do
     :gen_udp.send(state.socket, ip, port, Message.encode(message))
   end
 
-  defp send_datagram(%__MODULE__{transport: :tcp} = state, {_ip, _port} = destination, message) do
+  defp send_datagram(%__MODULE__{transport: transport} = state, {_ip, _port} = destination, message)
+       when transport in [:tcp, :tls] do
     socket = Map.get(state.conns, destination) || Map.get(state.inbound, destination)
 
     case socket do
       nil -> {:error, :no_connection}
-      socket -> :gen_tcp.send(socket, Message.encode(message))
+      socket -> transport_send(state, socket, Message.encode(message))
     end
   end
 
@@ -1624,7 +1762,7 @@ defmodule Sipper.Endpoint do
       destination ->
         state.transactions
         |> Enum.filter(fn {_key, record} ->
-          record.destination == destination and record.transport == :tcp and
+          record.destination == destination and record.transport in [:tcp, :tls] and
             record.tx.state in [:calling, :trying, :proceeding]
         end)
         |> Enum.reduce(state, fn {key, record}, acc ->
@@ -1660,9 +1798,15 @@ defmodule Sipper.Endpoint do
 
   @spec tcp_peer(port()) :: {:inet.ip_address(), :inet.port_number()}
   defp tcp_peer(socket) do
-    case :inet.peername(socket) do
-      {:ok, peer} -> peer
-      _ -> {{127, 0, 0, 1}, 0}
+    case :ssl.peername(socket) do
+      {:ok, peer} ->
+        peer
+
+      _other ->
+        case :inet.peername(socket) do
+          {:ok, peer} -> peer
+          _ -> {{127, 0, 0, 1}, 0}
+        end
     end
   end
 
