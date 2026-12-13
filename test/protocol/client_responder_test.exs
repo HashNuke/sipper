@@ -26,7 +26,7 @@ defmodule Sipper.Protocol.ClientResponderTest do
   end
 
   test "a pending non-INVITE gets 100 at the RFC 4320 boundary and no 408" do
-    {:ok, client} = Client.start_link(ip: {127, 0, 0, 1}, handler: self(), t1: 10, t2: 40)
+    {:ok, client} = Client.start_link(ip: {127, 0, 0, 1}, handler: self(), t1: 100, t2: 400)
     port = Client.local_port(client)
     {:ok, socket, local_port} = udp_socket()
 

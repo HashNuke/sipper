@@ -21,7 +21,10 @@ defmodule Sipper.Client do
           | {:timeout, atom()}
           | {:transport_error, term()}
           | {:missing_answer, map()}
+          | {:missing_offer, map()}
+          | {:invalid_offer, map()}
           | {:answer_required, map()}
+          | {:timeout, map()}
 
   @spec start_link(keyword()) :: GenServer.on_start()
   defdelegate start_link(opts \\ []), to: Endpoint
@@ -406,6 +409,10 @@ defmodule Sipper.Client do
   The application supplies opaque SDP bytes. A local offer is answered by the
   2xx body. A delayed offer in the 2xx is answered with `opts[:answer]` in the
   ACK. Non-2xx finals roll the negotiation back to its prior agreed state.
+  On timeout the error includes the invite ref and CANCEL result; the caller
+  may still ACK a late 2xx or end the leg. A 2xx that cannot supply a usable
+  session description is ACKed and terminated with BYE before an error is
+  returned.
   """
   @spec dial(t(), binary(), keyword()) :: {:ok, map()} | {:needs_answer, map()} | {:error, term()}
   def dial(client, target, opts \\ []) do
@@ -523,18 +530,19 @@ defmodule Sipper.Client do
     body = Sipper.Message.body(response)
     content_type = Sipper.Message.get(response, "Content-Type")
 
-    cond do
-      body == "" and opts[:body] == nil ->
-        finish_call(client, ref, state, response, nil, nil, opts)
+    case {body, opts[:body]} do
+      {"", nil} ->
+        reject_success(client, ref, state, response, opts, :missing_offer)
 
-      body != "" and opts[:body] == nil and Sipper.OfferAnswer.session_body?(content_type) ->
-        delayed_answer(client, ref, state, response, body, content_type, opts)
+      {nonempty, nil} ->
+        pending_nil_body(client, ref, state, response, nonempty, content_type, opts)
 
-      state.agreed != nil ->
-        finish_call(client, ref, state, response, nil, state.agreed, opts)
-
-      true ->
-        {:error, :no_pending_offer}
+      {_body, _invitation} ->
+        if state.agreed do
+          finish_call(client, ref, state, response, nil, state.agreed, opts)
+        else
+          reject_success(client, ref, state, response, opts, :no_pending_offer)
+        end
     end
   end
 
@@ -574,6 +582,14 @@ defmodule Sipper.Client do
 
       {:error, error} ->
         {:error, error}
+    end
+  end
+
+  defp pending_nil_body(client, ref, state, response, body, content_type, opts) do
+    if Sipper.OfferAnswer.session_body?(content_type) do
+      delayed_answer(client, ref, state, response, body, content_type, opts)
+    else
+      reject_success(client, ref, state, response, opts, :invalid_offer)
     end
   end
 

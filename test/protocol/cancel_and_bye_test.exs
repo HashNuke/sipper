@@ -66,9 +66,11 @@ defmodule Sipper.Protocol.CancelAndByeTest do
         case request.method do
           "INVITE" ->
             Message.response(request, 200, "OK", [
-              {"Contact", "<sip:600@127.0.0.1:#{Agent.get(agent, & &1)}>"}
+              {"Contact", "<sip:600@127.0.0.1:#{Agent.get(agent, & &1)}>"},
+              {"Content-Type", "application/sdp"}
             ])
             |> Message.put("To", "<sip:600@127.0.0.1>;tag=peer")
+            |> Message.set_body(sdp(), "application/sdp")
 
           "BYE" ->
             Message.response(request, 200, "OK", [])
@@ -82,7 +84,11 @@ defmodule Sipper.Protocol.CancelAndByeTest do
     {:ok, client} = Client.start_link(ip: {127, 0, 0, 1})
 
     {:ok, call} =
-      Client.dial(client, "sip:600@127.0.0.1:#{peer.port}", from_uri: "sip:sipper@127.0.0.1")
+      Client.dial(client, "sip:600@127.0.0.1:#{peer.port}",
+        from_uri: "sip:sipper@127.0.0.1",
+        body: sdp(),
+        content_type: "application/sdp"
+      )
 
     {:ok, socket} = :gen_udp.open(0, [:binary, active: false, ip: {127, 0, 0, 1}])
     {:ok, local_port} = :inet.port(socket)
@@ -111,6 +117,10 @@ defmodule Sipper.Protocol.CancelAndByeTest do
 
     assert {:ok, {_ip, _port, data}} = :gen_udp.recv(socket, 0, 1_000)
     assert Message.parse!(data, framing: :datagram).status == 200
+  end
+
+  defp sdp do
+    "v=0\r\no=sipper 1 1 IN IP4 127.0.0.1\r\ns=-\r\nm=audio 40000 RTP/AVP 0\r\n"
   end
 
   defp bye(_dialog, local_port, call_id, from_tag, to_tag, cseq) do

@@ -25,7 +25,7 @@ defmodule Sipper.Protocol.TransactionTest do
 
     assert provisional.status == 180
     assert proceeding.state == :proceeding
-    assert proceeding.timers.b == 32_000
+    refute Map.has_key?(proceeding.timers, :b)
 
     assert {^proceeding, []} = Transaction.timer(proceeding, :b)
   end

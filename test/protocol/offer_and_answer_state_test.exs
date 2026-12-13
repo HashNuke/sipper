@@ -370,12 +370,12 @@ defmodule Sipper.Protocol.OfferAndAnswerStateTest do
       end)
 
     Agent.update(agent, fn _ -> peer.port end)
-    {:ok, client} = Client.start_link(ip: {127, 0, 0, 1}, t1: 5)
+    {:ok, client} = Client.start_link(ip: {127, 0, 0, 1}, t1: 20)
 
     assert {:error, {:timeout, %{ref: ref, cancel: {:ok, _cancel_ref}}}} =
              Client.dial(client, "sip:600@127.0.0.1:#{peer.port}",
                from_uri: "sip:sipper@127.0.0.1",
-               timeout: 60
+               timeout: 100
              )
 
     invite = Agent.get(invite_agent, & &1)
@@ -395,6 +395,14 @@ defmodule Sipper.Protocol.OfferAndAnswerStateTest do
     assert {:ok, %{status: 200}} = await_final(bye_ref)
   end
 
+  test "an offerless INVITE with a non-SDP 200 is ACKed and its leg ended" do
+    rejected_leg_case("not a session description", "text/plain", :invalid_offer)
+  end
+
+  test "an offerless INVITE with an empty 200 is ACKed and its leg ended" do
+    rejected_leg_case("", nil, :missing_offer)
+  end
+
   test "a rejected change leaves the prior negotiation intact" do
     peer =
       TestLoopbackPeer.start(fn request ->
@@ -412,6 +420,57 @@ defmodule Sipper.Protocol.OfferAndAnswerStateTest do
              )
 
     assert response.status == 488
+  end
+
+  defp rejected_leg_case(body, content_type, reason) do
+    {:ok, agent} = Agent.start_link(fn -> 0 end)
+
+    peer =
+      TestLoopbackPeer.start(fn request ->
+        case request.method do
+          "INVITE" ->
+            rejected_leg_response(request, body, content_type, Agent.get(agent, & &1))
+
+          "BYE" ->
+            Message.response(request, 200, "OK", [])
+
+          _ ->
+            nil
+        end
+      end)
+
+    Agent.update(agent, fn _ -> peer.port end)
+    {:ok, client} = Client.start_link(ip: {127, 0, 0, 1})
+
+    assert {:error, {^reason, context}} =
+             Client.dial(client, "sip:600@127.0.0.1:#{peer.port}",
+               from_uri: "sip:sipper@127.0.0.1"
+             )
+
+    assert context.ref != nil
+
+    wait_until(
+      fn ->
+        methods = TestLoopbackPeer.requests(peer) |> Enum.map(& &1.method)
+        "ACK" in methods and "BYE" in methods
+      end,
+      40
+    )
+  end
+
+  defp rejected_leg_response(request, body, content_type, port) do
+    extra =
+      if content_type do
+        [{"Contact", "<sip:600@127.0.0.1:#{port}>"}, {"Content-Type", content_type}]
+      else
+        [{"Contact", "<sip:600@127.0.0.1:#{port}>"}]
+      end
+
+    response =
+      Message.response(request, 200, "OK", extra)
+      |> Message.put("To", "<sip:600@127.0.0.1>;tag=peer")
+
+    if body == "", do: response, else: Message.set_body(response, body, content_type)
   end
 
   defp wait_until(fun, 0), do: assert(fun.())

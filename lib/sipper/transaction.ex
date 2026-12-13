@@ -269,7 +269,8 @@ defmodule Sipper.Transaction do
 
   @spec invite_pending(term(), term()) :: term()
   defp invite_pending(tx, %Message{status: status} = response) when status in 100..199 do
-    {%{tx | state: :proceeding, timers: Map.delete(tx.timers, :a)}, [{:deliver, response}]}
+    timers = tx.timers |> Map.delete(:a) |> Map.delete(:b)
+    {%{tx | state: :proceeding, timers: timers}, [{:deliver, response}]}
   end
 
   defp invite_pending(tx, %Message{status: status} = response) when status in 200..299 do
