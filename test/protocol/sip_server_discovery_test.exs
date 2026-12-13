@@ -46,6 +46,7 @@ defmodule Sipper.Protocol.SIPServerDiscoveryTest do
     refute_received {:query, "voice.example.test", :naptr}
     refute_received {:query, "_sip._udp.voice.example.test", :srv}
     refute_received {:query, "_sip._tcp.voice.example.test", :srv}
+    refute_received {:query, "_sips._tcp.voice.example.test", :srv}
   end
 
   test "an explicit transport queries its SRV service and skips NAPTR" do
@@ -253,13 +254,25 @@ defmodule Sipper.Protocol.SIPServerDiscoveryTest do
   end
 
   test "raw NXDOMAIN is distinct from no_route" do
+    parent = self()
+
     resolver =
-      resolver(%{
-        {"voice.example.test", :naptr} => {:error, :nodata}
-      })
+      resolver(
+        %{
+          {"voice.example.test", :naptr} => {:error, :nxdomain}
+        },
+        parent
+      )
 
     assert {:error, :nxdomain} =
              Discovery.resolve("sip:600@voice.example.test", resolver: resolver)
+
+    assert_received {:query, "voice.example.test", :naptr}
+    refute_received {:query, "_sip._udp.voice.example.test", :srv}
+    refute_received {:query, "_sip._tcp.voice.example.test", :srv}
+    refute_received {:query, "_sips._tcp.voice.example.test", :srv}
+    refute_received {:query, "voice.example.test", :a}
+    refute_received {:query, "voice.example.test", :aaaa}
   end
 
   test "the secure branch never falls back to plaintext" do
