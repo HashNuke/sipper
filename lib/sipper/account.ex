@@ -351,6 +351,17 @@ defmodule Sipper.Account do
     end
   end
 
+  def handle_info({:sipper_request, ref, request}, state) do
+    case Map.fetch(state.pending, ref) do
+      {:ok, pending} ->
+        carry = request_carry_from(request, state, pending.uri)
+        {:noreply, update_pending(state, ref, %{pending | carry: carry})}
+
+      :error ->
+        {:noreply, state}
+    end
+  end
+
   def handle_info({:flow_call_id, ref, call_id}, state) do
     calls =
       case Map.fetch(state.calls, ref) do
@@ -538,6 +549,21 @@ defmodule Sipper.Account do
 
   defp send_options(_uri, [], _owner, _opts, _state) do
     {:error, Error.new(:no_route, :route)}
+  end
+
+  @spec request_carry_from(Sipper.Message.t(), t(), binary()) :: keyword()
+  defp request_carry_from(request, state, uri) do
+    {cseq, _method} = Message.cseq(request)
+
+    [
+      call_id: Message.call_id(request),
+      cseq: cseq,
+      from_tag: Message.from_tag(request),
+      from_uri: state.aor,
+      to_uri: uri,
+      credentials: state.credentials,
+      tls_reference: state.tls_reference
+    ]
   end
 
   @spec request_carry(t(), reference(), binary(), keyword()) :: keyword()

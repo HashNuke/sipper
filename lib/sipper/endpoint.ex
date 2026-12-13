@@ -1091,6 +1091,7 @@ defmodule Sipper.Endpoint do
 
       new_ref = record.ref
       new_key = {Message.top_via_branch(request), request.method}
+      send(record.pid, {:sipper_request, new_ref, request})
 
       rejected =
         if challenge.stale do

@@ -164,6 +164,7 @@ defmodule Sipper.Protocol.ManagedAccountTest do
 
     second = accepting |> Peer.requests() |> hd()
     assert Message.get(second, "Authorization") == nil
+    assert Message.cseq(second) == {2, "OPTIONS"}
   end
 
   test "a failed destination is suppressed for the next probe" do

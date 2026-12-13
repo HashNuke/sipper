@@ -190,6 +190,15 @@ defmodule Sipper.CallFlow do
 
   @impl true
   @spec handle_info(term(), t()) :: {:noreply, t()}
+  def handle_info({:sipper_request, ref, request}, state) do
+    if ref == state.invite_ref do
+      {cseq, _method} = Message.cseq(request)
+      {:noreply, %{state | invite: request, invite_cseq: cseq}}
+    else
+      {:noreply, state}
+    end
+  end
+
   def handle_info({:sipper, ref, event}, state) do
     case Map.fetch(state.pending, ref) do
       :error -> {:noreply, state}
