@@ -21,27 +21,28 @@ defmodule Sipper.Transport.UDP do
   Returns `{:ok, {ip, port}}` or `{:error, reason}` when the fallback sent-by
   host is not a literal address.
   """
-  def response_destination(%Message{} = response, {source_ip, source_port}) do
-    via = response |> Message.top_via_value() |> Message.parse_via()
+  def response_destination(%Message{} = response, source) do
+    case Message.top_via_value(response) do
+      nil -> {:error, :missing_via}
+      value -> destination_for_via(Message.parse_via(value), source)
+    end
+  end
 
+  defp destination_for_via(nil, _source), do: {:error, :missing_via}
+
+  defp destination_for_via(via, {source_ip, source_port}) do
     cond do
-      via == nil ->
-        {:error, :missing_via}
+      via.params["maddr"] != nil -> {:error, :multicast_not_supported}
+      via.params["received"] != nil -> destination_from_received(via, source_ip, source_port)
+      same_host?(via.host, source_ip) -> literal_or_source(via, source_ip)
+      true -> {:ok, {source_ip, via.port}}
+    end
+  end
 
-      via.params["maddr"] != nil ->
-        {:error, :multicast_not_supported}
-
-      via.params["received"] != nil ->
-        destination_from_received(via, source_ip, source_port)
-
-      same_host?(via.host, source_ip) ->
-        case parse_ip(via.host) do
-          {:ok, ip} -> {:ok, {ip, via.port}}
-          _ -> {:ok, {source_ip, via.port}}
-        end
-
-      true ->
-        {:ok, {source_ip, via.port}}
+  defp literal_or_source(via, source_ip) do
+    case parse_ip(via.host) do
+      {:ok, ip} -> {:ok, {ip, via.port}}
+      _ -> {:ok, {source_ip, via.port}}
     end
   end
 

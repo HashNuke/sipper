@@ -144,5 +144,20 @@ defmodule Sipper.Protocol.MessageTest do
     assert with_headers.headers == [{"subject", "hello"}]
 
     assert URI.parse("sip:[::1]bad") == nil
+    assert URI.parse("sip:[::1]").host == "::1"
+    assert URI.parse("sip:[::1]:5070").port == 5070
+  end
+
+  test "invalid header bytes and invalid UTF-8 return bounded errors" do
+    invalid_name =
+      "OPTIONS sip:b@example.com SIP/2.0\r\nVia: SIP/2.0/UDP 127.0.0.1;branch=z9hG4bK\r\n\xFF: x\r\n\r\n"
+
+    assert {:error, _reason} = Message.parse(invalid_name)
+
+    invalid_value =
+      <<"OPTIONS sip:b@example.com SIP/2.0\r\nVia: SIP/2.0/UDP 127.0.0.1;branch=z9hG4bK\r\nX-Test: ",
+        0xFF, "\r\n\r\n">>
+
+    refute match?({:ok, _, _}, Message.parse(invalid_value))
   end
 end

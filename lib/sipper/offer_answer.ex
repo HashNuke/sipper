@@ -1,0 +1,179 @@
+defmodule Sipper.OfferAnswer do
+  @moduledoc """
+  Offer/answer bookkeeping for one dialog negotiation.
+
+  RFC 3264 allows at most one outstanding offer per negotiation. Sipper keeps
+  the application's SDP bytes untouched, correlates an answer with the exchange
+  that produced it, suppresses duplicate answers and rolls back to the prior
+  agreed body when a change is rejected. Media interpretation stays outside
+  this module.
+  """
+
+  alias Sipper.Message
+
+  defstruct negotiation_id: nil,
+            agreed: nil,
+            agreed_content_type: nil,
+            pending: nil,
+            last: nil
+
+  @type direction :: :local | :remote
+
+  @type t :: %__MODULE__{
+          negotiation_id: term(),
+          agreed: binary() | nil,
+          agreed_content_type: binary() | nil,
+          pending: map() | nil,
+          last: map() | nil
+        }
+
+  @doc "Starts a negotiation, usually keyed by Call-ID and dialog tags."
+  def new(negotiation_id), do: %__MODULE__{negotiation_id: negotiation_id}
+
+  @doc "Records a local offer. Fails while another offer is outstanding."
+  def offer(state, exchange_id, body, content_type \\ nil)
+
+  def offer(%__MODULE__{pending: nil} = state, exchange_id, body, content_type) do
+    pending = pending(exchange_id, :local, body, content_type)
+    {:ok, %{state | pending: pending}}
+  end
+
+  def offer(%__MODULE__{pending: pending}, _exchange_id, _body, _content_type) do
+    {:error, {:offer_pending, pending.exchange_id}}
+  end
+
+  @doc """
+  Records an offer received from the peer, for example in a delayed-offer 200.
+
+  The application supplies the answer with `answer/4` and sends those exact
+  bytes.
+  """
+  def remote_offer(state, exchange_id, body, content_type \\ nil)
+
+  def remote_offer(%__MODULE__{pending: nil} = state, exchange_id, body, content_type) do
+    pending = pending(exchange_id, :remote, body, content_type)
+    {:ok, %{state | pending: pending}}
+  end
+
+  def remote_offer(%__MODULE__{pending: pending}, _exchange_id, _body, _content_type) do
+    {:error, {:offer_pending, pending.exchange_id}}
+  end
+
+  @doc "Applies a remote answer to the outstanding local offer."
+  def accept_answer(state, exchange_id, body, content_type \\ nil)
+
+  def accept_answer(%__MODULE__{pending: nil} = state, exchange_id, body, _content_type) do
+    if duplicate?(state, exchange_id, body) do
+      {:ok, state, body, :duplicate}
+    else
+      {:error, :no_pending_offer}
+    end
+  end
+
+  def accept_answer(%__MODULE__{} = state, exchange_id, body, content_type) do
+    pending = state.pending
+
+    case decide_answer(
+           pending.exchange_id,
+           exchange_id,
+           pending.direction == :local,
+           state.agreed,
+           pending.body,
+           body
+         ) do
+      {:apply, answer, _pending_body, _agreed} ->
+        state = %{
+          state
+          | pending: nil,
+            agreed: answer,
+            agreed_content_type: content_type,
+            last: %{exchange_id: exchange_id, body: answer}
+        }
+
+        {:ok, state, answer, :applied}
+
+      {:unexpected, _pending_body, _agreed} ->
+        {:error, :unexpected_answer}
+
+      {:unrelated, _pending_body, _agreed} ->
+        {:error, {:unrelated_answer, pending.exchange_id}}
+    end
+  end
+
+  @doc """
+  The production transition decision for an answer.
+
+  Kept as a separate pure function so the pending/agreed preservation rule can
+  be proved for arbitrary identities without relying only on a boolean helper.
+  """
+  def decide_answer(pending_id, answer_id, applies?, agreed, pending_body, answer_body) do
+    if matching_exchange?(pending_id, answer_id) do
+      if applies? do
+        {:apply, answer_body, pending_body, agreed}
+      else
+        {:unexpected, pending_body, agreed}
+      end
+    else
+      {:unrelated, pending_body, agreed}
+    end
+  end
+
+  @doc "Supplies the application's answer for a remote offer."
+  def answer(%__MODULE__{} = state, exchange_id, body, content_type \\ nil) do
+    case state.pending do
+      %{exchange_id: ^exchange_id, direction: :remote} ->
+        state = %{
+          state
+          | pending: nil,
+            agreed: body,
+            agreed_content_type: content_type,
+            last: %{exchange_id: exchange_id, body: body}
+        }
+
+        {:ok, state, body}
+
+      %{exchange_id: other} ->
+        {:error, {:unrelated_answer, other}}
+
+      nil ->
+        {:error, :no_pending_offer}
+    end
+  end
+
+  @doc """
+  Rejects a pending change and restores the previously agreed body.
+  """
+  def reject(%__MODULE__{} = state, exchange_id) do
+    case state.pending do
+      %{exchange_id: ^exchange_id} -> {:ok, %{state | pending: nil}}
+      %{exchange_id: other} -> {:error, {:unrelated_answer, other}}
+      nil -> {:ok, state}
+    end
+  end
+
+  @doc "Returns the outstanding offer, or nil."
+  def pending(%__MODULE__{pending: pending}), do: pending
+
+  @doc "Returns true while an offer awaits an answer."
+  def pending?(%__MODULE__{pending: pending}), do: not is_nil(pending)
+
+  @doc "Compares an exchange identity against the pending one."
+  def matching_exchange?(pending_id, exchange_id), do: pending_id == exchange_id
+
+  @doc """
+  Extracts the opaque body bytes from a message without interpreting them.
+  """
+  def body(%Message{body: body}), do: body
+
+  @doc "Returns true when a message carries a body."
+  def body?(%Message{body: body}), do: byte_size(body) > 0
+
+  defp pending(exchange_id, direction, body, content_type) do
+    %{exchange_id: exchange_id, direction: direction, body: body, content_type: content_type}
+  end
+
+  defp duplicate?(%__MODULE__{last: %{exchange_id: id, body: body}}, exchange_id, body),
+    do: id == exchange_id
+
+  defp duplicate?(_state, _exchange_id, _body), do: false
+end

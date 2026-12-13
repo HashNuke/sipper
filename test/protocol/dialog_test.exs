@@ -135,6 +135,57 @@ defmodule Sipper.Protocol.DialogTest do
     assert Enum.all?(acks, &(Message.encode(&1) == Message.encode(ack)))
   end
 
+  test "ACK to a SIPS Contact is rejected without a datagram" do
+    peer =
+      TestLoopbackPeer.start(fn request ->
+        Message.response(request, 200, "OK", [{"Contact", "<sips:600@127.0.0.1:5061>"}])
+        |> Message.put("To", "<sip:600@127.0.0.1>;tag=peer")
+      end)
+
+    {:ok, client} = Client.start_link(ip: {127, 0, 0, 1})
+
+    {:ok, ref} =
+      Client.invite(client, "sip:600@127.0.0.1:#{peer.port}", from_uri: "sip:a@127.0.0.1")
+
+    assert {:ok, response} = Client.await(ref, 1_000)
+    assert {:error, :sips_not_supported} = Client.ack(client, ref, response)
+
+    Process.sleep(100)
+    refute Enum.any?(TestLoopbackPeer.requests(peer), &(&1.method == "ACK"))
+  end
+
+  test "Timer M expiry purges cached fork ACKs" do
+    {:ok, agent} = Agent.start_link(fn -> 0 end)
+
+    peer =
+      TestLoopbackPeer.start(fn request ->
+        Message.response(request, 200, "OK", [
+          {"Contact", "<sip:600@127.0.0.1:#{Agent.get(agent, & &1)}>"}
+        ])
+        |> Message.put("To", "<sip:600@127.0.0.1>;tag=peer")
+      end)
+
+    Agent.update(agent, fn _ -> peer.port end)
+
+    {:ok, client} = Client.start_link(ip: {127, 0, 0, 1}, t1: 10)
+
+    {:ok, ref} =
+      Client.invite(client, "sip:600@127.0.0.1:#{peer.port}", from_uri: "sip:a@127.0.0.1")
+
+    assert {:ok, response} = Client.await(ref, 1_000)
+    assert {:ok, _} = Client.ack(client, ref, response)
+    assert map_size(:sys.get_state(client).acks) == 1
+
+    Process.sleep(700)
+    assert :sys.get_state(client).acks == %{}
+
+    before = TestLoopbackPeer.requests(peer) |> Enum.count(&(&1.method == "ACK"))
+    TestLoopbackPeer.send_message(peer, response)
+    Process.sleep(100)
+    after_count = TestLoopbackPeer.requests(peer) |> Enum.count(&(&1.method == "ACK"))
+    assert after_count == before
+  end
+
   defp invite_request do
     Message.request("INVITE", "sip:600@127.0.0.1:15060")
     |> Message.add("Via", "SIP/2.0/UDP 127.0.0.1:5060;rport;branch=z9hG4bK-dialog")

@@ -45,6 +45,14 @@ defmodule Sipper.Auth do
     |> Enum.filter(fn credential -> Map.get(credential, :scope) in [nil, scope] end)
   end
 
+  defp credentials_for(credentials, scope, realm) do
+    credentials
+    |> credential_list()
+    |> Enum.filter(fn credential ->
+      Map.get(credential, :scope) in [nil, scope] and Map.get(credential, :realm) in [nil, realm]
+    end)
+  end
+
   defp credential_list(credentials) when is_map(credentials), do: [credentials]
 
   defp credential_list(credentials) when is_list(credentials) do
@@ -102,14 +110,20 @@ defmodule Sipper.Auth do
         opts \\ []
       ) do
     with scope when not is_nil(scope) <- scope(status),
-         {:ok, challenge} <- select(challenges(response, scope), credentials, scope) do
+         {:ok, challenge} <- select(challenges(response, scope), credentials, scope),
+         scoped_credentials = credentials_for(credentials, scope, challenge.realm),
+         true <- scoped_credentials != [] do
       counts = opts[:counts] || %{}
       key = {scope, challenge.realm, challenge.nonce}
       nc = if challenge.stale, do: 1, else: Map.get(counts, key, 0) + 1
       cnonce = opts[:cnonce] || :crypto.strong_rand_bytes(16) |> Base.encode16(case: :lower)
       body = opts[:body] || request.body
 
-      case Digest.authorization(challenge, credentials, request.method, request.request_uri,
+      case Digest.authorization(
+             challenge,
+             scoped_credentials,
+             request.method,
+             request.request_uri,
              cnonce: cnonce,
              nc: nc,
              body: body
@@ -148,28 +162,26 @@ defmodule Sipper.Auth do
         request
 
       via ->
-        {main, params} = Message.parameters(via)
+        [main | params] = Message.split_unquoted(via, ?;)
 
-        params = set_branch(params, branch)
-        Message.put(request, "Via", main <> format_params(params))
+        {params, replaced?} = Enum.map_reduce(params, false, &replace_branch(&1, &2, branch))
+
+        params = if replaced?, do: params, else: params ++ ["branch=" <> branch]
+        Message.put(request, "Via", Enum.join([main | params], ";"))
     end
   end
 
-  defp set_branch(params, branch) do
-    params =
-      Enum.map(params, fn {name, value} ->
-        if branch_name?(name), do: {"branch", branch}, else: {name, value}
-      end)
-
-    if Enum.any?(params, fn {name, _} -> branch_name?(name) end),
-      do: params,
-      else: params ++ [{"branch", branch}]
+  defp replace_branch(param, replaced?, branch) do
+    if branch_parameter?(param), do: {"branch=" <> branch, true}, else: {param, replaced?}
   end
 
-  defp branch_name?(name), do: String.downcase(name) == "branch"
-
-  defp format_params(params) do
-    Enum.map_join(params, "", fn {name, value} -> ";#{name}=#{value}" end)
+  defp branch_parameter?(param) do
+    param
+    |> String.split("=", parts: 2)
+    |> hd()
+    |> String.trim()
+    |> String.downcase()
+    |> Kernel.==("branch")
   end
 
   defp put_auth_header(request, :origin, value) do

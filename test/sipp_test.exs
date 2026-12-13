@@ -1,0 +1,148 @@
+defmodule Sipper.SIPp.RaceTest do
+  @moduledoc """
+  Scripted SIPp races. Run explicitly with `mix test --only sipp`.
+  """
+
+  use ExUnit.Case, async: false
+
+  alias Sipper.{Client, Message}
+
+  @moduletag :sipp
+
+  test "CANCEL races a final 200 and the dialog is still acknowledged and ended" do
+    port = free_port()
+    sipp = start_sipp("uas_cancel_race.xml", port)
+
+    {:ok, client} = Client.start_link(ip: {127, 0, 0, 1})
+
+    {:ok, ref} =
+      Client.invite(client, "sip:600@127.0.0.1:#{port}", from_uri: "sip:sipper@127.0.0.1")
+
+    assert {:ok, %{status: 180}} = await_response(ref, 180, 5_000)
+
+    {:ok, cancel_ref} = Client.cancel(client, ref)
+    assert {:ok, %{status: 200}} = await_final(cancel_ref, 5_000)
+    assert {:ok, %{status: 200} = response} = await_final(ref, 5_000)
+
+    assert {:ok, %{dialog: dialog, ack: ack}} = Client.ack(client, ref, response)
+    assert Message.get(ack, "Via") =~ "branch=z9hG4bK"
+    assert Message.get(ack, "To") =~ "tag=sipp"
+
+    {:ok, bye_ref} = Client.bye(client, dialog)
+    assert {:ok, %{status: 200}} = await_final(bye_ref, 5_000)
+
+    assert {0, _output} = wait_sipp(sipp, 10_000)
+  end
+
+  test "forked 2xx responses are each acknowledged and each dialog can be ended" do
+    port = free_port()
+    sipp = start_sipp("uas_fork_2xx.xml", port)
+
+    {:ok, client} = Client.start_link(ip: {127, 0, 0, 1})
+
+    {:ok, ref} =
+      Client.invite(client, "sip:600@127.0.0.1:#{port}", from_uri: "sip:sipper@127.0.0.1")
+
+    responses = collect_successes(ref, 2, [])
+    assert length(responses) == 2
+    assert responses |> Enum.map(&Message.to_tag/1) |> Enum.sort() == ["fork-a", "fork-b"]
+
+    calls =
+      Enum.map(responses, fn response ->
+        assert {:ok, %{dialog: dialog, ack: ack}} = Client.ack(client, ref, response)
+        assert Message.get(ack, "To") =~ "tag=#{dialog.remote_tag}"
+        assert ack.request_uri == dialog.remote_target
+        dialog
+      end)
+
+    for dialog <- calls do
+      {:ok, bye_ref} = Client.bye(client, dialog)
+      assert {:ok, %{status: 200}} = await_final(bye_ref, 5_000)
+    end
+
+    assert {0, _output} = wait_sipp(sipp, 10_000)
+  end
+
+  defp collect_successes(_ref, 0, acc), do: Enum.reverse(acc)
+
+  defp collect_successes(ref, remaining, acc) do
+    case await_final(ref, 5_000) do
+      {:ok, %{status: 200} = response} -> collect_successes(ref, remaining - 1, [response | acc])
+      other -> flunk("expected 2xx, got #{inspect(other)}")
+    end
+  end
+
+  defp await_final(ref, timeout) do
+    case Client.await_event(ref, timeout) do
+      {:ok, {:response, %{status: status} = response}} when status >= 200 -> {:ok, response}
+      {:ok, {:response, _provisional}} -> await_final(ref, timeout)
+      other -> other
+    end
+  end
+
+  defp await_response(ref, status, timeout) do
+    case Client.await_event(ref, timeout) do
+      {:ok, {:response, %{status: ^status} = response}} -> {:ok, response}
+      {:ok, {:response, _other}} -> await_response(ref, status, timeout)
+      other -> other
+    end
+  end
+
+  defp start_sipp(scenario, port) do
+    sipp = System.find_executable("sipp") || flunk("sipp is not installed")
+    path = Path.expand("sipp/#{scenario}", __DIR__)
+
+    args = [
+      "-sf",
+      path,
+      "-i",
+      "127.0.0.1",
+      "-bind_local",
+      "-ci",
+      "127.0.0.1",
+      "-cp",
+      "0",
+      "-p",
+      Integer.to_string(port),
+      "-m",
+      "1",
+      "-nostdin",
+      "-timeout",
+      "20s",
+      "-timeout_error"
+    ]
+
+    port_ref =
+      Port.open({:spawn_executable, sipp}, [
+        :binary,
+        :exit_status,
+        :stderr_to_stdout,
+        args: args
+      ])
+
+    Process.sleep(300)
+    port_ref
+  end
+
+  defp wait_sipp(port, timeout) do
+    wait_sipp(port, timeout, "")
+  end
+
+  defp wait_sipp(port, timeout, output) do
+    receive do
+      {^port, {:data, data}} -> wait_sipp(port, timeout, output <> data)
+      {^port, {:exit_status, status}} -> {status, output}
+    after
+      timeout ->
+        Port.close(port)
+        {:timeout, output}
+    end
+  end
+
+  defp free_port do
+    {:ok, socket} = :gen_udp.open(0, [:binary, active: false, ip: {127, 0, 0, 1}])
+    {:ok, port} = :inet.port(socket)
+    :gen_udp.close(socket)
+    port
+  end
+end

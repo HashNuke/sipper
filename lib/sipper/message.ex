@@ -112,8 +112,15 @@ defmodule Sipper.Message do
 
   @doc "Returns the canonical lower-case form of a header name."
   def normalize_name(name) when is_binary(name) do
-    down = String.downcase(name)
+    down = ascii_downcase(name)
     Map.get(@compact, down, down)
+  end
+
+  @doc false
+  def ascii_downcase(binary) when is_binary(binary) do
+    for <<byte <- binary>>, into: <<>> do
+      <<if(byte in ?A..?Z, do: byte + 32, else: byte)>>
+    end
   end
 
   @doc "Returns the first value for `name`, or nil."
@@ -282,6 +289,12 @@ defmodule Sipper.Message do
 
   @doc "Parses one SIP message from a binary."
   def parse(data, opts \\ []) when is_binary(data) do
+    do_parse(data, opts)
+  rescue
+    ArgumentError -> {:error, :malformed_encoding}
+  end
+
+  defp do_parse(data, opts) do
     framing = Keyword.get(opts, :framing, :stream)
 
     with :ok <- check_pending(data, opts),
@@ -425,8 +438,11 @@ defmodule Sipper.Message do
 
   defp trim_ows(value), do: String.replace(value, ~r/^[ \t]+|[ \t]+$/u, "")
 
-  defp valid_header_name?(name),
-    do: not String.match?(name, ~r/[\x00-\x20\x7f()<>@,;:\\"\/\[\]?={}]/u)
+  defp valid_header_name?(name) do
+    Enum.all?(:binary.bin_to_list(name), fn byte ->
+      byte in ?a..?z or byte in ?A..?Z or byte in ?0..?9 or byte in ~c"-._!%*+`'~"
+    end)
+  end
 
   defp build(start_line, headers, body_part, framing, opts) do
     with {:ok, fields} <- start_line_fields(start_line),
@@ -554,10 +570,22 @@ defmodule Sipper.Message do
         |> add("Call-ID", get(request, "Call-ID"))
         |> add("CSeq", "#{number} ACK")
 
-      Enum.reduce(get_all(request, "Route"), ack, fn route, acc ->
-        add(acc, "Route", route)
-      end)
+      ack =
+        Enum.reduce(get_all(request, "Route"), ack, fn route, acc ->
+          add(acc, "Route", route)
+        end)
+
+      copy_auth_headers(request, ack)
     end
+  end
+
+  defp copy_auth_headers(source, target) do
+    Enum.reduce(["Authorization", "Proxy-Authorization"], target, fn name, acc ->
+      case get(source, name) do
+        nil -> acc
+        value -> add(acc, name, value)
+      end
+    end)
   end
 
   @doc "Serializes a message, replacing or adding Content-Length for the body."

@@ -1,0 +1,33 @@
+defmodule Sipper.RegistrationPolicy do
+  @moduledoc """
+  Pure registration retry and expiry decisions from RFC 3261 section 10.
+  """
+
+  @doc """
+  Decides whether a 423 Min-Expires response permits a retry.
+
+  A removal (requested expiry 0) is never converted into a positive
+  registration. A retry only happens when the server's minimum is larger than
+  the requested interval.
+  """
+  def next_expiry(_current, _min_expires, 0), do: :error
+
+  def next_expiry(current, min_expires, _requested)
+      when is_integer(min_expires) and min_expires > current,
+      do: {:retry, min_expires}
+
+  def next_expiry(_current, _min_expires, _requested), do: :error
+
+  @doc """
+  Chooses the binding expiry for the Contact that matches our registration.
+
+  The Contact expires parameter is authoritative for that binding; otherwise
+  the response Expires value applies.
+  """
+  def binding_expiry(global_expires, nil), do: global_expires
+  def binding_expiry(_global_expires, contact_expires), do: contact_expires
+
+  @doc "Registration lifecycle state after a final 200."
+  def state(0), do: :inactive
+  def state(_expires), do: :active
+end

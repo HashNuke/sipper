@@ -29,50 +29,25 @@ defmodule Sipper.URI do
       {main, header_part} = split_headers(after_user)
       {user, password} = split_password(userinfo)
       {hostport, params} = Message.parameters(main)
-      {host, port} = Message.split_host_port(hostport, nil)
 
-      if valid_host?(host) do
-        %__MODULE__{
-          scheme: scheme,
-          user: user,
-          password: password,
-          host: host,
-          port: port,
-          params: params,
-          headers: parse_headers(header_part),
-          raw: value
-        }
+      case split_hostport(hostport) do
+        {:ok, host, port} ->
+          %__MODULE__{
+            scheme: scheme,
+            user: user,
+            password: password,
+            host: host,
+            port: port,
+            params: params,
+            headers: parse_headers(header_part),
+            raw: value
+          }
+
+        :error ->
+          nil
       end
     else
       _ -> nil
-    end
-  end
-
-  defp valid_host?(""), do: false
-
-  defp valid_host?("[" <> rest = host) do
-    case :binary.split(rest, "]") do
-      [inner, ""] ->
-        case :inet.parse_address(String.to_charlist(inner)) do
-          {:ok, address} -> tuple_size(address) == 8
-          _ -> false
-        end
-
-      _ ->
-        _ = host
-        false
-    end
-  end
-
-  defp valid_host?(host) do
-    not String.contains?(host, [":", "@", " ", "\t", "[", "]"])
-  end
-
-  @doc "Parses a URI, raising for invalid input."
-  def parse!(value) do
-    case parse(value) do
-      nil -> raise ArgumentError, "invalid SIP URI: #{inspect(value)}"
-      uri -> uri
     end
   end
 
@@ -117,6 +92,57 @@ defmodule Sipper.URI do
         [name] -> {name, nil}
       end
     end)
+  end
+
+  defp split_hostport("[" <> rest) do
+    case :binary.split(rest, "]") do
+      [inner, ""] ->
+        if ipv6?(inner), do: {:ok, inner, nil}, else: :error
+
+      [inner, ":" <> port] ->
+        with true <- ipv6?(inner),
+             {:ok, port} <- parse_port(port) do
+          {:ok, inner, port}
+        else
+          _ -> :error
+        end
+
+      _ ->
+        :error
+    end
+  end
+
+  defp split_hostport(hostport) do
+    case String.split(hostport, ":", parts: 2) do
+      [host, port] ->
+        with true <- valid_plain_host?(host),
+             {:ok, port} <- parse_port(port) do
+          {:ok, host, port}
+        else
+          _ -> :error
+        end
+
+      [host] ->
+        if valid_plain_host?(host), do: {:ok, host, nil}, else: :error
+    end
+  end
+
+  defp ipv6?(host) do
+    case :inet.parse_address(String.to_charlist(host)) do
+      {:ok, address} -> tuple_size(address) == 8
+      _ -> false
+    end
+  end
+
+  defp valid_plain_host?(host) do
+    host != "" and not String.contains?(host, [":", "@", " ", "\t", "[", "]"])
+  end
+
+  defp parse_port(port) do
+    case Integer.parse(port) do
+      {number, ""} when number in 1..65_535 -> {:ok, number}
+      _ -> :error
+    end
   end
 
   @doc "Returns the effective port, applying the scheme default."

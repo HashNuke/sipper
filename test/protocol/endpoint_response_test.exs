@@ -81,6 +81,50 @@ defmodule Sipper.Protocol.EndpointResponseTest do
     assert {:ok, {:timeout, :timer_f}} = Client.await(ref, 2_000)
   end
 
+  test "a response without Via is dropped and the endpoint stays alive" do
+    peer =
+      TestLoopbackPeer.start(fn request ->
+        branch = Message.top_via_branch(request)
+        cseq = Message.get(request, "CSeq")
+
+        raw =
+          "SIP/2.0 200 OK\r\n" <>
+            "From: #{Message.get(request, "From")}\r\n" <>
+            "To: #{Message.get(request, "To")}\r\n" <>
+            "Call-ID: #{Message.call_id(request)}\r\n" <>
+            "CSeq: #{cseq}\r\n" <>
+            "X-Branch: #{branch}\r\n" <>
+            "Content-Length: 0\r\n\r\n"
+
+        good = Message.response(request, 200, "OK", [])
+        {:replies, [{:raw, raw}, good], fn _ -> nil end}
+      end)
+
+    {:ok, client} = Client.start_link(ip: {127, 0, 0, 1})
+
+    {:ok, ref} =
+      Client.options(client, "sip:600@127.0.0.1:#{peer.port}", from_uri: "sip:a@127.0.0.1")
+
+    assert {:ok, %{status: 200}} = Client.await(ref, 1_000)
+    assert Process.alive?(client)
+  end
+
+  test "SIPS targets and explicit destinations are rejected without a datagram" do
+    peer = TestLoopbackPeer.start(fn request -> Message.response(request, 200, "OK", []) end)
+    {:ok, client} = Client.start_link(ip: {127, 0, 0, 1})
+
+    assert {:error, :sips_not_supported} =
+             Client.options(client, "sips:127.0.0.1:#{peer.port}", from_uri: "sip:a@127.0.0.1")
+
+    message = Message.request("OPTIONS", "sips:127.0.0.1:#{peer.port}")
+
+    assert {:error, :sips_not_supported} =
+             Client.request_message(client, message, destination: {{127, 0, 0, 1}, peer.port})
+
+    Process.sleep(100)
+    assert TestLoopbackPeer.requests(peer) == []
+  end
+
   defp via_port(via) do
     via |> Message.parse_via() |> Map.fetch!(:port)
   end
