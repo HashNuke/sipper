@@ -23,5 +23,36 @@ defmodule Sipper.Laws.OfferAnswerTest do
         simp [heq] at *
       """
     )
+
+    law(
+      unrelated_answer_preserves_pending_state(
+        pending_id,
+        answer_id,
+        applies?,
+        agreed,
+        pending,
+        answer
+      ),
+      requires: pending_id != answer_id,
+      ensures:
+        OfferAnswer.decide_answer(
+          pending_id,
+          answer_id,
+          applies?,
+          agreed,
+          pending,
+          answer
+        ) == {:unrelated, pending, agreed},
+      proof: ~LEAN"""
+      simp only [«unrelated_answer_preserves_pending_state:requires/6»,
+        Lynx.Term.true] at requires
+      simp only [«unrelated_answer_preserves_pending_state:ensures/6»,
+        Elixir.Sipper.OfferAnswer.«decide_answer/6»,
+        Elixir.Sipper.OfferAnswer.«matching_exchange?/2»]
+      simp only [Erlang.erlang.«/=/2», Erlang.erlang.«==/2»] at *
+      by_cases heq : Lynx.Term.compare (pending_id.fuel answer_id) pending_id answer_id = Ordering.eq <;>
+        simp [heq] at *
+      """
+    )
   end
 end

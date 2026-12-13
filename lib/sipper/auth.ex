@@ -52,7 +52,7 @@ defmodule Sipper.Auth do
   end
 
   @spec filter_scope(credentials(), scope() | nil) :: [credential()]
-  defp filter_scope(credentials, nil), do: credentials
+  defp filter_scope(credentials, nil), do: credential_list(credentials)
 
   defp filter_scope(credentials, scope) do
     credentials

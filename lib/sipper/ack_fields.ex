@@ -9,7 +9,7 @@ defmodule Sipper.AckFields do
 
   @type headers :: [{binary(), binary()}]
   @type destination :: {:inet.ip_address(), :inet.port_number()}
-  @type fresh_ack :: {Sipper.Message.t(), destination()} | :none
+  @type fresh_ack :: {Sipper.Message.t(), destination()} | :none | :fresh
   @type cached :: {Sipper.Message.t(), destination()} | nil
 
   @doc "Prepends the single top Via to an ACK header list."

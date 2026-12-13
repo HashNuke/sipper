@@ -125,18 +125,27 @@ defmodule Sipper.Transport.UDP do
   @spec destination_from_received(map(), :inet.ip_address(), :inet.port_number()) ::
           {:ok, {:inet.ip_address(), integer()}}
   defp destination_from_received(via, source_ip, source_port) do
-    case parse_ip(via.params["received"]) do
-      {:ok, received_ip} ->
-        port =
-          case parse_port(via.params["rport"]) do
-            nil -> via.port || source_port
-            port -> port
-          end
+    received = via.params["received"]
+    port = parse_port(via.params["rport"]) || via.port || source_port
+    source = format_ip(source_ip)
 
-        {:ok, {received_ip, port}}
+    case choose_destination(received, port, via.host, via.port, source) do
+      {:ok, {host, chosen_port}} ->
+        case parse_ip(host) do
+          {:ok, ip} -> {:ok, {ip, chosen_port}}
+          _ -> {:ok, {source_ip, source_port}}
+        end
+    end
+  end
 
-      _ ->
-        {:ok, {source_ip, source_port}}
+  @doc "The production rport/received destination decision."
+  @spec choose_destination(binary() | nil, integer() | nil, binary(), integer(), binary()) ::
+          {:ok, {binary(), integer()}}
+  def choose_destination(received, rport, sent_host, sent_port, source_host) do
+    cond do
+      received != nil and rport != nil -> {:ok, {received, rport}}
+      sent_host == source_host -> {:ok, {sent_host, sent_port}}
+      true -> {:ok, {source_host, sent_port}}
     end
   end
 

@@ -120,14 +120,16 @@ defmodule Sipper.OfferAnswer do
           | {:unexpected, term(), term()}
           | {:apply, term(), term(), term()}
   def decide_answer(pending_id, answer_id, applies?, agreed, pending_body, answer_body) do
-    if matching_exchange?(pending_id, answer_id) do
-      if applies? do
-        {:apply, answer_body, pending_body, agreed}
-      else
-        {:unexpected, pending_body, agreed}
-      end
-    else
-      {:unrelated, pending_body, agreed}
+    case matching_exchange?(pending_id, answer_id) do
+      false ->
+        {:unrelated, pending_body, agreed}
+
+      true ->
+        if applies? do
+          {:apply, answer_body, pending_body, agreed}
+        else
+          {:unexpected, pending_body, agreed}
+        end
     end
   end
 
@@ -168,7 +170,6 @@ defmodule Sipper.OfferAnswer do
 
   @doc "Returns the outstanding offer, or nil."
   @spec pending(t()) :: map() | nil
-  @spec pending(term(), :local | :remote, binary(), binary() | nil) :: map()
   def pending(%__MODULE__{pending: pending}), do: pending
 
   @doc "Returns true while an offer awaits an answer."

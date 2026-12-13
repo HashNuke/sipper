@@ -68,5 +68,27 @@ defmodule Sipper.Laws.TransactionTest do
         simp [heq] at *
       """
     )
+
+    law(timer_d_udp_is_at_least_32_seconds(t1),
+      requires: is_integer(t1) and t1 > 0,
+      ensures: Transaction.timer_d(false, t1) >= 32_000,
+      proof: ~LEAN"""
+      simp only [«timer_d_udp_is_at_least_32_seconds:requires/1», Lynx.Term.true,
+        Lynx.Except.andAlso_eq_true] at requires
+      cases t1 <;> simp [Erlang.erlang.«is_integer/1», Lynx.Term.true, Lynx.Term.false] at requires
+      simp [«timer_d_udp_is_at_least_32_seconds:ensures/1»,
+        Elixir.Sipper.Transaction.«timer_d/2»]
+      omega
+      """
+    )
+
+    law(timer_d_reliable_is_zero(t1),
+      requires: is_integer(t1) and t1 > 0,
+      ensures: Transaction.timer_d(true, t1) == 0,
+      proof: ~LEAN"""
+      simp [«timer_d_reliable_is_zero:ensures/1»,
+        Elixir.Sipper.Transaction.«timer_d/2»]
+      """
+    )
   end
 end

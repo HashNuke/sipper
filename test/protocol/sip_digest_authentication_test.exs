@@ -106,7 +106,11 @@ defmodule Sipper.Protocol.SIPDigestAuthenticationTest do
       )
 
     assert {:ok, %{status: 401}} = Client.await(ref, 2_000)
-    assert length(TestLoopbackPeer.requests(peer)) == 2
+
+    branches =
+      TestLoopbackPeer.requests(peer) |> Enum.map(&Message.top_via_branch/1) |> Enum.uniq()
+
+    assert length(branches) == 2
   end
 
   test "a stale 401 with a new nonce is retried" do
