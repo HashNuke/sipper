@@ -247,7 +247,9 @@ defmodule Sipper.Account do
   @impl true
   @spec init({:config, map()}) :: {:ok, t()} | {:stop, Error.t()}
   def init({:config, config}) do
-    with {:ok, endpoints} <- start_endpoints(config),
+    nonce_store = :ets.new(:sipper_nonce_counts, [:public, :set, read_concurrency: true])
+
+    with {:ok, endpoints} <- start_endpoints(config, nonce_store),
          {:ok, holder} <- start_holder(config.credentials) do
       endpoint = Map.fetch!(endpoints, config.transport)
 
@@ -545,18 +547,20 @@ defmodule Sipper.Account do
     end
   end
 
-  @spec start_endpoints(map()) :: {:ok, %{transport() => pid()}} | {:error, Error.t()}
-  defp start_endpoints(config) do
+  @spec start_endpoints(map(), :ets.tid()) ::
+          {:ok, %{transport() => pid()}} | {:error, Error.t()}
+  defp start_endpoints(config, nonce_store) do
     Enum.reduce_while(config.transports, {:ok, %{}}, fn transport, {:ok, acc} ->
-      case start_endpoint(config, transport) do
+      case start_endpoint(config, transport, nonce_store) do
         {:ok, endpoint} -> {:cont, {:ok, Map.put(acc, transport, endpoint)}}
         {:error, %Error{} = error} -> {:halt, {:error, error}}
       end
     end)
   end
 
-  @spec start_endpoint(map(), transport()) :: {:ok, pid()} | {:error, Error.t()}
-  defp start_endpoint(config, transport) do
+  @spec start_endpoint(map(), transport(), :ets.tid()) ::
+          {:ok, pid()} | {:error, Error.t()}
+  defp start_endpoint(config, transport, nonce_store) do
     endpoint_opts =
       [
         transport: transport,
@@ -567,7 +571,7 @@ defmodule Sipper.Account do
         t4: config.t4
       ] ++
         (config |> Map.take([:tls, :tls_reference, :tls_listen]) |> Map.to_list()) ++
-        [handler: self(), advertised: config.bind.advertised]
+        [handler: self(), advertised: config.bind.advertised, nonce_store: nonce_store]
 
     case Endpoint.start_link(endpoint_opts) do
       {:ok, endpoint} -> {:ok, endpoint}

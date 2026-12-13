@@ -30,6 +30,7 @@ defmodule Sipper.Endpoint do
             acks: %{},
             dialogs: %{},
             nonce_counts: %{},
+            nonce_store: nil,
             handler: nil,
             tls: [],
             tls_reference: nil,
@@ -180,6 +181,7 @@ defmodule Sipper.Endpoint do
       ip: ip,
       advertised: Keyword.get(opts, :advertised),
       port: port,
+      nonce_store: Keyword.get(opts, :nonce_store),
       listen_port: port,
       tls: Keyword.get(opts, :tls, []),
       tls_reference: Keyword.get(opts, :tls_reference),
@@ -298,6 +300,7 @@ defmodule Sipper.Endpoint do
           ip: ip,
           advertised: Keyword.get(opts, :advertised),
           port: bound_port,
+          nonce_store: Keyword.get(opts, :nonce_store),
           user_agent: Keyword.get(opts, :user_agent, "Sipper/0.1"),
           id_source: Keyword.get(opts, :id_source, &default_id/0),
           handler: Keyword.get(opts, :handler),
@@ -1206,6 +1209,26 @@ defmodule Sipper.Endpoint do
     end
   end
 
+  @spec merge_nonce_store(:ets.tid() | nil, map()) :: map()
+  defp merge_nonce_store(nil, counts), do: counts
+
+  defp merge_nonce_store(store, counts) do
+    :ets.foldl(
+      fn {key, value}, acc -> Map.update(acc, key, value, &max(&1, value)) end,
+      counts,
+      store
+    )
+  end
+
+  @spec store_nonce_counts(:ets.tid() | nil, map()) :: :ok
+  defp store_nonce_counts(nil, _counts), do: :ok
+
+  defp store_nonce_counts(store, counts) do
+    Enum.each(counts, fn {key, value} ->
+      :ets.insert(store, {key, value})
+    end)
+  end
+
   @spec auth_context(keyword()) :: map() | nil
   defp auth_context(opts) do
     case opts[:credentials] do
@@ -1243,7 +1266,9 @@ defmodule Sipper.Endpoint do
          challenge_key = {scope, challenge.realm},
          true <- challenge.stale or not MapSet.member?(auth.rejected, challenge_key),
          :ok <- retry_budget(attempts),
-         counts = Map.merge(auth.counts, state.nonce_counts, fn _key, a, b -> max(a, b) end),
+         counts =
+           Map.merge(auth.counts, state.nonce_counts, fn _key, a, b -> max(a, b) end),
+         counts = merge_nonce_store(state.nonce_store, counts),
          {:ok, request, counts, _meta} <-
            Sipper.Auth.retry_request(record.request, response, auth.credentials,
              branch: new_branch(state),
@@ -1252,6 +1277,8 @@ defmodule Sipper.Endpoint do
              body: record.request.body
            ),
          :ok <- check_signed_size(record, request) do
+      store_nonce_counts(state.nonce_store, counts)
+
       Enum.each(effects, fn
         {:deliver, _response} -> :ok
         effect -> run_client_effect(state, record, effect)

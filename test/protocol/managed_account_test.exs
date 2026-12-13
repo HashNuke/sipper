@@ -947,6 +947,56 @@ defmodule Sipper.Protocol.ManagedAccountTest do
     assert Peer.requests(peer) == []
   end
 
+  test "credential holders are isolated per account" do
+    variable1 = "SIPPER_TEST_ISO_1_#{System.unique_integer([:positive])}"
+    variable2 = "SIPPER_TEST_ISO_2_#{System.unique_integer([:positive])}"
+    System.put_env(variable1, "secret-one")
+    System.put_env(variable2, "secret-two")
+
+    on_exit(fn ->
+      System.delete_env(variable1)
+      System.delete_env(variable2)
+    end)
+
+    credential = fn variable, username ->
+      Sipper.Credential.new!(
+        scope: :origin,
+        realm: "lab",
+        username: username,
+        service: "sip:127.0.0.1",
+        source: {:env, variable}
+      )
+    end
+
+    peer1 = Peer.start(fn request -> Message.response(request, 200, "OK") end)
+    peer2 = Peer.start(fn request -> Message.response(request, 200, "OK") end)
+
+    {:ok, ua1} =
+      Sipper.start_link(
+        account: direct_account(peer1) ++ [credentials: [credential.(variable1, "600")]]
+      )
+
+    {:ok, ua2} =
+      Sipper.start_link(
+        account: direct_account(peer2) ++ [credentials: [credential.(variable2, "601")]]
+      )
+
+    holder1 = :sys.get_state(ua1).holder
+    holder2 = :sys.get_state(ua2).holder
+    assert is_pid(holder1) and is_pid(holder2)
+    assert holder1 != holder2
+
+    Process.exit(holder1, :kill)
+    Process.sleep(20)
+
+    assert {:ok, probe} = Sipper.options(ua2, "sip:600@127.0.0.1")
+    assert_receive {:sipper_options, ^probe, {:ok, 200}}, 2_000
+    assert Process.alive?(holder2)
+
+    assert :ok = Sipper.close(ua1)
+    assert :ok = Sipper.close(ua2)
+  end
+
   test "a raw managed credential is rejected before binding" do
     assert {:error, %Error{kind: :invalid_option, stage: :admit}} =
              Sipper.start_link(
@@ -1048,6 +1098,48 @@ defmodule Sipper.Protocol.ManagedAccountTest do
                    2_000
 
     assert Process.alive?(ua)
+  end
+
+  test "account-wide nonce counts advance across probes" do
+    variable = "SIPPER_TEST_NC_#{System.unique_integer([:positive])}"
+    System.put_env(variable, "secret-canary")
+    on_exit(fn -> System.delete_env(variable) end)
+
+    credential =
+      Sipper.Credential.new!(
+        scope: :origin,
+        realm: "lab",
+        username: "600",
+        service: "sip:127.0.0.1",
+        source: {:env, variable}
+      )
+
+    parent = self()
+
+    peer =
+      Peer.start(fn request ->
+        case Message.get(request, "Authorization") do
+          nil ->
+            Message.response(request, 401, "Unauthorized", [
+              {"WWW-Authenticate", "Digest realm=\"lab\", nonce=\"abc\", qop=\"auth\""}
+            ])
+
+          authorization ->
+            send(parent, {:authorization, authorization})
+            Message.response(request, 200, "OK")
+        end
+      end)
+
+    {:ok, ua} = Sipper.start_link(account: direct_account(peer) ++ [credentials: [credential]])
+
+    for expected <- ["nc=00000001", "nc=00000002"] do
+      assert {:ok, probe} = Sipper.options(ua, "sip:600@127.0.0.1")
+      assert_receive {:authorization, authorization}, 2_000
+      assert authorization =~ expected
+      assert_receive {:sipper_options, ^probe, {:ok, 200}}, 2_000
+    end
+
+    assert :ok = Sipper.close(ua)
   end
 
   test "a challenged then 503 exchange keeps the account alive" do
