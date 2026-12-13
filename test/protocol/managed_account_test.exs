@@ -272,8 +272,32 @@ defmodule Sipper.Protocol.ManagedAccountTest do
                    2_000
   end
 
-  test "a proxy challenge also advances CSeq without carrying credentials" do
-    challenged =
+  test "a 407 without a configured proxy is not retried" do
+    peer =
+      Peer.start(fn request ->
+        Message.response(request, 407, "Proxy Authentication Required", [
+          {"Proxy-Authenticate", "Digest realm=\"proxy-lab\", nonce=\"xyz\", qop=\"auth\""}
+        ])
+      end)
+
+    {:ok, ua} =
+      Sipper.start_link(
+        account: direct_account(peer, credentials: [username: "u", password: "p"])
+      )
+
+    assert {:ok, probe} = Sipper.options(ua, "sip:600@127.0.0.1")
+
+    assert_receive {:sipper_options, ^probe, {:error, %Error{kind: :auth_scope, status: 407}}},
+                   2_000
+
+    requests = Peer.requests(peer)
+    assert [request] = requests
+    assert Message.get(request, "Authorization") == nil
+    assert Message.get(request, "Proxy-Authorization") == nil
+  end
+
+  test "a 407 with a configured proxy retries with proxy credentials" do
+    peer =
       Peer.start(fn request ->
         case Process.get(:proxy_stage, 0) do
           0 ->
@@ -284,24 +308,26 @@ defmodule Sipper.Protocol.ManagedAccountTest do
             ])
 
           _ ->
-            Message.response(request, 503, "Service Unavailable")
+            Message.response(request, 200, "OK")
         end
       end)
 
-    accepting = Peer.start(fn request -> Message.response(request, 200, "OK") end)
-    resolver = two_candidate_resolver([challenged, accepting])
+    {:ok, ua} =
+      Sipper.start_link(
+        account:
+          direct_account(peer,
+            credentials: [username: "u", password: "p"],
+            outbound_proxy: "sip:proxy.example.test"
+          )
+      )
 
-    account =
-      resolver_account(resolver, t1: 10) ++ [credentials: [username: "u", password: "p"]]
-
-    {:ok, ua} = Sipper.start_link(account: account)
-    assert {:ok, probe} = Sipper.options(ua, "sip:600@voice.example.test")
+    assert {:ok, probe} = Sipper.options(ua, "sip:600@127.0.0.1")
     assert_receive {:sipper_options, ^probe, {:ok, 200}}, 2_000
 
-    second = accepting |> Peer.requests() |> hd()
+    [first, second] = Peer.requests(peer)
+    assert Message.get(first, "Proxy-Authorization") == nil
+    assert Message.get(second, "Proxy-Authorization") != nil
     assert Message.cseq(second) == {2, "OPTIONS"}
-    assert Message.get(second, "Authorization") == nil
-    assert Message.get(second, "Proxy-Authorization") == nil
   end
 
   test "the last 503 is reported when no candidate remains" do

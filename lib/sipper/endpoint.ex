@@ -1048,7 +1048,8 @@ defmodule Sipper.Endpoint do
           attempts: 0,
           counts: %{},
           signed: %{},
-          rejected: MapSet.new()
+          rejected: MapSet.new(),
+          allow_proxy?: Keyword.get(opts, :allow_proxy_auth, true)
         }
     end
   end
@@ -1061,6 +1062,7 @@ defmodule Sipper.Endpoint do
          true <- Enum.any?(effects, &match?({:deliver, ^response}, &1)),
          true <- Message.final_response?(response),
          scope when not is_nil(scope) <- Sipper.Auth.scope(response.status),
+         true <- scope != :proxy or auth.allow_proxy?,
          {:ok, challenge} <-
            Sipper.Auth.select(
              Sipper.Auth.challenges(response, scope),

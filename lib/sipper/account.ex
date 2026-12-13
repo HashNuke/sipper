@@ -64,6 +64,7 @@ defmodule Sipper.Account do
             session_timer: :disabled,
             registrar: nil,
             outbound: nil,
+            outbound_proxy: nil,
             closing: false,
             pending: %{},
             calls: %{},
@@ -219,6 +220,7 @@ defmodule Sipper.Account do
          tls_listen: Keyword.get(account, :tls_listen),
          registrar: Keyword.get(account, :registrar, "sip:#{uri.host}"),
          outbound: Keyword.get(account, :outbound),
+         outbound_proxy: Keyword.get(account, :outbound_proxy),
          session_timer: Keyword.get(account, :session_timer, :disabled),
          suppress_ttl: Keyword.get(account, :suppress_ttl, 30_000),
          t1: Keyword.get(account, :t1, 500),
@@ -463,7 +465,7 @@ defmodule Sipper.Account do
         retry_or_emit(ref, pending, 503, {:error, sip_error(response, :options)}, state)
 
       response.status in [401, 407] ->
-        emit(pending, {:error, auth_error(response, pending)})
+        emit(pending, {:error, auth_error(response, pending, state)})
         {:noreply, drop_pending(state, ref)}
 
       true ->
@@ -580,7 +582,8 @@ defmodule Sipper.Account do
         user: state.user,
         credentials: credentials,
         tls_reference: state.tls_reference,
-        notify_request: true
+        notify_request: true,
+        allow_proxy_auth: state.outbound_proxy != nil
       ] ++ carry(opts)
 
     case Endpoint.request(state.endpoint, "OPTIONS", uri, request_opts) do
@@ -775,9 +778,15 @@ defmodule Sipper.Account do
     Error.new(:sip_final, stage, status: response.status)
   end
 
-  @spec auth_error(Sipper.Message.t(), map()) :: Error.t()
-  defp auth_error(response, pending) do
-    kind = if pending.had_credentials, do: :auth_rejected, else: :auth_required
+  @spec auth_error(Sipper.Message.t(), map(), t()) :: Error.t()
+  defp auth_error(response, pending, state) do
+    kind =
+      cond do
+        response.status == 407 and state.outbound_proxy == nil -> :auth_scope
+        pending.had_credentials -> :auth_rejected
+        true -> :auth_required
+      end
+
     Error.new(kind, :authenticate, status: response.status)
   end
 
