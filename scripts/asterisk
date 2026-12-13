@@ -21,7 +21,7 @@ ready() {
 exec 8>"$state/server.lock"
 case ${1:-} in
   start|stop) flock -n -x 8 || { echo 'Asterisk fixture in use' >&2; exit 1; } ;;
-  test|status) flock -s 8 ;;
+  test|audio|status) flock -s 8 ;;
 esac
 
 case ${1:-} in
@@ -61,12 +61,13 @@ ACCOUNT
       if ready; then cli 'core show version'; exit 0; fi
       sleep 0.3
     done
-    docker logs --tail 30 "$name" >&2
+    echo 'Asterisk was not ready after 9 seconds. Inspect the local container privately.' >&2
     exit 1
     ;;
   stop) docker rm -f "$name" ;;
   status) cli 'core show version'; cli 'pjsip show transports'; ready ;;
-  test)
+  test|audio)
+    action=$1
     shift
     ready || { echo 'Start the shared fixture with scripts/asterisk start' >&2; exit 1; }
     for slot in {1..16}; do
@@ -79,11 +80,20 @@ ACCOUNT
       : "${SIPPER_ASTERISK_PASSWORD:?Missing lab credentials}"
       export SIPPER_ASTERISK_PASSWORD
       cd "$root"
-      mix test --only asterisk "$@"
+      if [[ "$action" == audio ]]; then
+        cli 'dialplan show 602@sipper' | grep -q 'Dial(PJSIP/' || {
+          echo 'Missing extension 602. Rebuild the fixture with stop and start when idle.' >&2
+          exit 1
+        }
+        cd dev/morse
+        uv run --no-project --python 3.12 --with pjsua2-python==2.15.1.post1 python receiver.py
+      else
+        mix test --only asterisk "$@"
+      fi
       exit 0
     done
     echo 'All 16 Asterisk accounts are busy' >&2
     exit 1
     ;;
-  *) echo 'Usage: scripts/asterisk {start|status|test [mix test args]|stop}' >&2; exit 2 ;;
+  *) echo 'Usage: scripts/asterisk {start|status|test [mix test args]|audio|stop}' >&2; exit 2 ;;
 esac
