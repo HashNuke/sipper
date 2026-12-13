@@ -306,7 +306,7 @@ defmodule Sipper.Account do
          {:ok, next_hop} <- validate_next_hop(account),
          {:ok, outbound_proxy} <- validate_outbound_proxy(account),
          {:ok, credentials} <- validate_credentials(account),
-         :ok <- validate_tls_profile(account, mode),
+         {:ok, tls} <- validate_tls(account, transport),
          :ok <- validate_discovery(account, routing, next_hop) do
       {:ok,
        %{
@@ -323,7 +323,7 @@ defmodule Sipper.Account do
          supported: supported_transports(account, routing, transport),
          transports: supported_transports(account, routing, transport),
          transport: transport,
-         tls: tls_options(account),
+         tls: tls,
          tls_pool_id: tls_pool_id(account),
          tls_reference: nil,
          tls_listen: Keyword.get(account, :tls_listen),
@@ -434,32 +434,18 @@ defmodule Sipper.Account do
 
   defp supported_transports(_account, _routing, transport), do: [transport]
 
-  @spec validate_tls_profile(keyword(), :public | :internal) :: :ok | {:error, Error.t()}
-  defp validate_tls_profile(_account, :internal), do: :ok
+  @spec validate_tls(keyword(), transport()) :: {:ok, keyword()} | {:error, Error.t()}
+  defp validate_tls(_account, transport) when transport != :tls, do: {:ok, []}
 
-  defp validate_tls_profile(account, :public) do
-    tls = Keyword.get(account, :tls, [])
+  defp validate_tls(account, :tls) do
+    tls = Keyword.get(account, :tls, trust: :system)
 
-    valid? =
-      is_list(tls) and Keyword.keyword?(tls) and
-        Enum.all?(tls, fn
-          {:trust, :system} ->
-            true
-
-          {:trust, {:cacertfile, path}} when is_binary(path) ->
-            true
-
-          {:client_identity, {:pem_files, cert, key}} ->
-            is_binary(cert) and is_binary(key)
-
-          _other ->
-            false
-        end)
-
-    if valid? do
-      :ok
+    with true <- is_list(tls) and Keyword.keyword?(tls),
+         true <- Enum.uniq_by(tls, &elem(&1, 0)) == tls,
+         {:ok, options} <- tls_records(tls) do
+      {:ok, options}
     else
-      {:error, Error.new(:invalid_option, :admit, summary: "invalid tls profile")}
+      _other -> {:error, Error.new(:invalid_option, :admit, summary: "invalid TLS options")}
     end
   end
 
@@ -481,17 +467,41 @@ defmodule Sipper.Account do
     end
   end
 
-  @spec tls_options(keyword()) :: keyword()
-  defp tls_options(account) do
-    account
-    |> Keyword.get(:tls, [])
-    |> Enum.flat_map(fn
-      {:trust, :system} -> []
-      {:trust, {:cacertfile, path}} when is_binary(path) -> [cacertfile: path]
-      {:trust, {:cacerts, certs}} when is_list(certs) -> [cacerts: certs]
-      {:client_identity, {:pem_files, cert, key}} -> [certfile: cert, keyfile: key]
-      other -> [other]
+  @spec tls_records(keyword()) :: {:ok, keyword()} | {:error, :invalid_tls}
+  defp tls_records(tls) do
+    Enum.reduce_while(tls, {:ok, []}, fn record, {:ok, acc} ->
+      case tls_record(record) do
+        {:ok, options} -> {:cont, {:ok, acc ++ options}}
+        :error -> {:halt, {:error, :invalid_tls}}
+      end
     end)
+  end
+
+  @spec tls_record(term()) :: {:ok, keyword()} | :error
+  defp tls_record({:trust, :system}) do
+    case system_roots() do
+      {:ok, roots} -> {:ok, [cacerts: roots]}
+      :error -> :error
+    end
+  end
+
+  defp tls_record({:trust, {:cacertfile, path}}) when is_binary(path),
+    do: {:ok, [cacertfile: path]}
+
+  defp tls_record({:client_identity, {:pem_files, cert, key}})
+       when is_binary(cert) and is_binary(key),
+       do: {:ok, [certfile: cert, keyfile: key]}
+
+  defp tls_record(_record), do: :error
+
+  @spec system_roots() :: {:ok, list()} | :error
+  defp system_roots do
+    case :public_key.cacerts_get() do
+      roots when is_list(roots) and roots != [] -> {:ok, roots}
+      _other -> :error
+    end
+  catch
+    _kind, _reason -> :error
   end
 
   @spec validate_routing(keyword()) :: {:ok, routing()} | {:error, Error.t()}
