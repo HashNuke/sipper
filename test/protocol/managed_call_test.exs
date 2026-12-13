@@ -1,0 +1,117 @@
+defmodule Sipper.Protocol.ManagedCallTest do
+  use ExUnit.Case, async: false
+
+  alias Sipper.{Call, Message}
+  alias Sipper.TestLoopbackPeer, as: Peer
+
+  @offer "v=0\r\no=sipper 1 1 IN IP4 127.0.0.1\r\ns=-\r\nc=IN IP4 127.0.0.1\r\nt=0 0\r\nm=audio 30000 RTP/AVP 0\r\n"
+  @changed "v=0\r\no=sipper 2 2 IN IP4 127.0.0.1\r\ns=-\r\nc=IN IP4 127.0.0.1\r\nt=0 0\r\nm=audio 30002 RTP/AVP 0\r\n"
+
+  test "a call establishes, reoffers and ends with a BYE" do
+    peer = Peer.start(fn request -> handle(request, @offer, :accept) end)
+    remember_contact(peer)
+    {:ok, ua} = Sipper.start_link(account: account(peer))
+
+    assert {:ok, %Call{} = call} = Sipper.call(ua, "sip:600@127.0.0.1", offer: @offer)
+
+    assert_receive {:sipper_call, ^call, {:answer, _leg, _exchange, :final, {"application/sdp", _}}},
+                   2_000
+
+    assert_receive {:sipper_call, ^call, {:connected, _leg}}, 2_000
+
+    assert {:ok, exchange} = Sipper.reoffer(ua, call, @changed)
+    assert_receive {:sipper_call, ^call, {:change, _leg, ^exchange, :committed}}, 2_000
+
+    assert :ok = Sipper.hangup(ua, call)
+    assert_receive {:sipper_call, ^call, {:ended, :local, {:bye, :confirmed, _}}}, 2_000
+  end
+
+  test "a rejected reoffer preserves the committed offer" do
+    peer =
+      Peer.start(fn request ->
+        case {request.method, Message.cseq(request)} do
+          {"INVITE", {1, _}} -> success(request, contact(), @offer)
+          {"INVITE", {2, _}} -> Message.response(request, 488, "Not Acceptable Here")
+          {"ACK", _} -> nil
+          {"BYE", _} -> Message.response(request, 200, "OK")
+          _other -> nil
+        end
+      end)
+
+    remember_contact(peer)
+    {:ok, ua} = Sipper.start_link(account: account(peer))
+    assert {:ok, call} = Sipper.call(ua, "sip:600@127.0.0.1", offer: @offer)
+    assert_receive {:sipper_call, ^call, {:connected, _}}, 2_000
+
+    assert {:ok, exchange} = Sipper.reoffer(ua, call, @changed)
+    assert_receive {:sipper_call, ^call, {:change, _leg, ^exchange, {:failed, _error}}}, 2_000
+    refute_receive {:sipper_call, ^call, {:change, _leg, ^exchange, :committed}}, 100
+
+    assert :ok = Sipper.hangup(ua, call)
+    assert_receive {:sipper_call, ^call, {:ended, :local, _cleanup}}, 2_000
+  end
+
+  test "a target refresh changes the destination of the next BYE" do
+    new_peer =
+      Peer.start(fn request ->
+        if request.method == "BYE", do: Message.response(request, 200, "OK"), else: nil
+      end)
+
+    new_contact = "sip:600@127.0.0.1:#{new_peer.port}"
+
+    peer =
+      Peer.start(fn request ->
+        case {request.method, Message.cseq(request)} do
+          {"INVITE", {1, _}} -> success(request, contact(), @offer)
+          {"INVITE", {2, _}} -> success(request, new_contact, @changed)
+          {"ACK", _} -> nil
+          {"BYE", _} -> Message.response(request, 200, "OK")
+          _other -> nil
+        end
+      end)
+
+    remember_contact(peer)
+    {:ok, ua} = Sipper.start_link(account: account(peer))
+    assert {:ok, call} = Sipper.call(ua, "sip:600@127.0.0.1", offer: @offer)
+    assert_receive {:sipper_call, ^call, {:connected, _}}, 2_000
+
+    assert {:ok, exchange} = Sipper.reoffer(ua, call, @changed)
+    assert_receive {:sipper_call, ^call, {:change, _leg, ^exchange, :committed}}, 2_000
+    assert_receive {:sipper_call, ^call, {:target_changed, _leg, 1}}, 2_000
+
+    assert :ok = Sipper.hangup(ua, call)
+    assert_receive {:sipper_call, ^call, {:ended, :local, {:bye, :confirmed, _}}}, 2_000
+    assert [%Message{method: "BYE"}] = Peer.requests(new_peer)
+  end
+
+  defp account(peer), do: [aor: "sip:600@127.0.0.1", next_hop: {peer.ip, peer.port}]
+
+  defp remember_contact(peer) do
+    :persistent_term.put({:sipper_contact, peer.pid}, "sip:600@127.0.0.1:#{peer.port}")
+  end
+
+  defp contact do
+    :persistent_term.get({:sipper_contact, self()})
+  rescue
+    _ -> "sip:600@127.0.0.1:5060"
+  end
+
+  defp handle(request, sdp, :accept) do
+    case {request.method, Message.cseq(request)} do
+      {"INVITE", _cseq} -> success(request, contact(), sdp)
+      {"ACK", _} -> nil
+      {"BYE", _} -> Message.response(request, 200, "OK")
+      _other -> nil
+    end
+  end
+
+  defp success(request, contact, sdp) do
+    to = Message.get(request, "To")
+    to = if String.contains?(to, "tag="), do: to, else: to <> ";tag=peer"
+
+    request
+    |> Message.response(200, "OK", [{"Contact", "<#{contact}>"}])
+    |> Message.put_first("To", to)
+    |> Message.set_body(sdp, "application/sdp")
+  end
+end

@@ -239,9 +239,11 @@ defmodule Sipper.CallFlow do
   @spec send_invite(t()) :: {:ok, t()} | {:error, Error.t()}
   defp send_invite(state) do
     {content_type, body} = state.offer
+    destination = state.candidates |> List.first() |> candidate_destination()
 
     request_opts =
       [
+        destination: destination,
         from_uri: state.opts[:from_uri] || state.uri,
         to_uri: state.uri,
         user: state.opts[:user],
@@ -286,6 +288,10 @@ defmodule Sipper.CallFlow do
         {:error, Error.new(:transport, :invite, summary: "INVITE rejected: #{inspect(reason)}")}
     end
   end
+
+  @spec candidate_destination(map() | nil) :: {:inet.ip_address(), :inet.port_number()} | nil
+  defp candidate_destination(nil), do: nil
+  defp candidate_destination(candidate), do: {candidate.address, candidate.port}
 
   @spec reliable_headers(t()) :: [{binary(), binary()}]
   defp reliable_headers(%{reliable: :disabled}), do: [{"Allow", "UPDATE"}]
