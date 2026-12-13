@@ -710,6 +710,7 @@ defmodule Sipper.Account do
       seen_response?: false,
       had_credentials: opts[:auth] != :none and state.credentials != [],
       started_at: System.monotonic_time(:millisecond),
+      deadline: System.monotonic_time(:millisecond) + timeout_ms(opts),
       phase: :sending
     }
 
@@ -735,11 +736,12 @@ defmodule Sipper.Account do
       seen_response?: false,
       had_credentials: state.credentials != [],
       started_at: System.monotonic_time(:millisecond),
+      deadline: System.monotonic_time(:millisecond) + timeout_ms(opts),
       phase: :resolving
     }
 
     account = self()
-    deadline = pending.started_at + timeout_ms(pending)
+    deadline = pending.deadline
 
     {:ok, task} =
       Task.start(fn ->
@@ -764,11 +766,12 @@ defmodule Sipper.Account do
     discovery_candidates(discovery_service(uri, proxy), state, deadline)
   end
 
-  @spec timeout_ms(map()) :: pos_integer()
-  defp timeout_ms(pending), do: Keyword.get(pending.opts, :timeout_ms, 65_000)
+  @spec timeout_ms(keyword()) :: pos_integer()
+  defp timeout_ms(opts) when is_list(opts), do: Keyword.get(opts, :timeout_ms, 65_000)
 
   @spec pending_deadline(map()) :: integer()
-  defp pending_deadline(pending), do: pending.started_at + timeout_ms(pending)
+  defp pending_deadline(%{deadline: deadline}), do: deadline
+  defp pending_deadline(pending), do: pending.started_at + timeout_ms(pending.opts)
 
   @spec install_pending(t(), term(), map()) :: t()
   defp install_pending(state, key, pending) do
@@ -934,7 +937,8 @@ defmodule Sipper.Account do
            opts,
            state,
            pending.correlation,
-           pending.probe
+           pending.probe,
+           pending_deadline(pending)
          ) do
       {:ok, ref, next} ->
         replace_pending(state, key, ref, pending, next)
@@ -1085,7 +1089,8 @@ defmodule Sipper.Account do
            opts,
            state,
            pending.correlation,
-           pending.probe
+           pending.probe,
+           pending_deadline(pending)
          ) do
       {:ok, new_ref, new_pending} ->
         old = pending
@@ -1098,8 +1103,16 @@ defmodule Sipper.Account do
     end
   end
 
-  @spec send_options(binary(), [map()], pid(), keyword(), t(), reference(), Probe.t() | nil) ::
-          {:ok, reference(), map()} | {:error, Error.t()}
+  @spec send_options(
+          binary(),
+          [map()],
+          pid(),
+          keyword(),
+          t(),
+          reference(),
+          Probe.t() | nil,
+          integer()
+        ) :: {:ok, reference(), map()} | {:error, Error.t()}
   @spec holder_credentials(pid() | nil) :: {:ok, [map()]} | {:error, :auth_unavailable} | []
   defp holder_credentials(nil), do: []
   defp holder_credentials(holder), do: CredentialHolder.credentials(holder)
@@ -1144,7 +1157,15 @@ defmodule Sipper.Account do
     Endpoint.request(state.endpoint, "OPTIONS", uri, opts)
   end
 
-  defp send_options(uri, [candidate | rest], owner, opts, state, correlation, probe) do
+  defp send_options(uri, [candidate | rest], owner, opts, state, correlation, probe, deadline) do
+    if expired?(deadline) do
+      {:error, Error.new(:options_deadline, :options)}
+    else
+      do_send_options(uri, [candidate | rest], owner, opts, state, correlation, probe, deadline)
+    end
+  end
+
+  defp do_send_options(uri, [candidate | rest], owner, opts, state, correlation, probe, deadline) do
     credentials = credentials_for(uri, opts, state)
     request_opts = request_options(candidate, uri, opts, state, credentials)
 
@@ -1157,6 +1178,7 @@ defmodule Sipper.Account do
           state: state,
           correlation: correlation,
           probe: probe,
+          deadline: deadline,
           authorities: Enum.map(credentials || [], &{&1.scope, &1.realm})
         }
 
@@ -1193,8 +1215,15 @@ defmodule Sipper.Account do
 
   @spec pending_send(reference(), [map()], map(), map()) :: map()
   defp pending_send(ref, rest, candidate, context) do
-    %{uri: uri, owner: owner, opts: opts, state: state, correlation: correlation, probe: probe} =
-      context
+    %{
+      uri: uri,
+      owner: owner,
+      opts: opts,
+      state: state,
+      correlation: correlation,
+      probe: probe,
+      deadline: deadline
+    } = context
 
     probe = probe || Probe.new(self(), state.incarnation, correlation)
     carry = request_carry(state, ref, uri, opts)
@@ -1211,6 +1240,7 @@ defmodule Sipper.Account do
       tried: [candidate],
       seen_response?: false,
       had_credentials: opts[:auth] != :none and state.credentials != [],
+      deadline: deadline,
       authorities: context.authorities,
       signed?: false,
       started_at: System.monotonic_time(:millisecond)
