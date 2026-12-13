@@ -506,7 +506,7 @@ defmodule Sipper.Account do
       parsed.scheme not in ["sip", "sips"] ->
         {:error, Error.new(:invalid_target, :admit, correlation: correlation)}
 
-      parsed.password != nil or parsed.headers != [] ->
+      parsed.password != nil or parsed.headers != [] or not Credential.strict_host?(parsed.host) ->
         {:error, Error.new(:invalid_target, :admit, correlation: correlation)}
 
       secure_refusal?(parsed.scheme == "sips", state.transport == :tls) ->
@@ -902,11 +902,17 @@ defmodule Sipper.Account do
 
   defp filter_credentials(credentials, _uri, _state) when is_list(credentials), do: credentials
 
-  @spec service_key(binary()) :: {binary(), binary(), integer() | :default} | nil
+  @spec service_key(binary()) :: {binary(), binary() | tuple(), integer() | :default} | nil
   defp service_key(uri_string) do
     case URI.parse(uri_string) do
-      %URI{} = uri -> {uri.scheme, normalize_service_host(uri.host), uri.port || :default}
-      nil -> nil
+      %URI{} = uri ->
+        case normalize_service_host(uri.host) do
+          :invalid -> nil
+          host -> {uri.scheme, host, uri.port || :default}
+        end
+
+      nil ->
+        nil
     end
   end
 
@@ -914,9 +920,10 @@ defmodule Sipper.Account do
   defp normalize_service_host(host) do
     normalized = host |> String.trim_trailing(".") |> String.downcase()
 
-    case :inet.parse_address(String.to_charlist(normalized)) do
-      {:ok, address} -> address
-      {:error, _reason} -> normalized
+    cond do
+      not Credential.strict_host?(host) -> :invalid
+      String.contains?(normalized, ":") -> normalized
+      true -> normalized
     end
   end
 

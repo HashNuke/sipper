@@ -714,6 +714,42 @@ defmodule Sipper.Protocol.ManagedAccountTest do
              Sipper.start_link(account: [aor: "sip:600@127.0.0.1", credentials: [credential]])
   end
 
+  test "ambiguous service and target hosts are rejected" do
+    for host <- ["127.1", "0177.0.0.1", "127.0.0.1.."] do
+      assert {:error, :invalid_credential} =
+               Sipper.Credential.new(
+                 scope: :origin,
+                 realm: "lab",
+                 username: "600",
+                 service: "sip:#{host}",
+                 source: {:env, "SIPPER_TEST_NONE"}
+               )
+
+      credential = %Sipper.Credential{
+        scope: :origin,
+        realm: "lab",
+        username: "600",
+        service: "sip:#{host}",
+        source: {:env, "SIPPER_TEST_NONE"}
+      }
+
+      assert {:error, %Error{kind: :invalid_option}} =
+               Sipper.start_link(account: [aor: "sip:600@127.0.0.1", credentials: [credential]])
+    end
+
+    peer = Peer.start(fn request -> Message.response(request, 200, "OK") end)
+    {:ok, ua} = Sipper.start_link(account: direct_account(peer))
+
+    assert {:error, %Error{kind: :invalid_target, stage: :admit}} =
+             Sipper.options(ua, "sip:600@127.1")
+
+    assert Peer.requests(peer) == []
+
+    assert Sipper.Credential.strict_host?("127.0.0.1")
+    assert Sipper.Credential.strict_host?("voice.example.test.")
+    refute Sipper.Credential.strict_host?("voice..example.test")
+  end
+
   @spec direct_account(Peer.t(), keyword()) :: keyword()
   defp direct_account(peer, opts \\ []) do
     [

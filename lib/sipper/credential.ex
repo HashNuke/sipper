@@ -50,6 +50,54 @@ defmodule Sipper.Credential do
 
   def new(_opts), do: {:error, :invalid_credential}
 
+  @doc false
+  @spec strict_host?(binary()) :: boolean()
+  def strict_host?(host) when is_binary(host) do
+    if Regex.match?(~r/^[0-9.]+$/, host) do
+      strict_ip?(host)
+    else
+      valid_dns_name?(host)
+    end
+  end
+
+  @spec strict_ip?(binary()) :: boolean()
+  defp strict_ip?(host) do
+    case String.split(host, ".", parts: 4) do
+      [a, b, c, d] ->
+        Enum.all?([a, b, c, d], &strict_octet?/1)
+
+      _other ->
+        false
+    end
+  end
+
+  @spec strict_octet?(binary()) :: boolean()
+  defp strict_octet?("0"), do: true
+
+  defp strict_octet?(value) do
+    case Integer.parse(value) do
+      {number, ""} -> number in 1..255 and not String.starts_with?(value, "0")
+      _other -> false
+    end
+  end
+
+  @spec valid_dns_name?(binary()) :: boolean()
+  defp valid_dns_name?(host) do
+    trimmed =
+      if String.ends_with?(host, "."), do: String.trim_trailing(host, "."), else: host
+
+    trimmed != "" and not String.ends_with?(trimmed, ".") and String.length(trimmed) <= 253 and
+      trimmed
+      |> String.split(".")
+      |> Enum.all?(&valid_label?/1)
+  end
+
+  @spec valid_label?(binary()) :: boolean()
+  defp valid_label?(label) do
+    label != "" and String.length(label) <= 63 and
+      Regex.match?(~r/^[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?$/, label)
+  end
+
   @spec valid_service?(binary()) :: boolean()
   defp valid_service?(service) do
     case Sipper.URI.parse(service) do
@@ -62,7 +110,7 @@ defmodule Sipper.Credential do
         headers: []
       }
       when scheme in ["sip", "sips"] and host != "" ->
-        true
+        strict_host?(host)
 
       _other ->
         false
