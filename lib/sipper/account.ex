@@ -42,7 +42,11 @@ defmodule Sipper.Account do
   def start_link(opts) do
     {name, opts} = Keyword.pop(opts, :name)
     server_opts = if name, do: [name: name], else: []
-    GenServer.start_link(__MODULE__, opts, server_opts)
+
+    case validate(opts) do
+      {:ok, config} -> GenServer.start_link(__MODULE__, {:config, config}, server_opts)
+      {:error, %Error{} = error} -> {:error, error}
+    end
   end
 
   @spec options(GenServer.server(), binary(), keyword()) ::
@@ -65,23 +69,24 @@ defmodule Sipper.Account do
   end
 
   @impl true
-  @spec init(keyword()) :: {:ok, t()} | {:stop, Error.t()}
-  def init(opts) do
-    with {:ok, config} <- validate(opts),
-         {:ok, endpoint} <- start_endpoint(config) do
-      state =
-        struct(__MODULE__,
-          Map.merge(config, %{
-            endpoint: endpoint,
-            incarnation: make_ref(),
-            closing: false,
-            pending: %{}
-          })
-        )
+  @spec init({:config, map()}) :: {:ok, t()} | {:stop, Error.t()}
+  def init({:config, config}) do
+    case start_endpoint(config) do
+      {:ok, endpoint} ->
+        state =
+          struct(__MODULE__,
+            Map.merge(config, %{
+              endpoint: endpoint,
+              incarnation: make_ref(),
+              closing: false,
+              pending: %{}
+            })
+          )
 
-      {:ok, state}
-    else
-      {:error, %Error{} = error} -> {:stop, error}
+        {:ok, state}
+
+      {:error, %Error{} = error} ->
+        {:stop, error}
     end
   end
 
@@ -267,7 +272,12 @@ defmodule Sipper.Account do
 
     case send_options(pending.uri, [candidate | rest], pending.owner, opts, state) do
       {:ok, new_ref, new_pending} ->
-        pending = %{new_pending | candidates: rest, tried: [candidate | pending.tried]}
+        pending = %{
+          new_pending
+          | probe: pending.probe,
+            candidates: rest,
+            tried: [candidate | pending.tried]
+        }
 
         state = state |> drop_pending(ref) |> put_pending(new_ref, pending)
         {:noreply, state}
