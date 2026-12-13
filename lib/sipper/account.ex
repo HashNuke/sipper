@@ -1091,6 +1091,21 @@ defmodule Sipper.Account do
     )
   end
 
+  # Private progress from the active transaction. The new candidate must
+  # obtain its own challenge. Never carry the old Authorization header.
+  defp handle_event(ref, pending, {:signed, cseq, attempts, counts}, state) do
+    {_spent, previous} = Keyword.get(pending.opts, :auth_progress, {0, %{}})
+    opts = Keyword.put(pending.opts, :auth_progress, {attempts, Map.merge(previous, counts)})
+    carry = Keyword.put(pending.carry, :cseq, cseq)
+    next = %{pending | opts: opts, carry: carry, seen_response?: false, signed?: true}
+    {:noreply, update_pending(state, ref, next)}
+  end
+
+  defp handle_event(ref, pending, {:auth_exhausted, status}, state) do
+    emit(pending, {:error, Error.new(:auth_exhausted, :authenticate, status: status)})
+    {:noreply, drop_pending(state, ref)}
+  end
+
   defp handle_event(ref, pending, :limit, state) do
     routes = size_routes(pending.uri, [hd(pending.tried) | pending.candidates], state)
 
@@ -1332,6 +1347,7 @@ defmodule Sipper.Account do
       to_uri: uri,
       user: state.user,
       credentials: credentials,
+      auth_progress: Keyword.get(opts, :auth_progress, {0, %{}}),
       tls_reference: opts[:tls_reference]
     ] ++ carry(opts)
   end

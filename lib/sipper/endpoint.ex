@@ -1209,10 +1209,12 @@ defmodule Sipper.Endpoint do
         nil
 
       credentials ->
+        {attempts, counts} = Keyword.get(opts, :auth_progress, {0, %{}})
+
         %{
           credentials: credentials,
-          attempts: 0,
-          counts: %{},
+          attempts: attempts,
+          counts: counts,
           signed: %{},
           rejected: MapSet.new()
         }
@@ -1236,8 +1238,8 @@ defmodule Sipper.Endpoint do
            ),
          challenge_key = {scope, challenge.realm},
          true <- challenge.stale or not MapSet.member?(auth.rejected, challenge_key),
-         true <- Sipper.Auth.retry_allowed?(attempts),
-         counts = Map.merge(auth.counts, state.nonce_counts),
+         :ok <- retry_budget(attempts),
+         counts = Map.merge(auth.counts, state.nonce_counts, fn _key, a, b -> max(a, b) end),
          {:ok, request, counts, _meta} <-
            Sipper.Auth.retry_request(record.request, response, auth.credentials,
              branch: new_branch(state),
@@ -1289,6 +1291,7 @@ defmodule Sipper.Endpoint do
 
       new_record = sync_timers(new_record)
       old_record = sync_timers(record)
+      notify_signed(new_record)
       write_request(state, record, request, nil)
 
       state = %{
@@ -1304,13 +1307,49 @@ defmodule Sipper.Endpoint do
       {:retried, state}
     else
       {:error, :limit} ->
-        send(record.pid, {:sipper, record.ref, :limit})
-        remaining = Enum.reject(effects, &match?({:deliver, _}, &1))
-        {:retried, apply_client_effects(state, key, record, remaining)}
+        finish_retry(state, key, record, effects, :limit)
+
+      {:error, reason}
+      when reason in [:nonce_count_exhausted, :retry_exhausted] and
+             is_integer(record.options_deadline) ->
+        finish_retry(state, key, record, effects, {:auth_exhausted, response.status})
 
       _ ->
         :no_retry
     end
+  end
+
+  @spec retry_budget(non_neg_integer()) :: :ok | {:error, :retry_exhausted}
+  defp retry_budget(attempts) do
+    if Sipper.Auth.retry_allowed?(attempts), do: :ok, else: {:error, :retry_exhausted}
+  end
+
+  @spec finish_retry(
+          t(),
+          term(),
+          map(),
+          [Transaction.effect()],
+          :limit | {:auth_exhausted, 401 | 407}
+        ) :: {:retried, t()}
+  defp finish_retry(state, key, record, effects, event) do
+    send(record.pid, {:sipper, record.ref, event})
+    remaining = Enum.reject(effects, &match?({:deliver, _}, &1))
+    {:retried, apply_client_effects(state, key, record, remaining)}
+  end
+
+  @spec notify_signed(map()) :: :ok
+  defp notify_signed(%{options_deadline: nil}), do: :ok
+
+  defp notify_signed(record) do
+    {cseq, _} = Message.cseq(record.request)
+    auth = record.auth
+
+    keys =
+      Enum.map(auth.signed, fn {scope, challenge} -> {scope, challenge.realm, challenge.nonce} end)
+
+    counts = Map.take(auth.counts, keys)
+    send(record.pid, {:sipper, record.ref, {:signed, cseq, auth.attempts, counts}})
+    :ok
   end
 
   @spec check_signed_size(map(), Message.t()) :: :ok | {:error, :limit}

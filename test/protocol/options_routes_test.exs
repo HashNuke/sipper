@@ -64,6 +64,96 @@ defmodule Sipper.Protocol.OptionsRoutesTest do
     assert :ok = Sipper.close(ua)
   end
 
+  test "a second challenge on TCP advances the UDP nonce count without leaking the previous response" do
+    udp =
+      Peer.start(fn request ->
+        if Message.get(request, "Authorization"),
+          do: Message.response(request, 503, "Busy"),
+          else: challenge(request)
+      end)
+
+    {listener, port} = listener()
+    {:ok, ua} = start_account(udp.port, port, credentials: [credential()])
+    assert {:ok, probe} = Sipper.options(ua, "sip:600@voice.example.test")
+    {socket, request} = accept_options(listener)
+    assert Message.cseq(request) == {2, "OPTIONS"}
+    assert is_nil(Message.get(request, "Authorization"))
+    assert :ok = :gen_tcp.send(socket, Message.encode(challenge(request)))
+    signed = read_options(socket, "")
+    assert Message.cseq(signed) == {3, "OPTIONS"}
+    advanced = String.contains?(Message.get(signed, "Authorization") || "", "nc=00000002")
+    assert advanced
+    assert :ok = :gen_tcp.send(socket, Message.encode(Message.response(signed, 200, "OK")))
+    assert_receive {:sipper_options, ^probe, {:ok, 200}}
+    assert :ok = Sipper.close(ua)
+  end
+
+  test "a stale nonce rotation retains the earlier high-water mark on failover" do
+    udp =
+      Peer.start(fn request ->
+        case Message.cseq(request) do
+          {1, _} ->
+            challenge(request)
+
+          {2, _} ->
+            Message.response(request, 401, "Unauthorized", [
+              {"WWW-Authenticate",
+               ~s(Digest realm="lab", nonce="rotated", qop="auth", stale=true)}
+            ])
+
+          _ ->
+            Message.response(request, 503, "Busy")
+        end
+      end)
+
+    {listener, port} = listener()
+    {:ok, ua} = start_account(udp.port, port, credentials: [credential()])
+    assert {:ok, probe} = Sipper.options(ua, "sip:600@voice.example.test")
+    {socket, request} = accept_options(listener)
+    assert Message.cseq(request) == {3, "OPTIONS"}
+    assert :ok = :gen_tcp.send(socket, Message.encode(challenge(request)))
+    signed = read_options(socket, "")
+    advanced = String.contains?(Message.get(signed, "Authorization") || "", "nc=00000002")
+    assert advanced
+    assert :ok = :gen_tcp.send(socket, Message.encode(Message.response(signed, 200, "OK")))
+    assert_receive {:sipper_options, ^probe, {:ok, 200}}
+    assert :ok = Sipper.close(ua)
+  end
+
+  test "three authenticated UDP retries leave no fourth retry after TCP failover" do
+    udp =
+      Peer.start(fn request ->
+        case Message.cseq(request) do
+          {4, _} ->
+            Message.response(request, 503, "Busy")
+
+          {1, _} ->
+            challenge(request)
+
+          _ ->
+            Message.response(request, 401, "Unauthorized", [
+              {"WWW-Authenticate", ~s(Digest realm="lab", nonce="abc", qop="auth", stale=true)}
+            ])
+        end
+      end)
+
+    {listener, port} = listener()
+    {:ok, ua} = start_account(udp.port, port, credentials: [credential()])
+    assert {:ok, probe} = Sipper.options(ua, "sip:600@voice.example.test")
+    {socket, request} = accept_options(listener)
+    assert Message.cseq(request) == {4, "OPTIONS"}
+    assert is_nil(Message.get(request, "Authorization"))
+    assert :ok = :gen_tcp.send(socket, Message.encode(challenge(request)))
+
+    assert_receive {:sipper_options, ^probe,
+                    {:error, %Error{kind: :auth_exhausted, stage: :authenticate, status: 401}}},
+                   500
+
+    extra_write = match?({:ok, _}, :gen_tcp.recv(socket, 0, 100))
+    refute extra_write
+    assert :ok = Sipper.close(ua)
+  end
+
   test "outgoing TCP binds the configured source and uses the advertised sent-by" do
     {listener, port} = listener()
     ip = {127, 0, 0, 2}
