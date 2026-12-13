@@ -125,6 +125,7 @@ defmodule Sipper.Protocol.EndpointResponseTest do
     assert TestLoopbackPeer.requests(peer) == []
   end
 
+  @spec via_port(binary()) :: :inet.port_number() | nil
   defp via_port(via) do
     via |> Message.parse_via() |> Map.fetch!(:port)
   end

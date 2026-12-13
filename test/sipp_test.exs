@@ -63,8 +63,14 @@ defmodule Sipper.SIPp.RaceTest do
     assert {0, _output} = wait_sipp(sipp, 10_000)
   end
 
+  @spec collect_successes(reference(), non_neg_integer(), [Sipper.Message.t()]) :: [
+          Sipper.Message.t()
+        ]
   defp collect_successes(_ref, 0, acc), do: Enum.reverse(acc)
 
+  @spec collect_successes(reference(), non_neg_integer(), [Sipper.Message.t()]) :: [
+          Sipper.Message.t()
+        ]
   defp collect_successes(ref, remaining, acc) do
     case await_final(ref, 5_000) do
       {:ok, %{status: 200} = response} -> collect_successes(ref, remaining - 1, [response | acc])
@@ -72,6 +78,7 @@ defmodule Sipper.SIPp.RaceTest do
     end
   end
 
+  @spec await_final(reference(), timeout()) :: {:ok, Sipper.Message.t()} | term()
   defp await_final(ref, timeout) do
     case Client.await_event(ref, timeout) do
       {:ok, {:response, %{status: status} = response}} when status >= 200 -> {:ok, response}
@@ -80,6 +87,7 @@ defmodule Sipper.SIPp.RaceTest do
     end
   end
 
+  @spec await_response(reference(), integer(), timeout()) :: {:ok, Sipper.Message.t()} | term()
   defp await_response(ref, status, timeout) do
     case Client.await_event(ref, timeout) do
       {:ok, {:response, %{status: ^status} = response}} -> {:ok, response}
@@ -88,6 +96,7 @@ defmodule Sipper.SIPp.RaceTest do
     end
   end
 
+  @spec start_sipp(binary(), :inet.port_number()) :: port()
   defp start_sipp(scenario, port) do
     sipp = System.find_executable("sipp") || flunk("sipp is not installed")
     path = Path.expand("sipp/#{scenario}", __DIR__)
@@ -124,10 +133,12 @@ defmodule Sipper.SIPp.RaceTest do
     port_ref
   end
 
+  @spec wait_sipp(port(), timeout()) :: {integer() | :timeout, binary()}
   defp wait_sipp(port, timeout) do
     wait_sipp(port, timeout, "")
   end
 
+  @spec wait_sipp(port(), timeout()) :: {integer() | :timeout, binary()}
   defp wait_sipp(port, timeout, output) do
     receive do
       {^port, {:data, data}} -> wait_sipp(port, timeout, output <> data)
@@ -139,6 +150,7 @@ defmodule Sipper.SIPp.RaceTest do
     end
   end
 
+  @spec free_port() :: :inet.port_number()
   defp free_port do
     {:ok, socket} = :gen_udp.open(0, [:binary, active: false, ip: {127, 0, 0, 1}])
     {:ok, port} = :inet.port(socket)

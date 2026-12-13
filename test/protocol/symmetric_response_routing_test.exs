@@ -106,6 +106,8 @@ defmodule Sipper.Protocol.SymmetricResponseRoutingTest do
     assert {:error, :timeout} = :gen_udp.recv(sender, 0, 100)
   end
 
+  @spec incoming(binary(), :inet.port_number(), :inet.port_number(), binary() | nil) ::
+          Sipper.Message.t()
   defp incoming(branch, sent_by_port, client_port, rport) do
     via = "SIP/2.0/UDP 127.0.0.1:#{sent_by_port};branch=#{branch}"
     via = if rport, do: via <> ";rport", else: via

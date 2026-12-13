@@ -587,6 +587,16 @@ defmodule Sipper.Client do
     end
   end
 
+  @spec pending_nil_body(
+          t(),
+          ref(),
+          Sipper.OfferAnswer.t(),
+          Sipper.Message.t(),
+          binary(),
+          binary() | nil,
+          keyword()
+        ) ::
+          {:ok, map()} | {:needs_answer, map()} | {:error, error()}
   defp pending_nil_body(client, ref, state, response, body, content_type, opts) do
     if Sipper.OfferAnswer.session_body?(content_type) do
       delayed_answer(client, ref, state, response, body, content_type, opts)

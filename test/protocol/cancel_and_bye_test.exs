@@ -119,10 +119,13 @@ defmodule Sipper.Protocol.CancelAndByeTest do
     assert Message.parse!(data, framing: :datagram).status == 200
   end
 
+  @spec sdp() :: binary()
   defp sdp do
     "v=0\r\no=sipper 1 1 IN IP4 127.0.0.1\r\ns=-\r\nm=audio 40000 RTP/AVP 0\r\n"
   end
 
+  @spec bye(Sipper.Dialog.t(), :inet.port_number(), binary(), binary(), binary(), binary()) ::
+          Sipper.Message.t()
   defp bye(_dialog, local_port, call_id, from_tag, to_tag, cseq) do
     Message.request("BYE", "sip:sipper@127.0.0.1")
     |> Message.add("Via", "SIP/2.0/UDP 127.0.0.1:#{local_port};rport;branch=z9hG4bK-bye-#{cseq}")

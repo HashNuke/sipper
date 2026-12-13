@@ -122,14 +122,20 @@ defmodule Sipper.TestLoopbackPeer do
           :ok | {:error, term()}
   defp send_reply(_socket, _ip, _port, nil), do: :ok
 
+  @spec send_reply(:gen_udp.socket(), :inet.ip_address(), :inet.port_number(), term()) ::
+          :ok | {:error, term()}
   defp send_reply(socket, ip, port, {:raw, bytes}) when is_binary(bytes) do
     :gen_udp.send(socket, ip, port, bytes)
   end
 
+  @spec send_reply(:gen_udp.socket(), :inet.ip_address(), :inet.port_number(), term()) ::
+          :ok | {:error, term()}
   defp send_reply(socket, ip, port, {:replies, replies}) when is_list(replies) do
     Enum.each(replies, &send_reply(socket, ip, port, &1))
   end
 
+  @spec send_reply(:gen_udp.socket(), :inet.ip_address(), :inet.port_number(), term()) ::
+          :ok | {:error, term()}
   defp send_reply(socket, ip, port, %Message{} = message) do
     :gen_udp.send(socket, ip, port, Message.encode(message))
   end
@@ -144,6 +150,8 @@ defmodule Sipper.TestLoopbackPeer do
     end
   end
 
+  @spec dispatch(handler() | {module(), term()}, Sipper.Message.t()) ::
+          {term(), handler() | {module(), term()}}
   defp dispatch({module, state}, request) do
     {reply, state} = module.handle_request(request, state)
     {reply, {module, state}}

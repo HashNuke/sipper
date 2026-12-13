@@ -32,6 +32,7 @@ defmodule Sipper.Protocol.SIPUserAgentLifecycleTest do
     assert String.starts_with?(Message.get(request, "Via"), "SIP/2.0/UDP 127.0.0.1:")
   end
 
+  @spec request_port(Sipper.Message.t()) :: :inet.port_number() | nil
   defp request_port(request) do
     uri = Sipper.URI.parse(request.request_uri)
     uri.port

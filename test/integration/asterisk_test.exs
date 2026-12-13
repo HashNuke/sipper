@@ -161,6 +161,7 @@ defmodule Sipper.Integration.AsteriskTest do
     assert await_final(ref).status == 487
   end
 
+  @spec await_final(reference(), timeout()) :: Sipper.Message.t()
   defp await_final(ref, deadline \\ 5_000) do
     case Client.await_event(ref, deadline) do
       {:ok, {:timeout, reason}} -> flunk("transaction timed out: #{inspect(reason)}")
@@ -172,6 +173,7 @@ defmodule Sipper.Integration.AsteriskTest do
     end
   end
 
+  @spec await_ringing(reference(), timeout()) :: Sipper.Message.t()
   defp await_ringing(ref, deadline \\ 5_000) do
     case Client.await_event(ref, deadline) do
       {:ok, {:response, %{status: 180} = response}} -> response
@@ -181,6 +183,7 @@ defmodule Sipper.Integration.AsteriskTest do
     end
   end
 
+  @spec pcmu_offer() :: binary()
   defp pcmu_offer do
     "v=0\r\n" <>
       "o=sipper 1 1 IN IP4 127.0.0.1\r\n" <>
@@ -191,8 +194,10 @@ defmodule Sipper.Integration.AsteriskTest do
       "a=rtpmap:0 PCMU/8000\r\n"
   end
 
+  @spec target(map(), binary()) :: binary()
   defp target(env, extension), do: "sip:#{extension}@#{env.host}:#{env.port}"
 
+  @spec env() :: map()
   defp env do
     %{
       host: System.fetch_env!("SIPPER_ASTERISK_HOST"),

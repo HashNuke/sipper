@@ -9,6 +9,16 @@ defmodule Sipper.Auth do
 
   alias Sipper.{Digest, Message}
 
+  @type scope :: :origin | :proxy
+  @type credential :: %{
+          required(:username) => binary(),
+          required(:password) => binary(),
+          optional(:realm) => binary() | nil,
+          optional(:scope) => scope() | nil
+        }
+  @type credentials :: credential() | [credential()] | keyword()
+  @type counts :: %{{scope(), binary(), binary()} => pos_integer()}
+
   @max_retries 3
   @preference ["SHA-512-256", "SHA-256", "MD5"]
 
@@ -198,8 +208,15 @@ defmodule Sipper.Auth do
     Map.drop(counts, Enum.take(removable, excess))
   end
 
-  @spec resign_prior(Sipper.Message.t(), map(), term(), map(), binary(), atom()) ::
-          {:ok, Sipper.Message.t(), map()} | {:error, atom()}
+  @spec resign_prior(
+          Sipper.Message.t(),
+          %{scope() => Sipper.Digest.t()},
+          credentials(),
+          counts(),
+          binary(),
+          scope()
+        ) ::
+          {:ok, Sipper.Message.t(), counts()} | {:error, atom()}
   defp resign_prior(request, prior, credentials, counts, body, current_scope) do
     Enum.reduce_while(prior, {:ok, request, counts}, fn entry, {:ok, acc, counts} ->
       case resign_one(entry, acc, counts, credentials, body, current_scope) do
@@ -210,14 +227,14 @@ defmodule Sipper.Auth do
   end
 
   @spec resign_one(
-          {atom(), Sipper.Digest.t()},
+          {scope(), Sipper.Digest.t()},
           Sipper.Message.t(),
-          map(),
+          counts(),
           term(),
           binary(),
           atom()
         ) ::
-          {:ok, Sipper.Message.t(), map()} | {:error, term()}
+          {:ok, Sipper.Message.t(), counts()} | {:error, term()}
   defp resign_one(
          {scope, challenge},
          request,

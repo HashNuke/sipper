@@ -197,10 +197,12 @@ defmodule Sipper.Protocol.TransactionTest do
     assert {^accepted, []} = Transaction.respond(accepted, Message.response(invite, 486, "Busy"))
   end
 
+  @spec invite(binary(), integer()) :: Sipper.Message.t()
   defp invite(method, cseq) do
     request(method, cseq)
   end
 
+  @spec request(binary(), integer()) :: Sipper.Message.t()
   defp request(method, cseq) do
     Message.request(method, "sip:600@127.0.0.1:15060")
     |> Message.add("Via", "SIP/2.0/UDP 127.0.0.1:5070;rport;branch=z9hG4bK-#{cseq}")
@@ -212,10 +214,12 @@ defmodule Sipper.Protocol.TransactionTest do
     |> Message.set_body("")
   end
 
+  @spec map_via_branch(Sipper.Message.t(), binary()) :: Sipper.Message.t()
   defp map_via_branch(message, branch) do
     Message.put(message, "Via", "SIP/2.0/UDP 127.0.0.1:5070;rport;branch=#{branch}")
   end
 
+  @spec replace_header([{binary(), binary()}], binary(), binary()) :: [{binary(), binary()}]
   defp replace_header(headers, name, value) do
     Enum.map(headers, fn
       {^name, _} -> {name, value}

@@ -219,6 +219,7 @@ defmodule Sipper.Protocol.DialogTest do
     assert Message.get(ack, "CSeq") == "1 ACK"
   end
 
+  @spec invite_request() :: Sipper.Message.t()
   defp invite_request do
     Message.request("INVITE", "sip:600@127.0.0.1:15060")
     |> Message.add("Via", "SIP/2.0/UDP 127.0.0.1:5060;rport;branch=z9hG4bK-dialog")
@@ -230,6 +231,7 @@ defmodule Sipper.Protocol.DialogTest do
     |> Message.set_body("")
   end
 
+  @spec success_response(Sipper.Message.t(), [{binary(), binary()}]) :: Sipper.Message.t()
   defp success_response(invite, extra) do
     Message.response(invite, 200, "OK", [{"Contact", "<sip:600@127.0.0.1:15060>"} | extra])
     |> Message.put("To", "<sip:600@127.0.0.1:15060>;tag=remote")

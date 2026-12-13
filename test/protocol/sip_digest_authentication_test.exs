@@ -302,10 +302,13 @@ defmodule Sipper.Protocol.SIPDigestAuthenticationTest do
     assert Message.get(third, "Proxy-Authorization") =~ "nc=00000003"
   end
 
+  @spec challenge(binary(), binary()) :: Sipper.Digest.t()
   defp challenge(realm, nonce) do
     %Digest{realm: realm, nonce: nonce, algorithm: "MD5", qop: ["auth"]}
   end
 
+  @spec challenge_response(Sipper.Message.t(), integer(), binary(), Sipper.Digest.t()) ::
+          Sipper.Message.t()
   defp challenge_response(request, status, header, challenge) do
     value =
       ~s|Digest realm="#{challenge.realm}", nonce="#{challenge.nonce}", algorithm=#{challenge.algorithm}, qop="auth"| <>
@@ -314,6 +317,7 @@ defmodule Sipper.Protocol.SIPDigestAuthenticationTest do
     Message.response(request, status, Message.reason_phrase(status), [{header, value}])
   end
 
+  @spec authenticated?(Sipper.Message.t(), Sipper.Digest.t(), map(), binary()) :: boolean()
   defp authenticated?(request, challenge, credential, header) do
     case Message.get(request, header) do
       nil ->

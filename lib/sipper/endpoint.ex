@@ -312,7 +312,11 @@ defmodule Sipper.Endpoint do
     %{state | dialogs: Map.delete(state.dialogs, key)}
   end
 
-  @spec cached_ack_reply(t(), Sipper.Dialog.t(), {Sipper.Message.t(), {term(), integer()}}) ::
+  @spec cached_ack_reply(
+          t(),
+          Sipper.Dialog.t(),
+          {Sipper.Message.t(), {:inet.ip_address(), :inet.port_number()}}
+        ) ::
           {:reply, {:ok, map()} | {:error, term()}, t()}
   defp cached_ack_reply(state, dialog, {ack, destination}) do
     case send_datagram(state, destination, ack) do
@@ -321,7 +325,14 @@ defmodule Sipper.Endpoint do
     end
   end
 
-  @spec build_and_send_ack(t(), map(), Sipper.Dialog.t(), Sipper.Message.t(), keyword(), term()) ::
+  @spec build_and_send_ack(
+          t(),
+          map(),
+          Sipper.Dialog.t(),
+          Sipper.Message.t(),
+          keyword(),
+          {binary() | nil, binary() | nil, binary() | nil, integer() | nil}
+        ) ::
           {{:ok, map()} | {:error, term()}, t()}
   defp build_and_send_ack(state, record, dialog, _response, opts, key) do
     via = "SIP/2.0/UDP #{format_host(state.ip)}:#{state.port};rport;branch=#{new_branch(state)}"
@@ -851,33 +862,21 @@ defmodule Sipper.Endpoint do
     state
   end
 
-  defp start_server(state, %Message{method: "CANCEL"} = cancel, source, _branch) do
+  defp start_server(state, %Message{method: "CANCEL"} = cancel, source, branch) do
     case find_server(state, %{cancel | method: "INVITE"}, Message.top_via_branch(cancel)) do
-      {:ok, _key, record} ->
-        notify_handler(state, {:cancel, cancel, record.tx.request})
-
-        response =
-          prepare_response(
-            Message.response(cancel, 200, "OK", []),
-            cancel,
-            source,
-            state.id_source.()
-          )
-
-        send_response(state, source, response)
-        state
+      {:ok, _key, invite_record} ->
+        respond_to_cancel(state, cancel, source, branch, 200, invite_record.to_tag, invite_record)
 
       :error ->
-        response =
-          prepare_response(
-            Message.response(cancel, 481, "Call/Transaction Does Not Exist", []),
-            cancel,
-            source,
-            state.id_source.()
-          )
-
-        send_response(state, source, response)
-        state
+        respond_to_cancel(
+          state,
+          cancel,
+          source,
+          branch,
+          481,
+          state.id_source.(),
+          nil
+        )
     end
   end
 
@@ -920,6 +919,52 @@ defmodule Sipper.Endpoint do
   end
 
   @spec schedule_trying(term(), term(), term()) :: term()
+  @spec respond_to_cancel(
+          t(),
+          Sipper.Message.t(),
+          {:inet.ip_address(), integer()},
+          term(),
+          integer(),
+          binary(),
+          map() | nil
+        ) :: t()
+  defp respond_to_cancel(state, cancel, source, branch, status, to_tag, invite_record) do
+    tx = Transaction.server(cancel, t1: state.t1, t2: state.t2, t4: state.t4)
+    sent_by = Message.top_via_sent_by(cancel)
+    key = {branch, sent_by && sent_by.host, sent_by && sent_by.port, "CANCEL"}
+
+    record = %{
+      tx: tx,
+      request: cancel,
+      source: source,
+      ref: nil,
+      pid: nil,
+      timer_refs: %{},
+      trying_ref: nil,
+      started_at: System.monotonic_time(:millisecond),
+      to_tag: to_tag
+    }
+
+    state = %{state | servers: Map.put(state.servers, key, record)}
+
+    response =
+      prepare_response(
+        Message.response(cancel, status, Message.reason_phrase(status), []),
+        cancel,
+        source,
+        to_tag
+      )
+
+    {tx, effects} = Transaction.respond(tx, response)
+    state = apply_server_effects(state, key, %{record | tx: tx}, effects)
+
+    if invite_record do
+      notify_handler(state, {:cancel, cancel, invite_record.tx.request})
+    else
+      state
+    end
+  end
+
   defp schedule_trying(state, key, record) do
     deadline = Sipper.Responder.trying_deadline(record.tx.t1, record.tx.t2)
     ref = Process.send_after(self(), {:server_trying, key}, deadline)
@@ -1093,13 +1138,14 @@ defmodule Sipper.Endpoint do
   end
 
   @spec default_handler(term(), term()) :: term()
-  defp default_handler(state, {:request, %Message{method: "OPTIONS"} = request, key}) do
+  @spec default_supported_handler(t(), {:request, Sipper.Message.t(), term()}) :: t()
+  defp default_supported_handler(state, {:request, %Message{method: "OPTIONS"} = request, key}) do
     response = Message.response(request, 200, "OK", [{"Allow", "OPTIONS"}])
     {_reply, state} = respond_to_server(state, key, Map.fetch!(state.servers, key), response)
     state
   end
 
-  defp default_handler(state, {:request, %Message{method: "BYE"} = request, key}) do
+  defp default_supported_handler(state, {:request, %Message{method: "BYE"} = request, key}) do
     response =
       if related_dialog?(state, request) do
         Message.response(request, 200, "OK", [])
@@ -1117,19 +1163,47 @@ defmodule Sipper.Endpoint do
     end
   end
 
-  defp default_handler(state, {:request, %Message{method: "CANCEL"} = request, key}) do
-    response = Message.response(request, 200, "OK", [])
-    {_reply, state} = respond_to_server(state, key, Map.fetch!(state.servers, key), response)
+  defp default_supported_handler(state, {:request, %Message{method: "CANCEL"}, _key}) do
     state
   end
 
-  defp default_handler(state, {:request, request, key}) do
+  defp default_supported_handler(state, {:request, request, key}) do
     response = Message.response(request, 405, "Method Not Allowed", [{"Allow", "OPTIONS, BYE"}])
     {_reply, state} = respond_to_server(state, key, Map.fetch!(state.servers, key), response)
     state
   end
 
+  defp default_handler(state, {:request, request, key}) do
+    case unsupported_requirements(request) do
+      [] -> default_supported_handler(state, {:request, request, key})
+      tags -> respond_unsupported(state, request, key, tags)
+    end
+  end
+
   defp default_handler(state, _event), do: state
+
+  @spec unsupported_requirements(Sipper.Message.t()) :: [binary()]
+  defp unsupported_requirements(request) do
+    supported = MapSet.new([])
+
+    Message.get_all(request, "Require")
+    |> Enum.flat_map(&Message.split_unquoted(&1, ?,))
+    |> Enum.map(&String.trim/1)
+    |> Enum.reject(&(&1 == ""))
+    |> Enum.uniq()
+    |> Enum.reject(&MapSet.member?(supported, &1))
+  end
+
+  @spec respond_unsupported(t(), Sipper.Message.t(), term(), [binary()]) :: t()
+  defp respond_unsupported(state, request, key, tags) do
+    response =
+      Message.response(request, 420, "Bad Extension", [
+        {"Unsupported", Enum.join(tags, ", ")}
+      ])
+
+    {_reply, state} = respond_to_server(state, key, Map.fetch!(state.servers, key), response)
+    state
+  end
 
   @spec related_dialog?(term(), term()) :: term()
   defp related_dialog?(state, request) do

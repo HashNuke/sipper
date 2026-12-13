@@ -425,6 +425,7 @@ defmodule Sipper.Protocol.OfferAndAnswerStateTest do
     assert response.status == 488
   end
 
+  @spec rejected_leg_case(binary(), binary() | nil, atom()) :: :ok
   defp rejected_leg_case(body, content_type, reason) do
     {:ok, agent} = Agent.start_link(fn -> 0 end)
 
@@ -461,6 +462,8 @@ defmodule Sipper.Protocol.OfferAndAnswerStateTest do
     )
   end
 
+  @spec rejected_leg_response(Sipper.Message.t(), binary(), binary() | nil, :inet.port_number()) ::
+          Sipper.Message.t()
   defp rejected_leg_response(request, body, content_type, port) do
     extra =
       if content_type do
@@ -476,8 +479,10 @@ defmodule Sipper.Protocol.OfferAndAnswerStateTest do
     if body == "", do: response, else: Message.set_body(response, body, content_type)
   end
 
+  @spec wait_until((-> boolean()), non_neg_integer()) :: true
   defp wait_until(fun, 0), do: assert(fun.())
 
+  @spec wait_until((-> boolean()), non_neg_integer()) :: true
   defp wait_until(fun, attempts) do
     if fun.() do
       true
@@ -487,9 +492,16 @@ defmodule Sipper.Protocol.OfferAndAnswerStateTest do
     end
   end
 
+  @spec await_final(reference(), non_neg_integer()) ::
+          {:ok, Sipper.Message.t()} | {:error, term()}
   defp await_final(ref, attempts \\ 40)
+
+  @spec await_final(reference(), non_neg_integer()) ::
+          {:ok, Sipper.Message.t()} | {:error, term()}
   defp await_final(_ref, 0), do: {:error, :timeout}
 
+  @spec await_final(reference(), non_neg_integer()) ::
+          {:ok, Sipper.Message.t()} | {:error, term()}
   defp await_final(ref, attempts) do
     case Client.await_event(ref, 1_000) do
       {:ok, {:response, %{status: status} = response}} when status >= 200 -> {:ok, response}
