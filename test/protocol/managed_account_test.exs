@@ -53,6 +53,13 @@ defmodule Sipper.Protocol.ManagedAccountTest do
     assert_receive {:sipper_options, ^probe, {:error, %Error{kind: :timer_f}}}, 2_000
   end
 
+  test "rfc3263 uses the OTP resolver by default" do
+    assert {:ok, ua} =
+             Sipper.start_link(account: [aor: "sip:600@voice.example.test", routing: :rfc3263])
+
+    assert is_pid(ua)
+  end
+
   test "invalid account configuration is rejected before binding" do
     assert {:error, %Error{kind: :invalid_option}} = Sipper.start_link(account: [])
   end

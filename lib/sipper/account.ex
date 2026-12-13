@@ -5,6 +5,7 @@ defmodule Sipper.Account do
 
   use GenServer
 
+  alias Sipper.Discovery.DNS
   alias Sipper.TLS.Identity
 
   alias Sipper.{
@@ -393,7 +394,8 @@ defmodule Sipper.Account do
   defp validate_resolver(account, :rfc3263) do
     case Keyword.get(account, :resolver) do
       resolver when is_function(resolver, 2) -> {:ok, resolver}
-      _other -> {:error, Error.new(:invalid_option, :admit, summary: "routing needs resolver")}
+      nil -> {:ok, DNS.resolver()}
+      _other -> {:error, Error.new(:invalid_option, :admit, summary: "invalid resolver")}
     end
   end
 
