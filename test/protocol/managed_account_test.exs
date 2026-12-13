@@ -225,7 +225,8 @@ defmodule Sipper.Protocol.ManagedAccountTest do
 
     assert {:ok, probe} = Sipper.options(ua, "sip:600@127.0.0.1")
 
-    assert_receive {:sipper_options, ^probe, {:error, %Error{kind: :sip_final, status: 503}}},
+    assert_receive {:sipper_options, ^probe,
+                    {:error, %Error{kind: :sip_final, status: 503, retry_after: 60}}},
                    2_000
 
     before = length(Peer.requests(peer))
