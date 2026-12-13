@@ -685,7 +685,8 @@ defmodule Sipper.CallFlow do
     _ = Endpoint.ack(state.endpoint, state.invite_ref, response, [])
 
     state =
-      if phase == :confirmed and Message.to_tag(response) != state.dialog.remote_tag do
+      if phase in [:confirmed, :ended] and state.dialog != nil and
+           Message.to_tag(response) != state.dialog.remote_tag do
         bye_loser(state, response)
       else
         state
