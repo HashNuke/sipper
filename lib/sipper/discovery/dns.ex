@@ -13,7 +13,8 @@ defmodule Sipper.Discovery.DNS do
   @type opts :: [
           nameservers: [{:inet.ip_address(), :inet.port_number()}],
           timeout: pos_integer(),
-          retry: non_neg_integer()
+          retry: non_neg_integer(),
+          usevc: boolean()
         ]
 
   @doc "Builds a resolver closure for `Sipper.Discovery.resolve/2`."
@@ -26,11 +27,14 @@ defmodule Sipper.Discovery.DNS do
   @spec resolve(binary(), Discovery.rr_type(), opts()) ::
           {:ok, [Discovery.record()]} | {:error, :nodata | :nxdomain | :temporary}
   def resolve(name, type, opts \\ []) when is_binary(name) do
+    usevc = Keyword.get(opts, :usevc, false)
+
     query_opts =
       opts
-      |> Keyword.take([:nameservers, :timeout, :retry])
+      |> Keyword.take([:nameservers, :timeout, :retry, :usevc])
       |> Keyword.put_new(:timeout, 2_000)
       |> Keyword.put_new(:retry, 1)
+      |> Keyword.put_new(:usevc, usevc)
 
     case :inet_res.resolve(String.to_charlist(name), :in, type, query_opts) do
       {:ok, {:dns_rec, _header, _questions, answers, _authority, _additional}} ->
@@ -40,6 +44,12 @@ defmodule Sipper.Discovery.DNS do
 
       {:error, :nxdomain} ->
         {:error, :nxdomain}
+
+      {:error, :formerr} when not usevc ->
+        resolve(name, type, Keyword.put(opts, :usevc, true))
+
+      {:error, :truncated} when not usevc ->
+        resolve(name, type, Keyword.put(opts, :usevc, true))
 
       {:error, :servfail} ->
         {:error, :temporary}

@@ -80,6 +80,31 @@ defmodule Sipper.Protocol.DNSResolverTest do
            ]
   end
 
+  test "a truncated UDP answer is requeried over TCP" do
+    {:ok, server} =
+      Sipper.Test.DNS.start_link(
+        %{
+          {"voice.example.test", :naptr} => [
+            {:naptr, 10, 10, "s", "SIP+D2T", "", "_sip._tcp.voice.example.test"}
+          ],
+          {"_sip._tcp.voice.example.test", :srv} => [
+            {:srv, 0, 1, 5060, "edge.example.test"}
+          ],
+          {"edge.example.test", :a} => [{:a, {127, 0, 0, 1}}]
+        },
+        truncate_udp: true
+      )
+
+    resolver = DNS.resolver(nameservers: [Sipper.Test.DNS.address(server)], timeout: 1_000)
+
+    assert {:ok, [%{transport: :tcp, port: 5060}]} =
+             Discovery.resolve("sip:600@voice.example.test", resolver: resolver)
+
+    log = Sipper.Test.DNS.query_log(server)
+    assert Enum.any?(log, &match?({:udp, "voice.example.test", :naptr}, &1))
+    assert Enum.any?(log, &match?({:tcp, "voice.example.test", :naptr}, &1))
+  end
+
   test "an empty nonterminal owner is NOERROR and falls through" do
     {:ok, server} =
       Sipper.Test.DNS.start_link(%{

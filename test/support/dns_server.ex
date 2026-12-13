@@ -2,10 +2,12 @@ defmodule Sipper.Test.DNS do
   @moduledoc """
   Deterministic authoritative DNS fixture for discovery tests.
 
-  Serves NAPTR, SRV, A and AAAA records on an ephemeral loopback UDP port and
-  records every question. Answers NOERROR with an empty answer section when the
-  name exists but the requested type does not, and NXDOMAIN when the name is
-  unknown. No public resolver is contacted.
+  Serves NAPTR, SRV, A and AAAA records on an ephemeral loopback UDP and TCP
+  port and records every question and transport. Answers NOERROR with an empty
+  answer section when the name exists but the requested type does not, and
+  NXDOMAIN when the name is unknown. With `truncate_udp: true`, every UDP
+  response sets the TC bit so a resolver must requery over TCP. No public
+  resolver is contacted.
   """
 
   use GenServer
@@ -18,10 +20,13 @@ defmodule Sipper.Test.DNS do
           | {:aaaa, :inet.ip6_address()}
   @type zone :: %{{binary(), rr_type()} => [zrecord()]}
   @type question :: {binary(), rr_type()}
+  @type transport :: :udp | :tcp
   @type t :: pid()
 
-  @spec start_link(zone()) :: GenServer.on_start()
-  def start_link(zone) when is_map(zone), do: GenServer.start_link(__MODULE__, zone)
+  @spec start_link(zone(), keyword()) :: GenServer.on_start()
+  def start_link(zone, opts \\ []) when is_map(zone) do
+    GenServer.start_link(__MODULE__, {zone, opts})
+  end
 
   @spec address(t()) :: {:inet.ip_address(), :inet.port_number()}
   def address(server), do: GenServer.call(server, :address)
@@ -29,12 +34,37 @@ defmodule Sipper.Test.DNS do
   @spec queries(t()) :: [question()]
   def queries(server), do: GenServer.call(server, :queries)
 
+  @spec query_log(t()) :: [{transport(), binary(), rr_type()}]
+  def query_log(server), do: GenServer.call(server, :query_log)
+
   @impl true
-  @spec init(zone()) :: {:ok, map()}
-  def init(zone) do
+  @spec init({zone(), keyword()}) :: {:ok, map()}
+  def init({zone, opts}) do
     {:ok, socket} = :gen_udp.open(0, [:binary, active: true, ip: {127, 0, 0, 1}])
     {:ok, port} = :inet.port(socket)
-    {:ok, %{socket: socket, address: {{127, 0, 0, 1}, port}, zone: zone, queries: []}}
+
+    {:ok, listen} =
+      :gen_tcp.listen(port, [
+        :binary,
+        active: false,
+        packet: :raw,
+        reuseaddr: true,
+        ip: {127, 0, 0, 1}
+      ])
+
+    server = self()
+    spawn_link(fn -> tcp_accept(listen, server) end)
+
+    {:ok,
+     %{
+       socket: socket,
+       listen: listen,
+       address: {{127, 0, 0, 1}, port},
+       zone: zone,
+       truncate_udp?: Keyword.get(opts, :truncate_udp, false),
+       queries: [],
+       query_log: []
+     }}
   end
 
   @impl true
@@ -42,31 +72,65 @@ defmodule Sipper.Test.DNS do
   def handle_call(:address, _from, state), do: {:reply, state.address, state}
   def handle_call(:queries, _from, state), do: {:reply, Enum.reverse(state.queries), state}
 
+  def handle_call(:query_log, _from, state),
+    do: {:reply, Enum.reverse(state.query_log), state}
+
+  def handle_call({:resolve, packet, transport}, _from, state) do
+    {response, state} = resolve(packet, transport, state)
+    {:reply, response, state}
+  end
+
   @impl true
   @spec handle_info(term(), map()) :: {:noreply, map()}
   def handle_info({:udp, socket, ip, port, packet}, %{socket: socket} = state) do
-    case :inet_dns.decode(packet) do
-      {:ok, message} -> respond(message, {ip, port}, state)
-      _other -> {:noreply, state}
-    end
+    {response, state} = resolve(packet, :udp, state)
+    if response, do: :gen_udp.send(state.socket, ip, port, response)
+    {:noreply, state}
   end
 
   def handle_info(_message, state), do: {:noreply, state}
 
-  @spec respond(tuple(), {:inet.ip_address(), :inet.port_number()}, map()) :: {:noreply, map()}
-  defp respond({:dns_rec, header, questions, _an, _ns, _ar}, peer, state) do
-    responses = Enum.map(questions, &answer(&1, state.zone))
-    answers = Enum.flat_map(responses, &elem(&1, 0))
-    rcode = if Enum.any?(responses, &(elem(&1, 1) == :nxdomain)), do: 3, else: 0
+  @spec resolve(binary(), transport(), map()) :: {binary() | nil, map()}
+  defp resolve(packet, transport, state) do
+    case :inet_dns.decode(packet) do
+      {:ok, {:dns_rec, header, questions, _an, _ns, _ar}} ->
+        answers = Enum.map(questions, &answer(&1, state.zone))
+        records = Enum.flat_map(answers, &elem(&1, 0))
+        rcode = if Enum.any?(answers, &(elem(&1, 1) == :nxdomain)), do: 3, else: 0
+        response = build(header, questions, records, rcode, transport, state)
+        {response, log_queries(questions, transport, state)}
 
-    response_header =
-      header |> put_elem(2, true) |> put_elem(4, true) |> put_elem(7, false) |> put_elem(9, rcode)
+      _other ->
+        {nil, state}
+    end
+  end
 
-    response = {:dns_rec, response_header, questions, answers, [], []}
-    :gen_udp.send(state.socket, elem(peer, 0), elem(peer, 1), :inet_dns.encode(response))
+  @spec build(tuple(), list(), list(), integer(), transport(), map()) :: binary()
+  defp build(header, questions, answers, rcode, transport, state) do
+    truncated? = transport == :udp and state.truncate_udp?
 
-    logged = Enum.map(questions, &{to_string(elem(&1, 1)), elem(&1, 2)})
-    {:noreply, %{state | queries: logged ++ state.queries}}
+    header =
+      header
+      |> put_elem(2, true)
+      |> put_elem(4, true)
+      |> put_elem(5, truncated?)
+      |> put_elem(7, false)
+      |> put_elem(9, rcode)
+
+    answers = if truncated?, do: [], else: answers
+    :inet_dns.encode({:dns_rec, header, questions, answers, [], []})
+  end
+
+  @spec log_queries(list(), transport(), map()) :: map()
+  defp log_queries(questions, transport, state) do
+    entries = Enum.map(questions, &{transport, to_string(elem(&1, 1)), elem(&1, 2)})
+    simple = Enum.map(entries, fn {_transport, name, type} -> {name, type} end)
+
+    %{
+      state
+      | queries: Enum.reverse(simple) ++ state.queries,
+        query_log: Enum.reverse(entries) ++ state.query_log
+    }
   end
 
   @spec answer(tuple(), zone()) :: {[tuple()], :ok | :nxdomain}
@@ -113,4 +177,30 @@ defmodule Sipper.Test.DNS do
 
   @spec normalize(charlist()) :: binary()
   defp normalize(name), do: name |> to_string() |> String.trim_trailing(".") |> String.downcase()
+
+  @spec tcp_accept(port(), pid()) :: :ok
+  defp tcp_accept(listen, server) do
+    case :gen_tcp.accept(listen) do
+      {:ok, socket} ->
+        spawn(fn -> tcp_serve(socket, server) end)
+        tcp_accept(listen, server)
+
+      {:error, :closed} ->
+        :ok
+
+      {:error, _reason} ->
+        tcp_accept(listen, server)
+    end
+  end
+
+  @spec tcp_serve(port(), pid()) :: :ok
+  defp tcp_serve(socket, server) do
+    with {:ok, <<length::16>>} <- :gen_tcp.recv(socket, 2, 2_000),
+         {:ok, packet} <- :gen_tcp.recv(socket, length, 2_000),
+         response when is_binary(response) <- GenServer.call(server, {:resolve, packet, :tcp}) do
+      :gen_tcp.send(socket, <<byte_size(response)::16, response::binary>>)
+    end
+
+    :gen_tcp.close(socket)
+  end
 end
