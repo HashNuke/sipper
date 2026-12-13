@@ -1210,6 +1210,12 @@ defmodule Sipper.Account do
         emit(pending, {:error, auth_error(response, pending, state)})
         {:noreply, drop_pending(state, ref)}
 
+      response.status in 300..399 ->
+        secure? = String.starts_with?(pending.uri, "sips:")
+        :terminal = redirect_outcome(secure?, state.transport)
+        emit(pending, {:error, sip_error(response, :options)})
+        {:noreply, drop_pending(state, ref)}
+
       true ->
         emit(pending, {:error, sip_error(response, :options)})
         {:noreply, drop_pending(state, ref)}
@@ -1774,6 +1780,10 @@ defmodule Sipper.Account do
         {:error, Error.new(reason, :route)}
     end
   end
+
+  @doc false
+  @spec redirect_outcome(boolean(), transport()) :: :terminal
+  def redirect_outcome(_secure?, _transport), do: :terminal
 
   @spec sip_error(Sipper.Message.t(), Error.stage()) :: Error.t()
   defp sip_error(response, stage) do

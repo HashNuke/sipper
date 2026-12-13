@@ -151,6 +151,17 @@ defmodule Sipper.Laws.AccountTest do
     )
   end
 
+  # RFC 5630 §5.1.1. A redirect never relaxes a secure route; the managed
+  # OPTIONS operation treats every 3xx as terminal.
+  laws "redirect classification" do
+    law(redirect_is_terminal(secure?, transport),
+      ensures: Account.redirect_outcome(secure?, transport) == :terminal,
+      proof: ~LEAN"""
+      simp [«redirect_is_terminal:ensures/2», Elixir.Sipper.Account.«redirect_outcome/2»]
+      """
+    )
+  end
+
   # RFC 3261 §8.1.2 and API-000. A direct proxy's socket override must
   # survive selection exactly, but never override secure route refusal.
   laws "direct proxy sockets" do
