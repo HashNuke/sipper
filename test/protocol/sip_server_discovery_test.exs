@@ -16,8 +16,8 @@ defmodule Sipper.Protocol.SIPServerDiscoveryTest do
   test "an explicit port resolves addresses without NAPTR or SRV" do
     resolver =
       resolver(%{
-        {"voice.example.test", :a} => [{:a, {192, 0, 2, 10}}],
-        {"voice.example.test", :aaaa} => [{:aaaa, {8193, 3512, 0, 0, 0, 0, 0, 10}}]
+        {"voice.example.test", :a} => [a({192, 0, 2, 10})],
+        {"voice.example.test", :aaaa} => [aaaa({8193, 3512, 0, 0, 0, 0, 0, 10})]
       })
 
     assert {:ok,

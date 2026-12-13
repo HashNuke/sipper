@@ -225,18 +225,12 @@ defmodule Sipper.Discovery do
   @spec resolve_naptr_records(map(), [naptr()]) ::
           {:ok, [candidate()], boolean()} | {:error, error()}
   defp resolve_naptr_records(config, naptrs) do
-    {candidates, temporary?, denied?, answered?} =
-      Enum.reduce(naptrs, {[], false, false, false}, fn naptr, {acc, temp?, denied?, answered?} ->
+    {candidates, temporary?} =
+      Enum.reduce(naptrs, {[], false}, fn naptr, {acc, temp?} ->
         case resolve_srv_name(naptr.replacement, naptr_transport(naptr), config) do
-          {:ok, found, found_temp?, found_denied?} ->
-            {acc ++ found, temp? or found_temp?, denied? or found_denied?,
-             answered? or found != [] or found_denied?}
-
-          :denied ->
-            {acc, temp?, true, true}
-
-          {:error, :temporary} ->
-            {acc, true, denied?, answered?}
+          {:ok, found, found_temp?, _found_denied?} -> {acc ++ found, temp? or found_temp?}
+          :denied -> {acc, temp?}
+          {:error, :temporary} -> {acc, true}
         end
       end)
 
