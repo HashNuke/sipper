@@ -116,19 +116,20 @@ defmodule Sipper.Account do
     end
   end
 
+  # A server can exit with :noproc after receiving the command. Only
+  # lookup failure proves that the operation was never submitted.
+  @doc false
+  @spec admission_loss(:lookup | :submitted) :: :ua_down | :admission_unknown
+  def admission_loss(:lookup), do: :ua_down
+  def admission_loss(:submitted), do: :admission_unknown
+
   @spec call_options(pid(), binary(), keyword(), reference(), integer()) ::
           {:ok, Probe.t()} | {:error, Error.t()}
   defp call_options(pid, uri, opts, correlation, deadline) do
     GenServer.call(pid, {:options, uri, opts, self(), correlation, deadline}, 1_000)
   catch
-    :exit, {:noproc, _} ->
-      {:error, Error.new(:ua_down, :admit, correlation: correlation)}
-
-    :exit, {:timeout, _} ->
-      {:error, Error.new(:admission_unknown, :admit, correlation: correlation)}
-
     :exit, _reason ->
-      {:error, Error.new(:admission_unknown, :admit, correlation: correlation)}
+      {:error, Error.new(admission_loss(:submitted), :admit, correlation: correlation)}
   end
 
   @spec resolve_account(GenServer.server(), reference()) ::
@@ -137,13 +138,13 @@ defmodule Sipper.Account do
     if Process.alive?(account) do
       {:ok, account}
     else
-      {:error, Error.new(:ua_down, :admit, correlation: correlation)}
+      {:error, Error.new(admission_loss(:lookup), :admit, correlation: correlation)}
     end
   end
 
   defp resolve_account(account, correlation) when is_atom(account) do
     case GenServer.whereis(account) do
-      nil -> {:error, Error.new(:ua_down, :admit, correlation: correlation)}
+      nil -> {:error, Error.new(admission_loss(:lookup), :admit, correlation: correlation)}
       pid -> {:ok, pid}
     end
   end

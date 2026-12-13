@@ -60,6 +60,24 @@ defmodule Sipper.Laws.AccountTest do
     )
   end
 
+  # API-000 classifies failures by when delivery was possible. OTP
+  # message ordering and correlation propagation are covered by ExUnit.
+  laws "OPTIONS admission uncertainty" do
+    law(loss_at_lookup,
+      ensures: Account.admission_loss(:lookup) == :ua_down,
+      proof: ~LEAN"""
+      simp [«loss_at_lookup:ensures/0», Elixir.Sipper.Account.«admission_loss/1»]
+      """
+    )
+
+    law(loss_after_submission,
+      ensures: Account.admission_loss(:submitted) == :admission_unknown,
+      proof: ~LEAN"""
+      simp [«loss_after_submission:ensures/0», Elixir.Sipper.Account.«admission_loss/1»]
+      """
+    )
+  end
+
   # Input domain: any boolean secure-request flag and any transport security.
   # Expected result: a secure request is refused on a plaintext transport and
   # allowed on a secure one; a plain request is never refused by this rule.

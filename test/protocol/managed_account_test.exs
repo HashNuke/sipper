@@ -206,6 +206,28 @@ defmodule Sipper.Protocol.ManagedAccountTest do
                    2_000
   end
 
+  test "a post-delivery noproc exit is uncertain and preserves the submitted correlation" do
+    caller = self()
+
+    account =
+      spawn(fn ->
+        receive do
+          {:"$gen_call", _from, {:options, _uri, _opts, ^caller, ref, _expiry}} ->
+            send(caller, {:received_options, ref})
+            exit(:noproc)
+        after
+          2_000 -> :ok
+        end
+      end)
+
+    result = Sipper.options(account, "sip:600@127.0.0.1")
+    assert_received {:received_options, correlation}
+    assert is_reference(correlation)
+
+    assert {:error, %Error{kind: :admission_unknown, stage: :admit, correlation: ^correlation}} =
+             result
+  end
+
   test "a dead account PID returns ua_down with a local correlation" do
     pid = spawn(fn -> :ok end)
     monitor = Process.monitor(pid)
