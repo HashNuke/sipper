@@ -34,6 +34,22 @@ defmodule Sipper.SIPp.RaceTest do
     assert {0, _output} = wait_sipp(sipp, 10_000)
   end
 
+  test "managed INVITE acknowledges both forks and tears down the unselected dialog" do
+    port = free_port()
+    sipp = start_sipp("uas_managed_fork.xml", port)
+
+    {:ok, ua} =
+      Sipper.start_link(account: [aor: "sip:600@127.0.0.1", next_hop: {{127, 0, 0, 1}, port}])
+
+    {:ok, call} = Sipper.call(ua, "sip:600@127.0.0.1", offer: "local-offer")
+    assert_receive {:sipper_call, ^call, {:connected, "fork-a"}}, 3_000
+    {status, _output} = wait_sipp(sipp, 4_000)
+    assert status == 0
+    refute_receive {:sipper_call, ^call, {:connected, _}}, 50
+    refute_receive {:sipper_call, ^call, {:ending, _}}, 50
+    assert :ok = Sipper.close(ua)
+  end
+
   test "forked 2xx responses are each acknowledged and each dialog can be ended" do
     port = free_port()
     sipp = start_sipp("uas_fork_2xx.xml", port)

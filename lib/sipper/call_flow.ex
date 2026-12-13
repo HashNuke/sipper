@@ -5,7 +5,7 @@ defmodule Sipper.CallFlow do
 
   use GenServer
 
-  alias Sipper.{Call, CallCancellation, Dialog, Endpoint, Error, Message}
+  alias Sipper.{Ack, Call, CallCancellation, Dialog, Endpoint, Error, Message}
 
   @type phase :: :calling | :confirmed | :ending | :ended
   @type reliable :: :disabled | :supported | :required
@@ -271,6 +271,16 @@ defmodule Sipper.CallFlow do
     end
   end
 
+  # Selection removes the busy exchange. The original INVITE transaction
+  # still delivers successes until Timer M, even after the visible end.
+  def handle_info(
+        {:sipper, ref, {:response, %Message{status: status} = response}},
+        %{invite_ref: ref, pending: pending} = state
+      )
+      when is_reference(ref) and not is_map_key(pending, ref) and status in 200..299 do
+    {:noreply, late_success(state, response)}
+  end
+
   def handle_info({:sipper, ref, event}, state) do
     case Map.fetch(state.pending, ref) do
       :error -> {:noreply, state}
@@ -349,6 +359,7 @@ defmodule Sipper.CallFlow do
         content_type: content_type,
         tls_reference: state.tls_reference,
         notify_request: true,
+        managed_invite: true,
         headers: reliable_headers(state) ++ timer_headers(state)
       ]
 
@@ -680,21 +691,6 @@ defmodule Sipper.CallFlow do
   end
 
   @spec handle_invite_success(reference(), Message.t(), t()) :: t()
-  defp handle_invite_success(ref, response, %{phase: phase} = state)
-       when phase in [:confirmed, :ending, :ended] do
-    _ = Endpoint.ack(state.endpoint, state.invite_ref, response, [])
-
-    state =
-      if phase in [:confirmed, :ended] and state.dialog != nil and
-           Message.to_tag(response) != state.dialog.remote_tag do
-        bye_loser(state, response)
-      else
-        state
-      end
-
-    drop_pending(state, ref)
-  end
-
   defp handle_invite_success(ref, response, state) do
     case Endpoint.ack(state.endpoint, state.invite_ref, response, []) do
       {:ok, %{dialog: dialog}} ->
@@ -726,10 +722,17 @@ defmodule Sipper.CallFlow do
     end
   end
 
-  @spec bye_loser(t(), Message.t()) :: t()
-  defp bye_loser(state, response) do
-    dialog = Dialog.from_response(state.invite, response)
-    _ = Endpoint.bye(state.endpoint, dialog, credentials: state.opts[:credentials] || [])
+  @spec late_success(t(), Message.t()) :: t()
+  defp late_success(state, response) do
+    # RFC 3261 §13.2.2.4. The ACK cache is scoped to the dialog and
+    # INVITE CSeq. A failed send leaves no entry, so a repeat can retry.
+    with {:ok, %{dialog: dialog} = sent} <-
+           Endpoint.ack(state.endpoint, state.invite_ref, response, []),
+         selected = state.dialog && state.dialog.remote_tag,
+         :bye <- Ack.late_action(Map.get(sent, :source, :fresh), selected, dialog.remote_tag) do
+      Endpoint.bye(state.endpoint, dialog, credentials: state.opts[:credentials] || [])
+    end
+
     state
   end
 

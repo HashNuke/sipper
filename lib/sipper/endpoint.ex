@@ -425,7 +425,7 @@ defmodule Sipper.Endpoint do
           {:reply, result, state}
 
         cached ->
-          cached_ack_reply(state, dialog, cached)
+          cached_ack_reply(state, dialog, cached, record.managed_invite?)
       end
     else
       :error -> {:reply, {:error, :unknown_transaction}, state}
@@ -935,15 +935,22 @@ defmodule Sipper.Endpoint do
   @spec cached_ack_reply(
           t(),
           Sipper.Dialog.t(),
-          {Sipper.Message.t(), {:inet.ip_address(), :inet.port_number()}}
+          {Sipper.Message.t(), {:inet.ip_address(), :inet.port_number()}},
+          boolean()
         ) ::
           {:reply, {:ok, map()} | {:error, term()}, t()}
-  defp cached_ack_reply(state, dialog, {ack, destination}) do
+  defp cached_ack_reply(state, dialog, {ack, destination}, managed_invite?) do
+    result = %{dialog: dialog, ack: ack}
+    result = if managed_invite?, do: Map.put(result, :source, :replay), else: result
+
     case ensure_transport(state, destination, []) do
       {:ok, state} ->
         case send_datagram(state, destination, ack) do
-          :ok -> {:reply, {:ok, %{dialog: dialog, ack: ack}}, state}
-          {:error, reason} -> {:reply, {:error, {:transport_error, reason}}, state}
+          :ok ->
+            {:reply, {:ok, result}, state}
+
+          {:error, reason} ->
+            {:reply, {:error, {:transport_error, reason}}, state}
         end
 
       {:error, reason} ->
@@ -1095,6 +1102,7 @@ defmodule Sipper.Endpoint do
       auth: auth_context(opts),
       options_deadline: opts[:options_deadline],
       options_owner: opts[:options_owner],
+      managed_invite?: Keyword.get(opts, :managed_invite, false),
       notify_request?: Keyword.get(opts, :notify_request, false)
     }
 
@@ -1650,6 +1658,21 @@ defmodule Sipper.Endpoint do
 
   defp run_client_effect(state, record, {:send_ack, ack}) do
     send_datagram(state, record.conn_key || record.destination, ack)
+  end
+
+  # The transaction user replays an already cached ACK in finish_response.
+  # Only uncached managed successes need the call worker. A burst can
+  # queue several before the first ACK, so ack/4 also identifies a replay.
+  defp run_client_effect(
+         state,
+         %{managed_invite?: true} = record,
+         {:deliver, %{status: status} = response}
+       )
+       when status in 200..299 do
+    case Sipper.Ack.cached(state.acks, response) do
+      nil -> send(record.pid, {:sipper, record.ref, {:response, response}})
+      _cached -> :ok
+    end
   end
 
   defp run_client_effect(_state, record, {:deliver, message}) do
