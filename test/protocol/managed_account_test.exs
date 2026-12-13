@@ -53,6 +53,40 @@ defmodule Sipper.Protocol.ManagedAccountTest do
     assert_receive {:sipper_options, ^probe, {:error, %Error{kind: :timer_f}}}, 2_000
   end
 
+  test "the raw client never receives a managed signed-request notification" do
+    peer =
+      Peer.start(fn request ->
+        case Process.get(:raw_stage, 0) do
+          0 ->
+            Process.put(:raw_stage, 1)
+
+            Message.response(request, 401, "Unauthorized", [
+              {"WWW-Authenticate", "Digest realm=\"lab\", nonce=\"abc\", qop=\"auth\""}
+            ])
+
+          _ ->
+            Message.response(request, 200, "OK")
+        end
+      end)
+
+    {:ok, client} = Sipper.Client.start_link(ip: {127, 0, 0, 1})
+
+    {:ok, ref} =
+      Sipper.Client.options(client, "sip:600@127.0.0.1",
+        destination: {peer.ip, peer.port},
+        credentials: [username: "u", password: "p"]
+      )
+
+    assert {:ok, {:response, %{status: 200}}} =
+             Sipper.Client.await_event(ref, 2_000)
+             |> then(fn
+               {:ok, {:response, r}} -> {:ok, {:response, r}}
+               other -> other
+             end)
+
+    refute_received {:sipper_request, _ref, _request}
+  end
+
   test "invalid account configuration is rejected before binding" do
     assert {:error, %Error{kind: :invalid_option}} = Sipper.start_link(account: [])
   end

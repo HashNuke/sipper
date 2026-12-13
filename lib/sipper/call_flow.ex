@@ -249,6 +249,7 @@ defmodule Sipper.CallFlow do
         body: body,
         content_type: content_type,
         tls_reference: state.tls_reference,
+        notify_request: true,
         headers: reliable_headers(state) ++ timer_headers(state)
       ]
 
@@ -322,7 +323,12 @@ defmodule Sipper.CallFlow do
 
   @spec send_in_dialog(t(), Message.t(), map()) :: {:ok, t()} | {:error, Error.t()}
   defp send_in_dialog(state, request, pending) do
-    case Endpoint.request_message(state.endpoint, request, tls_reference: state.tls_reference) do
+    case Endpoint.request_message(
+           state.endpoint,
+           request,
+           tls_reference: state.tls_reference,
+           notify_request: true
+         ) do
       {:ok, ref} ->
         {:ok, %{state | pending: Map.put(state.pending, ref, pending)}}
 

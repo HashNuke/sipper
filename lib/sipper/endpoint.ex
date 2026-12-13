@@ -733,7 +733,8 @@ defmodule Sipper.Endpoint do
       provisional: false,
       cancel_ref: nil,
       transport: if(socket, do: :tcp, else: state.transport),
-      auth: auth_context(opts)
+      auth: auth_context(opts),
+      notify_request?: Keyword.get(opts, :notify_request, false)
     }
 
     record = sync_timers(record)
@@ -1091,7 +1092,10 @@ defmodule Sipper.Endpoint do
 
       new_ref = record.ref
       new_key = {Message.top_via_branch(request), request.method}
-      send(record.pid, {:sipper_request, new_ref, request})
+
+      if record.notify_request? do
+        send(record.pid, {:sipper_request, new_ref, request})
+      end
 
       rejected =
         if challenge.stale do

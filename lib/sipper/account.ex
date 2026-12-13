@@ -564,7 +564,8 @@ defmodule Sipper.Account do
         to_uri: uri,
         user: state.user,
         credentials: credentials,
-        tls_reference: state.tls_reference
+        tls_reference: state.tls_reference,
+        notify_request: true
       ] ++ carry(opts)
 
     case Endpoint.request(state.endpoint, "OPTIONS", uri, request_opts) do
