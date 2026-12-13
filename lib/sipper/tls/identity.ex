@@ -13,6 +13,34 @@ defmodule Sipper.TLS.Identity do
   @type identity :: {:sip, binary()} | {:dns, binary()}
   @type error :: {:error, :tls_identity}
 
+  # RFC 5922 §7.3 and RFC 9525 §6.1. Select the logical service before
+  # resolution. A numeric socket or SRV target never supplies the name.
+  @doc false
+  @spec reference_service(binary(), binary() | nil) :: binary()
+  def reference_service(target, nil), do: target
+  def reference_service(_target, proxy), do: proxy
+
+  # RFC 3261 §25.1 hostname, RFC 9525 §6.1 DNS reference identity.
+  @doc false
+  @spec dns_name(binary()) :: {:ok, binary()} | :error
+  def dns_name(host) do
+    name = String.replace_suffix(host, ".", "")
+    labels = String.split(name, ".")
+
+    if byte_size(name) <= 253 and Regex.match?(~r/\A[A-Za-z]/, List.last(labels)) and
+         Enum.all?(labels, &valid_label?/1) do
+      {:ok, String.downcase(name, :ascii)}
+    else
+      :error
+    end
+  end
+
+  @spec valid_label?(binary()) :: boolean()
+  defp valid_label?(label) do
+    byte_size(label) in 1..63 and
+      Regex.match?(~r/\A[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?\z/, label)
+  end
+
   @doc """
   Extracts acceptable SIP identities from a DER certificate.
 

@@ -6,6 +6,7 @@ defmodule Sipper.Account do
   use GenServer
 
   alias Sipper.Discovery.DNS
+  alias Sipper.TLS.Identity
 
   alias Sipper.{
     Binding,
@@ -22,7 +23,7 @@ defmodule Sipper.Account do
     URI
   }
 
-  @type transport :: :udp | :tcp
+  @type transport :: :udp | :tcp | :tls
   @type routing :: :direct | :rfc3263
 
   @type t :: %__MODULE__{
@@ -36,6 +37,7 @@ defmodule Sipper.Account do
           resolver: Discovery.resolver() | nil,
           supported: [Discovery.transport()],
           transport: transport(),
+          outbound_proxy: binary() | nil,
           closing: boolean(),
           pending: %{reference() => map()},
           calls: %{reference() => map()},
@@ -216,7 +218,7 @@ defmodule Sipper.Account do
          supported: Keyword.get(account, :supported, [transport]),
          transport: transport,
          tls: tls_options(account),
-         tls_reference: Keyword.get(account, :tls_reference),
+         tls_reference: nil,
          tls_listen: Keyword.get(account, :tls_listen),
          registrar: Keyword.get(account, :registrar, "sip:#{uri.host}"),
          outbound: Keyword.get(account, :outbound),
@@ -249,6 +251,9 @@ defmodule Sipper.Account do
     transport = Keyword.get(account, :transport, if(uri.scheme == "sips", do: :tls, else: :udp))
 
     cond do
+      Keyword.has_key?(account, :tls_reference) ->
+        {:error, Error.new(:invalid_option, :admit)}
+
       transport in [:udp, :tcp] ->
         {:ok, transport}
 
@@ -336,22 +341,11 @@ defmodule Sipper.Account do
     {:reply, {:error, Error.new(:closing, :admit)}, state}
   end
 
-  def handle_call({:options, uri, opts, owner, _correlation}, _from, %{routing: :direct} = state) do
-    case direct_candidates(uri, opts, state) do
-      {:ok, candidates} ->
-        probe = Probe.new(self(), state.incarnation, make_ref())
-        send(self(), {:admit_candidates, probe, uri, opts, owner, candidates})
-        {:reply, {:ok, probe}, state}
-
-      {:error, %Error{} = error} ->
-        {:reply, {:error, error}, state}
-    end
-  end
-
   def handle_call({:options, uri, opts, owner, _correlation}, _from, state) do
-    probe = Probe.new(self(), state.incarnation, make_ref())
-    send(self(), {:admit_options, probe, uri, opts, owner})
-    {:reply, {:ok, probe}, state}
+    case bind_reference(uri, opts, state) do
+      {:ok, opts} -> admit_options(uri, opts, owner, state)
+      {:error, error} -> {:reply, {:error, error}, state}
+    end
   end
 
   def handle_call({:call, _uri, _opts, _owner}, _from, %{closing: true} = state) do
@@ -581,7 +575,7 @@ defmodule Sipper.Account do
         to_uri: uri,
         user: state.user,
         credentials: credentials,
-        tls_reference: state.tls_reference,
+        tls_reference: opts[:tls_reference],
         notify_request: true,
         allow_proxy_auth: state.outbound_proxy != nil
       ] ++ carry(opts)
@@ -640,8 +634,7 @@ defmodule Sipper.Account do
       from_tag: Message.from_tag(request),
       from_uri: state.aor,
       to_uri: uri,
-      credentials: state.credentials,
-      tls_reference: state.tls_reference
+      credentials: state.credentials
     ]
   end
 
@@ -657,8 +650,7 @@ defmodule Sipper.Account do
           from_tag: Sipper.Message.from_tag(request),
           from_uri: state.aor,
           to_uri: uri,
-          credentials: state.credentials,
-          tls_reference: state.tls_reference
+          credentials: state.credentials
         ]
 
       _other ->
@@ -669,6 +661,43 @@ defmodule Sipper.Account do
   @spec carry(keyword()) :: keyword()
   defp carry(opts) do
     Keyword.take(opts, [:call_id, :cseq, :from_tag, :from_uri, :to_uri, :credentials])
+  end
+
+  @spec bind_reference(binary(), keyword(), t()) :: {:ok, keyword()} | {:error, Error.t()}
+  defp bind_reference(uri, opts, %{transport: :tls} = state) do
+    service = Identity.reference_service(uri, state.outbound_proxy)
+
+    with false <- Keyword.has_key?(opts, :tls_reference),
+         true <- is_binary(service),
+         %URI{} = route <- URI.parse(service),
+         {:ok, name} <- Identity.dns_name(route.host) do
+      {:ok, Keyword.put(opts, :tls_reference, name)}
+    else
+      true -> {:error, Error.new(:invalid_option, :admit)}
+      _other -> {:error, Error.new(:secure_route_required, :admit)}
+    end
+  end
+
+  defp bind_reference(_uri, opts, _state), do: {:ok, opts}
+
+  @spec admit_options(binary(), keyword(), pid(), t()) ::
+          {:reply, {:ok, Probe.t()} | {:error, Error.t()}, t()}
+  defp admit_options(uri, opts, owner, %{routing: :direct} = state) do
+    case direct_candidates(uri, opts, state) do
+      {:ok, candidates} ->
+        probe = Probe.new(self(), state.incarnation, make_ref())
+        send(self(), {:admit_candidates, probe, uri, opts, owner, candidates})
+        {:reply, {:ok, probe}, state}
+
+      {:error, %Error{} = error} ->
+        {:reply, {:error, error}, state}
+    end
+  end
+
+  defp admit_options(uri, opts, owner, state) do
+    probe = Probe.new(self(), state.incarnation, make_ref())
+    send(self(), {:admit_options, probe, uri, opts, owner})
+    {:reply, {:ok, probe}, state}
   end
 
   @spec candidates(binary(), keyword(), t()) :: {:ok, [map()]} | {:error, Error.t()}
