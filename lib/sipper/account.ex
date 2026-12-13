@@ -793,6 +793,7 @@ defmodule Sipper.Account do
         {:noreply, drop_pending(state, ref)}
 
       response.status == 503 ->
+        pending = note_signed_response(pending, response)
         retry_or_emit(ref, pending, 503, {:error, sip_error(response, :options)}, state)
 
       response.status in [401, 407] ->
@@ -837,6 +838,16 @@ defmodule Sipper.Account do
   @spec retry_options(reference(), map(), t()) :: {:noreply, t()}
   defp retry_options(ref, pending, state) do
     [candidate | rest] = pending.candidates
+
+    carry =
+      case request_carry(state, ref, pending.uri, pending.opts) do
+        [] -> pending.carry
+        current -> current
+      end
+
+    carry = if pending[:signed?], do: bump_cseq(carry), else: carry
+
+    pending = %{pending | carry: carry}
     opts = Keyword.merge(pending.opts, pending.carry)
 
     case send_options(
@@ -873,24 +884,22 @@ defmodule Sipper.Account do
     proxy = state.outbound_proxy && service_key(URI.to_string(state.outbound_proxy))
 
     Enum.filter(credentials, fn credential ->
+      credential_key = service_key(credential.service)
+
       case credential.scope do
-        :origin -> credential.service in [nil, origin]
-        :proxy -> credential.service in [nil, proxy]
+        :origin -> credential_key == origin
+        :proxy -> credential_key == proxy
       end
     end)
   end
 
   defp filter_credentials(credentials, _uri, _state) when is_list(credentials), do: credentials
 
-  @spec service_key(binary()) :: binary() | nil
+  @spec service_key(binary()) :: {binary(), binary(), integer() | :default} | nil
   defp service_key(uri_string) do
     case URI.parse(uri_string) do
-      %URI{} = uri ->
-        port = uri.port || if(uri.scheme == "sips", do: 5061, else: 5060)
-        "#{uri.scheme}:#{String.downcase(uri.host)}:#{port}"
-
-      nil ->
-        nil
+      %URI{} = uri -> {uri.scheme, String.downcase(uri.host), uri.port || :default}
+      nil -> nil
     end
   end
 
@@ -930,12 +939,14 @@ defmodule Sipper.Account do
   end
 
   @spec credentials_for(binary(), keyword(), t()) :: term()
-  defp credentials_for(_uri, [auth: :none], _state), do: nil
-
-  defp credentials_for(uri, _opts, state) do
-    state.holder
-    |> holder_credentials()
-    |> filter_credentials(uri, state)
+  defp credentials_for(uri, opts, state) do
+    if opts[:auth] == :none do
+      nil
+    else
+      state.holder
+      |> holder_credentials()
+      |> filter_credentials(uri, state)
+    end
   end
 
   @spec request_options(map(), binary(), keyword(), t(), term()) :: keyword()
@@ -1007,6 +1018,27 @@ defmodule Sipper.Account do
 
       _other ->
         carry(opts)
+    end
+  end
+
+  @spec bump_cseq(keyword()) :: keyword()
+  defp bump_cseq(carry) do
+    case Keyword.fetch(carry, :cseq) do
+      {:ok, cseq} when is_integer(cseq) -> Keyword.put(carry, :cseq, cseq + 1)
+      _other -> carry
+    end
+  end
+
+  @spec note_signed_response(map(), Message.t()) :: map()
+  defp note_signed_response(pending, response) do
+    with true <- pending.had_credentials,
+         {response_cseq, _method} when is_integer(response_cseq) <- Message.cseq(response) do
+      carry_cseq = Keyword.get(pending.carry, :cseq, 0)
+      cseq = max(response_cseq, carry_cseq)
+
+      %{pending | carry: Keyword.put(pending.carry, :cseq, cseq), signed?: true}
+    else
+      _other -> pending
     end
   end
 
@@ -1116,6 +1148,9 @@ defmodule Sipper.Account do
         else
           {:ok, supported}
         end
+
+      {:error, :nxdomain} ->
+        {:error, Error.new(:no_route, :route)}
 
       {:error, reason} ->
         {:error, Error.new(reason, :route)}

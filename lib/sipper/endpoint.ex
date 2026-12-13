@@ -359,8 +359,17 @@ defmodule Sipper.Endpoint do
 
   def handle_call({:request_info, ref}, _from, state) do
     case Map.fetch(state.by_ref, ref) do
-      {:ok, record} -> {:reply, {:ok, %{request: record.request, tx: record.tx}}, state}
-      :error -> {:reply, {:error, :unknown_transaction}, state}
+      {:ok, record} ->
+        signed? =
+          case record[:auth] do
+            %{signed: signed} -> map_size(signed) > 0
+            _other -> false
+          end
+
+        {:reply, {:ok, %{request: record.request, tx: record.tx, signed?: signed?}}, state}
+
+      :error ->
+        {:reply, {:error, :unknown_transaction}, state}
     end
   end
 

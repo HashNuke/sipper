@@ -21,6 +21,7 @@ defmodule Sipper.Integration.AsteriskTest do
         scope: :origin,
         realm: "asterisk",
         username: env.user,
+        service: "sip:#{env.host}:#{env.port}",
         source: {:env, "SIPPER_ASTERISK_PASSWORD"}
       )
 

@@ -31,7 +31,7 @@ defmodule Sipper.Credential do
          scope when scope in [:origin, :proxy] <- Map.get(opts, :scope),
          realm when is_binary(realm) and realm != "" <- Map.get(opts, :realm),
          username when is_binary(username) and username != "" <- Map.get(opts, :username),
-         service when is_nil(service) or is_binary(service) <- Map.get(opts, :service),
+         service when is_binary(service) and service != "" <- Map.get(opts, :service),
          {:env, variable} when is_binary(variable) and variable != "" <-
            Map.get(opts, :source) do
       {:ok,

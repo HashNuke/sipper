@@ -259,6 +259,7 @@ defmodule Sipper.Protocol.ManagedAccountTest do
               scope: :origin,
               realm: "lab",
               username: "600",
+              service: "sip:127.0.0.1",
               source: {:env, variable}
             )
           ]
@@ -426,6 +427,7 @@ defmodule Sipper.Protocol.ManagedAccountTest do
               scope: :proxy,
               realm: "lab",
               username: "600",
+              service: "sip:127.0.0.1",
               source: {:env, variable}
             )
           ]
@@ -450,6 +452,7 @@ defmodule Sipper.Protocol.ManagedAccountTest do
         scope: :origin,
         realm: "lab",
         username: "600",
+        service: "sip:127.0.0.1",
         source: {:env, variable}
       )
 
