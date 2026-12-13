@@ -517,11 +517,96 @@ defmodule Sipper.Protocol.TLSTransportIntegrationTest do
     assert :ok = Sipper.close(ua)
   end
 
+  test "an expired certificate fails the handshake with zero SIP bytes" do
+    dir = Path.join(System.tmp_dir!(), "sipper_tls_expired_#{System.unique_integer([:positive])}")
+    on_exit(fn -> File.rm_rf!(dir) end)
+    {cert, key, ca} = custom_cert(dir, :expired)
+
+    peer = TLSPeer.start(fn request -> Message.response(request, 200, "OK") end, cert, key)
+    {:ok, ua} = Sipper.start_link(account: tls_account(peer, ca))
+
+    assert {:ok, probe} = Sipper.options(ua, "sips:600@voice.example.test")
+
+    assert_receive {:sipper_options, ^probe,
+                    {:error, %Error{kind: :tls_handshake, stage: :route}}},
+                   3_000
+
+    Process.sleep(100)
+    assert TLSPeer.bytes_received(peer) == 0
+    assert :ok = Sipper.close(ua)
+  end
+
+  test "a conflicting SIP SAN overrides a matching DNS SAN" do
+    dir =
+      Path.join(System.tmp_dir!(), "sipper_tls_conflict_#{System.unique_integer([:positive])}")
+
+    on_exit(fn -> File.rm_rf!(dir) end)
+    {cert, key, ca} = custom_cert(dir, :conflicting_san)
+
+    peer = TLSPeer.start(fn request -> Message.response(request, 200, "OK") end, cert, key)
+    {:ok, ua} = Sipper.start_link(account: tls_account(peer, ca))
+
+    assert {:ok, probe} = Sipper.options(ua, "sips:600@voice.example.test")
+
+    assert_receive {:sipper_options, ^probe,
+                    {:error, %Error{kind: :tls_identity, stage: :route}}},
+                   3_000
+
+    Process.sleep(100)
+    assert TLSPeer.bytes_received(peer) == 0
+    assert :ok = Sipper.close(ua)
+  end
+
   test "a SIPS target without TLS is refused at admission" do
     {:ok, ua} = Sipper.start_link(account: [aor: "sip:600@voice.example.test"])
 
     assert {:error, %Error{kind: :secure_route_required}} =
              Sipper.options(ua, "sips:600@voice.example.test")
+  end
+
+  @spec custom_cert(binary(), :expired | :conflicting_san) ::
+          {binary(), binary(), binary()}
+  defp custom_cert(dir, mode) do
+    File.mkdir_p!(dir)
+    script = Path.join(dir, "make_cert.py")
+
+    File.write!(script, """
+    import datetime, sys
+    from cryptography import x509
+    from cryptography.x509.oid import NameOID
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import rsa
+
+    out, mode = sys.argv[1], sys.argv[2]
+    now = datetime.datetime.now(datetime.timezone.utc)
+    ca_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    ca_name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "Sipper Test CA")])
+    ca = (x509.CertificateBuilder().subject_name(ca_name).issuer_name(ca_name)
+          .public_key(ca_key.public_key()).serial_number(x509.random_serial_number())
+          .not_valid_before(now - datetime.timedelta(days=30))
+          .not_valid_after(now + datetime.timedelta(days=1))
+          .add_extension(x509.BasicConstraints(ca=True, path_length=None), critical=True)
+          .sign(ca_key, hashes.SHA256()))
+    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "voice.example.test")])
+    san = ([x509.UniformResourceIdentifier("sip:other.example.test"),
+            x509.DNSName("voice.example.test")] if mode == "conflicting_san"
+           else [x509.DNSName("voice.example.test")])
+    after = now - datetime.timedelta(days=1) if mode == "expired" else now + datetime.timedelta(days=1)
+    cert = (x509.CertificateBuilder().subject_name(name).issuer_name(ca_name)
+            .public_key(key.public_key()).serial_number(x509.random_serial_number())
+            .not_valid_before(now - datetime.timedelta(days=30)).not_valid_after(after)
+            .add_extension(x509.SubjectAlternativeName(san), critical=False)
+            .sign(ca_key, hashes.SHA256()))
+    open(f"{out}/ca.pem", "wb").write(ca.public_bytes(serialization.Encoding.PEM))
+    open(f"{out}/cert.pem", "wb").write(cert.public_bytes(serialization.Encoding.PEM))
+    open(f"{out}/key.pem", "wb").write(key.private_bytes(
+        serialization.Encoding.PEM, serialization.PrivateFormat.TraditionalOpenSSL,
+        serialization.NoEncryption()))
+    """)
+
+    {_, 0} = System.cmd("python3", [script, dir, Atom.to_string(mode)])
+    {Path.join(dir, "cert.pem"), Path.join(dir, "key.pem"), Path.join(dir, "ca.pem")}
   end
 
   @spec start_python_peer(binary(), binary(), [binary()]) :: {port(), :inet.port_number()}

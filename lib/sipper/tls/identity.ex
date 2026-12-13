@@ -83,10 +83,15 @@ defmodule Sipper.TLS.Identity do
   @spec match_host?(binary(), binary()) :: boolean()
   def match_host?(reference, presented) when is_binary(reference) and is_binary(presented) do
     presented = normalize(presented)
-    reference == presented and valid_name?(presented)
+    reference = normalize(reference)
+    identity_equal?(reference, presented) and valid_name?(presented)
   end
 
   def match_host?(_reference, _presented), do: false
+
+  @doc false
+  @spec identity_equal?(binary(), binary()) :: boolean()
+  def identity_equal?(reference, presented), do: reference == presented
 
   @doc """
   True when the next hop is allowed for the request.

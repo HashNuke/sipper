@@ -65,6 +65,18 @@ defmodule Sipper.Laws.TLSIdentityTest do
     )
   end
 
+  # RFC 5922 §7.1: identity comparison is exact; a suffix or wildcard cannot
+  # authorize another service.
+  laws "exact identity comparison" do
+    law(identity_comparison_is_exact(reference, presented),
+      ensures: Identity.identity_equal?(reference, presented) == (reference == presented),
+      proof: ~LEAN"""
+      simp [«identity_comparison_is_exact:ensures/2»,
+        Elixir.Sipper.TLS.Identity.«identity_equal?/2», Erlang.erlang.«==/2»]
+      """
+    )
+  end
+
   # Single-value boundaries verified as examples, as Lynx recommends.
   describe "secure route boundaries" do
     test "a secure route accepts TLS and rejects plaintext transports" do
