@@ -709,7 +709,6 @@ defmodule Sipper.Account do
       tried: [],
       seen_response?: false,
       had_credentials: opts[:auth] != :none and state.credentials != [],
-      started_at: System.monotonic_time(:millisecond),
       deadline: System.monotonic_time(:millisecond) + timeout_ms(opts),
       phase: :sending
     }
@@ -735,7 +734,6 @@ defmodule Sipper.Account do
       tried: [],
       seen_response?: false,
       had_credentials: state.credentials != [],
-      started_at: System.monotonic_time(:millisecond),
       deadline: System.monotonic_time(:millisecond) + timeout_ms(opts),
       phase: :resolving
     }
@@ -769,20 +767,15 @@ defmodule Sipper.Account do
   @spec timeout_ms(keyword()) :: pos_integer()
   defp timeout_ms(opts) when is_list(opts), do: Keyword.get(opts, :timeout_ms, 65_000)
 
-  @spec pending_deadline(map()) :: integer()
-  defp pending_deadline(%{deadline: deadline}), do: deadline
-  defp pending_deadline(pending), do: pending.started_at + timeout_ms(pending.opts)
-
   @spec install_pending(t(), term(), map()) :: t()
   defp install_pending(state, key, pending) do
     monitor = Process.monitor(pending.owner)
-    timeout = Keyword.get(pending.opts, :timeout_ms, 65_000)
 
     timer =
       Process.send_after(
         self(),
         {:probe_deadline, pending.correlation},
-        max(timeout - (System.monotonic_time(:millisecond) - pending.started_at), 0)
+        max(pending.deadline - System.monotonic_time(:millisecond), 0)
       )
 
     pending = Map.merge(pending, %{monitor: monitor, timer: timer})
@@ -829,8 +822,16 @@ defmodule Sipper.Account do
 
   def handle_info({:sipper, ref, event}, state) do
     case Map.fetch(state.pending, ref) do
-      :error -> {:noreply, state}
-      {:ok, pending} -> handle_event(ref, pending, event, state)
+      :error ->
+        {:noreply, state}
+
+      {:ok, pending} ->
+        if expired?(pending.deadline) do
+          emit(pending, {:error, Error.new(:options_deadline, :options)})
+          {:noreply, drop_pending(state, ref)}
+        else
+          handle_event(ref, pending, event, state)
+        end
     end
   end
 
@@ -848,8 +849,8 @@ defmodule Sipper.Account do
     case Enum.find(state.pending, fn {_key, pending} -> pending[:task_monitor] == monitor end) do
       {key, pending} ->
         if pid == pending[:task_pid] do
-          emit(pending, {:error, Error.new(:dns_unavailable, :route)})
-          {:noreply, drop_pending(state, key)}
+          failure = {:error, Error.new(:dns_unavailable, :route)}
+          {:noreply, continue_resolved(state, key, pending, failure)}
         else
           {:noreply, state}
         end
@@ -885,7 +886,7 @@ defmodule Sipper.Account do
 
   @spec continue_resolved(t(), term(), map(), term()) :: t()
   defp continue_resolved(state, key, pending, result) do
-    if expired?(pending_deadline(pending)) do
+    if expired?(pending.deadline) do
       emit(pending, {:error, Error.new(:options_deadline, :options)})
       drop_pending(state, key)
     else
@@ -938,7 +939,7 @@ defmodule Sipper.Account do
            state,
            pending.correlation,
            pending.probe,
-           pending_deadline(pending)
+           pending.deadline
          ) do
       {:ok, ref, next} ->
         replace_pending(state, key, ref, pending, next)
@@ -1090,7 +1091,7 @@ defmodule Sipper.Account do
            state,
            pending.correlation,
            pending.probe,
-           pending_deadline(pending)
+           pending.deadline
          ) do
       {:ok, new_ref, new_pending} ->
         old = pending
@@ -1165,9 +1166,21 @@ defmodule Sipper.Account do
     end
   end
 
+  @spec do_send_options(
+          binary(),
+          nonempty_list(map()),
+          pid(),
+          keyword(),
+          t(),
+          reference(),
+          Probe.t() | nil,
+          integer()
+        ) :: {:ok, reference(), map()} | {:error, Error.t()}
   defp do_send_options(uri, [candidate | rest], owner, opts, state, correlation, probe, deadline) do
     credentials = credentials_for(uri, opts, state)
-    request_opts = request_options(candidate, uri, opts, state, credentials)
+
+    request_opts =
+      [options_deadline: deadline] ++ request_options(candidate, uri, opts, state, credentials)
 
     case request_with_credentials(state, uri, request_opts, credentials) do
       {:ok, ref} ->
@@ -1242,12 +1255,14 @@ defmodule Sipper.Account do
       had_credentials: opts[:auth] != :none and state.credentials != [],
       deadline: deadline,
       authorities: context.authorities,
-      signed?: false,
-      started_at: System.monotonic_time(:millisecond)
+      signed?: false
     }
   end
 
   @spec send_error(term()) :: {:error, Error.t()}
+  defp send_error({:error, :options_deadline}),
+    do: {:error, Error.new(:options_deadline, :options)}
+
   defp send_error({:error, :auth_unavailable}),
     do: {:error, Error.new(:auth_unavailable, :authenticate)}
 

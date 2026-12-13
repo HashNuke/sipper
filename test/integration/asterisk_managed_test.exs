@@ -11,6 +11,40 @@ defmodule Sipper.Integration.AsteriskManagedTest do
 
   @moduletag :asterisk
 
+  test "an OPTIONS queued at the endpoint cannot write after its operation deadline" do
+    env = env()
+    {:ok, ua} = Sipper.start_link(account: account(env))
+    uri = target(env, "600")
+    assert {:ok, first} = Sipper.options(ua, uri)
+    assert_receive {:sipper_options, ^first, {:ok, 200}}, 3_000
+
+    endpoint = :sys.get_state(ua).endpoint
+    socket = :sys.get_state(endpoint).socket
+    {:ok, [send_cnt: before]} = :inet.getstat(socket, [:send_cnt])
+    assert before > 0
+    :ok = :sys.suspend(endpoint)
+
+    probe =
+      try do
+        {:ok, probe} = Sipper.options(ua, uri, timeout_ms: 100)
+
+        assert_receive {:sipper_options, ^probe,
+                        {:error, %Sipper.Error{kind: :options_deadline}}},
+                       500
+
+        probe
+      after
+        :ok = :sys.resume(endpoint)
+      end
+
+    _ = Sipper.Endpoint.local_port(endpoint)
+    refute_receive {:sipper_options, ^probe, _duplicate}, 50
+
+    {:ok, [send_cnt: sent]} = :inet.getstat(socket, [:send_cnt])
+    assert sent == before
+    assert :ok = Sipper.close(ua)
+  end
+
   test "managed discovery starts without a resolver override and reaches the numeric lab peer" do
     env = env()
     options = env |> account() |> Keyword.delete(:next_hop) |> Keyword.put(:routing, :rfc3263)
