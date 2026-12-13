@@ -136,6 +136,30 @@ defmodule Sipper.Protocol.ManagedAccountTest do
              Sipper.options(ua, "sip:600@voice.example.test")
   end
 
+  test "auth: :none does not use account credentials" do
+    peer =
+      Peer.start(fn request ->
+        if Message.get(request, "Authorization") == nil do
+          Message.response(request, 401, "Unauthorized", [
+            {"WWW-Authenticate", "Digest realm=\"lab\", nonce=\"abc\", qop=\"auth\""}
+          ])
+        else
+          Message.response(request, 200, "OK")
+        end
+      end)
+
+    {:ok, ua} =
+      Sipper.start_link(
+        account: direct_account(peer, credentials: [username: "u", password: "p"])
+      )
+
+    assert {:ok, probe} =
+             Sipper.options(ua, "sip:600@127.0.0.1", auth: :none)
+
+    assert_receive {:sipper_options, ^probe, {:error, %Error{kind: :auth_required}}}, 2_000
+    assert Enum.all?(Peer.requests(peer), &(Message.get(&1, "Authorization") == nil))
+  end
+
   test "a candidate advance strips authorization" do
     challenged =
       Peer.start(fn request ->

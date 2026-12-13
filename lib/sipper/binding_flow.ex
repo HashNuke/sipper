@@ -223,8 +223,8 @@ defmodule Sipper.BindingFlow do
         pending = %{flow_id: flow.id, expires: expires, outbound?: outbound?, sent_at: now()}
         {:ok, %{state | pending: Map.put(state.pending, ref, pending)}, ref}
 
-      {:error, reason} ->
-        {:error, Error.new(:transport, :register, summary: inspect(reason)), state}
+      {:error, _reason} ->
+        {:error, Error.new(:transport, :register, summary: "REGISTER rejected"), state}
     end
   end
 

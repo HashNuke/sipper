@@ -283,8 +283,8 @@ defmodule Sipper.CallFlow do
              pending: Map.put(state.pending, ref, pending)
          }}
 
-      {:error, reason} ->
-        {:error, Error.new(:transport, :invite, summary: "INVITE rejected: #{inspect(reason)}")}
+      {:error, _reason} ->
+        {:error, Error.new(:transport, :invite, summary: "INVITE rejected")}
     end
   end
 
@@ -326,8 +326,8 @@ defmodule Sipper.CallFlow do
       {:ok, ref} ->
         {:ok, %{state | pending: Map.put(state.pending, ref, pending)}}
 
-      {:error, reason} ->
-        {:error, Error.new(:transport, stage(pending.kind), summary: inspect(reason))}
+      {:error, _reason} ->
+        {:error, Error.new(:transport, stage(pending.kind), summary: "request rejected")}
     end
   end
 
@@ -544,10 +544,10 @@ defmodule Sipper.CallFlow do
         state = drop_pending(state, ref)
         start_session(state, response)
 
-      {:error, reason} ->
+      {:error, _reason} ->
         finish(
           state,
-          {:failed, Error.new(:ack_failed, :ack, summary: inspect(reason))},
+          {:failed, Error.new(:ack_failed, :ack, summary: "ACK failed")},
           :no_request,
           ref
         )
@@ -589,11 +589,11 @@ defmodule Sipper.CallFlow do
         renew_session(state)
         drop_pending(state, ref)
 
-      {:error, reason} ->
+      {:error, _reason} ->
         commit_failure(
           state,
           pending,
-          Error.new(:ack_failed, :ack, summary: inspect(reason)),
+          Error.new(:ack_failed, :ack, summary: "ACK failed"),
           ref
         )
     end
@@ -728,9 +728,9 @@ defmodule Sipper.CallFlow do
         state = %{state | pending: Map.put(state.pending, ref, %{kind: :bye})}
         {:noreply, state}
 
-      {:error, reason} ->
+      {:error, _reason} ->
         {:noreply,
-         finish(state, cause, {:failed, Error.new(:protocol, :bye, summary: inspect(reason))})}
+         finish(state, cause, {:failed, Error.new(:protocol, :bye, summary: "BYE failed")})}
     end
   end
 

@@ -504,13 +504,15 @@ defmodule Sipper.Account do
   @spec send_options(binary(), [map()], pid(), keyword(), t()) ::
           {:ok, reference(), map()} | {:error, Error.t()}
   defp send_options(uri, [candidate | rest], owner, opts, state) do
+    credentials = credentials_for(opts, state)
+
     request_opts =
       [
         destination: {candidate.address, candidate.port},
         from_uri: state.aor,
         to_uri: uri,
         user: state.user,
-        credentials: state.credentials,
+        credentials: credentials,
         tls_reference: state.tls_reference
       ] ++ carry(opts)
 
@@ -529,7 +531,7 @@ defmodule Sipper.Account do
            candidates: rest,
            tried: [candidate],
            seen_response?: false,
-           had_credentials: state.credentials != [],
+           had_credentials: credentials != [],
            started_at: System.monotonic_time(:millisecond),
            deadline:
              System.monotonic_time(:millisecond) +
@@ -542,13 +544,21 @@ defmodule Sipper.Account do
       {:error, {:tls_identity, _reason}} ->
         {:error, Error.new(:tls_identity, :route)}
 
-      {:error, reason} ->
-        {:error, Error.new(:transport, :options, summary: "request rejected: #{inspect(reason)}")}
+      {:error, _reason} ->
+        {:error, Error.new(:transport, :options, summary: "request rejected")}
     end
   end
 
   defp send_options(_uri, [], _owner, _opts, _state) do
     {:error, Error.new(:no_route, :route)}
+  end
+
+  @spec credentials_for(keyword(), t()) :: list()
+  defp credentials_for(opts, state) do
+    case opts[:auth] do
+      :none -> []
+      _other -> state.credentials
+    end
   end
 
   @spec request_carry_from(Sipper.Message.t(), t(), binary()) :: keyword()
@@ -779,8 +789,11 @@ defmodule Sipper.Account do
     config = call_config(state, call, owner, uri, opts, candidates)
 
     case CallFlow.start(config) do
-      {:ok, flow} -> admit_call_flow(call, flow, owner, state)
-      {:error, reason} -> {:error, Error.new(:protocol, :admit, summary: inspect(reason))}
+      {:ok, flow} ->
+        admit_call_flow(call, flow, owner, state)
+
+      {:error, _reason} ->
+        {:error, Error.new(:protocol, :admit, summary: "operation admission failed")}
     end
   end
 
@@ -910,8 +923,8 @@ defmodule Sipper.Account do
           record = %{flow: flow, owner: owner, binding: binding, monitor: monitor}
           {:ok, binding, %{state | bindings: Map.put(state.bindings, binding.ref, record)}}
 
-        {:error, reason} ->
-          {:error, Error.new(:protocol, :admit, summary: inspect(reason))}
+        {:error, _reason} ->
+          {:error, Error.new(:protocol, :admit, summary: "operation admission failed")}
       end
     end
   end
