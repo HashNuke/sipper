@@ -3,7 +3,8 @@ defmodule Sipper.Test.DNS do
   Deterministic authoritative DNS fixture for discovery tests.
 
   Serves NAPTR, SRV, A and AAAA records on an ephemeral loopback UDP port and
-  records every question. Answers NOERROR with an empty answer section when the
+  records every question so a test can compare the query order with the
+  next-hop sockets. It answers NOERROR with an empty answer section when the
   name exists but the requested type does not, and NXDOMAIN when the name is
   unknown. No public resolver is contacted.
   """
@@ -21,13 +22,23 @@ defmodule Sipper.Test.DNS do
   @type t :: pid()
 
   @spec start_link(zone()) :: GenServer.on_start()
-  def start_link(zone) when is_map(zone), do: GenServer.start_link(__MODULE__, zone)
+  def start_link(zone) when is_map(zone) do
+    GenServer.start_link(__MODULE__, zone)
+  end
 
   @spec address(t()) :: {:inet.ip_address(), :inet.port_number()}
   def address(server), do: GenServer.call(server, :address)
 
   @spec queries(t()) :: [question()]
   def queries(server), do: GenServer.call(server, :queries)
+
+  @spec put_zone(t(), zone()) :: :ok
+  def put_zone(server, zone) when is_map(zone) do
+    GenServer.call(server, {:put_zone, zone})
+  end
+
+  @spec stop(t()) :: :ok
+  def stop(server), do: GenServer.stop(server)
 
   @impl true
   @spec init(zone()) :: {:ok, map()}
@@ -41,6 +52,10 @@ defmodule Sipper.Test.DNS do
   @spec handle_call(term(), GenServer.from(), map()) :: {:reply, term(), map()}
   def handle_call(:address, _from, state), do: {:reply, state.address, state}
   def handle_call(:queries, _from, state), do: {:reply, Enum.reverse(state.queries), state}
+
+  def handle_call({:put_zone, zone}, _from, state) do
+    {:reply, :ok, %{state | zone: zone}}
+  end
 
   @impl true
   @spec handle_info(term(), map()) :: {:noreply, map()}
@@ -60,12 +75,16 @@ defmodule Sipper.Test.DNS do
     rcode = if Enum.any?(responses, &(elem(&1, 1) == :nxdomain)), do: 3, else: 0
 
     response_header =
-      header |> put_elem(2, true) |> put_elem(4, true) |> put_elem(7, false) |> put_elem(9, rcode)
+      header
+      |> put_elem(2, true)
+      |> put_elem(4, true)
+      |> put_elem(7, false)
+      |> put_elem(9, rcode)
 
     response = {:dns_rec, response_header, questions, answers, [], []}
     :gen_udp.send(state.socket, elem(peer, 0), elem(peer, 1), :inet_dns.encode(response))
 
-    logged = Enum.map(questions, &{to_string(elem(&1, 1)), elem(&1, 2)})
+    logged = Enum.map(questions, &{to_string(&1 |> elem(1)), elem(&1, 2)})
     {:noreply, %{state | queries: logged ++ state.queries}}
   end
 
@@ -76,7 +95,12 @@ defmodule Sipper.Test.DNS do
 
     cond do
       Map.has_key?(zone, key) ->
-        {Enum.map(Map.fetch!(zone, key), &rr(domain, type, class, &1)), :ok}
+        records =
+          zone
+          |> Map.fetch!(key)
+          |> Enum.map(&rr(domain, type, class, &1))
+
+        {records, :ok}
 
       name_exists?(zone, domain) ->
         {[], :ok}
@@ -87,11 +111,22 @@ defmodule Sipper.Test.DNS do
   end
 
   @spec name_exists?(zone(), binary()) :: boolean()
-  defp name_exists?(zone, domain), do: Enum.any?(Map.keys(zone), &(elem(&1, 0) == domain))
+  defp name_exists?(zone, domain) do
+    Enum.any?(Map.keys(zone), fn {name, _type} -> ancestor_or_same?(domain, name) end)
+  end
+
+  # RFC 4592 section 2.2.2 and RFC 2308 section 2.2: an empty nonterminal
+  # exists when a longer owner name exists below it. Querying that ancestor
+  # returns NOERROR with an empty answer, not NXDOMAIN.
+  @spec ancestor_or_same?(binary(), binary()) :: boolean()
+  defp ancestor_or_same?(domain, name) do
+    domain == name or String.ends_with?(name, "." <> domain)
+  end
 
   @spec rr(binary(), rr_type(), atom(), zrecord()) :: tuple()
   defp rr(domain, type, class, record) do
-    {:dns_rr, to_charlist(domain), type, class, 0, 60, data(type, record), :undefined, ~c"", false}
+    {:dns_rr, to_charlist(domain), type, class, 0, 60, data(type, record), :undefined, ~c"",
+     false}
   end
 
   @spec data(rr_type(), zrecord()) :: tuple()
@@ -100,12 +135,18 @@ defmodule Sipper.Test.DNS do
      to_charlist(replacement)}
   end
 
-  defp data(:srv, {:srv, priority, weight, port, target}),
-    do: {priority, weight, port, to_charlist(target)}
+  defp data(:srv, {:srv, priority, weight, port, target}) do
+    {priority, weight, port, to_charlist(target)}
+  end
 
   defp data(:a, {:a, ip}), do: ip
   defp data(:aaaa, {:aaaa, ip}), do: ip
 
   @spec normalize(charlist()) :: binary()
-  defp normalize(name), do: name |> to_string() |> String.trim_trailing(".") |> String.downcase()
+  defp normalize(name) do
+    name
+    |> to_string()
+    |> String.trim_trailing(".")
+    |> String.downcase()
+  end
 end
