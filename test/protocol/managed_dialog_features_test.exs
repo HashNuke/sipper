@@ -1,14 +1,14 @@
 defmodule Sipper.Protocol.ManagedDialogFeaturesTest do
   use ExUnit.Case, async: false
 
-  alias Sipper.{Call, Message}
+  alias Sipper.Message
   alias Sipper.TestLoopbackPeer, as: Peer
 
   @offer "v=0\r\no=sipper 1 1 IN IP4 127.0.0.1\r\ns=-\r\nc=IN IP4 127.0.0.1\r\nt=0 0\r\nm=audio 30000 RTP/AVP 0\r\n"
   @changed "v=0\r\no=sipper 2 2 IN IP4 127.0.0.1\r\ns=-\r\nc=IN IP4 127.0.0.1\r\nt=0 0\r\nm=audio 30002 RTP/AVP 0\r\n"
 
   test "a reliable provisional response is acknowledged with PRACK" do
-    peer = Peer.start({PeerHandler, %{mode: :prack, offer: @offer}})
+    peer = Peer.start({Sipper.Protocol.ManagedDialogFeaturesTest.PeerHandler, %{mode: :prack, offer: @offer}})
     remember_contact(peer)
     {:ok, ua} = Sipper.start_link(account: account(peer))
 
@@ -26,7 +26,7 @@ defmodule Sipper.Protocol.ManagedDialogFeaturesTest do
   end
 
   test "UPDATE commits a change and a bodyless refresh does not emit one" do
-    peer = Peer.start({PeerHandler, %{mode: :update, offer: @offer}})
+    peer = Peer.start({Sipper.Protocol.ManagedDialogFeaturesTest.PeerHandler, %{mode: :update, offer: @offer}})
     remember_contact(peer)
     {:ok, ua} = Sipper.start_link(account: account(peer))
 
@@ -44,7 +44,7 @@ defmodule Sipper.Protocol.ManagedDialogFeaturesTest do
   end
 
   test "a session timer refresh renews the local grant" do
-    peer = Peer.start({PeerHandler, %{mode: :timer, offer: @offer}})
+    peer = Peer.start({Sipper.Protocol.ManagedDialogFeaturesTest.PeerHandler, %{mode: :timer, offer: @offer}})
     remember_contact(peer)
     {:ok, ua} = Sipper.start_link(account: account(peer))
 
@@ -61,7 +61,7 @@ defmodule Sipper.Protocol.ManagedDialogFeaturesTest do
   end
 
   test "an accepted REFER reports the final sipfrag result" do
-    peer = Peer.start({PeerHandler, %{mode: :refer, offer: @offer}})
+    peer = Peer.start({Sipper.Protocol.ManagedDialogFeaturesTest.PeerHandler, %{mode: :refer, offer: @offer}})
     remember_contact(peer)
     {:ok, ua} = Sipper.start_link(account: account(peer))
 
