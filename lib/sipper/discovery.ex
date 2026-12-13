@@ -61,6 +61,13 @@ defmodule Sipper.Discovery do
 
   @default_supported [:udp, :tcp, :tls]
 
+  # API-001 resource policy for RFC 3263 §§4.1–4.2. A destination is
+  # distinct by transport, address and port, independent of DNS priority.
+  @doc false
+  @spec within_budget?(:questions | :destinations, non_neg_integer()) :: boolean()
+  def within_budget?(:questions, count), do: count <= 32
+  def within_budget?(:destinations, count), do: count <= 16
+
   @doc """
   True when a transport is acceptable for a secure request.
 
@@ -116,6 +123,25 @@ defmodule Sipper.Discovery do
       nil -> {:error, :invalid_target}
       {:error, reason} -> {:error, reason}
     end
+  catch
+    {__MODULE__, :question_limit} -> {:error, :dns_unavailable}
+  end
+
+  # One counter per resolve/2, shared by every branch of this lookup.
+  # Abort before issuing an excess question, even with usable siblings.
+  @spec bounded_resolver(resolver()) :: resolver()
+  defp bounded_resolver(resolver) do
+    counter = :atomics.new(1, [])
+
+    fn name, type ->
+      count = :atomics.add_get(counter, 1, 1)
+
+      if within_budget?(:questions, count) do
+        resolver.(name, type)
+      else
+        throw({__MODULE__, :question_limit})
+      end
+    end
   end
 
   @spec finish([candidate()], boolean()) :: {:ok, [candidate()]} | {:error, error()}
@@ -128,7 +154,11 @@ defmodule Sipper.Discovery do
         {candidate.transport, candidate.address, candidate.port}
       end)
 
-    {:ok, unique}
+    if within_budget?(:destinations, length(unique)) do
+      {:ok, unique}
+    else
+      {:error, :dns_unavailable}
+    end
   end
 
   @spec config(URI.t(), keyword()) :: {:ok, map()} | {:error, error()}
@@ -176,7 +206,7 @@ defmodule Sipper.Discovery do
       true ->
         {:ok,
          %{
-           resolver: resolver,
+           resolver: bounded_resolver(resolver),
            draw: draw,
            supported: supported,
            transport: transport,

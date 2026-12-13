@@ -5,6 +5,52 @@ defmodule Sipper.Protocol.SIPServerDiscoveryTest do
 
   @ttl 60
 
+  test "one resolution spends at most 32 questions and cannot return partial routes" do
+    domain = "voice.example.test"
+    owner = "_sip._udp." <> domain
+
+    for count <- [16, 15] do
+      targets = for i <- 1..count, do: "peer#{i}.example.test"
+
+      records =
+        Map.new(targets, &{{&1, :a}, [a({192, 0, 2, 1})]})
+        |> Map.put({domain, :naptr}, [naptr(1, 1, "SIP+D2U", owner)])
+        |> Map.put({owner, :srv}, Enum.map(targets, &srv(0, 0, 5060, &1)))
+
+      result = Discovery.resolve("sip:" <> domain, resolver: resolver(records, self()))
+
+      if count == 16 do
+        assert result == {:error, :dns_unavailable}
+      else
+        assert {:ok, [%{address: {192, 0, 2, 1}}]} = result
+      end
+
+      assert_received {:query, ^domain, :naptr}
+      assert_received {:query, ^owner, :srv}
+
+      for target <- Enum.take(targets, 15) do
+        assert_received {:query, ^target, :a}
+        assert_received {:query, ^target, :aaaa}
+      end
+
+      refute_received {:query, _, _}
+    end
+  end
+
+  test "16 distinct destinations fit after deduplication but 17 fail closed" do
+    name = "voice.example.test"
+    addresses = for n <- 1..16, do: a({192, 0, 2, n})
+    route = "sip:" <> name <> ":5070"
+    duplicate = resolver(%{{name, :a} => addresses ++ [hd(addresses)]})
+
+    overflow =
+      resolver(%{{name, :a} => addresses, {name, :aaaa} => [aaaa({0, 0, 0, 0, 0, 0, 0, 1})]})
+
+    assert {:ok, candidates} = Discovery.resolve(route, resolver: duplicate)
+    assert length(candidates) == 16
+    assert {:error, :dns_unavailable} = Discovery.resolve(route, resolver: overflow)
+  end
+
   test "literal targets use UDP 5060 for sip and TLS 5061 for sips" do
     parent = self()
     resolver = resolver(%{}, parent)

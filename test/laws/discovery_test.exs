@@ -4,6 +4,28 @@ defmodule Sipper.Laws.DiscoveryTest do
 
   alias Sipper.Discovery
 
+  # API-001 counts actual resolver invocations and deduplicated destinations
+  # per resolution. The limits are local policy for RFC 3263 §§4.1–4.2.
+  laws "discovery capacity" do
+    law(question_limit(n),
+      requires: is_integer(n) and n >= 0,
+      ensures: Discovery.within_budget?(:questions, n) == n <= 32,
+      proof: ~LEAN"""
+      simp [«question_limit:ensures/1», Elixir.Sipper.Discovery.«within_budget?/2»,
+        Erlang.erlang.«==/2», Erlang.erlang.«=</2»]
+      """
+    )
+
+    law(destination_limit(n),
+      requires: is_integer(n) and n >= 0,
+      ensures: Discovery.within_budget?(:destinations, n) == n <= 16,
+      proof: ~LEAN"""
+      simp [«destination_limit:ensures/1», Elixir.Sipper.Discovery.«within_budget?/2»,
+        Erlang.erlang.«==/2», Erlang.erlang.«=</2»]
+      """
+    )
+  end
+
   # Input domain: boolean flags for a secure request and a secure transport.
   # Expected result: a secure request never accepts a plaintext transport.
   laws "client discovery decisions" do
