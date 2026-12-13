@@ -4,8 +4,19 @@ defmodule Sipper.Laws.CallCancellationTest do
 
   alias Sipper.CallCancellation
 
-  # Cause is opaque to this decision. The production caller supplies
-  # :setup_timeout, :ring_timeout or :local. Prove preservation for any term.
+  # The endpoint belongs to the account. Its loss ends the worker
+  # without any attempt to send through it, regardless of call phase.
+  laws "managed call process loss" do
+    law(account_loss_stops_in_every_phase(phase),
+      ensures: CallCancellation.loss(:account, phase) == :stop,
+      proof: ~LEAN"""
+      simp [«account_loss_stops_in_every_phase:ensures/1», Elixir.Sipper.CallCancellation.«loss/2»]
+      """
+    )
+  end
+
+  # Cause is opaque to this decision. Production supplies :setup_timeout,
+  # :ring_timeout, :local or :owner_down. Prove preservation for any term.
   laws "managed INVITE termination (RFC 3261 sections 9.1 and 13.2.2.4)" do
     law(no_early_cancel(cause),
       ensures: CallCancellation.step(:calling, :stop, cause) == {:wait, cause},

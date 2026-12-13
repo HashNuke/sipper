@@ -252,6 +252,20 @@ defmodule Sipper.Integration.AsteriskManagedTest do
     assert_receive {:sipper_registration, ^binding, {:ended, :removed}}, 5_000
   end
 
+  test "managed 601 account shutdown during ringing retires one flow with one terminal pair" do
+    env = env()
+    {:ok, ua} = Sipper.start_link(account: account(env))
+    {:ok, call} = Sipper.call(ua, target(env, "601"), offer: pcmu_offer(1, 40_000))
+    assert_receive {:sipper_call, ^call, {:progress, _, 180}}, 5_000
+    flow = Process.monitor(call.flow)
+    assert :ok = Sipper.close(ua)
+    assert_receive {:sipper_call, ^call, {:ending, cause}}, 1_000
+    assert_receive {:sipper_call, ^call, {:ended, ^cause, _}}, 1_000
+    refute_receive {:sipper_call, ^call, {:ending, _}}, 50
+    refute_receive {:sipper_call, ^call, {:ended, _, _}}, 50
+    assert_receive {:DOWN, ^flow, :process, _, :normal}, 500
+  end
+
   test "a leased UDP account refuses SIPS TCP without sending to the fixed hop" do
     env = env()
     {:ok, ua} = Sipper.start_link(account: account(env))

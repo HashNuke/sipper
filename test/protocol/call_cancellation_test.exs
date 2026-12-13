@@ -149,6 +149,68 @@ defmodule Sipper.Protocol.CallCancellationTest do
     assert :ok = Sipper.close(ua)
   end
 
+  test "account loss after ringing emits only one ending and retires the flow" do
+    {ua, call, peer, invite} = dial([])
+    :ok = Peer.send_message(peer, response(invite, 180, "Ringing"))
+    assert_receive {:sipper_call, ^call, {:progress, _, 180}}, 1_000
+    ref = Process.monitor(call.flow)
+    Process.unlink(ua)
+    Process.exit(ua, :kill)
+    assert_receive {:sipper_call, ^call, {:ending, cause}}, 1_000
+    assert_receive {:sipper_call, ^call, {:ended, ^cause, {:unconfirmed, error}}}, 1_000
+    refute_receive {:sipper_call, ^call, _}, 50
+    assert {:failed, %Sipper.Error{kind: :ua_down, stage: :invite}} = cause
+    assert error.kind == :ua_down
+    assert_receive {:DOWN, ^ref, :process, _, :normal}, 500
+  end
+
+  test "account loss after CANCEL preserves the user cause and retires the flow" do
+    {ua, call, peer, invite} = dial([])
+    :ok = Peer.send_message(peer, response(invite, 180, "Ringing"))
+    assert_receive {:sipper_call, ^call, {:progress, _, 180}}, 1_000
+    ref = Process.monitor(call.flow)
+    :ok = Sipper.hangup(ua, call)
+    assert_receive {:sipper_call, ^call, {:ending, :local}}
+    assert_receive {:request, %{method: "CANCEL"}}, 1_000
+    Process.unlink(ua)
+    Process.exit(ua, :kill)
+    assert_receive {:sipper_call, ^call, {:ended, :local, {:unconfirmed, error}}}, 1_000
+    assert_receive {:DOWN, ^ref, :process, _, :normal}, 500
+    assert %Sipper.Error{kind: :ua_down, stage: :cancel} = error
+    refute_receive {:sipper_call, ^call, _}, 50
+  end
+
+  test "account loss with a pending BYE retains the local hangup" do
+    {ua, call, peer, invite} = dial([])
+
+    final =
+      response(invite, 200, "OK")
+      |> Message.add("Contact", "<sip:600@127.0.0.1:#{peer.port}>")
+      |> Message.set_body("answer", "application/sdp")
+
+    :ok = Peer.send_message(peer, final)
+    assert_receive {:sipper_call, ^call, {:connected, _}}, 1_000
+    :ok = Sipper.hangup(ua, call)
+    assert_receive {:sipper_call, ^call, {:ending, :local}}
+    assert_receive {:request, %{method: "BYE"}}, 1_000
+    Process.unlink(ua)
+    Process.exit(ua, :kill)
+    assert_receive {:sipper_call, ^call, {:ended, :local, {:unconfirmed, error}}}, 1_000
+    assert %Sipper.Error{kind: :ua_down, stage: :bye} = error
+    refute_receive {:sipper_call, ^call, {:ending, _}}, 50
+  end
+
+  test "loss of the account cannot reopen an ended call" do
+    {ua, call, peer, invite} = dial([])
+    ref = Process.monitor(call.flow)
+    :ok = Peer.send_message(peer, response(invite, 486, "Busy Here"))
+    assert_receive {:sipper_call, ^call, {:ending, cause}}, 1_000
+    assert_receive {:sipper_call, ^call, {:ended, ^cause, _}}, 1_000
+    assert :ok = Sipper.close(ua)
+    refute_receive {:sipper_call, ^call, _}, 50
+    assert_receive {:DOWN, ^ref, :process, _, :normal}, 500
+  end
+
   @spec dial(keyword(), [Sipper.Credential.t()]) ::
           {pid(), Sipper.Call.t(), Peer.t(), Message.t()}
   defp dial(opts, credentials \\ []) do

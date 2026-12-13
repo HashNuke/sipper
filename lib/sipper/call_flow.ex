@@ -261,7 +261,7 @@ defmodule Sipper.CallFlow do
   end
 
   @impl true
-  @spec handle_info(term(), t()) :: {:noreply, t()}
+  @spec handle_info(term(), t()) :: {:noreply, t()} | {:stop, :normal, t()}
   def handle_info({:sipper_request, ref, request}, state) do
     if ref == state.invite_ref do
       {cseq, _method} = Message.cseq(request)
@@ -322,13 +322,14 @@ defmodule Sipper.CallFlow do
     end
   end
 
-  def handle_info(:owner_down, state) do
-    {:noreply, terminate_flow(state, {:failed, Error.new(:ua_down, :call)})}
-  end
+  def handle_info(:owner_down, state), do: process_loss(:owner, state)
 
-  def handle_info({:DOWN, ref, :process, _pid, _reason}, %{account_monitor: ref} = state) do
-    {:noreply, terminate_flow(state, {:failed, Error.new(:ua_down, :call)})}
-  end
+  def handle_info(
+        {:DOWN, ref, :process, pid, _reason},
+        %{account_monitor: ref, account: pid} = state
+      )
+      when is_reference(ref),
+      do: process_loss(:account, state)
 
   def handle_info(_message, state), do: {:noreply, state}
 
@@ -874,13 +875,13 @@ defmodule Sipper.CallFlow do
 
   defp sipfrag_status(_body), do: nil
 
-  @spec send_bye(t(), atom()) :: {:noreply, t()}
+  @spec send_bye(t(), CallCancellation.cause()) :: {:noreply, t()}
   defp send_bye(state, cause) do
     state = emit_ending(state, cause)
 
     case Endpoint.bye(state.endpoint, state.dialog, credentials: state.opts[:credentials] || []) do
       {:ok, ref} ->
-        state = %{state | phase: :ending}
+        state = %{state | phase: :ending, cancel_cause: cause}
         state = %{state | pending: Map.put(state.pending, ref, %{kind: :bye})}
         {:noreply, state}
 
@@ -1015,18 +1016,30 @@ defmodule Sipper.CallFlow do
     Dialog.from_response(invite, response)
   end
 
-  @spec terminate_flow(t(), term()) :: t()
-  defp terminate_flow(%{phase: :confirmed} = state, cause) do
-    {:noreply, state} = send_bye(state, cause)
-    state
+  @spec process_loss(:account | :owner, t()) :: {:noreply, t()} | {:stop, :normal, t()}
+  defp process_loss(source, state) do
+    case CallCancellation.loss(source, state.phase) do
+      :stop -> stop_without_endpoint(state)
+      :keep -> {:noreply, state}
+      :bye -> send_bye(state, :owner_down)
+      :cancel -> {:noreply, begin_cancel(state, :owner_down)}
+    end
   catch
-    :exit, _reason -> finish(state, cause, {:unconfirmed, Error.new(:ua_down, :call)})
+    # Owner and account can disappear together during cleanup.
+    :exit, _reason -> stop_without_endpoint(state)
   end
 
-  defp terminate_flow(state, cause) do
-    begin_cancel(state, cause)
-  catch
-    :exit, _reason -> finish(state, cause, {:unconfirmed, Error.new(:ua_down, :call)})
+  @spec stop_without_endpoint(t()) :: {:stop, :normal, t()}
+  defp stop_without_endpoint(state) do
+    stage =
+      cond do
+        state.dialog != nil -> :bye
+        state.phase == :ending -> :cancel
+        true -> :invite
+      end
+
+    error = Error.new(:ua_down, stage)
+    {:stop, :normal, finish(state, {:failed, error}, {:unconfirmed, error})}
   end
 
   @spec maybe_emit_target(t(), boolean(), binary() | nil) :: t()
