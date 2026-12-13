@@ -1,0 +1,146 @@
+defmodule Sipper.Outbound do
+  @moduledoc """
+  RFC 5626 flow identity, keepalive selection and recovery decisions.
+
+  The application provisions one persistent UUID URN per instance and ordered
+  proxy flows. A reg-id is unique per instance and AOR, and stays the same
+  across reconnects. A stale disconnect for an old flow generation cannot clear
+  the live replacement.
+  """
+
+  @type transport :: :udp | :tcp | :tls
+  @type keepalive :: :stun | :crlf
+  @type flow :: %{
+          id: pos_integer(),
+          uri: binary(),
+          transport: transport(),
+          state: :up | :down,
+          failures: non_neg_integer(),
+          generation: reference()
+        }
+  @type draw :: (non_neg_integer() -> integer())
+
+  @max_reg_id 2_147_483_647
+  @default_max_time 1_800
+  @default_all_failed_base 30
+  @default_survivor_base 90
+
+  @doc "True for the RFC 5626 reg-id range, 1 to 2^31-1."
+  @spec valid_reg_id?(term()) :: boolean()
+  def valid_reg_id?(reg_id), do: is_integer(reg_id) and reg_id in 1..@max_reg_id
+
+  @doc "True for a persistent UUID URN instance identifier."
+  @spec valid_instance_id?(term()) :: boolean()
+  def valid_instance_id?(instance) when is_binary(instance) do
+    case String.downcase(instance) do
+      "urn:uuid:" <> uuid -> uuid?(uuid)
+      _other -> false
+    end
+  end
+
+  def valid_instance_id?(_instance), do: false
+
+  @doc """
+  Chooses the keepalive technique and interval for a flow.
+
+  `flow_timer` is the server's Flow-Timer in seconds when present. Without it,
+  UDP uses 24-29 seconds and a stream uses 80-100% of a 120 second upper bound.
+  """
+  @spec keepalive(transport(), pos_integer() | nil, draw()) :: {keepalive(), pos_integer()}
+  def keepalive(:udp, nil, draw) do
+    {:stun, seconds_to_ms(24 + bounded(draw, 5))}
+  end
+
+  def keepalive(transport, nil, draw) when transport in [:tcp, :tls] do
+    seconds = 96 + bounded(draw, 24)
+    {:crlf, seconds_to_ms(seconds)}
+  end
+
+  def keepalive(:udp, flow_timer, draw) when is_integer(flow_timer) and flow_timer > 0 do
+    {:stun, jittered(flow_timer, draw)}
+  end
+
+  def keepalive(transport, flow_timer, draw)
+      when transport in [:tcp, :tls] and is_integer(flow_timer) and flow_timer > 0 do
+    {:crlf, jittered(flow_timer, draw)}
+  end
+
+  @doc """
+  Computes the recovery retry delay in milliseconds.
+
+  `W = min(max_time, base * 2^failures)` with base 30 when every flow failed or
+  90 when a sibling survived. The actual wait is 50-100% of W.
+  """
+  @spec recovery_delay(boolean(), non_neg_integer(), draw(), keyword()) :: non_neg_integer()
+  def recovery_delay(all_failed?, failures, draw, opts \\ []) do
+    base = if all_failed?, do: opts[:all_failed_base] || @default_all_failed_base,
+                       else: opts[:survivor_base] || @default_survivor_base
+    max_time = opts[:max_time] || @default_max_time
+    upper = min(max_time, base * Integer.pow(2, failures))
+    lower = div(upper, 2)
+    seconds = lower + bounded(draw, max(upper - lower, 0))
+    seconds_to_ms(seconds)
+  end
+
+  @doc "True when a disconnect event belongs to the current flow generation."
+  @spec disconnect_applies?(reference(), reference()) :: boolean()
+  def disconnect_applies?(current, event), do: current == event
+
+  @doc """
+  Applies a disconnect only to the matching live generation.
+
+  A stale event leaves the replacement flow untouched.
+  """
+  @spec apply_disconnect([flow()], pos_integer(), reference()) :: [flow()]
+  def apply_disconnect(flows, flow_id, generation) do
+    Enum.map(flows, fn flow ->
+      if flow.id == flow_id and disconnect_applies?(flow.generation, generation) do
+        %{flow | state: :down, failures: flow.failures + 1}
+      else
+        flow
+      end
+    end)
+  end
+
+  @doc "True when at least one flow is still usable."
+  @spec sibling_up?([flow()]) :: boolean()
+  def sibling_up?(flows), do: Enum.any?(flows, &(&1.state == :up))
+
+  @spec uuid?(binary()) :: boolean()
+  defp uuid?(uuid) do
+    case String.split(uuid, "-") do
+      [a, b, c, d, e] ->
+        Enum.map([a, b, c, d, e], &String.length/1) == [8, 4, 4, 4, 12] and
+          Enum.all?([a, b, c, d, e], &hex?/1)
+
+      _other ->
+        false
+    end
+  end
+
+  @spec hex?(binary()) :: boolean()
+  defp hex?(value), do: value != "" and String.match?(value, ~r/\A[0-9a-fA-F]+\z/)
+
+  @spec bounded(draw(), non_neg_integer()) :: non_neg_integer()
+  defp bounded(draw, range) do
+    value = draw.(range)
+
+    cond do
+      not is_integer(value) -> 0
+      value < 0 -> 0
+      value > range -> range
+      true -> value
+    end
+  end
+
+  @spec seconds_to_ms(non_neg_integer()) :: pos_integer()
+  defp seconds_to_ms(seconds), do: max(seconds * 1_000, 1)
+
+  @spec jittered(pos_integer(), draw()) :: pos_integer()
+  defp jittered(flow_timer, draw) do
+    lower = div(flow_timer * 80, 100)
+    upper = flow_timer
+    seconds = lower + bounded(draw, upper - lower)
+    seconds_to_ms(seconds)
+  end
+end
