@@ -12,6 +12,7 @@ defmodule Sipper.Endpoint do
             tcp_switch: false,
             socket: nil,
             ip: nil,
+            advertised: nil,
             port: nil,
             conns: %{},
             listen_socket: nil,
@@ -177,6 +178,7 @@ defmodule Sipper.Endpoint do
     state = %__MODULE__{
       transport: :tls,
       ip: ip,
+      advertised: Keyword.get(opts, :advertised),
       port: port,
       listen_port: port,
       tls: Keyword.get(opts, :tls, []),
@@ -293,6 +295,7 @@ defmodule Sipper.Endpoint do
         state = %__MODULE__{
           socket: socket,
           ip: ip,
+          advertised: Keyword.get(opts, :advertised),
           port: bound_port,
           user_agent: Keyword.get(opts, :user_agent, "Sipper/0.1"),
           id_source: Keyword.get(opts, :id_source, &default_id/0),
@@ -841,6 +844,17 @@ defmodule Sipper.Endpoint do
 
     encoded = IO.iodata_to_binary(Message.encode(message))
 
+    if state.transport == :udp and not state.tcp_switch and
+         byte_size(encoded) > Keyword.get(opts, :max_datagram, 1_300) do
+      {{:error, :limit}, state}
+    else
+      do_request_after_size(state, message, encoded, opts, pid, destination)
+    end
+  end
+
+  @spec do_request_after_size(t(), Sipper.Message.t(), binary(), keyword(), pid(), tuple()) ::
+          {{:ok, reference()} | {:error, term()}, t()}
+  defp do_request_after_size(state, message, encoded, opts, pid, destination) do
     {state, _message, encoded, reliable, socket} =
       if state.tcp_switch and state.transport == :udp and byte_size(encoded) > 1_300 do
         switch_to_tcp(state, message, encoded, destination)
@@ -1006,19 +1020,27 @@ defmodule Sipper.Endpoint do
     end)
   end
 
+  @spec advertised_host(t()) :: binary()
+  defp advertised_host(%{advertised: {host, _port}}), do: to_string(host)
+  defp advertised_host(state), do: format_host(state.ip)
+
+  @spec advertised_port(t()) :: :inet.port_number()
+  defp advertised_port(%{advertised: {_host, port}}), do: port
+  defp advertised_port(state), do: state.port
+
   @spec default_contact_uri(t(), keyword()) :: binary()
   defp default_contact_uri(state, opts) do
     user = opts[:user] || "sipper"
 
     cond do
       state.transport == :tls ->
-        "sips:#{user}@#{format_host(state.ip)}:#{state.port}"
+        "sips:#{user}@#{advertised_host(state)}:#{advertised_port(state)}"
 
       state.transport == :tcp ->
-        "sip:#{user}@#{format_host(state.ip)}:#{state.port};transport=tcp"
+        "sip:#{user}@#{advertised_host(state)}:#{advertised_port(state)};transport=tcp"
 
       true ->
-        "sip:#{user}@#{format_host(state.ip)}:#{state.port}"
+        "sip:#{user}@#{advertised_host(state)}:#{advertised_port(state)}"
     end
   end
 
@@ -1032,7 +1054,7 @@ defmodule Sipper.Endpoint do
         Message.add(
           message,
           "Via",
-          "SIP/2.0/#{transport} #{format_host(state.ip)}:#{state.port}#{rport};branch=#{branch}"
+          "SIP/2.0/#{transport} #{advertised_host(state)}:#{advertised_port(state)}#{rport};branch=#{branch}"
         )
 
       _existing ->

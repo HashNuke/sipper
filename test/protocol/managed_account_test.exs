@@ -40,6 +40,105 @@ defmodule Sipper.Protocol.ManagedAccountTest do
     end
   end
 
+  test "a top-level bind is used for the socket, Contact and route event" do
+    peer = Peer.start(fn request -> Message.response(request, 200, "OK") end)
+
+    {:ok, ua} =
+      Sipper.start_link(
+        account: direct_account(peer),
+        ip: {127, 0, 0, 2},
+        observer: self()
+      )
+
+    assert {:ok, probe} = Sipper.options(ua, "sip:600@127.0.0.1")
+    assert_receive {:route, _correlation, :udp, 1}, 2_000
+    assert_receive {:sipper_options, ^probe, {:ok, 200}}, 2_000
+
+    assert [request] = Peer.requests(peer)
+    assert Message.get(request, "Via") =~ "127.0.0.2"
+
+    assert :ok = Sipper.close(ua)
+  end
+
+  test "public accounts reject timer overrides while the internal factory accepts them" do
+    account = [aor: "sip:600@127.0.0.1", t1: 10]
+
+    assert {:error, %Error{kind: :invalid_option, stage: :admit}} =
+             Sipper.start_link(account: account)
+
+    assert {:ok, ua} = internal_start(account)
+    assert :ok = Sipper.close(ua)
+  end
+
+  test "an advertised host and port replace the bind in Via" do
+    peer = Peer.start(fn request -> Message.response(request, 200, "OK") end)
+
+    {:ok, ua} =
+      Sipper.start_link(
+        account: direct_account(peer),
+        advertised: {"edge.example.test", 5099}
+      )
+
+    assert {:ok, probe} = Sipper.options(ua, "sip:600@127.0.0.1")
+    assert_receive {:sipper_options, ^probe, {:ok, 200}}, 2_000
+
+    assert [request] = Peer.requests(peer)
+    assert Message.get(request, "Via") =~ "edge.example.test:5099"
+
+    assert :ok = Sipper.close(ua)
+  end
+
+  test "top-level bind, port, advertised and observer options are validated" do
+    base = [aor: "sip:600@127.0.0.1"]
+
+    for opts <- [
+          [ip: :bad],
+          [port: 65_536],
+          [ip: {0, 0, 0, 0}],
+          [observer: :bad],
+          [advertised: {"host", 0}]
+        ] do
+      assert {:error, %Error{kind: :invalid_option, stage: :admit}} =
+               Sipper.start_link([account: base] ++ opts)
+    end
+
+    assert {:ok, ua} =
+             Sipper.start_link(
+               account: base,
+               ip: {0, 0, 0, 0},
+               advertised: {"example.test", 5060}
+             )
+
+    assert :ok = Sipper.close(ua)
+  end
+
+  test "an oversized OPTIONS is refused before a UDP write" do
+    peer = Peer.start(fn request -> Message.response(request, 200, "OK") end)
+    {:ok, ua} = Sipper.start_link(account: direct_account(peer))
+
+    target =
+      "sip:600@127.0.0.1:" <>
+        Integer.to_string(peer.port) <> ";pad=" <> String.duplicate("a", 2_000)
+
+    assert {:ok, probe} = Sipper.options(ua, target)
+
+    assert_receive {:sipper_options, ^probe, {:error, %Error{kind: :limit, stage: :options}}},
+                   2_000
+
+    assert Peer.requests(peer) == []
+    assert :ok = Sipper.close(ua)
+  end
+
+  test "a loopback bind refuses an off-host numeric destination" do
+    {:ok, ua} =
+      Sipper.start_link(account: [aor: "sip:600@127.0.0.1", next_hop: {{192, 0, 2, 1}, 5060}])
+
+    assert {:error, %Error{kind: :unreachable_bind, stage: :admit}} =
+             Sipper.options(ua, "sip:600@origin.example.test")
+
+    assert :ok = Sipper.close(ua)
+  end
+
   test "the OTP adapter resolves only the configured proxy through a private zone" do
     proxy = Peer.start(fn request -> Message.response(request, 200, "OK") end)
     target = "sip:600@origin.example.test"
@@ -97,7 +196,7 @@ defmodule Sipper.Protocol.ManagedAccountTest do
 
   test "a silent peer ends the probe with timer_f" do
     peer = Peer.start(fn _request -> nil end)
-    {:ok, ua} = Sipper.start_link(account: direct_account(peer, t1: 10))
+    {:ok, ua} = internal_start(direct_account(peer, t1: 10))
 
     assert {:ok, probe} = Sipper.options(ua, "sip:600@127.0.0.1")
 
@@ -444,7 +543,7 @@ defmodule Sipper.Protocol.ManagedAccountTest do
 
   test "timeout_ms bounds the whole operation" do
     peer = Peer.start(fn _request -> nil end)
-    {:ok, ua} = Sipper.start_link(account: direct_account(peer, t1: 60_000))
+    {:ok, ua} = internal_start(direct_account(peer, t1: 60_000))
 
     assert {:ok, probe} =
              Sipper.options(ua, "sip:600@127.0.0.1", timeout_ms: 50)
@@ -503,7 +602,7 @@ defmodule Sipper.Protocol.ManagedAccountTest do
 
   test "owner death drops its probe and keeps the account alive" do
     peer = Peer.start(fn _request -> nil end)
-    {:ok, ua} = Sipper.start_link(account: direct_account(peer, t1: 60_000))
+    {:ok, ua} = internal_start(direct_account(peer, t1: 60_000))
     monitor = Process.monitor(ua)
 
     owner =
@@ -535,6 +634,38 @@ defmodule Sipper.Protocol.ManagedAccountTest do
     assert :ok = Sipper.close(ua)
   end
 
+  test "an explicit TCP target is admitted under default discovery" do
+    {:ok, listener} =
+      :gen_tcp.listen(0, [
+        :binary,
+        active: false,
+        packet: :raw,
+        reuseaddr: true,
+        ip: {127, 0, 0, 1}
+      ])
+
+    {:ok, port} = :inet.port(listener)
+
+    spawn_link(fn ->
+      {:ok, socket} = :gen_tcp.accept(listener, 2_000)
+      {:ok, raw} = :gen_tcp.recv(socket, 0, 2_000)
+      request = Message.parse!(raw, framing: :stream)
+      response = Message.response(request, 200, "OK", [])
+      :gen_tcp.send(socket, Message.encode(response))
+      Process.sleep(500)
+      :gen_tcp.close(socket)
+    end)
+
+    {:ok, ua} =
+      Sipper.start_link(account: [aor: "sip:600@voice.example.test", routing: :rfc3263])
+
+    assert {:ok, probe} =
+             Sipper.options(ua, "sip:600@127.0.0.1:#{port};transport=tcp")
+
+    assert_receive {:sipper_options, ^probe, {:ok, 200}}, 2_000
+    assert :ok = Sipper.close(ua)
+  end
+
   test "a TCP connect failure returns the handle before the transport error" do
     {:ok, listen} = :gen_tcp.listen(0, [:binary, ip: {127, 0, 0, 1}])
     {:ok, port} = :inet.port(listen)
@@ -557,7 +688,7 @@ defmodule Sipper.Protocol.ManagedAccountTest do
 
   test "close reports closing to a live probe before the account stops" do
     peer = Peer.start(fn _request -> nil end)
-    {:ok, ua} = Sipper.start_link(account: direct_account(peer, t1: 60_000))
+    {:ok, ua} = internal_start(direct_account(peer, t1: 60_000))
     monitor = Process.monitor(ua)
     assert {:ok, probe} = Sipper.options(ua, "sip:600@127.0.0.1", timeout_ms: 60_000)
 
@@ -646,7 +777,7 @@ defmodule Sipper.Protocol.ManagedAccountTest do
 
   test "owner death stops OPTIONS retransmissions" do
     peer = Peer.start(fn _request -> nil end)
-    {:ok, ua} = Sipper.start_link(account: direct_account(peer, t1: 40))
+    {:ok, ua} = internal_start(direct_account(peer, t1: 40))
 
     owner =
       spawn(fn ->
@@ -1100,6 +1231,11 @@ defmodule Sipper.Protocol.ManagedAccountTest do
       aor: "sip:600@127.0.0.1",
       next_hop: {peer.ip, peer.port}
     ] ++ opts
+  end
+
+  @spec internal_start(keyword()) :: GenServer.on_start()
+  defp internal_start(account) do
+    Account.start_link([account: account], fn _name, _type -> {:error, :nodata} end)
   end
 
   @spec start_discovery(Discovery.resolver(), keyword()) :: GenServer.on_start()

@@ -97,6 +97,40 @@ defmodule Sipper.Laws.AccountTest do
     )
   end
 
+  # API-000 bind selection. A loopback bind never sends off host; a wildcard
+  # bind accepts any destination of its address family.
+  laws "bind reachability" do
+    law(loopback_bind_accepts_loopback(a, b, c),
+      ensures: Account.bind_allows?({127, 0, 0, 1}, {127, a, b, c}) == true,
+      proof: ~LEAN"""
+      simp [«loopback_bind_accepts_loopback:ensures/3»,
+        Elixir.Sipper.Account.«bind_allows?/2», Elixir.Sipper.Account.«bind_compatible?/2»,
+        Elixir.Sipper.Account.«loopback?/1», Erlang.erlang.«tuple_size/1»,
+        Erlang.erlang.«==/2», Lynx.Term.true]
+      """
+    )
+
+    law(loopback_bind_rejects_off_host(d),
+      ensures: Account.bind_allows?({127, 0, 0, 1}, {192, 0, 2, d}) == false,
+      proof: ~LEAN"""
+      simp [«loopback_bind_rejects_off_host:ensures/1»,
+        Elixir.Sipper.Account.«bind_allows?/2», Elixir.Sipper.Account.«bind_compatible?/2»,
+        Elixir.Sipper.Account.«loopback?/1», Erlang.erlang.«tuple_size/1»,
+        Erlang.erlang.«==/2», Lynx.Term.true]
+      """
+    )
+
+    law(wildcard_bind_accepts_ipv4(d),
+      ensures: Account.bind_allows?({0, 0, 0, 0}, {192, 0, 2, d}) == true,
+      proof: ~LEAN"""
+      simp [«wildcard_bind_accepts_ipv4:ensures/1»,
+        Elixir.Sipper.Account.«bind_allows?/2», Elixir.Sipper.Account.«bind_compatible?/2»,
+        Elixir.Sipper.Account.«loopback?/1», Erlang.erlang.«tuple_size/1»,
+        Erlang.erlang.«==/2», Lynx.Term.true]
+      """
+    )
+  end
+
   # RFC 3261 §8.1.2 and API-000. A direct proxy's socket override must
   # survive selection exactly, but never override secure route refusal.
   laws "direct proxy sockets" do

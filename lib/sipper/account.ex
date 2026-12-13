@@ -30,11 +30,13 @@ defmodule Sipper.Account do
 
   # API-000 default: bind UDP to loopback port 0. Every direct and resolved
   # destination must share this address family before any packet is sent.
-  @bind_ip {127, 0, 0, 1}
+  @default_ip {127, 0, 0, 1}
+  @default_port 0
   @type routing :: :direct | :rfc3263
 
   @type t :: %__MODULE__{
           endpoint: pid(),
+          endpoints: %{transport() => pid()},
           incarnation: reference(),
           aor: binary(),
           user: binary(),
@@ -48,10 +50,17 @@ defmodule Sipper.Account do
           closing: boolean(),
           pending: %{reference() => map()},
           calls: %{reference() => map()},
-          session_timer: keyword() | atom()
+          session_timer: keyword() | atom(),
+          bind: %{
+            ip: :inet.ip_address(),
+            port: :inet.port_number(),
+            advertised: {binary(), :inet.port_number()} | nil,
+            observer: pid() | nil
+          }
         }
 
   defstruct endpoint: nil,
+            endpoints: %{},
             incarnation: nil,
             aor: nil,
             user: nil,
@@ -70,6 +79,7 @@ defmodule Sipper.Account do
             t2: 4_000,
             t4: 5_000,
             session_timer: :disabled,
+            bind: %{ip: @default_ip, port: @default_port, advertised: nil, observer: nil},
             closing: false,
             pending: %{},
             calls: %{},
@@ -84,17 +94,22 @@ defmodule Sipper.Account do
   @max_probes 128
 
   @spec start_link(keyword()) :: GenServer.on_start()
-  def start_link(opts), do: start_link(opts, DNS.resolver())
+  def start_link(opts), do: start_link(opts, DNS.resolver(), :public)
 
   # Injection belongs to the internal account factory, outside Sipper.start_link/1.
   @doc false
   @spec start_link(keyword(), Discovery.resolver()) :: GenServer.on_start()
-  def start_link(opts, resolver) when is_function(resolver, 2) do
+  def start_link(opts, resolver) when is_function(resolver, 2),
+    do: start_link(opts, resolver, :internal)
+
+  @doc false
+  @spec start_link(keyword(), Discovery.resolver(), :public | :internal) :: GenServer.on_start()
+  def start_link(opts, resolver, mode) when is_function(resolver, 2) do
     {name, opts} = Keyword.pop(opts, :name)
     admin = Keyword.get(opts, :admin, self())
     server_opts = if name, do: [name: name], else: []
 
-    case validate(opts, resolver) do
+    case validate(opts, resolver, mode) do
       {:ok, config} ->
         GenServer.start_link(
           __MODULE__,
@@ -225,13 +240,16 @@ defmodule Sipper.Account do
   @impl true
   @spec init({:config, map()}) :: {:ok, t()} | {:stop, Error.t()}
   def init({:config, config}) do
-    with {:ok, endpoint} <- start_endpoint(config),
+    with {:ok, endpoints} <- start_endpoints(config),
          {:ok, holder} <- start_holder(config.credentials) do
+      endpoint = Map.fetch!(endpoints, config.transport)
+
       state =
         struct(
           __MODULE__,
           Map.merge(config, %{
             endpoint: endpoint,
+            endpoints: endpoints,
             holder: holder,
             incarnation: make_ref(),
             closing: false,
@@ -255,21 +273,29 @@ defmodule Sipper.Account do
     end
   end
 
-  @spec validate(keyword(), Discovery.resolver()) :: {:ok, map()} | {:error, Error.t()}
-  defp validate(opts, resolver) do
+  @spec validate(keyword(), Discovery.resolver(), :public | :internal) ::
+          {:ok, map()} | {:error, Error.t()}
+  defp validate(opts, resolver, mode) do
     account = Keyword.get(opts, :account, opts)
 
-    with {:ok, aor, uri} <- validate_aor(account),
+    with {:ok, ip} <- validate_ip(Keyword.get(opts, :ip, @default_ip)),
+         {:ok, port} <- validate_port(Keyword.get(opts, :port, @default_port)),
+         {:ok, advertised} <-
+           validate_advertised(Keyword.get(opts, :advertised), ip),
+         {:ok, observer} <- validate_observer(Keyword.get(opts, :observer)),
+         {:ok, aor, uri} <- validate_aor(account),
          {:ok, transport} <- validate_transport(account, uri),
          {:ok, routing} <- validate_routing(account),
          {:ok, next_hop} <- validate_next_hop(account),
          {:ok, outbound_proxy} <- validate_outbound_proxy(account),
          {:ok, credentials} <- validate_credentials(account),
+         :ok <- validate_public_options(account, mode),
          :ok <- validate_discovery(account, routing, next_hop) do
       {:ok,
        %{
          aor: aor,
          user: uri.user,
+         bind: %{ip: ip, port: port, advertised: advertised, observer: observer},
          credentials: credentials,
          routing: routing,
          next_hop: next_hop,
@@ -277,7 +303,8 @@ defmodule Sipper.Account do
          registrar: Keyword.get(account, :registrar),
          outbound: Keyword.get(account, :outbound),
          resolver: if(routing == :rfc3263, do: resolver),
-         supported: [transport],
+         supported: supported_transports(account, routing, transport),
+         transports: supported_transports(account, routing, transport),
          transport: transport,
          tls: tls_options(account),
          tls_reference: nil,
@@ -289,6 +316,53 @@ defmodule Sipper.Account do
        }}
     end
   end
+
+  @spec validate_ip(term()) :: {:ok, :inet.ip_address()} | {:error, Error.t()}
+  defp validate_ip(ip) do
+    if :inet.is_ip_address(ip) do
+      {:ok, ip}
+    else
+      {:error, Error.new(:invalid_option, :admit, summary: "invalid ip")}
+    end
+  end
+
+  @spec validate_port(term()) :: {:ok, :inet.port_number()} | {:error, Error.t()}
+  defp validate_port(port) when is_integer(port) and port >= 0 and port <= 65_535,
+    do: {:ok, port}
+
+  defp validate_port(_port),
+    do: {:error, Error.new(:invalid_option, :admit, summary: "invalid port")}
+
+  @spec validate_advertised(term(), :inet.ip_address()) ::
+          {:ok, {binary(), :inet.port_number()} | nil} | {:error, Error.t()}
+  defp validate_advertised(nil, ip) do
+    if wildcard?(ip) do
+      {:error, Error.new(:invalid_option, :admit, summary: "advertised is required")}
+    else
+      {:ok, nil}
+    end
+  end
+
+  defp validate_advertised({host, port}, _ip)
+       when is_binary(host) and host != "" and is_integer(port) and port >= 1 and
+              port <= 65_535 do
+    {:ok, {host, port}}
+  end
+
+  defp validate_advertised(_advertised, _ip),
+    do: {:error, Error.new(:invalid_option, :admit, summary: "invalid advertised")}
+
+  @spec validate_observer(term()) :: {:ok, pid() | nil} | {:error, Error.t()}
+  defp validate_observer(nil), do: {:ok, nil}
+  defp validate_observer(pid) when is_pid(pid), do: {:ok, pid}
+
+  defp validate_observer(_observer),
+    do: {:error, Error.new(:invalid_option, :admit, summary: "invalid observer")}
+
+  @spec wildcard?(:inet.ip_address()) :: boolean()
+  defp wildcard?({0, 0, 0, 0}), do: true
+  defp wildcard?({0, 0, 0, 0, 0, 0, 0, 0}), do: true
+  defp wildcard?(_ip), do: false
 
   @spec validate_aor(keyword()) :: {:ok, binary(), URI.t()} | {:error, Error.t()}
   defp validate_aor(account) do
@@ -325,6 +399,13 @@ defmodule Sipper.Account do
         {:error, Error.new(:invalid_option, :admit, summary: "unknown transport")}
     end
   end
+
+  @spec supported_transports(keyword(), routing(), transport()) :: [transport()]
+  defp supported_transports(account, :rfc3263, transport) do
+    if Keyword.has_key?(account, :transport), do: [transport], else: [:udp, :tcp]
+  end
+
+  defp supported_transports(_account, _routing, transport), do: [transport]
 
   @spec tls_options(keyword()) :: keyword()
   defp tls_options(account) do
@@ -368,6 +449,18 @@ defmodule Sipper.Account do
 
       _other ->
         {:error, Error.new(:invalid_option, :admit, summary: "invalid next_hop")}
+    end
+  end
+
+  @spec validate_public_options(keyword(), :public | :internal) ::
+          :ok | {:error, Error.t()}
+  defp validate_public_options(_account, :internal), do: :ok
+
+  defp validate_public_options(account, :public) do
+    if Enum.any?([:t1, :t2, :t4], &Keyword.has_key?(account, &1)) do
+      {:error, Error.new(:invalid_option, :admit, summary: "timer overrides are internal")}
+    else
+      :ok
     end
   end
 
@@ -428,18 +521,29 @@ defmodule Sipper.Account do
     end
   end
 
-  @spec start_endpoint(map()) :: {:ok, pid()} | {:error, Error.t()}
-  defp start_endpoint(config) do
+  @spec start_endpoints(map()) :: {:ok, %{transport() => pid()}} | {:error, Error.t()}
+  defp start_endpoints(config) do
+    Enum.reduce_while(config.transports, {:ok, %{}}, fn transport, {:ok, acc} ->
+      case start_endpoint(config, transport) do
+        {:ok, endpoint} -> {:cont, {:ok, Map.put(acc, transport, endpoint)}}
+        {:error, %Error{} = error} -> {:halt, {:error, error}}
+      end
+    end)
+  end
+
+  @spec start_endpoint(map(), transport()) :: {:ok, pid()} | {:error, Error.t()}
+  defp start_endpoint(config, transport) do
     endpoint_opts =
       [
-        transport: config.transport,
-        ip: @bind_ip,
+        transport: transport,
+        ip: config.bind.ip,
+        port: config.bind.port,
         t1: config.t1,
         t2: config.t2,
         t4: config.t4
       ] ++
         (config |> Map.take([:tls, :tls_reference, :tls_listen]) |> Map.to_list()) ++
-        [handler: self()]
+        [handler: self(), advertised: config.bind.advertised]
 
     case Endpoint.start_link(endpoint_opts) do
       {:ok, endpoint} -> {:ok, endpoint}
@@ -496,7 +600,7 @@ defmodule Sipper.Account do
       state =
         Enum.reduce(Map.keys(state.pending), state, fn key, acc -> drop_pending(acc, key) end)
 
-      stop_endpoint(state.endpoint)
+      Enum.each(state.endpoints, fn {_transport, endpoint} -> stop_endpoint(endpoint) end)
       {:stop, :normal, :ok, %{state | closing: true, pending: %{}}}
     else
       {:reply, {:error, Error.new(:not_owner, :drain)}, state}
@@ -602,7 +706,7 @@ defmodule Sipper.Account do
         Error.new(:invalid_target, :admit, summary: "transport=tls is not a URI parameter")
 
       value when value in ["udp", "tcp"] ->
-        if state.transport == String.to_existing_atom(value) do
+        if String.to_existing_atom(value) in state.supported do
           nil
         else
           Error.new(:invalid_option, :admit, summary: "transport conflicts with the account")
@@ -687,6 +791,7 @@ defmodule Sipper.Account do
       seen_response?: false,
       had_credentials: opts[:auth] != :none and state.credentials != [],
       deadline: System.monotonic_time(:millisecond) + timeout_ms(opts),
+      ordinal: 1,
       phase: :sending
     }
 
@@ -712,6 +817,7 @@ defmodule Sipper.Account do
       seen_response?: false,
       had_credentials: state.credentials != [],
       deadline: System.monotonic_time(:millisecond) + timeout_ms(opts),
+      ordinal: 1,
       phase: :resolving
     }
 
@@ -885,8 +991,8 @@ defmodule Sipper.Account do
     suppressed = Retry.prune(state.suppressed, now)
     state = %{state | suppressed: suppressed}
 
-    routed = Enum.filter(candidates, &(&1.transport == state.transport))
-    bound = Enum.filter(routed, &bind_compatible?(@bind_ip, &1.address))
+    routed = Enum.filter(candidates, &(&1.transport in state.supported))
+    bound = Enum.filter(routed, &bind_allows?(state.bind.ip, &1.address))
     supported = Retry.filter(bound, suppressed, now)
 
     cond do
@@ -912,6 +1018,8 @@ defmodule Sipper.Account do
   defp start_pending(state, key, %{candidates: [candidate | rest]} = pending) do
     opts = Keyword.merge(pending.opts, pending.carry)
 
+    attempt = %{probe: pending.probe, deadline: pending.deadline, ordinal: pending.ordinal}
+
     case send_options(
            pending.uri,
            [candidate | rest],
@@ -919,8 +1027,7 @@ defmodule Sipper.Account do
            opts,
            state,
            pending.correlation,
-           pending.probe,
-           pending.deadline
+           attempt
          ) do
       {:ok, ref, next} ->
         replace_pending(state, key, ref, pending, next)
@@ -1022,13 +1129,19 @@ defmodule Sipper.Account do
     [candidate | rest] = pending.candidates
 
     carry =
-      case request_carry(state, ref, pending.uri, pending.opts) do
+      case request_carry(state, pending.endpoint, ref, pending.uri, pending.opts) do
         [] -> pending.carry
         current -> current
       end
 
     pending = %{pending | carry: carry}
     opts = Keyword.merge(pending.opts, pending.carry)
+
+    attempt = %{
+      probe: pending.probe,
+      deadline: pending.deadline,
+      ordinal: pending.ordinal + 1
+    }
 
     case send_options(
            pending.uri,
@@ -1037,8 +1150,7 @@ defmodule Sipper.Account do
            opts,
            state,
            pending.correlation,
-           pending.probe,
-           pending.deadline
+           attempt
          ) do
       {:ok, new_ref, new_pending} ->
         old = pending
@@ -1051,16 +1163,9 @@ defmodule Sipper.Account do
     end
   end
 
-  @spec send_options(
-          binary(),
-          [map()],
-          pid(),
-          keyword(),
-          t(),
-          reference(),
-          Probe.t() | nil,
-          integer()
-        ) :: {:ok, reference(), map()} | {:error, Error.t()}
+  @spec send_options(binary(), [map()], pid(), keyword(), t(), reference(), map()) ::
+          {:ok, reference(), map()} | {:error, Error.t()}
+
   @spec holder_credentials(pid() | nil) :: {:ok, [map()]} | {:error, :auth_unavailable} | []
   defp holder_credentials(nil), do: []
   defp holder_credentials(holder), do: CredentialHolder.credentials(holder)
@@ -1096,40 +1201,44 @@ defmodule Sipper.Account do
     end
   end
 
-  @spec request_with_credentials(t(), binary(), keyword(), term()) :: term()
-  defp request_with_credentials(_state, _uri, _opts, {:error, :auth_unavailable}) do
+  @spec request_with_credentials(t(), pid(), binary(), keyword(), term()) :: term()
+  defp request_with_credentials(_state, _endpoint, _uri, _opts, {:error, :auth_unavailable}) do
     {:error, :auth_unavailable}
   end
 
-  defp request_with_credentials(state, uri, opts, _credentials) do
-    Endpoint.request(state.endpoint, "OPTIONS", uri, opts)
+  defp request_with_credentials(_state, endpoint, uri, opts, _credentials) do
+    Endpoint.request(endpoint, "OPTIONS", uri, opts)
   end
 
-  defp send_options(uri, [candidate | rest], owner, opts, state, correlation, probe, deadline) do
-    if expired?(deadline) do
+  defp send_options(uri, [candidate | rest], owner, opts, state, correlation, attempt) do
+    if expired?(attempt.deadline) do
       {:error, Error.new(:options_deadline, :options)}
     else
-      do_send_options(uri, [candidate | rest], owner, opts, state, correlation, probe, deadline)
+      emit_route(state, correlation, candidate, attempt.ordinal)
+
+      do_send_options(uri, [candidate | rest], owner, opts, state, correlation, attempt)
     end
   end
 
-  @spec do_send_options(
-          binary(),
-          nonempty_list(map()),
-          pid(),
-          keyword(),
-          t(),
-          reference(),
-          Probe.t() | nil,
-          integer()
-        ) :: {:ok, reference(), map()} | {:error, Error.t()}
-  defp do_send_options(uri, [candidate | rest], owner, opts, state, correlation, probe, deadline) do
+  @spec emit_route(t(), reference(), map(), pos_integer()) :: :ok
+  defp emit_route(%{bind: %{observer: nil}}, _correlation, _candidate, _ordinal), do: :ok
+
+  defp emit_route(state, correlation, candidate, ordinal) do
+    send(state.bind.observer, {:route, correlation, candidate.transport, ordinal})
+    :ok
+  end
+
+  @spec do_send_options(binary(), nonempty_list(map()), pid(), keyword(), t(), reference(), map()) ::
+          {:ok, reference(), map()} | {:error, Error.t()}
+  defp do_send_options(uri, [candidate | rest], owner, opts, state, correlation, attempt) do
     credentials = credentials_for(uri, opts, state)
+    endpoint = Map.get(state.endpoints, candidate.transport, state.endpoint)
 
     request_opts =
-      [options_deadline: deadline] ++ request_options(candidate, uri, opts, state, credentials)
+      [options_deadline: attempt.deadline, max_datagram: 1_300] ++
+        request_options(candidate, uri, opts, state, credentials)
 
-    case request_with_credentials(state, uri, request_opts, credentials) do
+    case request_with_credentials(state, endpoint, uri, request_opts, credentials) do
       {:ok, ref} ->
         context = %{
           uri: uri,
@@ -1137,8 +1246,10 @@ defmodule Sipper.Account do
           opts: opts,
           state: state,
           correlation: correlation,
-          probe: probe,
-          deadline: deadline,
+          probe: attempt.probe,
+          endpoint: endpoint,
+          deadline: attempt.deadline,
+          ordinal: attempt.ordinal,
           authorities: Enum.map(credentials || [], &{&1.scope, &1.realm})
         }
 
@@ -1182,11 +1293,13 @@ defmodule Sipper.Account do
       state: state,
       correlation: correlation,
       probe: probe,
-      deadline: deadline
+      endpoint: endpoint,
+      deadline: deadline,
+      ordinal: ordinal
     } = context
 
     probe = probe || Probe.new(self(), state.incarnation, correlation)
-    carry = request_carry(state, ref, uri, opts)
+    carry = request_carry(state, endpoint, ref, uri, opts)
 
     %{
       probe: probe,
@@ -1200,7 +1313,9 @@ defmodule Sipper.Account do
       tried: [candidate],
       seen_response?: false,
       had_credentials: opts[:auth] != :none and state.credentials != [],
+      endpoint: endpoint,
       deadline: deadline,
+      ordinal: ordinal,
       authorities: context.authorities,
       signed?: false
     }
@@ -1209,6 +1324,8 @@ defmodule Sipper.Account do
   @spec send_error(term()) :: {:error, Error.t()}
   defp send_error({:error, :options_deadline}),
     do: {:error, Error.new(:options_deadline, :options)}
+
+  defp send_error({:error, :limit}), do: {:error, Error.new(:limit, :options)}
 
   defp send_error({:error, :auth_unavailable}),
     do: {:error, Error.new(:auth_unavailable, :authenticate)}
@@ -1223,9 +1340,9 @@ defmodule Sipper.Account do
     {:error, Error.new(:transport, :options, summary: "request rejected: #{inspect(reason)}")}
   end
 
-  @spec request_carry(t(), reference(), binary(), keyword()) :: keyword()
-  defp request_carry(state, ref, uri, opts) do
-    case Endpoint.request_info(state.endpoint, ref) do
+  @spec request_carry(t(), pid() | nil, reference(), binary(), keyword()) :: keyword()
+  defp request_carry(state, endpoint, ref, uri, opts) do
+    case Endpoint.request_info(endpoint || state.endpoint, ref) do
       {:ok, %{request: request}} ->
         {cseq, _method} = Sipper.Message.cseq(request)
 
@@ -1303,7 +1420,7 @@ defmodule Sipper.Account do
   @spec bound_candidate(t(), :inet.ip_address(), :inet.port_number(), binary()) ::
           {:ok, [map()]} | {:error, Error.t()}
   defp bound_candidate(state, ip, port, host) do
-    if bind_compatible?(@bind_ip, ip) do
+    if bind_allows?(state.bind.ip, ip) do
       {:ok, [candidate(state, ip, port, host)]}
     else
       {:error, Error.new(:unreachable_bind, :admit)}
@@ -1319,6 +1436,18 @@ defmodule Sipper.Account do
   def bind_compatible?(bind, destination) do
     tuple_size(bind) == tuple_size(destination)
   end
+
+  @doc false
+  @spec bind_allows?(:inet.ip_address(), :inet.ip_address()) :: boolean()
+  def bind_allows?(bind, destination) do
+    bind_compatible?(bind, destination) and (not loopback?(bind) or loopback?(destination))
+  end
+
+  @doc false
+  @spec loopback?(:inet.ip_address()) :: boolean()
+  def loopback?({127, _a, _b, _c}), do: true
+  def loopback?({0, 0, 0, 0, 0, 0, 0, 1}), do: true
+  def loopback?(_ip), do: false
 
   @doc false
   @spec proxy_socket(boolean(), socket_address() | nil) :: :refuse | socket_address() | nil
@@ -1408,7 +1537,7 @@ defmodule Sipper.Account do
 
     case Discovery.resolve(uri, opts) do
       {:ok, candidates} ->
-        supported = Enum.filter(candidates, &(&1.transport == state.transport))
+        supported = Enum.filter(candidates, &(&1.transport in state.supported))
 
         if supported == [] do
           {:error, Error.new(:no_route, :route)}
@@ -1522,6 +1651,8 @@ defmodule Sipper.Account do
 
   @spec abort_pending(t(), map()) :: :ok
   defp abort_pending(state, pending) do
+    endpoint = pending[:endpoint] || state.endpoint
+
     if pending[:task_pid] && Process.alive?(pending.task_pid) do
       Process.exit(pending.task_pid, :kill)
     end
@@ -1530,8 +1661,8 @@ defmodule Sipper.Account do
       Process.demonitor(pending.task_monitor, [:flush])
     end
 
-    if state.endpoint && pending[:tx_ref] do
-      Endpoint.abort(state.endpoint, pending.tx_ref)
+    if pending[:tx_ref] do
+      Endpoint.abort(endpoint, pending.tx_ref)
     end
 
     :ok

@@ -81,12 +81,15 @@ defmodule Sipper.Protocol.OutboundRegistrationTest do
     accepting = Peer.start(fn request -> register_response(request, 200, 60) end)
 
     {:ok, ua} =
-      Sipper.start_link(
-        account: [
-          aor: "sip:600@127.0.0.1",
-          registrar: "sip:127.0.0.1:5060",
-          t1: 10
-        ]
+      Sipper.Account.start_link(
+        [
+          account: [
+            aor: "sip:600@127.0.0.1",
+            registrar: "sip:127.0.0.1:5060",
+            t1: 10
+          ]
+        ],
+        fn _name, _type -> {:error, :nodata} end
       )
 
     assert {:ok, binding} =

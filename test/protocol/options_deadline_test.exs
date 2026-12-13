@@ -128,7 +128,12 @@ defmodule Sipper.Protocol.OptionsDeadlineTest do
         nil
       end)
 
-    {:ok, ua} = Sipper.start_link(account: [aor: @target, next_hop: {peer.ip, peer.port}] ++ opts)
+    {:ok, ua} =
+      Sipper.Account.start_link(
+        [account: [aor: @target, next_hop: {peer.ip, peer.port}] ++ opts],
+        fn _name, _type -> {:error, :nodata} end
+      )
+
     {ua, peer}
   end
 
