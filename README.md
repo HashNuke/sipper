@@ -34,3 +34,8 @@ while another thread reads stdin. Proof checking is unchanged.
 When upgrading Lynx, retest the unmodified worker with
 `LYNX_CACHE=0 mix test test/laws/lynx_test.exs` and remove the workaround
 once that passes on Linux.
+
+## License
+
+Sipper is licensed under the [Apache License, Version 2.0](LICENSE).
+See [NOTICE](NOTICE) for copyright attribution.
