@@ -30,14 +30,14 @@ authentication, retransmissions, dialogs, and when an SDP offer or answer is due
 | UDP and symmetric response routing | Available. Supports `rport` (RFC 3581). |
 | TCP | Basic transport and stream framing available. Broader interoperability verification is open. |
 | SDP offer and answer | Available for initial outbound calls, including delayed offers. The application supplies SDP (RFC 3264). |
-| TLS and SIPS | Planned. |
-| DNS service discovery | Planned. Direct host resolution is available. NAPTR/SRV discovery is open (RFC 3263). |
-| Target refresh and re-INVITE | Planned (RFC 3261, RFC 6141). |
-| Reliable provisional responses and PRACK | Planned (RFC 3262). |
-| UPDATE | Planned (RFC 3311). |
-| Session timers | Planned (RFC 4028). |
-| SIP Outbound and flow recovery | Planned (RFC 5626). |
-| Call transfer via REFER | Planned (RFC 3515). |
+| TLS and SIPS | In progress. Managed TLS 1.3 transport, SIP SAN identity checks, no CN fallback and SIPS refusal have focused and independent TLS-peer coverage. The TLS execution review gate is open. |
+| DNS service discovery | In progress. RFC 3263 candidate selection, secure filtering and managed OPTIONS failover are implemented for the reviewed API-001 scope. Resolver prerequisites, truncation and suppression checks are open. |
+| Target refresh and re-INVITE | In progress. Managed re-INVITE, committed-change, rejection and target-refresh events are covered by loopback and Asterisk cases. The call review gate is open. |
+| Reliable provisional responses and PRACK | In progress. Reliable 183, RAck correlation and duplicate suppression are covered. The call review gate is open. |
+| UPDATE | In progress. Offer, bodyless refresh and 491 glare are covered. The call review gate is open. |
+| Session timers | In progress. Local refresh, remote expiry and session events are covered. 422, re-INVITE fallback and review remain open. |
+| SIP Outbound and flow recovery | In progress. Instance, reg-id, `ob`, 439 and surviving-sibling registration are covered. Keepalive recovery review remains open. |
+| Call transfer via REFER | In progress. In-dialog REFER and refer NOTIFY success/failure are covered. Modern GRUU/Target-Dialog and Replaces review remain open. |
 | Inbound calling | Lab responder available. A production incoming-call API is open. |
 
 Asterisk verifies UDP registration and outbound call control. SIPp covers
