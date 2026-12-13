@@ -1950,10 +1950,30 @@ defmodule Sipper.Account do
     end
   end
 
+  @allowed_call_options [
+    :offer,
+    :content_type,
+    :setup_timeout,
+    :ring_timeout,
+    :reliable,
+    :responder,
+    :fallback
+  ]
+
   @spec validate_call_offer(keyword()) :: :ok | {:error, Error.t()}
   defp validate_call_offer(opts) do
-    with :ok <- validate_offer(opts[:offer]) do
+    with :ok <- validate_call_keys(opts),
+         :ok <- validate_offer(opts[:offer]) do
       validate_call_timers(opts)
+    end
+  end
+
+  @spec validate_call_keys(term()) :: :ok | {:error, Error.t()}
+  defp validate_call_keys(opts) do
+    if Keyword.keyword?(opts) and Enum.all?(Keyword.keys(opts), &(&1 in @allowed_call_options)) do
+      :ok
+    else
+      {:error, Error.new(:invalid_option, :admit, summary: "invalid call option")}
     end
   end
 

@@ -146,6 +146,26 @@ defmodule Sipper.Protocol.ManagedCallTest do
     assert :ok = Sipper.close(ua)
   end
 
+  test "call admission rejects command-level overrides before sending" do
+    peer = Peer.start(fn _request -> nil end)
+    {:ok, ua} = Sipper.start_link(account: account(peer))
+
+    for override <- [
+          [destination: {127, 0, 0, 1}],
+          [credentials: []],
+          [headers: [{"X-Test", "1"}]],
+          [from_uri: "sip:other@127.0.0.1"],
+          [user: "other"],
+          [contact: "sip:other@127.0.0.1"]
+        ] do
+      assert {:error, %Sipper.Error{kind: :invalid_option, stage: :admit}} =
+               Sipper.call(ua, "sip:600@127.0.0.1", [offer: @offer] ++ override)
+    end
+
+    assert Peer.requests(peer) == []
+    assert :ok = Sipper.close(ua)
+  end
+
   test "only the call owner may command the handle" do
     peer = Peer.start(fn request -> handle(request, @offer, :accept) end)
     remember_contact(peer)
