@@ -4,6 +4,6 @@ defmodule Sipper.LynxTest do
 
   # Smoke test the Elixir-to-Lean toolchain before any protocol laws exist.
   laws "verification toolchain" do
-    law(identity(value), requires: value, expects: value, proof: ~LEAN"exact requires")
+    law(identity(value), requires: value, ensures: value, proof: ~LEAN"exact requires")
   end
 end

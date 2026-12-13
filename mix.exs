@@ -9,6 +9,7 @@ defmodule Sipper.MixProject do
       start_permanent: Mix.env() == :prod,
       deps: deps(),
       aliases: [
+        setup: ["deps.get --check-locked", &prepare_lynx/1],
         check: [
           "format --check-formatted",
           "deps.unlock --check-unused",
@@ -20,7 +21,7 @@ defmodule Sipper.MixProject do
     ]
   end
 
-  def cli, do: [preferred_envs: [check: :test]]
+  def cli, do: [preferred_envs: [setup: :test, check: :test]]
 
   def application do
     [
@@ -29,9 +30,32 @@ defmodule Sipper.MixProject do
     ]
   end
 
+  # Lynx 0.3.0 reads stdin on another thread during worker shutdown.
+  # Avoid the glibc exit deadlock after the result is flushed (glibc #31841).
+  defp prepare_lynx(_) do
+    if :os.type() == {:unix, :linux} do
+      path = Path.join(Mix.Project.deps_paths()[:lynx], "Lean/Lynx/Runner/Command.lean")
+      source = File.read!(path)
+      original = "stdout.flush\n  IO.Process.exit 0"
+      fixed = "stdout.flush\n  IO.Process.forceExit 0"
+
+      cond do
+        String.contains?(source, fixed) ->
+          :ok
+
+        String.contains?(source, original) ->
+          Mix.shell().info("Applying Lynx 0.3.0 Linux worker shutdown fix")
+          File.write!(path, String.replace(source, original, fixed, global: false))
+
+        true ->
+          Mix.raise("Unexpected Lynx worker source. Review the Linux shutdown fix.")
+      end
+    end
+  end
+
   defp deps do
     [
-      {:lynx, "~> 0.2.0", only: :test},
+      {:lynx, "0.3.0", only: :test},
       {:credo, "~> 1.7", only: [:dev, :test], runtime: false}
     ]
   end

@@ -6,7 +6,7 @@ Follow `~/notes/AGENTS.md` for labnotes, milestones and internal documentation.
 ## Development loop
 
 - Use the versions in `.tool-versions` and `lean-toolchain`. Install Elan and run
-  `mix deps.get`. Keep Lynx and its Lean version in sync.
+  `mix setup`. Keep Lynx and its Lean version in sync.
 - Follow test-driven development. Add a focused ExUnit test that demonstrates
   the required behavior or regression, run it and confirm the expected failure.
   Implement the smallest change that passes, then refactor with the tests green.

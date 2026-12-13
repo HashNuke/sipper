@@ -17,5 +17,5 @@ jobs:
           sudo apt-get install -y elan
           elan toolchain install "$(cat lean-toolchain)"
       - run: mix local.hex --force
-      - run: mix deps.get --check-locked
+      - run: mix setup
       - run: mix check

@@ -10,9 +10,21 @@ Make sure `lake` is on PATH. The project pins Lean in `lean-toolchain`.
 
 ```sh
 mix local.hex --force
-mix deps.get
+mix setup
 mix check
 ```
 
 The first build compiles Lynx's Lean library and may take several minutes.
 Run `mix test --only laws` for proofs alone.
+
+### Lynx on Linux
+
+Run `mix setup` after a fresh checkout or replacing dependencies. It fetches
+the locked dependencies and applies a one-line change to the downloaded
+Lynx 0.3.0 worker on Linux. The worker uses Lean's `forceExit` after flushing
+its result to avoid a [shutdown deadlock](https://sourceware.org/pipermail/glibc-bugs/2024-June/057253.html)
+while another thread reads stdin. Proof checking is unchanged.
+
+When upgrading Lynx, retest the unmodified worker with
+`LYNX_CACHE=0 mix test test/laws/lynx_test.exs` and remove the workaround
+once that passes on Linux.
