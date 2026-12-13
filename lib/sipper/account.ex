@@ -35,6 +35,12 @@ defmodule Sipper.Account do
             resolver: nil,
             supported: [:udp],
             transport: :udp,
+            tls: [],
+            tls_reference: nil,
+            tls_listen: nil,
+            t1: 500,
+            t2: 4_000,
+            t4: 5_000,
             closing: false,
             pending: %{}
 
