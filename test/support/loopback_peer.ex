@@ -134,6 +134,9 @@ defmodule Sipper.TestLoopbackPeer do
 
       {:error, :timeout} ->
         {handler, requests}
+
+      {:error, _reason} ->
+        {handler, requests}
     end
   end
 

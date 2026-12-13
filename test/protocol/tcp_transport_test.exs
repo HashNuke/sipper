@@ -71,6 +71,48 @@ defmodule Sipper.Protocol.TCPTransportTest do
     :gen_tcp.close(listener)
   end
 
+  test "an oversized UDP message switches to TCP for one request" do
+    {:ok, listener} =
+      :gen_tcp.listen(0, [
+        :binary,
+        active: false,
+        packet: :raw,
+        reuseaddr: true,
+        ip: {127, 0, 0, 1}
+      ])
+
+    {:ok, port} = :inet.port(listener)
+    parent = self()
+
+    spawn_link(fn ->
+      {:ok, socket} = :gen_tcp.accept(listener, 2_000)
+      {:ok, request, _buffer} = recv_stream(socket, "", 2_000)
+      send(parent, {:oversized_request, request})
+
+      response = Message.response(request, 200, "OK", [])
+      :ok = :gen_tcp.send(socket, Message.encode(response))
+      Process.sleep(100)
+      :gen_tcp.close(socket)
+    end)
+
+    {:ok, client} = Client.start_link(ip: {127, 0, 0, 1}, t1: 40)
+    body = String.duplicate("x", 1_400)
+
+    {:ok, ref} =
+      Client.options(client, "sip:600@127.0.0.1:#{port}",
+        from_uri: "sip:a@127.0.0.1",
+        body: body,
+        content_type: "text/plain"
+      )
+
+    assert {:ok, %{status: 200}} = Client.await(ref, 2_000)
+    assert_receive {:oversized_request, request}, 2_000
+    assert Message.top_via_sent_by(request).transport == "TCP"
+    assert Message.body(request) == body
+    assert Message.get(request, "Content-Length") == "1400"
+    :gen_tcp.close(listener)
+  end
+
   test "the TCP listener accepts fragmented and coalesced OPTIONS requests" do
     {:ok, client} = Client.start_link(transport: :tcp, ip: {127, 0, 0, 1})
     port = Client.local_port(client)

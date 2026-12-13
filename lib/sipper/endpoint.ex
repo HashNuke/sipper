@@ -278,22 +278,22 @@ defmodule Sipper.Endpoint do
 
   @impl true
   @spec handle_info(term(), t()) :: {:noreply, t()}
-  def handle_info({:tcp_accepted, socket}, %{transport: :tcp} = state) do
+  def handle_info({:tcp_accepted, socket}, state) do
     :inet.setopts(socket, active: true)
     peer = tcp_peer(socket)
     {:noreply, %{state | inbound: Map.put(state.inbound, peer, socket)}}
   end
 
-  def handle_info({:tcp, socket, data}, %{transport: :tcp} = state) do
+  def handle_info({:tcp, socket, data}, state) do
     buffer = Map.get(state.buffers, socket, "") <> data
     {:noreply, consume_tcp(state, socket, buffer)}
   end
 
-  def handle_info({:tcp_closed, socket}, %{transport: :tcp} = state) do
+  def handle_info({:tcp_closed, socket}, state) do
     {:noreply, fail_tcp_socket(state, socket, :closed)}
   end
 
-  def handle_info({:tcp_error, socket, reason}, %{transport: :tcp} = state) do
+  def handle_info({:tcp_error, socket, reason}, state) do
     {:noreply, fail_tcp_socket(state, socket, reason)}
   end
 
@@ -557,14 +557,22 @@ defmodule Sipper.Endpoint do
       |> ensure_via(state, branch)
       |> ensure_header("Max-Forwards", "70")
       |> ensure_header("User-Agent", state.user_agent)
-      |> Message.encode()
-      |> IO.iodata_to_binary()
-      |> Message.parse!(framing: :datagram)
+
+    encoded = IO.iodata_to_binary(Message.encode(message))
+
+    {state, _message, encoded, reliable, socket} =
+      if state.transport == :udp and byte_size(encoded) > 1_300 do
+        switch_to_tcp(state, message, encoded, destination)
+      else
+        {state, message, encoded, state.transport == :tcp, nil}
+      end
+
+    message = Message.parse!(encoded, framing: :datagram)
 
     client_opts =
-      [t1: state.t1, t2: state.t2, t4: state.t4, reliable: state.transport == :tcp]
+      [t1: state.t1, t2: state.t2, t4: state.t4, reliable: reliable]
       |> Keyword.merge(opts)
-      |> Keyword.put(:reliable, state.transport == :tcp)
+      |> Keyword.put(:reliable, reliable)
 
     tx = Transaction.client(message, client_opts)
 
@@ -585,7 +593,7 @@ defmodule Sipper.Endpoint do
 
     record = sync_timers(record)
 
-    case send_datagram(state, destination, message) do
+    case send_encoded(state, destination, message, socket) do
       :ok ->
         state = %{
           state
@@ -599,6 +607,66 @@ defmodule Sipper.Endpoint do
         {tx, effects} = Transaction.transport_error(tx, :send_failed)
         {{:ok, ref}, apply_client_effects(state, key, %{record | tx: tx}, effects)}
     end
+  end
+
+  @spec switch_to_tcp(
+          t(),
+          Sipper.Message.t(),
+          binary(),
+          {:inet.ip_address(), :inet.port_number()}
+        ) ::
+          {t(), Sipper.Message.t(), binary(), boolean(), port() | nil}
+  defp switch_to_tcp(state, message, encoded, destination) do
+    case connect_tcp(state, destination) do
+      {:ok, state, socket, local_port} ->
+        branch = Message.top_via_branch(message)
+        via = "SIP/2.0/TCP #{format_host(state.ip)}:#{local_port};branch=#{branch}"
+        message = Message.put(message, "Via", via)
+        encoded = IO.iodata_to_binary(Message.encode(message))
+        {state, message, encoded, true, socket}
+
+      {:error, _reason} ->
+        {state, message, encoded, state.transport == :tcp, nil}
+    end
+  end
+
+  @spec connect_tcp(t(), {:inet.ip_address(), :inet.port_number()}) ::
+          {:ok, t(), port(), :inet.port_number()} | {:error, term()}
+  defp connect_tcp(state, {ip, port} = destination) do
+    case Map.get(state.conns, destination) do
+      nil ->
+        case :gen_tcp.connect(
+               ip,
+               port,
+               [:binary, active: true, packet: :raw, nodelay: true],
+               5_000
+             ) do
+          {:ok, socket} ->
+            {:ok, {_local_ip, local_port}} = :inet.sockname(socket)
+            {:ok, %{state | conns: Map.put(state.conns, destination, socket)}, socket, local_port}
+
+          {:error, reason} ->
+            {:error, reason}
+        end
+
+      socket ->
+        {:ok, {_local_ip, local_port}} = :inet.sockname(socket)
+        {:ok, state, socket, local_port}
+    end
+  end
+
+  @spec send_encoded(
+          t(),
+          {:inet.ip_address(), :inet.port_number()},
+          Sipper.Message.t(),
+          port() | nil
+        ) ::
+          :ok | {:error, term()}
+  defp send_encoded(state, destination, message, nil),
+    do: send_datagram(state, destination, message)
+
+  defp send_encoded(_state, _destination, message, socket) do
+    :gen_tcp.send(socket, Message.encode(message))
   end
 
   @spec build_request(t(), binary(), binary(), keyword()) :: Sipper.Message.t()
