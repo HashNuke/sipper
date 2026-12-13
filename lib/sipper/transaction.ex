@@ -53,6 +53,7 @@ defmodule Sipper.Transaction do
   @type t :: %__MODULE__{}
 
   @doc "Starts a client transaction for a request."
+  @spec client(Sipper.Message.t(), keyword()) :: t()
   def client(%Message{} = request, opts \\ []) do
     t1 = Keyword.get(opts, :t1, 500)
     t2 = Keyword.get(opts, :t2, 4_000)
@@ -85,6 +86,7 @@ defmodule Sipper.Transaction do
   end
 
   @doc "Starts a server transaction for a received request."
+  @spec server(Sipper.Message.t(), keyword()) :: t()
   def server(%Message{} = request, opts \\ []) do
     t1 = Keyword.get(opts, :t1, 500)
     t2 = Keyword.get(opts, :t2, 4_000)
@@ -110,12 +112,14 @@ defmodule Sipper.Transaction do
   end
 
   @doc "Initial effects for a client transaction."
+  @spec start_effects(t()) :: [effect()]
   def start_effects(%__MODULE__{kind: kind, request: request})
       when kind in [:client_invite, :client_non_invite] do
     [{:send_request, request}]
   end
 
   @doc "True when a response matches this client transaction."
+  @spec matches_client?(t(), Sipper.Message.t()) :: boolean()
   def matches_client?(%__MODULE__{kind: kind} = tx, %Message{} = response)
       when kind in [:client_invite, :client_non_invite] do
     with true <- Message.response?(response),
@@ -143,6 +147,7 @@ defmodule Sipper.Transaction do
   RFC 3261 section 18.1.2 requires discarding a response whose top Via does not
   match the local sent-by before transaction matching.
   """
+  @spec matching_sent_by?(binary(), integer() | nil, binary(), integer() | nil) :: boolean()
   def matching_sent_by?(request_host, request_port, response_host, response_port) do
     request_host == response_host and request_port == response_port
   end
@@ -153,6 +158,8 @@ defmodule Sipper.Transaction do
   Both the top Via branch and the CSeq method must agree. CANCEL therefore
   does not match the INVITE transaction even though it shares its branch.
   """
+  @spec matching_client?(binary() | nil, binary() | nil, binary() | nil, binary() | nil) ::
+          boolean()
   def matching_client?(branch, method, response_branch, response_method) do
     is_binary(branch) and is_binary(response_branch) and branch == response_branch and
       method == response_method
@@ -165,6 +172,7 @@ defmodule Sipper.Transaction do
   INVITE transaction; successful ACKs use a new branch and are handled by the
   dialog instead.
   """
+  @spec matches_server?(t(), Sipper.Message.t()) :: boolean()
   def matches_server?(%__MODULE__{kind: _kind, request: original} = tx, %Message{} = request)
       when tx.kind in [:server_invite, :server_non_invite] do
     with true <- Message.request?(request),
@@ -183,6 +191,7 @@ defmodule Sipper.Transaction do
 
   def matches_server?(_tx, _request), do: false
 
+  @spec server_method_match?(term(), term()) :: term()
   defp server_method_match?(%__MODULE__{kind: :server_invite}, method),
     do: method == "INVITE" or method == "ACK"
 
@@ -190,6 +199,7 @@ defmodule Sipper.Transaction do
     do: method == original
 
   @doc "Handles a matching response for a client transaction."
+  @spec receive_response(t(), Sipper.Message.t()) :: {t(), [effect()]}
   def receive_response(%__MODULE__{} = tx, %Message{} = response) do
     {_number, method} = Message.cseq(response) || {nil, nil}
     receive_response_at(tx, Message.top_via_branch(response), method, response)
@@ -201,6 +211,8 @@ defmodule Sipper.Transaction do
   A response whose branch or method does not match is ignored completely:
   the transaction, including its timers, is returned unchanged.
   """
+  @spec receive_response_at(t(), binary() | nil, binary() | nil, Sipper.Message.t()) ::
+          {t(), [effect()]}
   def receive_response_at(%__MODULE__{} = tx, response_branch, response_method, response) do
     case response_gate(tx, response_branch, response_method, Message.response?(response)) do
       {:accept, tx} -> do_receive_matched(tx, response)
@@ -208,6 +220,7 @@ defmodule Sipper.Transaction do
     end
   end
 
+  @spec do_receive_matched(term(), term()) :: term()
   defp do_receive_matched(%__MODULE__{kind: :client_invite} = tx, response),
     do: do_receive_invite(tx, response)
 
@@ -220,14 +233,18 @@ defmodule Sipper.Transaction do
   `decide_response/3` is kept separate so the state-preservation rule can be
   proved for any transaction state, including its timers.
   """
+  @spec response_gate(t(), binary() | nil, binary() | nil, boolean()) ::
+          {:accept, t()} | {:ignore, t()}
   def response_gate(%__MODULE__{} = tx, response_branch, response_method, is_response) do
     matches = matching_client?(tx.branch, tx.method, response_branch, response_method)
     decide_response(is_response, matches, tx)
   end
 
+  @spec decide_response(boolean(), boolean(), term()) :: {:accept, term()} | {:ignore, term()}
   def decide_response(true, true, state), do: {:accept, state}
   def decide_response(_is_response, _matches, state), do: {:ignore, state}
 
+  @spec do_receive_invite(term(), term()) :: term()
   defp do_receive_invite(%__MODULE__{kind: :client_invite} = tx, response) do
     case tx.state do
       state when state in [:calling, :proceeding] -> invite_pending(tx, response)
@@ -237,6 +254,7 @@ defmodule Sipper.Transaction do
     end
   end
 
+  @spec invite_pending(term(), term()) :: term()
   defp invite_pending(tx, %Message{status: status} = response) when status in 100..199 do
     {%{tx | state: :proceeding, timers: Map.delete(tx.timers, :a)}, [{:deliver, response}]}
   end
@@ -260,12 +278,14 @@ defmodule Sipper.Transaction do
 
   defp invite_pending(tx, _response), do: {tx, []}
 
+  @spec invite_accepted(term(), term()) :: term()
   defp invite_accepted(tx, %Message{status: status} = response) when status in 200..299 do
     {tx, [{:deliver, response}]}
   end
 
   defp invite_accepted(tx, _response), do: {tx, []}
 
+  @spec do_receive_non_invite(term(), term()) :: term()
   defp do_receive_non_invite(%__MODULE__{kind: :client_non_invite} = tx, response) do
     case tx.state do
       :trying -> non_invite_trying(tx, response)
@@ -274,6 +294,7 @@ defmodule Sipper.Transaction do
     end
   end
 
+  @spec non_invite_trying(term(), term()) :: term()
   defp non_invite_trying(tx, %Message{status: status} = response) when status in 100..199 do
     timers = if tx.reliable, do: tx.timers, else: Map.put(tx.timers, :e, tx.t2)
     {%{tx | state: :proceeding, timers: timers}, [{:deliver, response}]}
@@ -281,12 +302,14 @@ defmodule Sipper.Transaction do
 
   defp non_invite_trying(tx, response), do: non_invite_final(tx, response)
 
+  @spec non_invite_proceeding(term(), term()) :: term()
   defp non_invite_proceeding(tx, %Message{status: status} = response) when status in 100..199 do
     {tx, [{:deliver, response}]}
   end
 
   defp non_invite_proceeding(tx, response), do: non_invite_final(tx, response)
 
+  @spec non_invite_final(term(), term()) :: term()
   defp non_invite_final(tx, %Message{status: status} = response) when status in 200..699 do
     timers =
       tx.timers
@@ -301,6 +324,7 @@ defmodule Sipper.Transaction do
   defp non_invite_final(tx, _response), do: {tx, []}
 
   @doc "Handles a request that matched a server transaction."
+  @spec receive_request(t(), Sipper.Message.t()) :: {t(), [effect()]}
   def receive_request(%__MODULE__{} = tx, %Message{} = request) do
     cond do
       tx.kind == :server_invite and request.method == "ACK" and matches_server?(tx, request) ->
@@ -314,6 +338,7 @@ defmodule Sipper.Transaction do
     end
   end
 
+  @spec retransmission(term()) :: term()
   defp retransmission(%__MODULE__{state: :accepted} = tx), do: {tx, []}
 
   defp retransmission(%__MODULE__{last_response: nil} = tx), do: {tx, []}
@@ -322,6 +347,7 @@ defmodule Sipper.Transaction do
     {tx, [{:send_response, response}]}
   end
 
+  @spec receive_ack(term(), term()) :: term()
   defp receive_ack(%__MODULE__{state: :accepted} = tx, ack) do
     {tx, [{:deliver, ack}]}
   end
@@ -344,6 +370,7 @@ defmodule Sipper.Transaction do
   Server INVITE transactions enter Accepted on 2xx (RFC 6026). Non-INVITE
   transactions reject any provisional status other than 100 (RFC 4320).
   """
+  @spec respond(t(), Sipper.Message.t()) :: {t(), [effect()]} | {:error, atom()}
   def respond(
         %__MODULE__{kind: :server_invite, state: :accepted} = tx,
         %Message{status: status} = response
@@ -402,6 +429,7 @@ defmodule Sipper.Transaction do
   def respond(tx, _response), do: {tx, []}
 
   @doc "Handles one timer expiry."
+  @spec timer(t(), atom()) :: {t(), [effect()]}
   def timer(%__MODULE__{kind: kind} = tx, name) do
     case kind do
       :client_invite -> client_invite_timer(tx, name)
@@ -411,6 +439,7 @@ defmodule Sipper.Transaction do
     end
   end
 
+  @spec client_invite_timer(term(), term()) :: term()
   defp client_invite_timer(%__MODULE__{state: :calling} = tx, :a) do
     tx = %{tx | timers: Map.put(tx.timers, :a, timer_a_interval(tx))}
     {tx, [{:send_request, tx.request}]}
@@ -425,6 +454,7 @@ defmodule Sipper.Transaction do
 
   defp client_invite_timer(tx, _name), do: {tx, []}
 
+  @spec client_non_invite_timer(term(), term()) :: term()
   defp client_non_invite_timer(%__MODULE__{state: :trying} = tx, :e) do
     timer = min(2 * tx.timers[:e], tx.t2)
     tx = %{tx | timers: Map.put(tx.timers, :e, timer)}
@@ -446,6 +476,7 @@ defmodule Sipper.Transaction do
 
   defp client_non_invite_timer(tx, _name), do: {tx, []}
 
+  @spec server_invite_timer(term(), term()) :: term()
   defp server_invite_timer(%__MODULE__{state: :completed} = tx, :g) do
     timer = min(2 * tx.timers[:g], tx.t2)
     tx = %{tx | timers: Map.put(tx.timers, :g, timer)}
@@ -461,6 +492,7 @@ defmodule Sipper.Transaction do
 
   defp server_invite_timer(tx, _name), do: {tx, []}
 
+  @spec server_non_invite_timer(term(), term()) :: term()
   defp server_non_invite_timer(%__MODULE__{state: :completed} = tx, :j) do
     {%{tx | state: :terminated, timers: %{}}, [:terminated]}
   end
@@ -468,6 +500,7 @@ defmodule Sipper.Transaction do
   defp server_non_invite_timer(tx, _name), do: {tx, []}
 
   @doc "Marks a client transaction failed by a transport error."
+  @spec transport_error(t(), term()) :: {t(), [effect()]}
   def transport_error(%__MODULE__{kind: kind} = tx, _reason)
       when kind in [:client_invite, :client_non_invite] do
     {%{tx | state: :terminated, timers: %{}}, [{:timeout, :transport_error}]}
@@ -475,22 +508,27 @@ defmodule Sipper.Transaction do
 
   def transport_error(tx, _reason), do: {tx, []}
 
+  @spec terminated(term(), term()) :: term()
   defp terminated(tx, timer) do
     {%{tx | state: :terminated, timers: %{}}, [{:timeout, timer}]}
   end
 
+  @spec timer_a_interval(term()) :: term()
   defp timer_a_interval(tx) do
     # RFC 3261 section 17.1.1.2 doubles INVITE retransmissions without T2 cap.
     2 * tx.timers[:a]
   end
 
+  @spec put_unless_zero(term(), term(), term()) :: term()
   defp put_unless_zero(map, _key, 0), do: map
   defp put_unless_zero(map, key, value), do: Map.put(map, key, value)
 
   @doc "The number of milliseconds a timer should wait from now."
+  @spec timeout_ms(t(), atom()) :: non_neg_integer()
   def timeout_ms(%__MODULE__{} = tx, name), do: Map.fetch!(tx.timers, name)
 
   @doc "Builds a CANCEL for an INVITE request, sharing its branch."
+  @spec cancel_for(Sipper.Message.t()) :: Sipper.Message.t()
   def cancel_for(%Message{method: "INVITE"} = invite) do
     {number, _} = Message.cseq(invite) || {0, "INVITE"}
 

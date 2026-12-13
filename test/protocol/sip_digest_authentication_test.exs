@@ -1,0 +1,283 @@
+defmodule Sipper.Protocol.SIPDigestAuthenticationTest do
+  use ExUnit.Case, async: true
+
+  alias Sipper.{Client, Digest, Message, TestLoopbackPeer}
+
+  @origin %{username: "origin", password: "origin-secret", realm: "lab", scope: :origin}
+  @proxy %{username: "proxy", password: "proxy-secret", realm: "lab", scope: :proxy}
+
+  test "a 401 challenge is answered with an origin credential" do
+    challenge = challenge("lab", "nonce-1")
+
+    peer =
+      TestLoopbackPeer.start(fn request ->
+        if authenticated?(request, challenge, @origin, "Authorization") do
+          Message.response(request, 200, "OK", [])
+        else
+          challenge_response(request, 401, "WWW-Authenticate", challenge)
+        end
+      end)
+
+    {:ok, client} = Client.start_link(ip: {127, 0, 0, 1})
+
+    {:ok, ref} =
+      Client.options(client, "sip:600@127.0.0.1:#{peer.port}",
+        from_uri: "sip:origin@127.0.0.1",
+        credentials: [@origin]
+      )
+
+    assert {:ok, %{status: 200}} = Client.await(ref, 2_000)
+  end
+
+  test "a 407 challenge uses only proxy-scoped credentials" do
+    challenge = challenge("lab", "nonce-proxy")
+
+    peer =
+      TestLoopbackPeer.start(fn request ->
+        if authenticated?(request, challenge, @proxy, "Proxy-Authorization") do
+          Message.response(request, 200, "OK", [])
+        else
+          challenge_response(request, 407, "Proxy-Authenticate", challenge)
+        end
+      end)
+
+    {:ok, client} = Client.start_link(ip: {127, 0, 0, 1})
+
+    {:ok, ref} =
+      Client.options(client, "sip:600@127.0.0.1:#{peer.port}",
+        from_uri: "sip:proxy@127.0.0.1",
+        credentials: [@origin, @proxy]
+      )
+
+    assert {:ok, %{status: 200}} = Client.await(ref, 2_000)
+  end
+
+  test "407 then 401 keeps both credential families on the final request" do
+    proxy_challenge = challenge("lab", "nonce-p")
+    origin_challenge = challenge("lab", "nonce-o")
+    {:ok, state} = Agent.start_link(fn -> 0 end)
+
+    peer =
+      TestLoopbackPeer.start(fn request ->
+        count = Agent.get_and_update(state, fn count -> {count + 1, count + 1} end)
+
+        proxy_ok = authenticated?(request, proxy_challenge, @proxy, "Proxy-Authorization")
+        origin_ok = authenticated?(request, origin_challenge, @origin, "Authorization")
+
+        case count do
+          1 -> challenge_response(request, 407, "Proxy-Authenticate", proxy_challenge)
+          2 -> challenge_response(request, 401, "WWW-Authenticate", origin_challenge)
+          _ when proxy_ok and origin_ok -> Message.response(request, 200, "OK", [])
+          _ -> Message.response(request, 403, "Forbidden", [])
+        end
+      end)
+
+    {:ok, client} = Client.start_link(ip: {127, 0, 0, 1})
+
+    {:ok, ref} =
+      Client.options(client, "sip:600@127.0.0.1:#{peer.port}",
+        from_uri: "sip:origin@127.0.0.1",
+        credentials: [@origin, @proxy]
+      )
+
+    assert {:ok, %{status: 200}} = Client.await(ref, 2_000)
+
+    requests = TestLoopbackPeer.requests(peer) |> Enum.filter(&(&1.method == "OPTIONS"))
+    assert length(requests) == 3
+    request = List.last(requests)
+    assert Message.get(request, "Authorization") != nil
+    assert Message.get(request, "Proxy-Authorization") != nil
+  end
+
+  test "a repeated non-stale 401 stops at the retry budget" do
+    challenge = challenge("lab", "nonce-repeat")
+
+    peer =
+      TestLoopbackPeer.start(fn request ->
+        challenge_response(request, 401, "WWW-Authenticate", challenge)
+      end)
+
+    {:ok, client} = Client.start_link(ip: {127, 0, 0, 1})
+
+    {:ok, ref} =
+      Client.options(client, "sip:600@127.0.0.1:#{peer.port}",
+        from_uri: "sip:origin@127.0.0.1",
+        credentials: [@origin]
+      )
+
+    assert {:ok, %{status: 401}} = Client.await(ref, 2_000)
+    assert length(TestLoopbackPeer.requests(peer)) == 2
+  end
+
+  test "a stale 401 with a new nonce is retried" do
+    first = challenge("lab", "nonce-old")
+    second = %{challenge("lab", "nonce-new") | stale: true}
+    {:ok, state} = Agent.start_link(fn -> 0 end)
+
+    peer =
+      TestLoopbackPeer.start(fn request ->
+        count = Agent.get_and_update(state, fn count -> {count + 1, count + 1} end)
+        value = Message.get(request, "Authorization")
+
+        cond do
+          count == 1 ->
+            challenge_response(request, 401, "WWW-Authenticate", first)
+
+          value &&
+              Digest.verify(value, @origin, request.method, request.request_uri,
+                challenge: second
+              ) ->
+            Message.response(request, 200, "OK", [])
+
+          true ->
+            challenge_response(request, 401, "WWW-Authenticate", second)
+        end
+      end)
+
+    {:ok, client} = Client.start_link(ip: {127, 0, 0, 1})
+
+    {:ok, ref} =
+      Client.options(client, "sip:600@127.0.0.1:#{peer.port}",
+        from_uri: "sip:origin@127.0.0.1",
+        credentials: [@origin]
+      )
+
+    assert {:ok, %{status: 200}} = Client.await(ref, 2_000)
+    assert length(TestLoopbackPeer.requests(peer)) == 3
+  end
+
+  test "a late 401 after a delivered 200 does not start another authentication" do
+    challenge = challenge("lab", "nonce-late")
+
+    peer =
+      TestLoopbackPeer.start(fn request ->
+        good = Message.response(request, 200, "OK", [])
+        late = challenge_response(request, 401, "WWW-Authenticate", challenge)
+        {:replies, [good, late], fn _ -> nil end}
+      end)
+
+    {:ok, client} = Client.start_link(ip: {127, 0, 0, 1})
+
+    {:ok, ref} =
+      Client.options(client, "sip:600@127.0.0.1:#{peer.port}",
+        from_uri: "sip:origin@127.0.0.1",
+        credentials: [@origin]
+      )
+
+    assert {:ok, %{status: 200}} = Client.await(ref, 2_000)
+    Process.sleep(100)
+    assert length(TestLoopbackPeer.requests(peer)) == 1
+  end
+
+  test "a challenged INVITE keeps its Completed transaction for duplicate 401 ACK replay" do
+    challenge = challenge("lab", "nonce-invite")
+    {:ok, agent} = Agent.start_link(fn -> nil end)
+
+    peer =
+      TestLoopbackPeer.start(fn request ->
+        case {request.method, Message.get(request, "Authorization")} do
+          {"INVITE", nil} ->
+            response = challenge_response(request, 401, "WWW-Authenticate", challenge)
+            Agent.update(agent, fn _ -> response end)
+            response
+
+          {"INVITE", value} ->
+            if Digest.verify(value, @origin, "INVITE", request.request_uri, challenge: challenge) do
+              Message.response(request, 200, "OK", [{"Contact", "<sip:600@127.0.0.1:15060>"}])
+              |> Message.put("To", "<sip:600@127.0.0.1>;tag=peer")
+            else
+              challenge_response(request, 401, "WWW-Authenticate", challenge)
+            end
+
+          _ ->
+            nil
+        end
+      end)
+
+    {:ok, client} = Client.start_link(ip: {127, 0, 0, 1})
+
+    {:ok, ref} =
+      Client.invite(client, "sip:600@127.0.0.1:#{peer.port}",
+        from_uri: "sip:origin@127.0.0.1",
+        credentials: [@origin]
+      )
+
+    assert {:ok, %{status: 200} = response} = Client.await(ref, 2_000)
+    assert {:ok, %{ack: _ack}} = Client.ack(client, ref, response)
+
+    first_ack =
+      TestLoopbackPeer.requests(peer)
+      |> Enum.filter(&(&1.method == "ACK"))
+      |> hd()
+
+    old_401 = Agent.get(agent, & &1)
+    :ok = TestLoopbackPeer.send_message(peer, old_401)
+    Process.sleep(200)
+
+    requests = TestLoopbackPeer.requests(peer)
+    assert Enum.count(requests, &(&1.method == "INVITE")) == 2
+
+    acks = Enum.filter(requests, &(&1.method == "ACK"))
+    assert length(acks) == 2
+
+    assert Enum.count(acks, &(Message.top_via_branch(&1) == Message.top_via_branch(first_ack))) ==
+             2
+  end
+
+  test "a 200 listing only an unrelated contact does not create a binding" do
+    peer =
+      TestLoopbackPeer.start(fn request ->
+        Message.response(request, 200, "OK", [
+          {"Contact", "<sip:other@127.0.0.1:5099>;expires=120"},
+          {"Expires", "120"}
+        ])
+      end)
+
+    {:ok, client} = Client.start_link(ip: {127, 0, 0, 1})
+
+    assert {:error, {:contact_not_registered, _response}} =
+             Client.register(client,
+               aor: "sip:origin@127.0.0.1",
+               registrar: "sip:127.0.0.1:#{peer.port}",
+               contact: "sip:origin@127.0.0.1:#{Client.local_port(client)}"
+             )
+  end
+
+  test "registration and dialing propagate an invalid target instead of raising" do
+    {:ok, client} = Client.start_link(ip: {127, 0, 0, 1})
+
+    assert {:error, :sips_not_supported} =
+             Client.register(client,
+               aor: "sip:origin@127.0.0.1",
+               registrar: "sips:127.0.0.1:5061",
+               user: "origin"
+             )
+
+    assert {:error, :sips_not_supported} =
+             Client.dial(client, "sips:600@127.0.0.1:5061", from_uri: "sip:origin@127.0.0.1")
+  end
+
+  defp challenge(realm, nonce) do
+    %Digest{realm: realm, nonce: nonce, algorithm: "MD5", qop: ["auth"]}
+  end
+
+  defp challenge_response(request, status, header, challenge) do
+    value =
+      ~s|Digest realm="#{challenge.realm}", nonce="#{challenge.nonce}", algorithm=#{challenge.algorithm}, qop="auth"| <>
+        if(challenge.stale, do: ", stale=true", else: "")
+
+    Message.response(request, status, Message.reason_phrase(status), [{header, value}])
+  end
+
+  defp authenticated?(request, challenge, credential, header) do
+    case Message.get(request, header) do
+      nil ->
+        false
+
+      value ->
+        Digest.verify(value, credential, request.method, request.request_uri,
+          challenge: challenge
+        )
+    end
+  end
+end

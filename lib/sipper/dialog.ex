@@ -29,6 +29,7 @@ defmodule Sipper.Dialog do
   RFC 3261 section 12.1.2: the remote target is the Contact URI from the
   response, and the UAC route set is the Record-Route list in reverse order.
   """
+  @spec from_response(Sipper.Message.t(), Sipper.Message.t()) :: t()
   def from_response(%Message{} = invite, %Message{} = response) do
     contact = response |> Message.get("Contact") |> Address.parse()
     remote_uri = response |> Message.get("To") |> Address.parse()
@@ -49,6 +50,7 @@ defmodule Sipper.Dialog do
   end
 
   @doc "Builds a request within the dialog without a Via header."
+  @spec request(t(), binary(), keyword()) :: Sipper.Message.t()
   def request(%__MODULE__{} = dialog, method, opts \\ []) do
     routes = routing(dialog)
     cseq = dialog.local_cseq + 1
@@ -77,6 +79,11 @@ defmodule Sipper.Dialog do
   route puts the first route in the Request-URI and appends the remote target
   to the Route list.
   """
+  @spec routing(t()) :: %{
+          request_uri: binary() | nil,
+          route_set: [binary()],
+          destination: binary() | nil
+        }
   def routing(%__MODULE__{} = dialog) do
     target = target(dialog)
     routes = Enum.map(dialog.route_set, &route_uri/1)
@@ -89,11 +96,12 @@ defmodule Sipper.Dialog do
         if loose_route?(first) do
           %{request_uri: target, route_set: routes, destination: first}
         else
-          %{request_uri: first, route_set: rest ++ [target], destination: first}
+          %{request_uri: first, route_set: rest ++ ["<#{target}>"], destination: first}
         end
     end
   end
 
+  @spec route_uri(term()) :: term()
   defp route_uri(value) do
     case Address.parse(value) do
       nil -> String.trim(value)
@@ -101,6 +109,7 @@ defmodule Sipper.Dialog do
     end
   end
 
+  @spec loose_route?(term()) :: term()
   defp loose_route?(route) do
     case URI.parse(route) do
       nil -> false
@@ -109,12 +118,15 @@ defmodule Sipper.Dialog do
   end
 
   @doc "Returns the next dialog with its local CSeq advanced."
+  @spec advance(t()) :: t()
   def advance(%__MODULE__{} = dialog), do: %{dialog | local_cseq: dialog.local_cseq + 1}
 
   @doc "Formats a URI and tag as a SIP address value."
+  @spec format_address(binary() | nil, binary() | nil) :: binary()
   def format_address(uri, nil), do: "<#{uri}>"
   def format_address(uri, tag), do: "<#{uri}>;tag=#{tag}"
 
+  @spec maybe_body(term(), term(), term()) :: term()
   defp maybe_body(request, nil, _content_type), do: request
 
   defp maybe_body(request, body, content_type) when is_binary(body) do
@@ -127,6 +139,7 @@ defmodule Sipper.Dialog do
   RFC 3261 section 12.1.2: split comma-separated values, then reverse the
   complete list of route URIs. Header field order alone is not the route set.
   """
+  @spec uac_route_set(Sipper.Message.t()) :: [binary()]
   def uac_route_set(%Message{} = response) do
     response
     |> Message.get_all("Record-Route")
@@ -137,6 +150,7 @@ defmodule Sipper.Dialog do
   end
 
   @doc "Returns the remote target URI from a response Contact, if any."
+  @spec remote_target(Sipper.Message.t()) :: binary() | nil
   def remote_target(%Message{} = response) do
     case response |> Message.get("Contact") |> Address.parse() do
       nil -> nil
@@ -145,14 +159,17 @@ defmodule Sipper.Dialog do
   end
 
   @doc "True when a response identifies this dialog."
+  @spec matches?(t(), Sipper.Message.t()) :: boolean()
   def matches?(%__MODULE__{} = dialog, %Message{} = message) do
     Message.call_id(message) == dialog.call_id and Message.to_tag(message) == dialog.remote_tag and
       Message.from_tag(message) == dialog.local_tag
   end
 
   @doc "Returns the dialog target URI used for a Request-URI."
+  @spec target(t()) :: binary() | nil
   def target(%__MODULE__{} = dialog), do: dialog.remote_target || dialog.remote_uri
 
   @doc "Parses a URI without raising."
+  @spec parse_uri(binary()) :: Sipper.URI.t() | nil
   def parse_uri(value), do: URI.parse(value)
 end

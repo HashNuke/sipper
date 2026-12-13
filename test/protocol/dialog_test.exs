@@ -31,7 +31,7 @@ defmodule Sipper.Protocol.DialogTest do
 
     assert routing.request_uri == "sip:127.0.0.1:7001"
     assert routing.destination == "sip:127.0.0.1:7001"
-    assert routing.route_set == ["sip:600@127.0.0.1:15060"]
+    assert routing.route_set == ["<sip:600@127.0.0.1:15060>"]
   end
 
   test "BYE uses the route set and advances the local CSeq" do

@@ -36,9 +36,11 @@ defmodule Sipper.Digest do
   @type t :: %__MODULE__{}
 
   @doc "Algorithms this adapter can compute, strongest first."
+  @spec supported_algorithms() :: [binary()]
   def supported_algorithms, do: @supported
 
   @doc "Parses a challenge, returning nil for malformed or non-Digest input."
+  @spec parse_challenge(binary()) :: t() | nil
   def parse_challenge(value) do
     case parse_challenge_result(value) do
       {:ok, challenge} -> challenge
@@ -47,6 +49,7 @@ defmodule Sipper.Digest do
   end
 
   @doc "Parses a challenge, returning a bounded error for malformed input."
+  @spec parse_challenge_result(binary()) :: {:ok, t()} | {:error, atom()}
   def parse_challenge_result(value) when is_binary(value) do
     value = String.trim(value)
 
@@ -77,9 +80,11 @@ defmodule Sipper.Digest do
 
   def parse_challenge_result(_value), do: {:error, :not_digest}
 
+  @spec digest_prefix?(term()) :: term()
   defp digest_prefix?(value), do: String.downcase(String.slice(value, 0, 6)) == "digest"
 
   @doc "Parses every valid Digest challenge in ordered header values."
+  @spec parse_challenges([binary()]) :: [t()]
   def parse_challenges(values) when is_list(values) do
     Enum.flat_map(values, fn value ->
       value
@@ -88,6 +93,7 @@ defmodule Sipper.Digest do
     end)
   end
 
+  @spec parse_candidate(term()) :: term()
   defp parse_candidate(candidate) do
     case parse_challenge_result(candidate) do
       {:ok, challenge} -> [challenge]
@@ -95,12 +101,14 @@ defmodule Sipper.Digest do
     end
   end
 
+  @spec split_challenge_values(term()) :: term()
   defp split_challenge_values(value) do
     parts = Message.split_unquoted(value, ?,)
     {challenges, current} = collect(parts, [], nil)
     challenges |> finish(current) |> Enum.reverse()
   end
 
+  @spec collect(term(), term(), term()) :: term()
   defp collect([], challenges, current), do: {challenges, current}
 
   defp collect([part | rest], challenges, current) do
@@ -114,15 +122,18 @@ defmodule Sipper.Digest do
     end
   end
 
+  @spec finish(term(), term()) :: term()
   defp finish(challenges, nil), do: challenges
   defp finish(challenges, current), do: [current | challenges]
 
+  @spec parse_parameters(term()) :: term()
   defp parse_parameters(value) do
     value
     |> Message.split_unquoted(?,)
     |> Enum.reduce_while({:ok, %{}}, &add_parameter/2)
   end
 
+  @spec add_parameter(term(), term()) :: term()
   defp add_parameter(part, {:ok, params}) do
     {name, param_value} = Message.parse_parameter(part)
     name = String.downcase(name)
@@ -134,6 +145,7 @@ defmodule Sipper.Digest do
     end
   end
 
+  @spec required(term(), term()) :: term()
   defp required(params, name) do
     case params[name] do
       value when is_binary(value) and byte_size(value) > 0 -> {:ok, value}
@@ -141,6 +153,7 @@ defmodule Sipper.Digest do
     end
   end
 
+  @spec parse_qop(term()) :: term()
   defp parse_qop(nil), do: {:ok, []}
 
   defp parse_qop(value) do
@@ -153,6 +166,7 @@ defmodule Sipper.Digest do
     end
   end
 
+  @spec parse_algorithm(term()) :: term()
   defp parse_algorithm(nil), do: {:ok, "MD5"}
 
   defp parse_algorithm(value) do
@@ -162,6 +176,7 @@ defmodule Sipper.Digest do
     end
   end
 
+  @spec truthy?(term()) :: term()
   defp truthy?(nil), do: false
   defp truthy?(value), do: String.downcase(value) == "true"
 
@@ -171,6 +186,8 @@ defmodule Sipper.Digest do
   Options: `:cnonce`, `:nc` (integer, default 1), `:qop`, `:body`,
   `:userhash`. A challenge without qop defaults to `auth` for SIP.
   """
+  @spec authorization(t(), map() | [map()] | keyword(), binary(), binary(), keyword()) ::
+          binary() | {:error, atom()}
   def authorization(%__MODULE__{} = challenge, credential, method, uri, opts \\ []) do
     with :ok <- validate_challenge(challenge),
          {:ok, algorithm} <- canonical_algorithm(challenge.algorithm),
@@ -223,6 +240,7 @@ defmodule Sipper.Digest do
     end
   end
 
+  @spec validate_challenge(term()) :: term()
   defp validate_challenge(%__MODULE__{realm: realm, nonce: nonce})
        when is_binary(realm) and byte_size(realm) > 0 and is_binary(nonce) and
               byte_size(nonce) > 0,
@@ -230,6 +248,7 @@ defmodule Sipper.Digest do
 
   defp validate_challenge(_challenge), do: {:error, :invalid_challenge}
 
+  @spec canonical_algorithm(term()) :: term()
   defp canonical_algorithm(algorithm) do
     case Map.fetch(@algorithms, String.downcase(algorithm || "MD5")) do
       {:ok, canonical} -> {:ok, canonical}
@@ -237,6 +256,7 @@ defmodule Sipper.Digest do
     end
   end
 
+  @spec choose_qop(term(), term()) :: term()
   defp choose_qop(offered, requested) do
     offered = if offered == [], do: ["auth"], else: offered
 
@@ -251,6 +271,7 @@ defmodule Sipper.Digest do
     if selected in offered, do: {:ok, selected}, else: {:error, :qop_not_supported}
   end
 
+  @spec credential_for(term(), term()) :: term()
   defp credential_for(credentials, realm) do
     case Enum.find(credential_list(credentials), &credential_matches?(&1, realm)) do
       nil -> {:error, :no_credential_for_realm}
@@ -258,6 +279,7 @@ defmodule Sipper.Digest do
     end
   end
 
+  @spec credential_list(term()) :: term()
   defp credential_list(credentials) when is_map(credentials), do: [credentials]
 
   defp credential_list(credentials) when is_list(credentials) do
@@ -270,15 +292,18 @@ defmodule Sipper.Digest do
 
   defp credential_list(_credentials), do: []
 
+  @spec credential_matches?(term(), term()) :: term()
   defp credential_matches?(credential, realm) do
     Map.get(credential, :realm) in [nil, realm] and Map.get(credential, :username) != nil and
       Map.get(credential, :password) != nil
   end
 
+  @spec normalize_credential(term()) :: term()
   defp normalize_credential(credential) when is_map(credential), do: credential
   defp normalize_credential(credential) when is_list(credential), do: Map.new(credential)
   defp normalize_credential(_), do: %{}
 
+  @spec ha1(term(), term(), term(), term(), term(), term()) :: term()
   defp ha1(algorithm, username, realm, password, nonce, cnonce) do
     base = hash_hex(algorithm, "#{username}:#{realm}:#{password}")
 
@@ -289,17 +314,20 @@ defmodule Sipper.Digest do
     end
   end
 
+  @spec ha2(term(), term(), term(), term(), term()) :: term()
   defp ha2(algorithm, method, uri, "auth-int", body) do
     hash_hex(algorithm, "#{method}:#{uri}:#{hash_hex(algorithm, body)}")
   end
 
   defp ha2(algorithm, method, uri, _qop, _body), do: hash_hex(algorithm, "#{method}:#{uri}")
 
+  @spec response_hash(term(), term(), term(), term(), term(), term(), term()) :: term()
   defp response_hash(algorithm, ha1, nonce, nc, cnonce, qop, ha2) do
     hash_hex(algorithm, "#{ha1}:#{nonce}:#{nc_hex(nc)}:#{cnonce}:#{qop}:#{ha2}")
   end
 
   @doc "Hashes bytes with a supported Digest algorithm."
+  @spec hash_hex(binary(), binary()) :: binary()
   def hash_hex(algorithm, data) do
     algorithm
     |> hash_name()
@@ -307,6 +335,7 @@ defmodule Sipper.Digest do
     |> Base.encode16(case: :lower)
   end
 
+  @spec hash_name(term()) :: term()
   defp hash_name("MD5"), do: :md5
   defp hash_name("MD5-sess"), do: :md5
   defp hash_name("SHA-256"), do: :sha256
@@ -314,10 +343,12 @@ defmodule Sipper.Digest do
   defp hash_name("SHA-512-256"), do: :sha512_256
   defp hash_name("SHA-512-256-sess"), do: :sha512_256
 
+  @spec nc_hex(term()) :: term()
   defp nc_hex(nc),
     do: nc |> Integer.to_string(16) |> String.pad_leading(8, "0") |> String.downcase()
 
   @doc "Parses an Authorization/Proxy-Authorization header value."
+  @spec parse_authorization(binary()) :: map() | nil
   def parse_authorization(header) when is_binary(header) do
     case parse_authorization_result(header) do
       {:ok, params} -> params
@@ -326,6 +357,7 @@ defmodule Sipper.Digest do
   end
 
   @doc "Strictly parses authorization parameters, rejecting duplicates."
+  @spec parse_authorization_result(binary()) :: {:ok, map()} | {:error, atom()}
   def parse_authorization_result(header) when is_binary(header) do
     header = String.trim(header)
 
@@ -347,6 +379,7 @@ defmodule Sipper.Digest do
   registrar response. Without it, the challenge is reconstructed from the
   header and the identity and URI checks still apply.
   """
+  @spec verify(binary(), map(), binary(), binary(), keyword()) :: boolean()
   def verify(header, credential, method, uri, opts \\ []) do
     expected = opts[:challenge]
 
@@ -382,9 +415,11 @@ defmodule Sipper.Digest do
     end
   end
 
+  @spec required_ok(term()) :: term()
   defp required_ok({:ok, _value}), do: :ok
   defp required_ok({:error, reason}), do: {:error, reason}
 
+  @spec validate_nc(term()) :: term()
   defp validate_nc(nil), do: {:error, :missing_nc}
 
   defp validate_nc(value) do
@@ -395,12 +430,14 @@ defmodule Sipper.Digest do
     end
   end
 
+  @spec validate_cnonce(term()) :: term()
   defp validate_cnonce(%{"qop" => qop, "cnonce" => cnonce})
        when qop in ["auth", "auth-int"] and is_binary(cnonce) and byte_size(cnonce) > 0,
        do: :ok
 
   defp validate_cnonce(_params), do: {:error, :invalid_cnonce}
 
+  @spec validate_expected_context(term(), term()) :: term()
   defp validate_expected_context(_params, nil), do: :ok
 
   defp validate_expected_context(params, %__MODULE__{} = expected) do
@@ -425,9 +462,11 @@ defmodule Sipper.Digest do
     end
   end
 
+  @spec validate_uri(term(), term()) :: term()
   defp validate_uri(%{"uri" => actual}, expected),
     do: if(actual == expected, do: :ok, else: {:error, :wrong_uri})
 
+  @spec validate_identity(term(), term(), term()) :: term()
   defp validate_identity(params, credential, expected) do
     credential = normalize_credential(credential)
     algorithm = params["algorithm"] || "MD5"
@@ -448,6 +487,7 @@ defmodule Sipper.Digest do
       else: {:error, :wrong_username}
   end
 
+  @spec challenge_for_verification(term(), term()) :: term()
   defp challenge_for_verification(_params, %__MODULE__{} = expected), do: {:ok, expected}
 
   defp challenge_for_verification(params, nil) do
@@ -462,6 +502,7 @@ defmodule Sipper.Digest do
      }}
   end
 
+  @spec parse_nc(term()) :: term()
   defp parse_nc(nil), do: 1
 
   defp parse_nc(value) do
@@ -471,6 +512,7 @@ defmodule Sipper.Digest do
     end
   end
 
+  @spec format_value(term(), term()) :: term()
   defp format_value(name, value) when name in ["nc", "qop", "algorithm", "userhash"], do: value
 
   defp format_value(_name, value) do
@@ -478,8 +520,10 @@ defmodule Sipper.Digest do
     "\"" <> escaped <> "\""
   end
 
+  @spec random_cnonce() :: term()
   defp random_cnonce, do: :crypto.strong_rand_bytes(16) |> Base.encode16(case: :lower)
 
+  @spec secure_equal?(term(), term()) :: term()
   defp secure_equal?(left, right) when is_binary(left) and is_binary(right) do
     byte_size(left) == byte_size(right) and :crypto.hash_equals(left, right)
   end

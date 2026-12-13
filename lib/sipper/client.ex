@@ -11,32 +11,45 @@ defmodule Sipper.Client do
   alias Sipper.{Endpoint, Message}
 
   @type t :: pid()
+  @type branch :: binary()
+  @type ref :: reference()
+  @type error :: atom() | {:response, Sipper.Message.t()} | {:timeout, atom()} | term()
 
+  @spec start_link(keyword()) :: GenServer.on_start()
   defdelegate start_link(opts \\ []), to: Endpoint
+
+  @spec child_spec(keyword()) :: Supervisor.child_spec()
   defdelegate child_spec(opts), to: Endpoint
 
   @doc "Returns the bound local UDP port."
+  @spec local_port(t()) :: integer()
   def local_port(client), do: Endpoint.local_port(client)
 
   @doc "Returns the local IP tuple."
+  @spec local_ip(t()) :: :inet.ip_address()
   def local_ip(client), do: Endpoint.local_ip(client)
 
   @doc "Sends an OPTIONS request and returns a transaction reference."
+  @spec options(t(), binary(), keyword()) :: {:ok, reference()} | {:error, term()}
   def options(client, target, opts \\ []) do
     request(client, "OPTIONS", target, opts)
   end
 
   @doc "Sends a request built from a method and target URI."
+  @spec request(t(), binary(), binary(), keyword()) :: {:ok, reference()} | {:error, term()}
   def request(client, method, target, opts \\ []) do
     Endpoint.request(client, method, target, opts)
   end
 
   @doc "Sends an INVITE request and returns a transaction reference."
+  @spec invite(t(), binary(), keyword()) :: {:ok, reference()} | {:error, term()}
   def invite(client, target, opts \\ []) do
     request(client, "INVITE", target, opts)
   end
 
   @doc "Sends an already-built request message."
+  @spec request_message(t(), Sipper.Message.t(), keyword()) ::
+          {:ok, reference()} | {:error, term()}
   def request_message(client, %Message{} = message, opts \\ []) do
     Endpoint.request_message(client, message, opts)
   end
@@ -47,6 +60,8 @@ defmodule Sipper.Client do
   Returns `{:ok, response}` for a SIP response and `{:ok, {:timeout, reason}}`
   when the client transaction expired locally.
   """
+  @spec await(reference(), timeout()) ::
+          {:ok, Sipper.Message.t() | {:timeout, atom()}} | {:error, term()}
   def await(ref, timeout \\ 5_000) do
     receive do
       {:sipper, ^ref, {:response, response}} -> {:ok, response}
@@ -58,6 +73,7 @@ defmodule Sipper.Client do
   end
 
   @doc "Waits for any event of a transaction, including provisional responses."
+  @spec await_event(reference(), timeout()) :: {:ok, term()} | {:error, term()}
   def await_event(ref, timeout \\ 5_000) do
     receive do
       {:sipper, ^ref, event} -> {:ok, event}
@@ -72,16 +88,19 @@ defmodule Sipper.Client do
   Refuses to cancel after a final response, where the caller must use ACK and
   BYE instead.
   """
+  @spec cancel(t(), reference()) :: {:ok, reference()} | {:error, atom()}
   def cancel(client, invite_ref) do
     Endpoint.cancel(client, invite_ref)
   end
 
   @doc "Builds and sends the ACK for a dialog-establishing 2xx response."
+  @spec ack(t(), reference(), Sipper.Message.t(), keyword()) :: {:ok, map()} | {:error, atom()}
   def ack(client, invite_ref, response, opts \\ []) do
     Endpoint.ack(client, invite_ref, response, opts)
   end
 
   @doc "Sends a BYE within a confirmed dialog."
+  @spec bye(t(), Sipper.Dialog.t(), keyword()) :: {:ok, reference()} | {:error, term()}
   def bye(client, dialog, opts \\ []) do
     Endpoint.bye(client, dialog, opts)
   end
@@ -92,11 +111,14 @@ defmodule Sipper.Client do
   Handles a Digest challenge through the endpoint retry chain and one 423
   (Interval Too Brief) retry using the server's Min-Expires value.
   """
+  @spec register(t(), keyword()) :: {:ok, Sipper.Registration.t()} | {:error, term()}
   def register(client, opts \\ []) do
     do_register(client, opts, 0, 0)
   end
 
   @doc "Refreshes an existing registration with a new CSeq."
+  @spec refresh(t(), Sipper.Registration.t(), keyword()) ::
+          {:ok, Sipper.Registration.t()} | {:error, term()}
   def refresh(client, %Sipper.Registration{} = registration, opts \\ []) do
     do_register(
       client,
@@ -117,6 +139,8 @@ defmodule Sipper.Client do
   end
 
   @doc "Removes the registered contact with Expires: 0."
+  @spec unregister(t(), Sipper.Registration.t(), keyword()) ::
+          {:ok, Sipper.Registration.t()} | {:error, term()}
   def unregister(client, %Sipper.Registration{} = registration, opts \\ []) do
     do_register(
       client,
@@ -136,6 +160,8 @@ defmodule Sipper.Client do
     )
   end
 
+  @spec do_register(t(), keyword(), integer(), non_neg_integer()) ::
+          {:ok, Sipper.Registration.t()} | {:error, error()}
   defp do_register(client, opts, retry_cseq, attempt) do
     aor = opts[:aor] || default_aor(client, opts)
     registrar = opts[:registrar] || aor
@@ -149,29 +175,39 @@ defmodule Sipper.Client do
       {"Allow", "INVITE, ACK, CANCEL, BYE, OPTIONS, REGISTER"}
     ]
 
-    {:ok, ref} =
-      request(client, "REGISTER", registrar,
-        from_uri: aor,
-        to_uri: aor,
-        contact: contact,
-        call_id: call_id,
-        cseq: cseq,
-        user: opts[:user],
-        headers: headers,
-        credentials: opts[:credentials]
-      )
+    case request(client, "REGISTER", registrar,
+           from_uri: aor,
+           to_uri: aor,
+           contact: contact,
+           call_id: call_id,
+           cseq: cseq,
+           user: opts[:user],
+           headers: headers,
+           credentials: opts[:credentials]
+         ) do
+      {:ok, ref} ->
+        registration_after_send(
+          client,
+          ref,
+          opts,
+          %{aor: aor, registrar: registrar, contact: contact, call_id: call_id, expires: expires},
+          cseq,
+          attempt
+        )
 
-    context = %{
-      aor: aor,
-      registrar: registrar,
-      contact: contact,
-      call_id: call_id,
-      expires: expires
-    }
+      {:error, reason} ->
+        {:error, reason}
+    end
+  end
 
+  @spec registration_after_send(t(), ref(), keyword(), map(), integer(), non_neg_integer()) ::
+          {:ok, Sipper.Registration.t()} | {:error, error()}
+  defp registration_after_send(client, ref, opts, context, cseq, attempt) do
     registration_result(client, ref, opts, context, cseq, attempt)
   end
 
+  @spec registration_result(t(), ref(), keyword(), map(), integer(), non_neg_integer()) ::
+          {:ok, Sipper.Registration.t()} | {:error, error()}
   defp registration_result(client, ref, opts, context, cseq, attempt) do
     case await_final(ref, opts[:timeout] || 5_000) do
       {:ok, %{status: 200} = response} ->
@@ -191,24 +227,40 @@ defmodule Sipper.Client do
     end
   end
 
+  @spec registration_success(t(), ref(), Sipper.Message.t(), map(), integer()) ::
+          {:ok, Sipper.Registration.t()} | {:error, error()}
   defp registration_success(client, ref, response, context, cseq) do
     cseq = final_cseq(client, ref, cseq)
-    binding_expiry = contact_expiry(response, context.contact, context.expires)
 
-    {:ok,
-     %Sipper.Registration{
-       client: client,
-       aor: context.aor,
-       registrar: context.registrar,
-       contact: context.contact,
-       call_id: context.call_id,
-       cseq: cseq,
-       expires: binding_expiry,
-       state: Sipper.RegistrationPolicy.state(binding_expiry),
-       response: response
-     }}
+    case contact_expiry(response, context.contact, context.expires) do
+      {:ok, binding_expiry} ->
+        {:ok,
+         %Sipper.Registration{
+           client: client,
+           aor: context.aor,
+           registrar: context.registrar,
+           contact: context.contact,
+           call_id: context.call_id,
+           cseq: cseq,
+           expires: binding_expiry,
+           state: Sipper.RegistrationPolicy.state(binding_expiry),
+           response: response
+         }}
+
+      :error ->
+        {:error, {:contact_not_registered, response}}
+    end
   end
 
+  @spec registration_interval(
+          t(),
+          ref(),
+          Sipper.Message.t(),
+          keyword(),
+          map(),
+          integer(),
+          non_neg_integer()
+        ) :: {:ok, Sipper.Registration.t()} | {:error, error()}
   defp registration_interval(client, ref, response, opts, context, cseq, attempt) do
     cseq = final_cseq(client, ref, cseq)
     min_expires = min_expires(response)
@@ -234,11 +286,15 @@ defmodule Sipper.Client do
     end
   end
 
+  @spec await_final(ref(), timeout()) ::
+          {:ok, Sipper.Message.t() | {:timeout, atom()}} | {:error, error()}
   defp await_final(ref, timeout) do
     deadline = System.monotonic_time(:millisecond) + timeout
     do_await_final(ref, deadline)
   end
 
+  @spec do_await_final(ref(), integer()) ::
+          {:ok, Sipper.Message.t() | {:timeout, atom()}} | {:error, error()}
   defp do_await_final(ref, deadline) do
     remaining = max(deadline - System.monotonic_time(:millisecond), 0)
 
@@ -252,6 +308,7 @@ defmodule Sipper.Client do
     end
   end
 
+  @spec final_cseq(t(), ref(), integer()) :: integer()
   defp final_cseq(client, ref, default) do
     case Endpoint.request_info(client, ref) do
       {:ok, %{request: request}} ->
@@ -265,6 +322,8 @@ defmodule Sipper.Client do
     end
   end
 
+  @spec contact_expiry(Sipper.Message.t(), binary(), non_neg_integer()) ::
+          {:ok, non_neg_integer()} | :error
   defp contact_expiry(response, our_contact, default) do
     global =
       case response |> Message.get("Expires") do
@@ -272,12 +331,20 @@ defmodule Sipper.Client do
         value -> parse_integer(value, default)
       end
 
-    response
-    |> Message.get_all("Contact")
-    |> Enum.flat_map(&Message.split_unquoted(&1, ?,))
-    |> Enum.find_value(global, &contact_binding(&1, our_contact, global))
+    match =
+      response
+      |> Message.get_all("Contact")
+      |> Enum.flat_map(&Message.split_unquoted(&1, ?,))
+      |> Enum.find_value(&contact_binding(&1, our_contact, global))
+
+    cond do
+      match != nil -> {:ok, match}
+      default == 0 -> {:ok, 0}
+      true -> :error
+    end
   end
 
+  @spec contact_binding(binary(), binary(), non_neg_integer()) :: non_neg_integer() | nil
   defp contact_binding(value, our_contact, global) do
     address = Sipper.Address.parse(value)
 
@@ -289,6 +356,7 @@ defmodule Sipper.Client do
     end
   end
 
+  @spec min_expires(Sipper.Message.t()) :: non_neg_integer() | nil
   defp min_expires(response) do
     case response |> Message.get("Min-Expires") do
       nil -> nil
@@ -296,6 +364,7 @@ defmodule Sipper.Client do
     end
   end
 
+  @spec parse_integer(binary(), integer() | nil) :: integer() | nil
   defp parse_integer(value, default) do
     case Integer.parse(String.trim(value)) do
       {number, ""} when number >= 0 -> number
@@ -303,19 +372,23 @@ defmodule Sipper.Client do
     end
   end
 
+  @spec default_aor(t(), keyword()) :: binary()
   defp default_aor(client, opts) do
     user = opts[:user] || "sipper"
     host = opts[:domain] || format_ip(local_ip(client))
     "sip:#{user}@#{host}"
   end
 
+  @spec default_contact(t(), keyword()) :: binary()
   defp default_contact(client, opts) do
     user = opts[:user] || "sipper"
     "sip:#{user}@#{format_ip(local_ip(client))}:#{local_port(client)}"
   end
 
+  @spec unique_id() :: binary()
   defp unique_id, do: :crypto.strong_rand_bytes(8) |> Base.encode16(case: :lower)
 
+  @spec format_ip(:inet.ip_address() | binary()) :: binary()
   defp format_ip(ip) when is_tuple(ip), do: ip |> :inet.ntoa() |> to_string()
   defp format_ip(ip), do: ip
 
@@ -326,20 +399,27 @@ defmodule Sipper.Client do
   2xx body. A delayed offer in the 2xx is answered with `opts[:answer]` in the
   ACK. Non-2xx finals roll the negotiation back to its prior agreed state.
   """
+  @spec dial(t(), binary(), keyword()) :: {:ok, map()} | {:needs_answer, map()} | {:error, term()}
   def dial(client, target, opts \\ []) do
     invitation = Keyword.get(opts, :body)
-    content_type = opts[:content_type] || "application/json"
+    content_type = opts[:content_type] || "application/sdp"
 
-    {:ok, ref} =
-      invite(client, target,
-        from_uri: opts[:from_uri],
-        user: opts[:user],
-        body: invitation,
-        content_type: content_type,
-        credentials: opts[:credentials],
-        headers: opts[:headers]
-      )
+    case invite(client, target,
+           from_uri: opts[:from_uri],
+           user: opts[:user],
+           body: invitation,
+           content_type: content_type,
+           credentials: opts[:credentials],
+           headers: opts[:headers]
+         ) do
+      {:ok, ref} -> start_dial(client, ref, invitation, content_type, opts)
+      {:error, reason} -> {:error, reason}
+    end
+  end
 
+  @spec start_dial(t(), ref(), binary() | nil, binary(), keyword()) ::
+          {:ok, map()} | {:needs_answer, map()} | {:error, error()}
+  defp start_dial(client, ref, invitation, content_type, opts) do
     state = Sipper.OfferAnswer.new(ref)
 
     state =
@@ -355,6 +435,8 @@ defmodule Sipper.Client do
     wait_for_answer(client, ref, state, opts)
   end
 
+  @spec wait_for_answer(t(), ref(), Sipper.OfferAnswer.t(), keyword()) ::
+          {:ok, map()} | {:needs_answer, map()} | {:error, error()}
   defp wait_for_answer(client, ref, state, opts) do
     timeout = opts[:timeout] || 5_000
 
@@ -376,12 +458,37 @@ defmodule Sipper.Client do
     end
   end
 
+  @spec response_event(
+          t(),
+          ref(),
+          Sipper.OfferAnswer.t(),
+          Sipper.Message.t(),
+          integer(),
+          keyword()
+        ) :: {:ok, map()} | {:needs_answer, map()} | {:error, error()}
   defp response_event(client, ref, state, response, 180, opts) do
     if opts[:on_provisional], do: opts[:on_provisional].(response, ref)
     wait_for_answer(client, ref, state, opts)
   end
 
-  defp response_event(client, ref, state, _response, status, opts) when status < 200 do
+  defp response_event(client, ref, state, response, status, opts) when status < 200 do
+    body = Sipper.Message.body(response)
+
+    state =
+      if body != "" and Sipper.OfferAnswer.pending?(state) and state.pending.direction == :local do
+        case Sipper.OfferAnswer.accept_answer(
+               state,
+               ref,
+               body,
+               Sipper.Message.get(response, "Content-Type")
+             ) do
+          {:ok, state, _answer, _status} -> state
+          _ -> state
+        end
+      else
+        state
+      end
+
     wait_for_answer(client, ref, state, opts)
   end
 
@@ -393,11 +500,14 @@ defmodule Sipper.Client do
     rollback_error(state, ref, {:response, response})
   end
 
+  @spec rollback_error(Sipper.OfferAnswer.t(), ref(), error()) :: {:error, error()}
   defp rollback_error(state, ref, error) do
     {:ok, _state} = Sipper.OfferAnswer.reject(state, ref)
     {:error, error}
   end
 
+  @spec handle_success(t(), ref(), Sipper.OfferAnswer.t(), Sipper.Message.t(), keyword()) ::
+          {:ok, map()} | {:needs_answer, map()} | {:error, error()}
   defp handle_success(client, ref, %{pending: nil} = state, response, opts) do
     body = Sipper.Message.body(response)
     content_type = Sipper.Message.get(response, "Content-Type")
@@ -408,6 +518,9 @@ defmodule Sipper.Client do
 
       body != "" and opts[:body] == nil ->
         delayed_answer(client, ref, state, response, body, content_type, opts)
+
+      state.agreed != nil ->
+        finish_call(client, ref, state, response, nil, state.agreed, opts)
 
       true ->
         {:error, :no_pending_offer}
@@ -434,6 +547,15 @@ defmodule Sipper.Client do
   defp handle_success(_client, _ref, _state, _response, _opts),
     do: {:error, :offer_already_pending}
 
+  @spec delayed_answer(
+          t(),
+          ref(),
+          Sipper.OfferAnswer.t(),
+          Sipper.Message.t(),
+          binary(),
+          binary() | nil,
+          keyword()
+        ) :: {:ok, map()} | {:needs_answer, map()} | {:error, error()}
   defp delayed_answer(client, ref, state, response, body, content_type, opts) do
     case Sipper.OfferAnswer.remote_offer(state, ref, body, content_type) do
       {:ok, state} ->
@@ -458,6 +580,15 @@ defmodule Sipper.Client do
     end
   end
 
+  @spec finish_call(
+          t(),
+          ref(),
+          Sipper.OfferAnswer.t(),
+          Sipper.Message.t(),
+          binary() | nil,
+          binary() | nil,
+          keyword()
+        ) :: {:ok, map()} | {:error, error()}
   defp finish_call(client, ref, state, response, ack_body, answer, opts) do
     case ack(client, ref, response,
            body: ack_body,
@@ -484,6 +615,8 @@ defmodule Sipper.Client do
 
   The SDP bytes are placed in the ACK unchanged.
   """
+  @spec answer(t(), reference(), Sipper.Message.t(), binary(), keyword()) ::
+          {:ok, map()} | {:error, term()}
   def answer(client, ref, response, sdp, opts \\ []) do
     with {:ok, dialog} <- dialog(client, ref, response),
          {:ok, %{ack: ack}} <-
@@ -496,11 +629,14 @@ defmodule Sipper.Client do
   end
 
   @doc "Returns the confirmed dialog for an INVITE transaction and 2xx response."
+  @spec dialog(t(), reference(), Sipper.Message.t()) ::
+          {:ok, Sipper.Dialog.t()} | {:error, atom()}
   def dialog(client, invite_ref, response) do
     Endpoint.dialog(client, invite_ref, response)
   end
 
   @doc "Sends a response for a received server transaction."
+  @spec respond(t(), term(), Sipper.Message.t()) :: {:ok, Sipper.Message.t()} | {:error, atom()}
   def respond(client, server_key, response) do
     Endpoint.respond(client, server_key, response)
   end

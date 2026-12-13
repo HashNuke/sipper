@@ -59,19 +59,23 @@ defmodule Sipper.Message do
   }
 
   @doc "Creates an empty request."
+  @spec request(binary(), binary()) :: t()
   def request(method, request_uri) when is_binary(method) and is_binary(request_uri) do
     %__MODULE__{method: method, request_uri: request_uri, version: "SIP/2.0"}
   end
 
   @doc "Creates an empty response."
+  @spec response(integer(), binary()) :: t()
   def response(status, reason) when is_integer(status) and is_binary(reason) do
     %__MODULE__{status: status, reason: reason, version: "SIP/2.0"}
   end
 
+  @spec response(integer()) :: t()
   def response(status) when is_integer(status) do
     %__MODULE__{status: status, reason: reason_phrase(status), version: "SIP/2.0"}
   end
 
+  @spec response(t(), integer(), binary()) :: t()
   def response(request, status, reason) do
     response(request, status, reason, [])
   end
@@ -81,6 +85,7 @@ defmodule Sipper.Message do
 
   Extra headers are appended after the copied ones and before Content-Length.
   """
+  @spec response(t(), integer(), binary(), [header()]) :: t()
   def response(request, status, reason, extra_headers) do
     copied =
       ["Via", "From", "To", "Call-ID", "CSeq"]
@@ -98,12 +103,15 @@ defmodule Sipper.Message do
     put_content_length(response)
   end
 
+  @spec request?(t()) :: boolean()
   def request?(%__MODULE__{method: method}) when is_binary(method), do: true
   def request?(%__MODULE__{}), do: false
 
+  @spec response?(t()) :: boolean()
   def response?(%__MODULE__{status: status}) when is_integer(status), do: true
   def response?(%__MODULE__{}), do: false
 
+  @spec header_name(term(), term()) :: term()
   defp header_name(message, name) do
     Enum.find_value(message.headers, name, fn {header, _value} ->
       if normalize_name(header) == normalize_name(name), do: header
@@ -111,12 +119,14 @@ defmodule Sipper.Message do
   end
 
   @doc "Returns the canonical lower-case form of a header name."
+  @spec normalize_name(binary()) :: binary()
   def normalize_name(name) when is_binary(name) do
     down = ascii_downcase(name)
     Map.get(@compact, down, down)
   end
 
   @doc false
+  @spec ascii_downcase(binary()) :: binary()
   def ascii_downcase(binary) when is_binary(binary) do
     for <<byte <- binary>>, into: <<>> do
       <<if(byte in ?A..?Z, do: byte + 32, else: byte)>>
@@ -124,6 +134,7 @@ defmodule Sipper.Message do
   end
 
   @doc "Returns the first value for `name`, or nil."
+  @spec get(t(), binary()) :: binary() | nil
   def get(%__MODULE__{headers: headers}, name) do
     wanted = normalize_name(name)
 
@@ -133,6 +144,7 @@ defmodule Sipper.Message do
   end
 
   @doc "Returns every value for `name` in field order."
+  @spec get_all(t(), binary()) :: [binary()]
   def get_all(%__MODULE__{headers: headers}, name) do
     wanted = normalize_name(name)
 
@@ -140,12 +152,14 @@ defmodule Sipper.Message do
   end
 
   @doc "Appends a header field, preserving order and any compact form."
+  @spec add(t(), binary(), binary()) :: t()
   def add(%__MODULE__{headers: headers} = message, name, value)
       when is_binary(name) and is_binary(value) do
     %{message | headers: headers ++ [{name, value}]}
   end
 
   @doc "Replaces all occurrences of `name` with one field at the first position."
+  @spec put(t(), binary(), binary()) :: t()
   def put(message, name, value) when is_binary(name) and is_binary(value) do
     wanted = normalize_name(name)
 
@@ -174,6 +188,7 @@ defmodule Sipper.Message do
   end
 
   @doc "Replaces only the first occurrence of `name`, keeping later fields."
+  @spec put_first(t(), binary(), binary()) :: t()
   def put_first(message, name, value) when is_binary(name) and is_binary(value) do
     wanted = normalize_name(name)
 
@@ -194,6 +209,7 @@ defmodule Sipper.Message do
   end
 
   @doc "Removes every occurrence of `name`."
+  @spec delete(t(), binary()) :: t()
   def delete(%__MODULE__{headers: headers} = message, name) do
     wanted = normalize_name(name)
 
@@ -204,6 +220,7 @@ defmodule Sipper.Message do
   end
 
   @doc "Replaces the body and sets Content-Type when one is supplied."
+  @spec set_body(t(), binary(), binary() | nil) :: t()
   def set_body(%__MODULE__{} = message, body, content_type \\ nil) when is_binary(body) do
     message = %{message | body: body}
 
@@ -218,9 +235,11 @@ defmodule Sipper.Message do
   end
 
   @doc "Returns the body bytes exactly as carried by the message."
+  @spec body(t()) :: binary()
   def body(%__MODULE__{body: body}), do: body
 
   @doc "Returns the first Via field value, splitting comma-separated values."
+  @spec top_via_value(t()) :: binary() | nil
   def top_via_value(%__MODULE__{} = message) do
     case get(message, "Via") do
       nil -> nil
@@ -229,6 +248,7 @@ defmodule Sipper.Message do
   end
 
   @doc "Returns the value of the top Via branch parameter."
+  @spec top_via_branch(t()) :: binary() | nil
   def top_via_branch(%__MODULE__{} = message) do
     case top_via_value(message) do
       nil -> nil
@@ -237,6 +257,7 @@ defmodule Sipper.Message do
   end
 
   @doc "Returns the top Via sent-by host and port plus transport."
+  @spec top_via_sent_by(t()) :: map() | nil
   def top_via_sent_by(%__MODULE__{} = message) do
     case top_via_value(message) do
       nil -> nil
@@ -247,6 +268,7 @@ defmodule Sipper.Message do
   @doc """
   Returns the CSeq number and method, for example `{1, "INVITE"}`.
   """
+  @spec cseq(t()) :: {integer(), binary()} | nil
   def cseq(%__MODULE__{} = message) do
     with value when is_binary(value) <- get(message, "CSeq"),
          [number, method] <- String.split(value, ~r/[ \t]+/, parts: 2),
@@ -258,10 +280,12 @@ defmodule Sipper.Message do
   end
 
   @doc "Returns true when this is a final (200-699) response."
+  @spec final_response?(t()) :: boolean()
   def final_response?(%__MODULE__{status: status}) when is_integer(status), do: status >= 200
   def final_response?(%__MODULE__{}), do: false
 
   @doc "Returns true when this is a 2xx response."
+  @spec success_response?(t()) :: boolean()
   def success_response?(%__MODULE__{status: status}),
     do: is_integer(status) and status in 200..299
 
@@ -271,6 +295,7 @@ defmodule Sipper.Message do
   Malformed responses are dropped instead of reaching ACK construction or
   authentication. A missing top Via branch is also malformed for matching.
   """
+  @spec valid_response?(t()) :: boolean()
   def valid_response?(%__MODULE__{status: status} = message) when is_integer(status) do
     Enum.all?(["Via", "From", "To", "Call-ID", "CSeq"], fn name -> get(message, name) != nil end) and
       cseq(message) != nil and top_via_branch(message) != nil
@@ -279,21 +304,27 @@ defmodule Sipper.Message do
   def valid_response?(_message), do: false
 
   @doc "Returns the To tag, or nil."
+  @spec to_tag(t()) :: binary() | nil
   def to_tag(%__MODULE__{} = message), do: address_header_parameter(get(message, "To"), "tag")
 
   @doc "Returns the From tag, or nil."
+  @spec from_tag(t()) :: binary() | nil
   def from_tag(%__MODULE__{} = message), do: address_header_parameter(get(message, "From"), "tag")
 
   @doc "Returns the Call-ID value, or nil."
+  @spec call_id(t()) :: binary() | nil
   def call_id(%__MODULE__{} = message), do: get(message, "Call-ID")
 
   @doc "Parses one SIP message from a binary."
+  @spec parse(binary(), keyword()) ::
+          {:ok, t(), binary()} | {:incomplete, term()} | {:error, atom()}
   def parse(data, opts \\ []) when is_binary(data) do
     do_parse(data, opts)
   rescue
     ArgumentError -> {:error, :malformed_encoding}
   end
 
+  @spec do_parse(term(), term()) :: term()
   defp do_parse(data, opts) do
     framing = Keyword.get(opts, :framing, :stream)
 
@@ -312,6 +343,7 @@ defmodule Sipper.Message do
   end
 
   @doc "Parses exactly one complete message, raising on any error."
+  @spec parse!(binary(), keyword()) :: t()
   def parse!(data, opts \\ []) do
     case parse(data, opts) do
       {:ok, message, _rest} ->
@@ -325,6 +357,7 @@ defmodule Sipper.Message do
     end
   end
 
+  @spec check_pending(term(), term()) :: term()
   defp check_pending(data, opts) do
     if byte_size(data) > limit(opts, :max_pending) do
       {:error, :pending_too_large}
@@ -333,6 +366,7 @@ defmodule Sipper.Message do
     end
   end
 
+  @spec take_start_line(term(), term()) :: term()
   defp take_start_line(data, opts) do
     case :binary.match(data, "\r\n") do
       :nomatch ->
@@ -353,10 +387,12 @@ defmodule Sipper.Message do
     end
   end
 
+  @spec take_headers(term(), term()) :: term()
   defp take_headers(rest, opts) do
     do_take_headers(rest, opts, [], 0, 0)
   end
 
+  @spec do_take_headers(term(), term(), term(), term(), term()) :: term()
   defp do_take_headers(data, opts, acc, bytes, count) do
     case :binary.match(data, "\r\n") do
       :nomatch -> incomplete_headers(data, opts)
@@ -365,6 +401,7 @@ defmodule Sipper.Message do
     end
   end
 
+  @spec incomplete_headers(term(), term()) :: term()
   defp incomplete_headers(data, opts) do
     if byte_size(data) > limit(opts, :max_header_line) do
       {:error, :header_line_too_long}
@@ -373,6 +410,7 @@ defmodule Sipper.Message do
     end
   end
 
+  @spec header_block_end(term(), term()) :: term()
   defp header_block_end(data, acc) do
     rest =
       if data == "\r\n" do
@@ -384,6 +422,7 @@ defmodule Sipper.Message do
     {:ok, Enum.reverse(acc), rest}
   end
 
+  @spec take_header_line(term(), term(), term(), term(), term(), term()) :: term()
   defp take_header_line(data, opts, acc, bytes, count, pos) do
     cond do
       pos > limit(opts, :max_header_line) ->
@@ -406,6 +445,7 @@ defmodule Sipper.Message do
     end
   end
 
+  @spec add_header_line(term(), term()) :: term()
   defp add_header_line([], line) do
     parse_header_line(line, [])
   end
@@ -420,6 +460,7 @@ defmodule Sipper.Message do
 
   defp add_header_line(acc, line), do: parse_header_line(line, acc)
 
+  @spec parse_header_line(term(), term()) :: term()
   defp parse_header_line(line, acc) do
     case :binary.split(line, ":") do
       [name, value] ->
@@ -436,14 +477,17 @@ defmodule Sipper.Message do
     end
   end
 
+  @spec trim_ows(term()) :: term()
   defp trim_ows(value), do: String.replace(value, ~r/^[ \t]+|[ \t]+$/u, "")
 
+  @spec valid_header_name?(term()) :: term()
   defp valid_header_name?(name) do
     Enum.all?(:binary.bin_to_list(name), fn byte ->
       byte in ?a..?z or byte in ?A..?Z or byte in ?0..?9 or byte in ~c"-._!%*+`'~"
     end)
   end
 
+  @spec build(term(), term(), term(), term(), term()) :: term()
   defp build(start_line, headers, body_part, framing, opts) do
     with {:ok, fields} <- start_line_fields(start_line),
          {:ok, content_length} <- content_length(headers),
@@ -467,6 +511,7 @@ defmodule Sipper.Message do
     end
   end
 
+  @spec start_line_fields(term()) :: term()
   defp start_line_fields(line) do
     case String.split(line, " ", parts: 3) do
       ["SIP/2.0", status, reason] ->
@@ -491,8 +536,10 @@ defmodule Sipper.Message do
     end
   end
 
+  @spec valid_method?(term()) :: term()
   defp valid_method?(method), do: String.match?(method, ~r/^[A-Za-z][A-Za-z0-9.!%*_+`'~-]*$/)
 
+  @spec content_length(term()) :: term()
   defp content_length(headers) do
     values =
       for {name, value} <- headers, normalize_name(name) == "content-length", do: value
@@ -504,6 +551,7 @@ defmodule Sipper.Message do
     end
   end
 
+  @spec parse_content_length(term()) :: term()
   defp parse_content_length(value) do
     if String.match?(value, ~r/^[0-9]+$/) do
       case Integer.parse(value) do
@@ -515,6 +563,7 @@ defmodule Sipper.Message do
     end
   end
 
+  @spec body_for(term(), term(), term(), term()) :: term()
   defp body_for(:datagram, data, nil, opts) do
     if byte_size(data) > limit(opts, :max_body) do
       {:error, :body_too_large}
@@ -546,6 +595,7 @@ defmodule Sipper.Message do
     end
   end
 
+  @spec limit(term(), term()) :: term()
   defp limit(opts, name), do: Keyword.get(opts, name, Map.fetch!(@default_limits, name))
 
   @doc """
@@ -555,6 +605,7 @@ defmodule Sipper.Message do
   Request-URI, Call-ID, From, Max-Forwards and Route fields, takes To from the
   response and keeps the CSeq number with the ACK method.
   """
+  @spec ack_for_non_2xx(t(), t()) :: t() | nil
   def ack_for_non_2xx(%__MODULE__{} = request, %__MODULE__{} = response) do
     if get(response, "To") == nil do
       nil
@@ -579,16 +630,15 @@ defmodule Sipper.Message do
     end
   end
 
+  @spec copy_auth_headers(term(), term()) :: term()
   defp copy_auth_headers(source, target) do
     Enum.reduce(["Authorization", "Proxy-Authorization"], target, fn name, acc ->
-      case get(source, name) do
-        nil -> acc
-        value -> add(acc, name, value)
-      end
+      Enum.reduce(get_all(source, name), acc, fn value, inner -> add(inner, name, value) end)
     end)
   end
 
   @doc "Serializes a message, replacing or adding Content-Length for the body."
+  @spec encode(t()) :: iodata()
   def encode(%__MODULE__{} = message) do
     message = put_content_length(message)
     start = [start_line(message), "\r\n"]
@@ -596,6 +646,7 @@ defmodule Sipper.Message do
     [start, headers, "\r\n", message.body]
   end
 
+  @spec start_line(term()) :: term()
   defp start_line(%__MODULE__{method: method, request_uri: uri, version: version})
        when is_binary(method) do
     [method, " ", uri, " ", version]
@@ -605,6 +656,7 @@ defmodule Sipper.Message do
     ["SIP/2.0 ", Integer.to_string(status), " ", reason || reason_phrase(status)]
   end
 
+  @spec put_content_length(term()) :: term()
   defp put_content_length(message) do
     length = Integer.to_string(byte_size(message.body))
 
@@ -615,6 +667,7 @@ defmodule Sipper.Message do
   end
 
   @doc "Parses the parameters of a header value into ordered `{name, value}` pairs."
+  @spec parameters(binary()) :: {binary(), [{binary(), binary() | nil}]}
   def parameters(value) when is_binary(value) do
     case split_unquoted(value, ?;) do
       [first | params] ->
@@ -626,6 +679,7 @@ defmodule Sipper.Message do
   end
 
   @doc "Returns the first parameter value with `name`, case-insensitively."
+  @spec parameter(binary(), binary()) :: binary() | nil
   def parameter(value, name) when is_binary(value) and is_binary(name) do
     {_main, params} = parameters(value)
     wanted = String.downcase(name)
@@ -636,6 +690,7 @@ defmodule Sipper.Message do
   end
 
   @doc "Parses one semicolon parameter, removing optional quotes."
+  @spec parse_parameter(binary()) :: {binary(), binary() | nil}
   def parse_parameter(text) do
     text = String.trim(text)
 
@@ -645,6 +700,7 @@ defmodule Sipper.Message do
     end
   end
 
+  @spec strip_quotes(term()) :: term()
   defp strip_quotes("\"" <> rest) do
     case String.split(rest, "\"", parts: 2) do
       [value, ""] -> value
@@ -656,12 +712,14 @@ defmodule Sipper.Message do
   defp strip_quotes(value), do: value
 
   @doc "Splits a header value on `separator`, ignoring separators in quoted strings."
+  @spec split_unquoted(binary(), byte()) :: [binary()]
   def split_unquoted(value, separator) when is_binary(value) do
     do_split(value, separator, false, [], [])
     |> Enum.reverse()
     |> Enum.map(&IO.iodata_to_binary/1)
   end
 
+  @spec do_split(term(), term(), term(), term(), term()) :: term()
   defp do_split(<<>>, _sep, _quoted, current, acc) do
     [Enum.reverse(current) | acc]
   end
@@ -683,6 +741,7 @@ defmodule Sipper.Message do
   end
 
   @doc "Parses the top Via value into its transport, host, port and parameters."
+  @spec parse_via(binary()) :: map() | nil
   def parse_via(value) do
     {main, params} = parameters(value)
 
@@ -704,6 +763,7 @@ defmodule Sipper.Message do
   end
 
   @doc "Splits a host or host:port value, understanding bracketed IPv6."
+  @spec split_host_port(binary(), integer() | nil) :: {binary(), integer() | nil}
   def split_host_port("[" <> rest, default_port) do
     case :binary.split(rest, "]") do
       [host, ""] -> {host, default_port}
@@ -721,6 +781,7 @@ defmodule Sipper.Message do
     end
   end
 
+  @spec port_string(term(), term()) :: term()
   defp port_string("", default), do: default
 
   defp port_string(value, default) do
@@ -730,6 +791,7 @@ defmodule Sipper.Message do
     end
   end
 
+  @spec address_header_parameter(term(), term()) :: term()
   defp address_header_parameter(value, name) do
     param_source =
       case :binary.split(value, ">") do
@@ -741,6 +803,7 @@ defmodule Sipper.Message do
   end
 
   @doc "Returns the standard reason phrase for a status code."
+  @spec reason_phrase(integer()) :: binary()
   def reason_phrase(100), do: "Trying"
   def reason_phrase(180), do: "Ringing"
   def reason_phrase(181), do: "Call Is Being Forwarded"

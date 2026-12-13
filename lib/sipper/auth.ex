@@ -13,6 +13,7 @@ defmodule Sipper.Auth do
   @preference ["SHA-512-256", "SHA-256", "MD5"]
 
   @doc "Returns all challenges for a response status scope."
+  @spec challenges(Sipper.Message.t(), :origin | :proxy) :: [Sipper.Digest.t()]
   def challenges(%Message{} = response, scope) when scope in [:origin, :proxy] do
     headers =
       case scope do
@@ -24,11 +25,14 @@ defmodule Sipper.Auth do
   end
 
   @doc "Returns the scope for a 401 or 407 response."
+  @spec scope(integer()) :: :origin | :proxy | nil
   def scope(401), do: :origin
   def scope(407), do: :proxy
   def scope(_status), do: nil
 
   @doc "Selects the strongest supported challenge with a matching credential."
+  @spec select([Sipper.Digest.t()], term(), :origin | :proxy | nil) ::
+          {:ok, Sipper.Digest.t()} | {:error, atom()}
   def select(challenges, credentials, scope \\ nil) do
     credentials = filter_scope(credentials, scope)
 
@@ -37,6 +41,7 @@ defmodule Sipper.Auth do
     end)
   end
 
+  @spec filter_scope(term(), term()) :: term()
   defp filter_scope(credentials, nil), do: credentials
 
   defp filter_scope(credentials, scope) do
@@ -45,6 +50,7 @@ defmodule Sipper.Auth do
     |> Enum.filter(fn credential -> Map.get(credential, :scope) in [nil, scope] end)
   end
 
+  @spec credentials_for(term(), term(), term()) :: term()
   defp credentials_for(credentials, scope, realm) do
     credentials
     |> credential_list()
@@ -53,6 +59,7 @@ defmodule Sipper.Auth do
     end)
   end
 
+  @spec credential_list(term()) :: term()
   defp credential_list(credentials) when is_map(credentials), do: [credentials]
 
   defp credential_list(credentials) when is_list(credentials) do
@@ -63,6 +70,7 @@ defmodule Sipper.Auth do
 
   defp credential_list(_credentials), do: []
 
+  @spec select_for_algorithm(term(), term(), term()) :: term()
   defp select_for_algorithm(challenges, credentials, algorithm) do
     Enum.find_value(challenges, fn challenge ->
       if algorithm_matches?(challenge.algorithm, algorithm) and
@@ -72,6 +80,7 @@ defmodule Sipper.Auth do
     end)
   end
 
+  @spec supports?(term(), term()) :: term()
   defp supports?(challenge, credentials) do
     case Digest.authorization(challenge, credentials, "OPTIONS", "sip:placeholder") do
       "Digest " <> _ -> true
@@ -79,12 +88,14 @@ defmodule Sipper.Auth do
     end
   end
 
+  @spec algorithm_matches?(term(), term()) :: term()
   defp algorithm_matches?(nil, "MD5"), do: true
 
   defp algorithm_matches?(algorithm, expected) do
     normalize(algorithm) == expected
   end
 
+  @spec normalize(term()) :: term()
   defp normalize(algorithm) do
     case String.downcase(algorithm) do
       "md5" -> "MD5"
@@ -103,6 +114,8 @@ defmodule Sipper.Auth do
   Options: `:branch`, `:body`, `:counts` (nonce-count map), `:cnonce`.
   Returns `{:ok, request, counts, meta}` or `{:error, reason}`.
   """
+  @spec retry_request(Sipper.Message.t(), Sipper.Message.t(), term(), keyword()) ::
+          {:ok, Sipper.Message.t(), map(), map()} | {:error, term()}
   def retry_request(
         %Message{} = request,
         %Message{status: status} = response,
@@ -147,6 +160,7 @@ defmodule Sipper.Auth do
     end
   end
 
+  @spec increment_cseq(term()) :: term()
   defp increment_cseq(%Message{} = request) do
     case Message.cseq(request) do
       {number, method} -> Message.put(request, "CSeq", "#{number + 1} #{method}")
@@ -154,6 +168,7 @@ defmodule Sipper.Auth do
     end
   end
 
+  @spec replace_via_branch(term(), term()) :: term()
   defp replace_via_branch(request, nil), do: request
 
   defp replace_via_branch(request, branch) do
@@ -171,10 +186,12 @@ defmodule Sipper.Auth do
     end
   end
 
+  @spec replace_branch(term(), term(), term()) :: term()
   defp replace_branch(param, replaced?, branch) do
     if branch_parameter?(param), do: {"branch=" <> branch, true}, else: {param, replaced?}
   end
 
+  @spec branch_parameter?(term()) :: term()
   defp branch_parameter?(param) do
     param
     |> String.split("=", parts: 2)
@@ -184,6 +201,7 @@ defmodule Sipper.Auth do
     |> Kernel.==("branch")
   end
 
+  @spec put_auth_header(term(), term(), term()) :: term()
   defp put_auth_header(request, :origin, value) do
     Message.put(request, "Authorization", value)
   end
@@ -193,5 +211,6 @@ defmodule Sipper.Auth do
   end
 
   @doc "Maximum authenticated retries for one request chain."
+  @spec max_retries() :: non_neg_integer()
   def max_retries, do: @max_retries
 end

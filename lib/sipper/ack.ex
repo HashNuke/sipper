@@ -11,6 +11,7 @@ defmodule Sipper.Ack do
   alias Sipper.{Dialog, Message}
 
   @doc "Builds the 2xx ACK with the supplied top Via value."
+  @spec build(Sipper.Dialog.t(), Sipper.Message.t(), keyword(), binary()) :: Sipper.Message.t()
   def build(dialog, invite, opts, via) do
     routes = Dialog.routing(dialog)
 
@@ -28,10 +29,9 @@ defmodule Sipper.Ack do
 
     request =
       Enum.reduce(["Authorization", "Proxy-Authorization"], request, fn name, acc ->
-        case Message.get(invite, name) do
-          nil -> acc
-          value -> Message.add(acc, name, value)
-        end
+        Enum.reduce(Message.get_all(invite, name), acc, fn value, inner ->
+          Message.add(inner, name, value)
+        end)
       end)
 
     body = opts[:body] || ""
@@ -44,11 +44,15 @@ defmodule Sipper.Ack do
   end
 
   @doc "Returns the cache key for a 2xx response and its dialog."
+  @spec key(Sipper.Message.t()) ::
+          {binary() | nil, binary() | nil, binary() | nil, integer() | nil}
   def key(response) do
     {Message.call_id(response), Message.from_tag(response), Message.to_tag(response),
      elem(Message.cseq(response), 0)}
   end
 
   @doc "Returns the cached ACK and destination for a response, if any."
+  @spec cached(map(), Sipper.Message.t()) ::
+          {Sipper.Message.t(), {:inet.ip_address(), :inet.port_number()}} | nil
   def cached(cache, response), do: Map.get(cache, key(response))
 end

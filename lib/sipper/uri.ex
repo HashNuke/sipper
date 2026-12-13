@@ -22,6 +22,7 @@ defmodule Sipper.URI do
   @type t :: %__MODULE__{}
 
   @doc "Parses a SIP or SIPS URI."
+  @spec parse(binary()) :: t() | nil
   def parse(value) when is_binary(value) do
     with [scheme, rest] <- :binary.split(value, ":"),
          scheme when scheme in ["sip", "sips"] <- String.downcase(scheme) do
@@ -51,6 +52,7 @@ defmodule Sipper.URI do
     end
   end
 
+  @spec split_headers(term()) :: term()
   defp split_headers(rest) do
     case :binary.split(rest, "?") do
       [main, headers] -> {main, headers}
@@ -58,6 +60,7 @@ defmodule Sipper.URI do
     end
   end
 
+  @spec split_userinfo(term()) :: term()
   defp split_userinfo(main) do
     # A literal '@' delimits userinfo. Escaped user characters use '%40' and
     # therefore contain no literal delimiter. The user part may itself contain
@@ -72,6 +75,7 @@ defmodule Sipper.URI do
     end
   end
 
+  @spec split_password(term()) :: term()
   defp split_password(nil), do: {nil, nil}
 
   defp split_password(userinfo) do
@@ -81,6 +85,7 @@ defmodule Sipper.URI do
     end
   end
 
+  @spec parse_headers(term()) :: term()
   defp parse_headers(nil), do: []
 
   defp parse_headers(headers) do
@@ -94,6 +99,7 @@ defmodule Sipper.URI do
     end)
   end
 
+  @spec split_hostport(term()) :: term()
   defp split_hostport("[" <> rest) do
     case :binary.split(rest, "]") do
       [inner, ""] ->
@@ -127,6 +133,7 @@ defmodule Sipper.URI do
     end
   end
 
+  @spec ipv6?(term()) :: term()
   defp ipv6?(host) do
     case :inet.parse_address(String.to_charlist(host)) do
       {:ok, address} -> tuple_size(address) == 8
@@ -134,10 +141,12 @@ defmodule Sipper.URI do
     end
   end
 
+  @spec valid_plain_host?(term()) :: term()
   defp valid_plain_host?(host) do
     host != "" and not String.contains?(host, [":", "@", " ", "\t", "[", "]"])
   end
 
+  @spec parse_port(term()) :: term()
   defp parse_port(port) do
     case Integer.parse(port) do
       {number, ""} when number in 1..65_535 -> {:ok, number}
@@ -146,11 +155,13 @@ defmodule Sipper.URI do
   end
 
   @doc "Returns the effective port, applying the scheme default."
+  @spec effective_port(t()) :: 1..65_535
   def effective_port(%__MODULE__{port: port, scheme: scheme}) do
     port || if(scheme == "sips", do: 5061, else: 5060)
   end
 
   @doc "Returns the host as an IP tuple when it is a literal address."
+  @spec ip(t()) :: :inet.ip_address() | nil
   def ip(%__MODULE__{host: host}) do
     case :inet.parse_address(String.to_charlist(host)) do
       {:ok, address} -> address
@@ -159,6 +170,7 @@ defmodule Sipper.URI do
   end
 
   @doc "Serializes the URI without the original raw form."
+  @spec to_string(t()) :: binary()
   def to_string(%__MODULE__{} = uri) do
     uri.scheme <>
       ":" <>
@@ -169,6 +181,7 @@ defmodule Sipper.URI do
       formatted_headers(uri.headers)
   end
 
+  @spec userinfo(term()) :: term()
   defp userinfo(%__MODULE__{user: nil}), do: ""
 
   defp userinfo(%__MODULE__{user: user, password: nil}), do: user <> "@"
@@ -176,6 +189,7 @@ defmodule Sipper.URI do
   defp userinfo(%__MODULE__{user: user, password: password}),
     do: user <> ":" <> password <> "@"
 
+  @spec formatted_host(term()) :: term()
   defp formatted_host(host) do
     if String.contains?(host, ":") and not String.starts_with?(host, "[") do
       "[" <> host <> "]"
@@ -184,9 +198,11 @@ defmodule Sipper.URI do
     end
   end
 
+  @spec formatted_port(term()) :: term()
   defp formatted_port(nil), do: ""
   defp formatted_port(port), do: ":" <> Integer.to_string(port)
 
+  @spec formatted_params(term()) :: term()
   defp formatted_params(params) do
     Enum.map_join(params, "", fn
       {name, nil} -> ";" <> name
@@ -194,6 +210,7 @@ defmodule Sipper.URI do
     end)
   end
 
+  @spec formatted_headers(term()) :: term()
   defp formatted_headers([]), do: ""
 
   defp formatted_headers(headers) do

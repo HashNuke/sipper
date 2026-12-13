@@ -8,6 +8,12 @@ defmodule Sipper.Address do
 
   alias Sipper.{Message, URI}
 
+  @type t :: %__MODULE__{
+          display_name: binary() | nil,
+          uri: Sipper.URI.t() | nil,
+          params: [{binary(), binary() | nil}]
+        }
+
   defstruct display_name: nil, uri: nil, params: []
 
   # Parameters that belong to the header field, not the URI, when they follow
@@ -15,6 +21,7 @@ defmodule Sipper.Address do
   @header_params ~w(tag q expires retry-after methods received rport)
 
   @doc "Parses an address value, returning nil when no URI is present."
+  @spec parse(binary()) :: t() | nil
   def parse(value) when is_binary(value) do
     value = String.trim(value)
 
@@ -37,6 +44,7 @@ defmodule Sipper.Address do
 
   def parse(_), do: nil
 
+  @spec angle_brackets(term()) :: term()
   defp angle_brackets(value) do
     case find_unquoted(value, ?<) do
       nil ->
@@ -57,10 +65,12 @@ defmodule Sipper.Address do
     end
   end
 
+  @spec find_unquoted(term(), term()) :: term()
   defp find_unquoted(value, char) do
     do_find(value, char, 0, false)
   end
 
+  @spec do_find(term(), term(), term(), term()) :: term()
   defp do_find(<<>>, _char, _index, _quoted), do: nil
 
   defp do_find(<<?\\, _next, rest::binary>>, char, index, true) do
@@ -77,6 +87,7 @@ defmodule Sipper.Address do
     do_find(rest, char, index + 1, quoted)
   end
 
+  @spec addr_spec(term()) :: term()
   defp addr_spec(value) do
     case String.split(value, ";") do
       [uri_text | rest] ->
@@ -99,6 +110,7 @@ defmodule Sipper.Address do
   # the URI; everything else belongs to the header field.
   @uri_params ~w(transport user method ttl maddr lr comp sigcomp-id gr ob)
 
+  @spec split_params(term(), term(), term()) :: term()
   defp split_params([], header, uri), do: {Enum.reverse(header), uri}
 
   defp split_params([text | rest], header, uri) do
@@ -112,16 +124,19 @@ defmodule Sipper.Address do
     end
   end
 
+  @spec after_params(term()) :: term()
   defp after_params(suffix) do
     suffix
     |> Message.parameters()
     |> elem(1)
   end
 
+  @spec nilify(term()) :: term()
   defp nilify(""), do: nil
   defp nilify(value), do: value
 
   @doc "Returns the value of a header parameter such as `tag`."
+  @spec param(t() | nil, binary()) :: binary() | nil
   def param(%__MODULE__{params: params}, name) do
     wanted = String.downcase(name)
 
@@ -133,10 +148,12 @@ defmodule Sipper.Address do
   def param(nil, _name), do: nil
 
   @doc "Returns the URI binary without surrounding header parameters."
+  @spec uri_string(t() | nil) :: binary() | nil
   def uri_string(%__MODULE__{uri: %URI{} = uri}), do: URI.to_string(uri)
   def uri_string(nil), do: nil
 
   @doc "Returns true when the address carries `;tag=`."
+  @spec tagged?(t() | nil) :: boolean()
   def tagged?(%__MODULE__{} = address), do: not is_nil(param(address, "tag"))
   def tagged?(nil), do: false
 end

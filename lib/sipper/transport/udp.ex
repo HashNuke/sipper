@@ -21,6 +21,8 @@ defmodule Sipper.Transport.UDP do
   Returns `{:ok, {ip, port}}` or `{:error, reason}` when the fallback sent-by
   host is not a literal address.
   """
+  @spec response_destination(Sipper.Message.t(), {:inet.ip_address(), :inet.port_number()}) ::
+          {:ok, {:inet.ip_address(), :inet.port_number()}} | {:error, atom()}
   def response_destination(%Message{} = response, source) do
     case Message.top_via_value(response) do
       nil -> {:error, :missing_via}
@@ -28,6 +30,7 @@ defmodule Sipper.Transport.UDP do
     end
   end
 
+  @spec destination_for_via(term(), term()) :: term()
   defp destination_for_via(nil, _source), do: {:error, :missing_via}
 
   defp destination_for_via(via, {source_ip, source_port}) do
@@ -39,6 +42,7 @@ defmodule Sipper.Transport.UDP do
     end
   end
 
+  @spec literal_or_source(term(), term()) :: term()
   defp literal_or_source(via, source_ip) do
     case parse_ip(via.host) do
       {:ok, ip} -> {:ok, {ip, via.port}}
@@ -53,6 +57,12 @@ defmodule Sipper.Transport.UDP do
   A request without `rport` gets `received` only when its sent-by host differs
   from the source address. Prefilled values are replaced by observed ones.
   """
+  @spec add_received_rport(
+          Sipper.Message.t(),
+          Sipper.Message.t(),
+          :inet.ip_address() | binary(),
+          :inet.port_number()
+        ) :: Sipper.Message.t()
   def add_received_rport(%Message{} = response, %Message{} = request, source_ip, source_port) do
     request_via = Message.top_via_value(request)
 
@@ -72,6 +82,12 @@ defmodule Sipper.Transport.UDP do
   end
 
   @doc "Rewrites the top Via of the first Via header field only."
+  @spec rewrite_response_via(
+          Sipper.Message.t(),
+          :inet.ip_address() | binary(),
+          :inet.port_number(),
+          boolean()
+        ) :: Sipper.Message.t()
   def rewrite_response_via(response, source_ip, source_port, include_rport?) do
     via = Message.get(response, "Via")
 
@@ -85,6 +101,7 @@ defmodule Sipper.Transport.UDP do
     Message.put_first(response, "Via", combined)
   end
 
+  @spec rewrite_one_top(term(), term(), term(), term()) :: term()
   defp rewrite_one_top(via, source_ip, source_port, include_rport?) do
     [main | params] = Message.split_unquoted(via, ?;)
     source = format_ip(source_ip)
@@ -103,6 +120,7 @@ defmodule Sipper.Transport.UDP do
     Enum.join([main | params], ";")
   end
 
+  @spec destination_from_received(term(), term(), term()) :: term()
   defp destination_from_received(via, source_ip, source_port) do
     case parse_ip(via.params["received"]) do
       {:ok, received_ip} ->
@@ -119,16 +137,19 @@ defmodule Sipper.Transport.UDP do
     end
   end
 
+  @spec rport_present?(term()) :: term()
   defp rport_present?(via) do
     {_main, params} = Message.parameters(via)
     Enum.any?(params, fn {name, _value} -> String.downcase(name) == "rport" end)
   end
 
+  @spec received_present?(term()) :: term()
   defp received_present?(via) do
     {_main, params} = Message.parameters(via)
     Enum.any?(params, fn {name, _value} -> String.downcase(name) == "received" end)
   end
 
+  @spec differs_from_source?(term(), term()) :: term()
   defp differs_from_source?(via, source_ip) do
     case Message.parse_via(via) do
       nil -> false
@@ -136,6 +157,7 @@ defmodule Sipper.Transport.UDP do
     end
   end
 
+  @spec same_host?(term(), term()) :: term()
   defp same_host?(host, ip) when is_binary(host) do
     case parse_ip(host) do
       {:ok, parsed} -> parsed == ip
@@ -143,6 +165,7 @@ defmodule Sipper.Transport.UDP do
     end
   end
 
+  @spec parse_ip(term()) :: term()
   defp parse_ip(text) do
     case :inet.parse_address(String.to_charlist(text)) do
       {:ok, ip} -> {:ok, ip}
@@ -150,6 +173,7 @@ defmodule Sipper.Transport.UDP do
     end
   end
 
+  @spec parse_port(term()) :: term()
   defp parse_port(nil), do: nil
 
   defp parse_port(text) do
@@ -159,6 +183,7 @@ defmodule Sipper.Transport.UDP do
     end
   end
 
+  @spec format_ip(term()) :: term()
   defp format_ip(ip) when is_tuple(ip), do: ip |> :inet.ntoa() |> to_string()
   defp format_ip(ip) when is_binary(ip), do: ip
 end

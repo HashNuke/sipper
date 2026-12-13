@@ -10,6 +10,7 @@ defmodule Sipper.RegistrationPolicy do
   registration. A retry only happens when the server's minimum is larger than
   the requested interval.
   """
+  @spec next_expiry(integer(), integer() | nil, integer()) :: {:retry, integer()} | :error
   def next_expiry(_current, _min_expires, 0), do: :error
 
   def next_expiry(current, min_expires, _requested)
@@ -24,10 +25,12 @@ defmodule Sipper.RegistrationPolicy do
   The Contact expires parameter is authoritative for that binding; otherwise
   the response Expires value applies.
   """
+  @spec binding_expiry(integer(), integer() | nil) :: integer()
   def binding_expiry(global_expires, nil), do: global_expires
   def binding_expiry(_global_expires, contact_expires), do: contact_expires
 
   @doc "Registration lifecycle state after a final 200."
+  @spec state(integer()) :: :active | :inactive
   def state(0), do: :inactive
   def state(_expires), do: :active
 end

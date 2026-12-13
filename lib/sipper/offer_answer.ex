@@ -28,9 +28,11 @@ defmodule Sipper.OfferAnswer do
         }
 
   @doc "Starts a negotiation, usually keyed by Call-ID and dialog tags."
+  @spec new(term()) :: t()
   def new(negotiation_id), do: %__MODULE__{negotiation_id: negotiation_id}
 
   @doc "Records a local offer. Fails while another offer is outstanding."
+  @spec offer(t(), term(), binary(), binary() | nil) :: {:ok, t()} | {:error, term()}
   def offer(state, exchange_id, body, content_type \\ nil)
 
   def offer(%__MODULE__{pending: nil} = state, exchange_id, body, content_type) do
@@ -48,6 +50,7 @@ defmodule Sipper.OfferAnswer do
   The application supplies the answer with `answer/4` and sends those exact
   bytes.
   """
+  @spec remote_offer(t(), term(), binary(), binary() | nil) :: {:ok, t()} | {:error, term()}
   def remote_offer(state, exchange_id, body, content_type \\ nil)
 
   def remote_offer(%__MODULE__{pending: nil} = state, exchange_id, body, content_type) do
@@ -60,6 +63,8 @@ defmodule Sipper.OfferAnswer do
   end
 
   @doc "Applies a remote answer to the outstanding local offer."
+  @spec accept_answer(t(), term(), binary(), binary() | nil) ::
+          {:ok, t(), binary(), :applied | :duplicate} | {:error, term()}
   def accept_answer(state, exchange_id, body, content_type \\ nil)
 
   def accept_answer(%__MODULE__{pending: nil} = state, exchange_id, body, _content_type) do
@@ -106,6 +111,11 @@ defmodule Sipper.OfferAnswer do
   Kept as a separate pure function so the pending/agreed preservation rule can
   be proved for arbitrary identities without relying only on a boolean helper.
   """
+  @spec decide_answer(term(), term(), boolean(), term(), term(), term()) ::
+          {:no_pending, term()}
+          | {:unrelated, term(), term()}
+          | {:unexpected, term(), term()}
+          | {:apply, term(), term(), term()}
   def decide_answer(pending_id, answer_id, applies?, agreed, pending_body, answer_body) do
     if matching_exchange?(pending_id, answer_id) do
       if applies? do
@@ -119,6 +129,7 @@ defmodule Sipper.OfferAnswer do
   end
 
   @doc "Supplies the application's answer for a remote offer."
+  @spec answer(t(), term(), binary(), binary() | nil) :: {:ok, t(), binary()} | {:error, term()}
   def answer(%__MODULE__{} = state, exchange_id, body, content_type \\ nil) do
     case state.pending do
       %{exchange_id: ^exchange_id, direction: :remote} ->
@@ -143,6 +154,7 @@ defmodule Sipper.OfferAnswer do
   @doc """
   Rejects a pending change and restores the previously agreed body.
   """
+  @spec reject(t(), term()) :: {:ok, t()} | {:error, term()}
   def reject(%__MODULE__{} = state, exchange_id) do
     case state.pending do
       %{exchange_id: ^exchange_id} -> {:ok, %{state | pending: nil}}
@@ -152,26 +164,33 @@ defmodule Sipper.OfferAnswer do
   end
 
   @doc "Returns the outstanding offer, or nil."
+  @spec pending(t()) :: map() | nil
   def pending(%__MODULE__{pending: pending}), do: pending
 
   @doc "Returns true while an offer awaits an answer."
+  @spec pending?(t()) :: boolean()
   def pending?(%__MODULE__{pending: pending}), do: not is_nil(pending)
 
   @doc "Compares an exchange identity against the pending one."
+  @spec matching_exchange?(term(), term()) :: boolean()
   def matching_exchange?(pending_id, exchange_id), do: pending_id == exchange_id
 
   @doc """
   Extracts the opaque body bytes from a message without interpreting them.
   """
+  @spec body(Sipper.Message.t()) :: binary()
   def body(%Message{body: body}), do: body
 
   @doc "Returns true when a message carries a body."
+  @spec body?(Sipper.Message.t()) :: boolean()
   def body?(%Message{body: body}), do: byte_size(body) > 0
 
+  @spec pending(term(), term(), term(), term()) :: term()
   defp pending(exchange_id, direction, body, content_type) do
     %{exchange_id: exchange_id, direction: direction, body: body, content_type: content_type}
   end
 
+  @spec duplicate?(term(), term(), term()) :: term()
   defp duplicate?(%__MODULE__{last: %{exchange_id: id, body: body}}, exchange_id, body),
     do: id == exchange_id
 

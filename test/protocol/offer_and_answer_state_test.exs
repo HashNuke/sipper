@@ -159,6 +159,46 @@ defmodule Sipper.Protocol.OfferAndAnswerStateTest do
     assert {:ok, %{status: 200}} = Client.await(bye_ref, 1_000)
   end
 
+  test "the first session description in 183 is kept over a later 200 body" do
+    early = String.replace(@answer, "50000", "51000")
+
+    peer =
+      TestLoopbackPeer.start(fn request ->
+        if request.method == "INVITE" do
+          ringing =
+            Message.response(request, 183, "Session Progress", [
+              {"Content-Type", "application/sdp"}
+            ])
+            |> Message.put("To", "<sip:600@127.0.0.1>;tag=peer")
+            |> Message.set_body(early, "application/sdp")
+
+          ok =
+            Message.response(request, 200, "OK", [
+              {"Contact", "<sip:600@127.0.0.1:15060>"},
+              {"Content-Type", "application/sdp"}
+            ])
+            |> Message.put("To", "<sip:600@127.0.0.1>;tag=peer")
+            |> Message.set_body(@answer, "application/sdp")
+
+          {:replies, [ringing, ok], fn _ -> nil end}
+        else
+          nil
+        end
+      end)
+
+    {:ok, client} = Client.start_link(ip: {127, 0, 0, 1})
+
+    assert {:ok, call} =
+             Client.dial(client, "sip:600@127.0.0.1:#{peer.port}",
+               from_uri: "sip:sipper@127.0.0.1",
+               body: @offer,
+               content_type: "application/sdp"
+             )
+
+    assert call.answer == early
+    assert Message.body(call.ack) == ""
+  end
+
   test "a rejected change leaves the prior negotiation intact" do
     peer =
       TestLoopbackPeer.start(fn request ->

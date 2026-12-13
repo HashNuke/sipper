@@ -48,7 +48,7 @@ Content-Length: 0
 SIP/2.0 200 OK
 [last_Via:]
 [last_From:]
-[last_To:];tag=sipp
+[last_To:]
 [last_Call-ID:]
 [last_CSeq:]
 Content-Length: 0
