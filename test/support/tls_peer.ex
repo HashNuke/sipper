@@ -9,42 +9,58 @@ defmodule Sipper.Test.TLSPeer do
   @type handler :: (Message.t() -> Message.t() | nil)
   @type t :: %{pid: pid(), port: :inet.port_number(), certfile: binary(), keyfile: binary()}
 
-  @spec generate_cert(binary(), binary(), binary() | [binary()]) :: {binary(), binary(), binary()}
-  def generate_cert(dir, common_name, dns_name) do
-    dns_names = List.wrap(dns_name)
-    san = Enum.map_join(dns_names, ",", fn name -> "URI:sip:#{name},DNS:#{name}" end)
+  @spec generate_cert(binary(), binary(), binary() | [binary()], keyword()) ::
+          {binary(), binary(), binary()}
+  def generate_cert(dir, common_name, dns_name, opts \\ []) do
+    uri_names = Keyword.get(opts, :uri_names, List.wrap(dns_name))
+    dns_names = Keyword.get(opts, :dns_names, List.wrap(dns_name))
+
+    san =
+      (Enum.map(uri_names, &"URI:sip:#{&1}") ++ Enum.map(dns_names, &"DNS:#{&1}"))
+      |> Enum.join(",")
+
+    eku = Keyword.get(opts, :extended_key_usage, "serverAuth")
+
+    validity =
+      case {Keyword.get(opts, :not_before), Keyword.get(opts, :not_after)} do
+        {nil, nil} -> ["-days", "1"]
+        {before, after_date} -> ["-not_before", before, "-not_after", after_date]
+      end
+
     File.mkdir_p!(dir)
-    ca_key = Path.join(dir, "ca.key")
-    ca_cert = Path.join(dir, "ca.pem")
+    ca_key = Keyword.get(opts, :ca_key, Path.join(dir, "ca.key"))
+    ca_cert = Keyword.get(opts, :ca_cert, Path.join(dir, "ca.pem"))
     key = Path.join(dir, "key.pem")
     csr = Path.join(dir, "server.csr")
     cert = Path.join(dir, "cert.pem")
     ext = Path.join(dir, "server.ext")
 
-    {_output, 0} =
-      System.cmd(
-        "openssl",
-        [
-          "req",
-          "-x509",
-          "-newkey",
-          "rsa:2048",
-          "-nodes",
-          "-keyout",
-          ca_key,
-          "-out",
-          ca_cert,
-          "-days",
-          "1",
-          "-subj",
-          "/CN=Sipper Test CA",
-          "-addext",
-          "basicConstraints=critical,CA:TRUE",
-          "-addext",
-          "keyUsage=critical,keyCertSign,cRLSign"
-        ],
-        stderr_to_stdout: true
-      )
+    unless Keyword.has_key?(opts, :ca_cert) do
+      {_output, 0} =
+        System.cmd(
+          "openssl",
+          [
+            "req",
+            "-x509",
+            "-newkey",
+            "rsa:2048",
+            "-nodes",
+            "-keyout",
+            ca_key,
+            "-out",
+            ca_cert,
+            "-days",
+            "1",
+            "-subj",
+            "/CN=Sipper Test CA",
+            "-addext",
+            "basicConstraints=critical,CA:TRUE",
+            "-addext",
+            "keyUsage=critical,keyCertSign,cRLSign"
+          ],
+          stderr_to_stdout: true
+        )
+    end
 
     {_output, 0} =
       System.cmd(
@@ -69,7 +85,7 @@ defmodule Sipper.Test.TLSPeer do
       "subjectAltName=#{san}\n" <>
         "basicConstraints=critical,CA:FALSE\n" <>
         "keyUsage=critical,digitalSignature,keyEncipherment\n" <>
-        "extendedKeyUsage=serverAuth\n"
+        "extendedKeyUsage=#{eku}\n"
     )
 
     {_output, 0} =
@@ -86,12 +102,8 @@ defmodule Sipper.Test.TLSPeer do
           ca_key,
           "-CAcreateserial",
           "-out",
-          cert,
-          "-days",
-          "1",
-          "-extfile",
-          ext
-        ],
+          cert
+        ] ++ validity ++ ["-extfile", ext],
         stderr_to_stdout: true
       )
 
@@ -102,17 +114,29 @@ defmodule Sipper.Test.TLSPeer do
   def start(handler, certfile, keyfile, opts \\ []) do
     :ok = :ssl.start()
 
-    {:ok, listen} =
-      :ssl.listen(0, [
-        :binary,
-        active: false,
-        reuseaddr: true,
-        ip: {127, 0, 0, 1},
-        certfile: certfile,
-        keyfile: keyfile,
-        versions: Keyword.get(opts, :versions, [:"tlsv1.3"]),
-        verify: :verify_none
-      ])
+    verify = Keyword.get(opts, :verify, :verify_none)
+
+    listen_opts = [
+      :binary,
+      active: false,
+      reuseaddr: true,
+      ip: {127, 0, 0, 1},
+      certfile: certfile,
+      keyfile: keyfile,
+      versions: Keyword.get(opts, :versions, [:"tlsv1.3"]),
+      verify: verify
+    ]
+
+    listen_opts =
+      if verify == :verify_peer do
+        listen_opts ++
+          [cacertfile: Keyword.fetch!(opts, :cacertfile), fail_if_no_peer_cert: true]
+      else
+        listen_opts
+      end
+
+    port = Keyword.get(opts, :port, 0)
+    {:ok, listen} = :ssl.listen(port, listen_opts)
 
     {:ok, {_ip, port}} = :ssl.sockname(listen)
 
@@ -126,7 +150,9 @@ defmodule Sipper.Test.TLSPeer do
           protocol: nil,
           sni: nil,
           connections: 0,
-          snis: []
+          snis: [],
+          close_after: Keyword.get(opts, :close_after, false),
+          closed_once: false
         })
       end)
 
@@ -265,7 +291,13 @@ defmodule Sipper.Test.TLSPeer do
         state = %{state | requests: [message | state.requests]}
         reply = handler.(message)
         if reply, do: :ssl.send(socket, Message.encode(reply))
-        consume(socket, listen, handler, rest, state)
+
+        if state.close_after and not state.closed_once do
+          :ssl.close(socket)
+          serve(listen, handler, %{state | buffer: "", closed_once: true})
+        else
+          consume(socket, listen, handler, rest, state)
+        end
 
       {:incomplete, _needed} ->
         session(socket, listen, handler, %{state | buffer: buffer})

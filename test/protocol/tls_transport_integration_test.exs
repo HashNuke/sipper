@@ -1,12 +1,54 @@
 defmodule Sipper.Protocol.TLSTransportIntegrationTest do
   use ExUnit.Case, async: false
 
-  alias Sipper.{Error, Message}
+  alias Sipper.{Account, Endpoint, Error, Message}
   alias Sipper.Test.TLSPeer
 
   setup_all do
     dir = Path.join(System.tmp_dir!(), "sipper_tls_peer_#{System.unique_integer([:positive])}")
     {cert, key, ca} = TLSPeer.generate_cert(dir, "voice.example.test", "voice.example.test")
+    ca_key = Path.join(dir, "ca.key")
+
+    {bad_cert, bad_key, _bad_ca} =
+      TLSPeer.generate_cert(Path.join(dir, "bad"), "other.example.test", "other.example.test",
+        ca_cert: ca,
+        ca_key: ca_key
+      )
+
+    {good_cert, good_key, _good_ca} =
+      TLSPeer.generate_cert(Path.join(dir, "good"), "good.example.test", "good.example.test",
+        ca_cert: ca,
+        ca_key: ca_key
+      )
+
+    {slow_cert, slow_key, _slow_ca} =
+      TLSPeer.generate_cert(Path.join(dir, "slow"), "slow.example.test", "slow.example.test",
+        ca_cert: ca,
+        ca_key: ca_key
+      )
+
+    {fast_cert, fast_key, _fast_ca} =
+      TLSPeer.generate_cert(Path.join(dir, "fast"), "fast.example.test", "fast.example.test",
+        ca_cert: ca,
+        ca_key: ca_key
+      )
+
+    {client_a_cert, client_a_key, client_a_ca} =
+      TLSPeer.generate_cert(
+        Path.join(dir, "client_a"),
+        "client-a.example.test",
+        "client-a.example.test",
+        extended_key_usage: "clientAuth"
+      )
+
+    {client_b_cert, client_b_key, _client_b_ca} =
+      TLSPeer.generate_cert(
+        Path.join(dir, "client_b"),
+        "client-b.example.test",
+        "client-b.example.test",
+        extended_key_usage: "clientAuth"
+      )
+
     wrong_dir = Path.join(dir, "wrong")
 
     {wrong_cert, wrong_key, wrong_ca} =
@@ -26,7 +68,20 @@ defmodule Sipper.Protocol.TLSTransportIntegrationTest do
       wrong_cert: wrong_cert,
       wrong_key: wrong_key,
       wrong_ca: wrong_ca,
-      other_ca: other_ca
+      other_ca: other_ca,
+      bad_cert: bad_cert,
+      bad_key: bad_key,
+      good_cert: good_cert,
+      good_key: good_key,
+      slow_cert: slow_cert,
+      slow_key: slow_key,
+      fast_cert: fast_cert,
+      fast_key: fast_key,
+      client_a_cert: client_a_cert,
+      client_a_key: client_a_key,
+      client_a_ca: client_a_ca,
+      client_b_cert: client_b_cert,
+      client_b_key: client_b_key
     }
   end
 
@@ -186,33 +241,91 @@ defmodule Sipper.Protocol.TLSTransportIntegrationTest do
   end
 
   test "a failed handshake leaves the account alive for a later good probe", %{
-    cert: cert,
-    key: key,
-    ca: ca,
-    wrong_cert: wrong_cert,
-    wrong_key: wrong_key,
-    wrong_ca: wrong_ca
+    bad_cert: bad_cert,
+    bad_key: bad_key,
+    cert: good_cert,
+    key: good_key,
+    ca: ca
   } do
-    bad =
-      TLSPeer.start(fn request -> Message.response(request, 200, "OK") end, wrong_cert, wrong_key)
+    {:ok, mode} = Agent.start_link(fn -> :bad end)
+    bad = TLSPeer.start(fn request -> Message.response(request, 200, "OK") end, bad_cert, bad_key)
 
-    {:ok, ua} = Sipper.start_link(account: tls_account(bad, wrong_ca))
+    good =
+      TLSPeer.start(fn request -> Message.response(request, 200, "OK") end, good_cert, good_key)
 
-    assert {:ok, bad_probe} = Sipper.options(ua, "sips:600@voice.example.test")
+    resolver =
+      target_resolver(mode, %{
+        bad: {"bad.edge.test", bad.port},
+        good: {"good.edge.test", good.port}
+      })
+
+    account = [
+      aor: "sips:600@voice.example.test",
+      routing: :rfc3263,
+      tls: [trust: {:cacertfile, ca}]
+    ]
+
+    {:ok, ua} = Account.start_link([account: account, observer: self()], resolver)
+
+    assert {:ok, bad_probe} = Sipper.options(ua, "sips:600@voice.example.test", timeout_ms: 2_000)
+    correlation = Sipper.Probe.correlation(bad_probe)
+    assert_receive {:route, ^correlation, :tls, 1}, 3_000
+    refute_receive {:route, ^correlation, :tls, 2}, 200
     assert_receive {:sipper_options, ^bad_probe, {:error, %Error{kind: :tls_identity}}}, 3_000
     assert Process.alive?(ua)
 
-    good = TLSPeer.start(fn request -> Message.response(request, 200, "OK") end, cert, key)
+    Agent.update(mode, fn _ -> :good end)
 
-    endpoint = :sys.get_state(ua).endpoint
-    :sys.replace_state(endpoint, fn state -> %{state | tls: [cacertfile: ca]} end)
+    assert {:ok, good_probe} =
+             Sipper.options(ua, "sips:600@voice.example.test", timeout_ms: 2_000)
 
-    :sys.replace_state(ua, fn state ->
-      %{state | next_hop: {{127, 0, 0, 1}, good.port}, tls: [cacertfile: ca]}
-    end)
-
-    assert {:ok, good_probe} = Sipper.options(ua, "sips:600@voice.example.test")
     assert_receive {:sipper_options, ^good_probe, {:ok, 200}}, 3_000
+    assert TLSPeer.sni(good) == "voice.example.test"
+    assert :ok = Sipper.close(ua)
+    Agent.stop(mode)
+  end
+
+  test "a handshake refusal stops after target one and later recovers", %{
+    cert: cert,
+    key: key,
+    good_cert: good_cert,
+    good_key: good_key,
+    ca: ca
+  } do
+    bad =
+      TLSPeer.start(fn request -> Message.response(request, 200, "OK") end, cert, key,
+        versions: [:"tlsv1.2"]
+      )
+
+    good =
+      TLSPeer.start(fn request -> Message.response(request, 200, "OK") end, good_cert, good_key)
+
+    resolver =
+      sips_resolver(%{
+        {"_sips._tcp.voice.example.test", :srv} => [
+          srv(0, bad.port, "bad.edge.test"),
+          srv(10, good.port, "verified.edge.test")
+        ],
+        {"bad.edge.test", :a} => [a_record()],
+        {"verified.edge.test", :a} => [a_record()],
+        {"_sips._tcp.good.example.test", :srv} => [srv(0, good.port, "good.edge.test")],
+        {"good.edge.test", :a} => [a_record()]
+      })
+
+    {:ok, ua} =
+      Account.start_link([account: discovery_tls_account(ca), observer: self()], resolver)
+
+    assert {:ok, probe} = Sipper.options(ua, "sips:600@voice.example.test")
+    correlation = Sipper.Probe.correlation(probe)
+    assert_receive {:route, ^correlation, :tls, 1}, 3_000
+    refute_receive {:route, ^correlation, :tls, 2}, 200
+    assert_receive {:sipper_options, ^probe, {:error, %Error{kind: :tls_handshake}}}, 3_000
+    assert TLSPeer.bytes_received(bad) == 0
+    assert TLSPeer.connections(good) == 0
+
+    assert {:ok, good_probe} = Sipper.options(ua, "sips:600@good.example.test")
+    assert_receive {:sipper_options, ^good_probe, {:ok, 200}}, 3_000
+    assert :ok = Sipper.close(ua)
   end
 
   test "a redirect to a plaintext Contact is not followed", %{cert: cert, key: key, ca: ca} do
@@ -413,7 +526,9 @@ defmodule Sipper.Protocol.TLSTransportIntegrationTest do
         refute wrote?
 
       {:error, reason} ->
-        assert reason in [:closed, :econnreset]
+        assert reason in [:closed, :econnreset] or
+                 match?({:tls_alert, {:user_canceled, _}}, reason) or
+                 match?({:tls_alert, {:close_notify, _}}, reason)
     end
 
     assert :ok = Sipper.close(ua)
@@ -439,6 +554,164 @@ defmodule Sipper.Protocol.TLSTransportIntegrationTest do
     assert :ok = Sipper.close(ua, 500)
     :ssl.close(incoming)
     :ssl.close(listener)
+  end
+
+  test "two accounts at one SNI and socket have independent handshakes", %{
+    cert: cert,
+    key: key,
+    ca: ca,
+    other_ca: other_ca,
+    client_a_cert: client_a_cert,
+    client_a_key: client_a_key,
+    client_b_cert: client_b_cert,
+    client_b_key: client_b_key
+  } do
+    peer = TLSPeer.start(fn request -> Message.response(request, 200, "OK") end, cert, key)
+
+    base = [
+      aor: "sips:600@voice.example.test",
+      transport: :tls,
+      next_hop: {{127, 0, 0, 1}, peer.port}
+    ]
+
+    account_a =
+      base ++
+        [
+          tls: [
+            trust: {:cacertfile, ca},
+            client_identity: {:pem_files, client_a_cert, client_a_key}
+          ]
+        ]
+
+    account_b =
+      base ++
+        [
+          tls: [
+            trust: {:cacertfile, ca},
+            client_identity: {:pem_files, client_b_cert, client_b_key}
+          ]
+        ]
+
+    account_c = [
+      aor: "sips:600@voice.example.test",
+      transport: :tls,
+      tls: [trust: {:cacertfile, other_ca}],
+      next_hop: {{127, 0, 0, 1}, peer.port}
+    ]
+
+    {:ok, ua_a} = Sipper.start_link(account: account_a)
+    {:ok, ua_b} = Sipper.start_link(account: account_b)
+
+    assert {:ok, probe_a} = Sipper.options(ua_a, "sips:600@voice.example.test")
+    assert_receive {:sipper_options, ^probe_a, {:ok, 200}}, 3_000
+    assert :ok = Sipper.close(ua_a)
+
+    assert {:ok, probe_b} = Sipper.options(ua_b, "sips:600@voice.example.test")
+    assert_receive {:sipper_options, ^probe_b, {:ok, 200}}, 3_000
+    pool_b = :sys.get_state(:sys.get_state(ua_b).endpoint).tls_pool_id
+    assert :ok = Sipper.close(ua_b)
+
+    {:ok, ua_c} = Sipper.start_link(account: account_c)
+
+    assert {:ok, probe_c} = Sipper.options(ua_c, "sips:600@voice.example.test")
+    assert_receive {:sipper_options, ^probe_c, {:error, %Error{kind: kind}}}, 7_000
+    assert kind in [:tls_handshake, :tls_identity]
+
+    assert TLSPeer.connections(peer) == 2
+    assert TLSPeer.handshake_failures(peer) == 1
+    assert length(TLSPeer.requests(peer)) == 2
+    assert pool_b != :sys.get_state(:sys.get_state(ua_c).endpoint).tls_pool_id
+    assert :ok = Sipper.close(ua_c)
+  end
+
+  test "a stale ssl_closed preserves a replacement connection", %{
+    cert: cert,
+    key: key,
+    ca: ca
+  } do
+    peer =
+      TLSPeer.start(fn request -> Message.response(request, 200, "OK") end, cert, key,
+        close_after: true
+      )
+
+    {:ok, endpoint} = Endpoint.start_link(transport: :tls, tls: [cacertfile: ca])
+    opts = [destination: {{127, 0, 0, 1}, peer.port}, tls_reference: "voice.example.test"]
+
+    {:ok, ref1} = Endpoint.request(endpoint, "OPTIONS", "sips:600@voice.example.test", opts)
+    {key, old_socket} = endpoint_connection(endpoint)
+    assert_receive {:sipper, ^ref1, {:response, %{status: 200}}}, 3_000
+    wait_until(fn -> map_size(:sys.get_state(endpoint).conns) == 0 end)
+
+    {:ok, ref2} = Endpoint.request(endpoint, "OPTIONS", "sips:600@voice.example.test", opts)
+    assert_receive {:sipper, ^ref2, {:response, %{status: 200}}}, 3_000
+    new_socket = Map.fetch!(:sys.get_state(endpoint).conns, key)
+
+    send(endpoint, {:ssl_closed, old_socket})
+    Process.sleep(50)
+    assert Map.fetch!(:sys.get_state(endpoint).conns, key) == new_socket
+    assert :ok = GenServer.stop(endpoint)
+  end
+
+  test "cancelling one owner leaves another probe running", %{
+    slow_cert: slow_cert,
+    slow_key: slow_key,
+    fast_cert: fast_cert,
+    fast_key: fast_key,
+    ca: ca
+  } do
+    slow = TLSPeer.start(fn _request -> nil end, slow_cert, slow_key)
+
+    fast =
+      TLSPeer.start(fn request -> Message.response(request, 200, "OK") end, fast_cert, fast_key)
+
+    resolver =
+      sips_resolver(%{
+        {"_sips._tcp.slow.example.test", :srv} => [srv(0, slow.port, "slow.edge.test")],
+        {"slow.edge.test", :a} => [a_record()],
+        {"_sips._tcp.fast.example.test", :srv} => [srv(0, fast.port, "fast.edge.test")],
+        {"fast.edge.test", :a} => [a_record()]
+      })
+
+    {:ok, ua} =
+      Account.start_link([account: discovery_tls_account(ca), observer: self()], resolver)
+
+    parent = self()
+
+    slow_owner =
+      spawn(fn ->
+        {:ok, probe} = Sipper.options(ua, "sips:600@slow.example.test")
+        send(parent, {:slow_probe, probe})
+
+        receive do
+          {:sipper_options, ^probe, result} -> send(parent, {:slow_result, result})
+        after
+          10_000 -> :ok
+        end
+      end)
+
+    assert_receive {:slow_probe, slow_probe}, 3_000
+    slow_correlation = Sipper.Probe.correlation(slow_probe)
+    assert_receive {:route, ^slow_correlation, :tls, 1}, 3_000
+
+    fast_owner =
+      spawn(fn ->
+        {:ok, probe} = Sipper.options(ua, "sips:600@fast.example.test")
+        send(parent, {:fast_probe, probe})
+
+        receive do
+          {:sipper_options, ^probe, result} -> send(parent, {:fast_result, result})
+        after
+          10_000 -> :ok
+        end
+      end)
+
+    assert_receive {:fast_probe, _fast_probe}, 3_000
+    Process.exit(slow_owner, :kill)
+    assert_receive {:fast_result, {:ok, 200}}, 3_000
+    refute_receive {:slow_result, _}, 100
+    assert Process.alive?(ua)
+    assert :ok = Sipper.close(ua)
+    assert is_pid(fast_owner)
   end
 
   @spec paused_handshake(%{cert: binary(), key: binary(), ca: binary()}) ::
@@ -509,10 +782,14 @@ defmodule Sipper.Protocol.TLSTransportIntegrationTest do
 
     {:ok, ua} = Sipper.Account.start_link([account: account, observer: self()], resolver)
 
-    assert {:ok, probe} = Sipper.options(ua, "sips:600@voice.example.test")
-    assert_receive {:route, _correlation, :tls, 1}, 3_000
-    assert_receive {:route, _correlation, :tls, 2}, 3_000
+    started = System.monotonic_time(:millisecond)
+    assert {:ok, probe} = Sipper.options(ua, "sips:600@voice.example.test", timeout_ms: 2_000)
+    correlation = Sipper.Probe.correlation(probe)
+    assert_receive {:route, ^correlation, :tls, 1}, 3_000
+    assert_receive {:route, ^correlation, :tls, 2}, 3_000
     assert_receive {:sipper_options, ^probe, {:ok, 200}}, 3_000
+    assert TLSPeer.sni(peer) == "voice.example.test"
+    assert System.monotonic_time(:millisecond) - started < 2_000
     assert [%Message{method: "OPTIONS"}] = TLSPeer.requests(peer)
     assert :ok = Sipper.close(ua)
   end
@@ -520,7 +797,12 @@ defmodule Sipper.Protocol.TLSTransportIntegrationTest do
   test "an expired certificate fails the handshake with zero SIP bytes" do
     dir = Path.join(System.tmp_dir!(), "sipper_tls_expired_#{System.unique_integer([:positive])}")
     on_exit(fn -> File.rm_rf!(dir) end)
-    {cert, key, ca} = custom_cert(dir, :expired)
+
+    {cert, key, ca} =
+      TLSPeer.generate_cert(dir, "voice.example.test", "voice.example.test",
+        not_before: "20200101000000Z",
+        not_after: "20200102000000Z"
+      )
 
     peer = TLSPeer.start(fn request -> Message.response(request, 200, "OK") end, cert, key)
     {:ok, ua} = Sipper.start_link(account: tls_account(peer, ca))
@@ -541,7 +823,12 @@ defmodule Sipper.Protocol.TLSTransportIntegrationTest do
       Path.join(System.tmp_dir!(), "sipper_tls_conflict_#{System.unique_integer([:positive])}")
 
     on_exit(fn -> File.rm_rf!(dir) end)
-    {cert, key, ca} = custom_cert(dir, :conflicting_san)
+
+    {cert, key, ca} =
+      TLSPeer.generate_cert(dir, "voice.example.test", "voice.example.test",
+        uri_names: ["other.example.test"],
+        dns_names: ["voice.example.test"]
+      )
 
     peer = TLSPeer.start(fn request -> Message.response(request, 200, "OK") end, cert, key)
     {:ok, ua} = Sipper.start_link(account: tls_account(peer, ca))
@@ -564,49 +851,64 @@ defmodule Sipper.Protocol.TLSTransportIntegrationTest do
              Sipper.options(ua, "sips:600@voice.example.test")
   end
 
-  @spec custom_cert(binary(), :expired | :conflicting_san) ::
-          {binary(), binary(), binary()}
-  defp custom_cert(dir, mode) do
-    File.mkdir_p!(dir)
-    script = Path.join(dir, "make_cert.py")
+  @spec target_resolver(pid(), map()) :: (binary(), atom() -> term())
+  defp target_resolver(mode, targets) do
+    fn name, type ->
+      {target, port} = Map.fetch!(targets, Agent.get(mode, & &1))
 
-    File.write!(script, """
-    import datetime, sys
-    from cryptography import x509
-    from cryptography.x509.oid import NameOID
-    from cryptography.hazmat.primitives import hashes, serialization
-    from cryptography.hazmat.primitives.asymmetric import rsa
+      case {name, type} do
+        {"_sips._tcp.voice.example.test", :srv} ->
+          {:ok, [srv(0, port, target)]}
 
-    out, mode = sys.argv[1], sys.argv[2]
-    now = datetime.datetime.now(datetime.timezone.utc)
-    ca_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
-    ca_name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "Sipper Test CA")])
-    ca = (x509.CertificateBuilder().subject_name(ca_name).issuer_name(ca_name)
-          .public_key(ca_key.public_key()).serial_number(x509.random_serial_number())
-          .not_valid_before(now - datetime.timedelta(days=30))
-          .not_valid_after(now + datetime.timedelta(days=1))
-          .add_extension(x509.BasicConstraints(ca=True, path_length=None), critical=True)
-          .sign(ca_key, hashes.SHA256()))
-    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
-    name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "voice.example.test")])
-    san = ([x509.UniformResourceIdentifier("sip:other.example.test"),
-            x509.DNSName("voice.example.test")] if mode == "conflicting_san"
-           else [x509.DNSName("voice.example.test")])
-    after = now - datetime.timedelta(days=1) if mode == "expired" else now + datetime.timedelta(days=1)
-    cert = (x509.CertificateBuilder().subject_name(name).issuer_name(ca_name)
-            .public_key(key.public_key()).serial_number(x509.random_serial_number())
-            .not_valid_before(now - datetime.timedelta(days=30)).not_valid_after(after)
-            .add_extension(x509.SubjectAlternativeName(san), critical=False)
-            .sign(ca_key, hashes.SHA256()))
-    open(f"{out}/ca.pem", "wb").write(ca.public_bytes(serialization.Encoding.PEM))
-    open(f"{out}/cert.pem", "wb").write(cert.public_bytes(serialization.Encoding.PEM))
-    open(f"{out}/key.pem", "wb").write(key.private_bytes(
-        serialization.Encoding.PEM, serialization.PrivateFormat.TraditionalOpenSSL,
-        serialization.NoEncryption()))
-    """)
+        {^target, :a} ->
+          {:ok, [a_record()]}
 
-    {_, 0} = System.cmd("python3", [script, dir, Atom.to_string(mode)])
-    {Path.join(dir, "cert.pem"), Path.join(dir, "key.pem"), Path.join(dir, "ca.pem")}
+        {_other, _type} ->
+          {:error, :nodata}
+      end
+    end
+  end
+
+  @spec sips_resolver(map()) :: (binary(), atom() -> term())
+  defp sips_resolver(entries) do
+    fn name, type ->
+      case Map.fetch(entries, {name, type}) do
+        {:ok, records} -> {:ok, records}
+        :error -> {:error, :nodata}
+      end
+    end
+  end
+
+  @spec srv(non_neg_integer(), :inet.port_number(), binary()) :: map()
+  defp srv(priority, port, target) do
+    %{type: :srv, priority: priority, weight: 0, port: port, target: target, ttl: 60}
+  end
+
+  @spec a_record() :: map()
+  defp a_record, do: %{type: :a, address: {127, 0, 0, 1}, ttl: 60}
+
+  @spec discovery_tls_account(binary()) :: keyword()
+  defp discovery_tls_account(ca_file) do
+    [
+      aor: "sips:600@voice.example.test",
+      routing: :rfc3263,
+      tls: [trust: {:cacertfile, ca_file}]
+    ]
+  end
+
+  @spec endpoint_connection(GenServer.server()) :: {term(), :ssl.sslsocket()}
+  defp endpoint_connection(endpoint) do
+    [{key, socket}] = :sys.get_state(endpoint).conns |> Enum.take(1)
+    {key, socket}
+  end
+
+  @spec wait_until((-> boolean())) :: :ok
+  defp wait_until(fun, tries \\ 100) do
+    cond do
+      fun.() -> :ok
+      tries == 0 -> flunk("condition was not met")
+      true -> Process.sleep(10) && wait_until(fun, tries - 1)
+    end
   end
 
   @spec start_python_peer(binary(), binary(), [binary()]) :: {port(), :inet.port_number()}
