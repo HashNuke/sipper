@@ -1957,7 +1957,8 @@ defmodule Sipper.Account do
     :ring_timeout,
     :reliable,
     :responder,
-    :fallback
+    :fallback,
+    :session_timer
   ]
 
   @spec validate_call_offer(keyword()) :: :ok | {:error, Error.t()}
