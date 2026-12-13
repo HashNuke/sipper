@@ -11,6 +11,8 @@ defmodule Sipper.Credential do
 
   @type scope :: :origin | :proxy
   @type source :: {:env, binary()}
+  @type service_host :: :inet.ip_address() | binary()
+  @type service_key :: {:sip | :sips, service_host(), :default | 1..65_535}
   @type t :: %__MODULE__{
           scope: scope(),
           realm: binary(),
@@ -52,51 +54,53 @@ defmodule Sipper.Credential do
 
   @doc false
   @spec strict_host?(binary()) :: boolean()
-  def strict_host?(host) when is_binary(host) do
-    if Regex.match?(~r/^[0-9.]+$/, host) do
-      strict_ip?(host)
+  def strict_host?(host), do: match?({:ok, _}, normalize_host(host))
+
+  # RFC 5954 §§4.1–4.2. Preserve the address family and compare numeric
+  # hosts by value. SIP IPv6 references do not carry a local zone ID.
+  @doc false
+  @spec normalize_host(binary()) :: {:ok, service_host()} | :error
+  def normalize_host(host) when byte_size(host) in 1..254 do
+    with false <- String.contains?(host, "%"),
+         {:ok, ip} <- :inet.parse_strict_address(:binary.bin_to_list(host)) do
+      {:ok, ip}
     else
-      valid_dns_name?(host)
+      true -> :error
+      {:error, _reason} -> dns_host(host)
     end
   end
 
-  @spec strict_ip?(binary()) :: boolean()
-  defp strict_ip?(host) do
-    case String.split(host, ".", parts: 4) do
-      [a, b, c, d] ->
-        Enum.all?([a, b, c, d], &strict_octet?/1)
+  def normalize_host(_host), do: :error
 
-      _other ->
-        false
+  # RFC 3261 §25.1 permits one final dot and requires an alphabetic
+  # initial in the last label. Invalid dotted numbers cannot become DNS names.
+  @spec dns_host(binary()) :: {:ok, binary()} | :error
+  defp dns_host(host) do
+    name = String.replace_suffix(host, ".", "")
+    labels = String.split(name, ".")
+
+    if byte_size(name) <= 253 and Regex.match?(~r/\A[A-Za-z]/, List.last(labels)) and
+         Enum.all?(labels, &valid_label?/1) do
+      {:ok, String.downcase(name, :ascii)}
+    else
+      :error
     end
-  end
-
-  @spec strict_octet?(binary()) :: boolean()
-  defp strict_octet?("0"), do: true
-
-  defp strict_octet?(value) do
-    case Integer.parse(value) do
-      {number, ""} -> number in 1..255 and not String.starts_with?(value, "0")
-      _other -> false
-    end
-  end
-
-  @spec valid_dns_name?(binary()) :: boolean()
-  defp valid_dns_name?(host) do
-    trimmed =
-      if String.ends_with?(host, "."), do: String.trim_trailing(host, "."), else: host
-
-    trimmed != "" and not String.ends_with?(trimmed, ".") and String.length(trimmed) <= 253 and
-      trimmed
-      |> String.split(".")
-      |> Enum.all?(&valid_label?/1)
   end
 
   @spec valid_label?(binary()) :: boolean()
   defp valid_label?(label) do
-    label != "" and String.length(label) <= 63 and
-      Regex.match?(~r/^[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?$/, label)
+    byte_size(label) in 1..63 and
+      Regex.match?(~r/\A[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?\z/, label)
   end
+
+  # RFC 3261 §19.1.4 keeps the omitted port distinct from an explicit
+  # default. Both startup deduplication and challenge scoping use this key.
+  @doc false
+  @spec service_key(:sip | :sips, {:ok, service_host()} | :error, nil | 1..65_535) ::
+          service_key() | nil
+  def service_key(_scheme, :error, _port), do: nil
+  def service_key(scheme, {:ok, host}, nil), do: {scheme, host, :default}
+  def service_key(scheme, {:ok, host}, port), do: {scheme, host, port}
 
   @spec valid_service?(binary()) :: boolean()
   defp valid_service?(service) do

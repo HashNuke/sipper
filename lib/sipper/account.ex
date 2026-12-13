@@ -348,17 +348,15 @@ defmodule Sipper.Account do
       nil ->
         {:ok, nil}
 
-      value when is_binary(value) ->
-        case URI.parse(value) do
-          %URI{scheme: scheme, password: nil, headers: []} = uri when scheme in ["sip", "sips"] ->
-            {:ok, uri}
-
+      value ->
+        with true <- is_binary(value),
+             %URI{password: nil, headers: []} = uri <- URI.parse(value),
+             true <- Credential.strict_host?(uri.host) do
+          {:ok, uri}
+        else
           _other ->
             {:error, Error.new(:invalid_option, :admit, summary: "invalid outbound_proxy")}
         end
-
-      _other ->
-        {:error, Error.new(:invalid_option, :admit, summary: "invalid outbound_proxy")}
     end
   end
 
@@ -902,28 +900,15 @@ defmodule Sipper.Account do
 
   defp filter_credentials(credentials, _uri, _state) when is_list(credentials), do: credentials
 
-  @spec service_key(binary()) :: {binary(), binary() | tuple(), integer() | :default} | nil
+  @spec service_key(binary()) :: Credential.service_key() | nil
   defp service_key(uri_string) do
     case URI.parse(uri_string) do
       %URI{} = uri ->
-        case normalize_service_host(uri.host) do
-          :invalid -> nil
-          host -> {uri.scheme, host, uri.port || :default}
-        end
+        scheme = if uri.scheme == "sips", do: :sips, else: :sip
+        Credential.service_key(scheme, Credential.normalize_host(uri.host), uri.port)
 
       nil ->
         nil
-    end
-  end
-
-  @spec normalize_service_host(binary()) :: binary() | tuple()
-  defp normalize_service_host(host) do
-    normalized = host |> String.trim_trailing(".") |> String.downcase()
-
-    cond do
-      not Credential.strict_host?(host) -> :invalid
-      String.contains?(normalized, ":") -> normalized
-      true -> normalized
     end
   end
 

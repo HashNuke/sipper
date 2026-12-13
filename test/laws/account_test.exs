@@ -3,6 +3,33 @@ defmodule Sipper.Laws.AccountTest do
   use Lynx.Case
 
   alias Sipper.Account
+  alias Sipper.Credential
+
+  # RFC 5954 §4.2. Parsing an address to a tuple is an OTP boundary tested
+  # with alternate spellings. For every parsed host and scheme the key must
+  # retain that host and distinguish an omitted port from explicit 5060.
+  laws "managed credential service keys" do
+    law(default_service_port(scheme, host),
+      ensures: Credential.service_key(scheme, {:ok, host}, nil) == {scheme, host, :default},
+      proof: ~LEAN"""
+      simp [«default_service_port:ensures/2», Elixir.Sipper.Credential.«service_key/3»]
+      """
+    )
+
+    law(explicit_service_port(scheme, host),
+      ensures: Credential.service_key(scheme, {:ok, host}, 5060) == {scheme, host, 5060},
+      proof: ~LEAN"""
+      simp [«explicit_service_port:ensures/2», Elixir.Sipper.Credential.«service_key/3»]
+      """
+    )
+
+    law(invalid_service_host(scheme, port),
+      ensures: Credential.service_key(scheme, :error, port) == nil,
+      proof: ~LEAN"""
+      simp [«invalid_service_host:ensures/2», Elixir.Sipper.Credential.«service_key/3»]
+      """
+    )
+  end
 
   # Input domain: any boolean secure-request flag and any transport security.
   # Expected result: a secure request is refused on a plaintext transport and

@@ -750,6 +750,56 @@ defmodule Sipper.Protocol.ManagedAccountTest do
     refute Sipper.Credential.strict_host?("voice..example.test")
   end
 
+  test "malformed DNS names cannot select credentials or a pinned socket" do
+    peer = Peer.start(fn request -> Message.response(request, 200, "OK") end)
+    {:ok, ua} = Sipper.start_link(account: direct_account(peer))
+
+    for host <- ["voice.example.test..", "voice.123", "0x7f000001", "voice.test\n"] do
+      assert {:error, :invalid_credential} =
+               Sipper.Credential.new(
+                 scope: :origin,
+                 realm: "lab",
+                 username: "600",
+                 service: "sip:#{host}",
+                 source: {:env, "SIPPER_TEST_NONE"}
+               )
+
+      assert {:error, %Error{kind: :invalid_target, stage: :admit}} =
+               Sipper.options(ua, "sip:600@#{host}")
+
+      assert {:error, %Error{kind: :invalid_option, stage: :admit}} =
+               Sipper.start_link(account: direct_account(peer, outbound_proxy: "sip:#{host}"))
+    end
+
+    assert Peer.requests(peer) == []
+    assert :ok = Sipper.close(ua)
+  end
+
+  test "equivalent IP literals share a service key and an explicit port stays distinct" do
+    credential = fn host ->
+      Sipper.Credential.new!(
+        scope: :origin,
+        realm: "lab",
+        username: "600",
+        service: "sip:#{host}",
+        source: {:env, "SIPPER_TEST_NONE"}
+      )
+    end
+
+    for {left, right} <- [
+          {"[2001:db8::1]", "[2001:0db8:0:0:0:0:0:1]"},
+          {"[::ffff:192.0.2.128]", "[::FFFF:c000:280]"},
+          {"Voice.Example.test.", "voice.example.test"}
+        ] do
+      account = [aor: "sip:600@127.0.0.1", credentials: [credential.(left), credential.(right)]]
+      assert {:error, %Error{kind: :invalid_option}} = Sipper.start_link(account: account)
+
+      separate = [credential.(left), credential.(right <> ":5060")]
+      assert {:ok, ua} = Sipper.start_link(account: Keyword.put(account, :credentials, separate))
+      assert :ok = Sipper.close(ua)
+    end
+  end
+
   @spec direct_account(Peer.t(), keyword()) :: keyword()
   defp direct_account(peer, opts \\ []) do
     [
