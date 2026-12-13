@@ -1,6 +1,7 @@
 # Sipper
 
-An Elixir SIP client in development.
+Elixir project scaffold. `Sipper.Client` is reserved for the future SIP client.
+No SIP operations are implemented.
 
 ## Development
 
