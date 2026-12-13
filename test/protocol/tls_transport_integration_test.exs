@@ -459,6 +459,64 @@ defmodule Sipper.Protocol.TLSTransportIntegrationTest do
     {ua, listener}
   end
 
+  test "a refused TLS target fails over to the next secure destination", %{
+    cert: cert,
+    key: key,
+    ca: ca
+  } do
+    {:ok, closed} = :gen_tcp.listen(0, [:binary, ip: {127, 0, 0, 1}])
+    {:ok, closed_port} = :inet.port(closed)
+    :gen_tcp.close(closed)
+
+    peer = TLSPeer.start(fn request -> Message.response(request, 200, "OK") end, cert, key)
+
+    resolver = fn
+      "voice.example.test", :naptr ->
+        {:ok,
+         [
+           %{
+             type: :naptr,
+             order: 10,
+             preference: 10,
+             flags: "s",
+             services: "SIPS+D2T",
+             regexp: "",
+             replacement: "_sips._tcp.voice.example.test",
+             ttl: 60
+           }
+         ]}
+
+      "_sips._tcp.voice.example.test", :srv ->
+        {:ok,
+         [
+           %{type: :srv, priority: 0, weight: 1, port: closed_port, target: "first", ttl: 60},
+           %{type: :srv, priority: 10, weight: 1, port: peer.port, target: "second", ttl: 60}
+         ]}
+
+      _name, :a ->
+        {:ok, [%{type: :a, address: {127, 0, 0, 1}, ttl: 60}]}
+
+      _name, :aaaa ->
+        {:error, :nodata}
+    end
+
+    account = [
+      aor: "sips:600@voice.example.test",
+      transport: :tls,
+      tls: [trust: {:cacertfile, ca}],
+      routing: :rfc3263
+    ]
+
+    {:ok, ua} = Sipper.Account.start_link([account: account, observer: self()], resolver)
+
+    assert {:ok, probe} = Sipper.options(ua, "sips:600@voice.example.test")
+    assert_receive {:route, _correlation, :tls, 1}, 3_000
+    assert_receive {:route, _correlation, :tls, 2}, 3_000
+    assert_receive {:sipper_options, ^probe, {:ok, 200}}, 3_000
+    assert [%Message{method: "OPTIONS"}] = TLSPeer.requests(peer)
+    assert :ok = Sipper.close(ua)
+  end
+
   test "a SIPS target without TLS is refused at admission" do
     {:ok, ua} = Sipper.start_link(account: [aor: "sip:600@voice.example.test"])
 
