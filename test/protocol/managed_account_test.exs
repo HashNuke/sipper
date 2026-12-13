@@ -272,6 +272,38 @@ defmodule Sipper.Protocol.ManagedAccountTest do
                    2_000
   end
 
+  test "a proxy challenge also advances CSeq without carrying credentials" do
+    challenged =
+      Peer.start(fn request ->
+        case Process.get(:proxy_stage, 0) do
+          0 ->
+            Process.put(:proxy_stage, 1)
+
+            Message.response(request, 407, "Proxy Authentication Required", [
+              {"Proxy-Authenticate", "Digest realm=\"proxy-lab\", nonce=\"xyz\", qop=\"auth\""}
+            ])
+
+          _ ->
+            Message.response(request, 503, "Service Unavailable")
+        end
+      end)
+
+    accepting = Peer.start(fn request -> Message.response(request, 200, "OK") end)
+    resolver = two_candidate_resolver([challenged, accepting])
+
+    account =
+      resolver_account(resolver, t1: 10) ++ [credentials: [username: "u", password: "p"]]
+
+    {:ok, ua} = Sipper.start_link(account: account)
+    assert {:ok, probe} = Sipper.options(ua, "sip:600@voice.example.test")
+    assert_receive {:sipper_options, ^probe, {:ok, 200}}, 2_000
+
+    second = accepting |> Peer.requests() |> hd()
+    assert Message.cseq(second) == {2, "OPTIONS"}
+    assert Message.get(second, "Authorization") == nil
+    assert Message.get(second, "Proxy-Authorization") == nil
+  end
+
   test "the last 503 is reported when no candidate remains" do
     refusing = Peer.start(fn request -> Message.response(request, 503, "Service Unavailable") end)
     resolver = two_candidate_resolver([refusing])
