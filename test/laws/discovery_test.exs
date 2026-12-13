@@ -46,6 +46,38 @@ defmodule Sipper.Laws.DiscoveryTest do
     )
   end
 
+  # RFC 3263 §4.3. Only a timeout depends on whether this transaction
+  # received a provisional response. Candidate availability is checked by
+  # the account separately from eligibility to advance.
+  laws "candidate retry eligibility" do
+    law(retry_503(seen),
+      ensures: Discovery.retry_after_failure?(seen, 503) == true,
+      proof: ~LEAN"""
+      simp [«retry_503:ensures/1», Elixir.Sipper.Discovery.«retry_after_failure?/2»,
+        Elixir.Sipper.Discovery.«eligible_failure?/1»]
+      """
+    )
+
+    law(retry_transport(seen),
+      ensures: Discovery.retry_after_failure?(seen, :transport) == true,
+      proof: ~LEAN"""
+      simp [«retry_transport:ensures/1», Elixir.Sipper.Discovery.«retry_after_failure?/2»,
+        Elixir.Sipper.Discovery.«eligible_failure?/1»]
+      """
+    )
+
+    law(retry_timer_f(seen),
+      requires: is_boolean(seen),
+      ensures: Discovery.retry_after_failure?(seen, :timer_f) == not seen,
+      proof: ~LEAN"""
+      simp only [«retry_timer_f:requires/1», Erlang.erlang.«is_boolean/1»] at requires
+      split at requires <;> simp_all [«retry_timer_f:ensures/1»,
+        Elixir.Sipper.Discovery.«retry_after_failure?/2»,
+        Elixir.Sipper.Discovery.«eligible_failure?/1», Erlang.erlang.«not/1», Lynx.Term.true, Lynx.Term.false]
+      """
+    )
+  end
+
   # Single-value boundaries verified as examples, as Lynx recommends for
   # zero-variable laws. The universal branches remain Lean laws above.
   describe "documented failure boundaries" do

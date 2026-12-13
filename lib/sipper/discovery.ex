@@ -85,7 +85,7 @@ defmodule Sipper.Discovery do
   def secure_transport_conflict?(true, true), do: true
   def secure_transport_conflict?(_secure_request?, _plaintext_transport?), do: false
 
-  @doc "True when a response or provisional was received on the attempt."
+  @doc "True for failure classes eligible for RFC 3263 section 4.3 failover."
   @spec eligible_failure?(retry_reason()) :: boolean()
   def eligible_failure?(reason) when reason in [:timer_b, :timer_f, :transport, 503], do: true
   def eligible_failure?(_reason), do: false
@@ -93,9 +93,8 @@ defmodule Sipper.Discovery do
   @doc """
   True when a failed attempt may advance to the next candidate.
 
-  RFC 3263 section 4.3: a 503 advances even though a final response arrived.
-  A transport failure or timer B/F advances only when no response at all,
-  including no provisional, was received.
+  A 503 or transport failure advances even after a provisional response.
+  Timer B/F advances only when no response was received (RFC 3263 §4.3).
   """
   @spec retry_after_failure?(boolean(), retry_reason()) :: boolean()
   def retry_after_failure?(response_seen?, reason) do

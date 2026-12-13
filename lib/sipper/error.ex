@@ -54,7 +54,6 @@ defmodule Sipper.Error do
           | :secure_route_required
           | :dns_unavailable
           | :no_route
-          | :targets_exhausted
           | :glare
           | :change_rejected
           | :reliable_required

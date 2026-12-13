@@ -4,9 +4,28 @@ defmodule Sipper.Laws.RetryTest do
 
   alias Sipper.Retry
 
-  # Destination suppression is exercised through the production account paths
-  # with monotonic clocks. The remaining boundary values are single examples,
-  # so they are ExUnit tests rather than zero-variable Lean laws.
+  # API-001 and RFC 3261 §§20.33, 21.5.4. The table counts unexpired
+  # destinations. A parsed delay is a decimal number of seconds.
+  laws "bounded positive Retry-After" do
+    law(overflow(count),
+      requires: is_integer(count) and count >= 0,
+      ensures: Retry.over_capacity?(count) == count > 256,
+      proof: ~LEAN"""
+      simp [«overflow:ensures/1», Elixir.Sipper.Retry.«over_capacity?/1»,
+        Erlang.erlang.«==/2», Erlang.erlang.«>/2»]
+      """
+    )
+
+    law(positive(seconds),
+      requires: is_integer(seconds) and seconds >= 0,
+      ensures: Retry.positive_delay?(seconds) == seconds > 0,
+      proof: ~LEAN"""
+      simp [«positive:ensures/1», Elixir.Sipper.Retry.«positive_delay?/1»,
+        Erlang.erlang.«==/2», Erlang.erlang.«>/2»]
+      """
+    )
+  end
+
   # Single-value boundaries verified as examples, as Lynx recommends.
   describe "suppression boundaries" do
     test "suppression is active before expiry" do

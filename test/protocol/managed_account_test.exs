@@ -233,8 +233,59 @@ defmodule Sipper.Protocol.ManagedAccountTest do
     assert before > 0
 
     assert {:ok, probe2} = Sipper.options(ua, "sip:600@127.0.0.1")
-    assert_receive {:sipper_options, ^probe2, {:error, %Error{kind: :targets_exhausted}}}, 2_000
+
+    assert_receive {:sipper_options, ^probe2,
+                    {:error, %Error{kind: :no_route, stage: :route, status: nil, retry_after: 60}}},
+                   2_000
+
     assert length(Peer.requests(peer)) == before
+    assert :ok = Sipper.close(ua)
+  end
+
+  test "a 503 without a valid positive Retry-After leaves the next operation eligible" do
+    for fields <- [[], ["0"], ["bad"], ["+60"], ["60 ("], ["60;duration=x"], ["60", "30"]] do
+      headers = Enum.map(fields, &{"Retry-After", &1})
+      peer = Peer.start(fn request -> Message.response(request, 503, "Busy", headers) end)
+      {:ok, ua} = Sipper.start_link(account: direct_account(peer))
+
+      for _ <- 1..2 do
+        assert {:ok, probe} = Sipper.options(ua, "sip:600@127.0.0.1")
+
+        assert_receive {:sipper_options, ^probe,
+                        {:error, %Error{kind: :sip_final, status: 503, retry_after: nil}}},
+                       500
+      end
+
+      assert length(Peer.requests(peer)) == 2
+      assert :ok = Sipper.close(ua)
+      assert :ok = Peer.stop(peer)
+    end
+  end
+
+  test "a suppressed DNS set returns the earliest eligible delay without a new transaction" do
+    peers =
+      for delay <- ["30 (busy);duration=5", "90"] do
+        Peer.start(fn request ->
+          Message.response(request, 503, "Busy", [{"Retry-After", delay}])
+        end)
+      end
+
+    {:ok, ua} = start_discovery(two_candidate_resolver(peers), [])
+    uri = "sip:600@voice.example.test"
+    assert {:ok, first} = Sipper.options(ua, uri)
+
+    assert_receive {:sipper_options, ^first,
+                    {:error, %Error{kind: :sip_final, status: 503, retry_after: 90}}},
+                   1_000
+
+    assert {:ok, second} = Sipper.options(ua, uri)
+
+    assert_receive {:sipper_options, ^second,
+                    {:error, %Error{kind: :no_route, stage: :route, status: nil, retry_after: 30}}},
+                   1_000
+
+    assert Enum.map(peers, &length(Peer.requests(&1))) == [1, 1]
+    assert :ok = Sipper.close(ua)
   end
 
   test "an IPv6 numeric destination on the IPv4 bind fails locally" do
