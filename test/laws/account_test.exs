@@ -55,7 +55,7 @@ defmodule Sipper.Laws.AccountTest do
       ensures: not Account.route_compatible?(:rfc3263, true),
       proof: ~LEAN"""
       simp [«discovery_forbids_fixed_hop:ensures/0», Elixir.Sipper.Account.«route_compatible?/2»,
-        Erlang.erlang.«not/1», Lynx.Term.true, Lynx.Term.false]
+        Erlang.erlang.«not/1», Lynx.Term.true]
       """
     )
   end
@@ -86,7 +86,7 @@ defmodule Sipper.Laws.AccountTest do
       ensures: not Account.fixed_socket_allowed?(false, port),
       proof: ~LEAN"""
       simp [«invalid_ip_refused:ensures/1», Elixir.Sipper.Account.«fixed_socket_allowed?/2»,
-        Erlang.erlang.«not/1», Lynx.Term.true, Lynx.Term.false]
+        Erlang.erlang.«not/1», Lynx.Term.true]
       """
     )
 
@@ -118,7 +118,7 @@ defmodule Sipper.Laws.AccountTest do
       proof: ~LEAN"""
       simp [«secure_request_allows_secure_transport:ensures/0»,
         Elixir.Sipper.Account.«secure_refusal?/2», Erlang.erlang.«not/1»,
-        Lynx.Term.true, Lynx.Term.false]
+        Lynx.Term.true]
       """
     )
 
@@ -127,7 +127,7 @@ defmodule Sipper.Laws.AccountTest do
       proof: ~LEAN"""
       simp [«plain_request_is_never_refused:ensures/1»,
         Elixir.Sipper.Account.«secure_refusal?/2», Erlang.erlang.«not/1»,
-        Lynx.Term.true, Lynx.Term.false]
+        Lynx.Term.true]
       """
     )
 
