@@ -34,8 +34,15 @@ integration projects for tests that need a real media pipeline.
   Implement the smallest change that passes, then refactor with the tests green.
 - Keep shared SIP message logic independent of client transport so a future
   server can reuse it. Use loopback peers and ephemeral ports for network tests.
-- Verify protocol invariants with Elixir Lynx. Add or update laws under
-  `test/laws/` using `Lynx.Case`. State the input domain and expected result.
+- Use Elixir Lynx for Lean verification of Sipper’s protocol logic as part
+  of TDD for every milestone. Before implementing a
+  pure protocol rule, add or update a `Lynx.Case` law under `test/laws/`
+  alongside the failing ExUnit example. State the input domain and expected
+  result. Run both against the missing or incorrect behavior, then make both
+  pass and rerun them after refactoring. Prove the rule used by production
+  code. A toolchain smoke test or an unrelated model cannot establish it.
+  For effects outside Lynx, identify the boundary and test it with ExUnit
+  or an independent peer. Record the red and green evidence per milestone.
   Run the relevant proof file (e.g. `mix test test/laws/lynx_test.exs`).
   Consult `MIX_ENV=test mix help Lynx` when debugging failures.
   Never bypass proofs with placeholders, exclusions or weaker assertions.
