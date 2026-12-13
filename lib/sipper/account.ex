@@ -184,33 +184,23 @@ defmodule Sipper.Account do
 
   @spec call(GenServer.server(), binary(), keyword()) :: {:ok, Call.t()} | {:error, Error.t()}
   def call(account, uri, opts) do
-    GenServer.call(account, {:call, uri, opts, self()}, :infinity)
+    GenServer.call(account, {:call, uri, opts}, :infinity)
   end
 
   @spec hangup(GenServer.server(), Call.t()) :: :ok | {:error, Error.t()}
-  def hangup(_account, %Call{flow: flow}) when is_pid(flow), do: CallFlow.hangup(flow, self())
-  def hangup(_account, _call), do: {:error, Error.new(:stale_handle, :bye)}
+  def hangup(account, call), do: CallFlow.command(account, call, :hangup)
 
   @spec reoffer(GenServer.server(), Call.t(), binary()) ::
           {:ok, reference()} | {:error, Error.t()}
-  def reoffer(_account, %Call{flow: flow}, body) when is_pid(flow),
-    do: CallFlow.reoffer(flow, body, self())
-
-  def reoffer(_account, _call, _body), do: {:error, Error.new(:stale_handle, :negotiate)}
+  def reoffer(account, call, body), do: CallFlow.command(account, call, {:reoffer, body})
 
   @spec update(GenServer.server(), Call.t(), term(), keyword()) ::
           {:ok, reference()} | {:error, Error.t()}
-  def update(_account, %Call{flow: flow}, leg, opts) when is_pid(flow),
-    do: CallFlow.update(flow, leg, opts, self())
-
-  def update(_account, _call, _leg, _opts), do: {:error, Error.new(:stale_handle, :update)}
+  def update(account, call, leg, opts), do: CallFlow.command(account, call, {:update, leg, opts})
 
   @spec refer(GenServer.server(), Call.t(), binary()) ::
           {:ok, reference()} | {:error, Error.t()}
-  def refer(_account, %Call{flow: flow}, target) when is_pid(flow),
-    do: CallFlow.refer(flow, target, self())
-
-  def refer(_account, _call, _target), do: {:error, Error.new(:stale_handle, :refer)}
+  def refer(account, call, target), do: CallFlow.command(account, call, {:refer, target})
 
   @spec register(GenServer.server(), keyword()) :: {:ok, Binding.t()} | {:error, Error.t()}
   def register(account, opts), do: GenServer.call(account, {:register, opts, self()}, :infinity)
@@ -639,11 +629,11 @@ defmodule Sipper.Account do
     end
   end
 
-  def handle_call({:call, _uri, _opts, _owner}, _from, %{closing: true} = state) do
+  def handle_call({:call, _uri, _opts}, _from, %{closing: true} = state) do
     {:reply, {:error, Error.new(:closing, :admit)}, state}
   end
 
-  def handle_call({:call, uri, opts, owner}, _from, state) do
+  def handle_call({:call, uri, opts}, {owner, _tag}, state) do
     case admit_call(uri, opts, owner, state) do
       {:ok, call, state} -> {:reply, {:ok, call}, state}
       {:error, %Error{} = error} -> {:reply, {:error, error}, state}

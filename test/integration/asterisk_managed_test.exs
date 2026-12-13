@@ -185,6 +185,21 @@ defmodule Sipper.Integration.AsteriskManagedTest do
     assert :ok = Sipper.close(ua)
   end
 
+  test "managed 600 refuses hangup via a second account and keeps the dialog usable" do
+    env = env()
+    {:ok, ua} = Sipper.start_link(account: account(env))
+    {:ok, other} = Sipper.start_link(account: [aor: "sip:other@127.0.0.1"])
+    {:ok, call} = Sipper.call(ua, target(env, "600"), offer: pcmu_offer(1, 40_000))
+    assert_receive {:sipper_call, ^call, {:connected, _}}, 5_000
+    assert {:error, %Sipper.Error{kind: :stale_handle, stage: :bye}} = Sipper.hangup(other, call)
+    assert {:ok, exchange} = Sipper.reoffer(ua, call, pcmu_offer(2, 40_002))
+    assert_receive {:sipper_call, ^call, {:change, _, ^exchange, :committed}}, 5_000
+    assert :ok = Sipper.hangup(ua, call)
+    assert_receive {:sipper_call, ^call, {:ended, :local, {:bye, :confirmed, _}}}, 5_000
+    assert :ok = Sipper.close(ua)
+    assert :ok = Sipper.close(other)
+  end
+
   test "managed registration grants and removes a contact" do
     env = env()
     {:ok, ua} = Sipper.start_link(account: account(env))

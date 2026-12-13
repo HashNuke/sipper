@@ -166,6 +166,56 @@ defmodule Sipper.Protocol.ManagedCallTest do
     assert :ok = Sipper.close(ua)
   end
 
+  test "commands require the live account and exact call handle before any SIP write" do
+    peer = Peer.start(fn request -> handle(request, @offer, :accept) end)
+    remember_contact(peer)
+    {:ok, ua} = Sipper.start_link(account: account(peer), name: :ownership_test_ua)
+    {:ok, other} = Sipper.start_link(account: account(peer))
+    {:ok, call} = Sipper.call(ua, "sip:600@127.0.0.1", offer: @offer)
+    assert_receive {:sipper_call, ^call, {:connected, _}}, 2_000
+
+    for {account, handle} <- [
+          {other, call},
+          {ua, %{call | ref: make_ref()}},
+          {ua, %{call | incarnation: make_ref()}},
+          {ua, %{call | account: other}}
+        ] do
+      assert {:error, %Sipper.Error{kind: :stale_handle, stage: :bye}} =
+               Sipper.hangup(account, handle)
+
+      assert {:error, %Sipper.Error{kind: :stale_handle, stage: :negotiate}} =
+               Sipper.reoffer(account, handle, @changed)
+
+      assert {:error, %Sipper.Error{kind: :stale_handle, stage: :update}} =
+               Sipper.update(account, handle, :confirmed)
+
+      assert {:error, %Sipper.Error{kind: :stale_handle, stage: :refer}} =
+               Sipper.refer(account, handle, "sip:601@127.0.0.1")
+    end
+
+    assert :ok = Sipper.hangup(:ownership_test_ua, call)
+    assert_receive {:sipper_call, ^call, {:ended, :local, {:bye, :confirmed, _}}}, 2_000
+    assert {:error, %Sipper.Error{kind: :stale_handle}} = Sipper.hangup(ua, call)
+    assert Enum.map(Peer.requests(peer), & &1.method) == ["INVITE", "ACK", "BYE"]
+    assert :ok = Sipper.close(ua)
+    assert :ok = Sipper.close(other)
+  end
+
+  test "a retired call process returns a typed error" do
+    peer = Peer.start(fn request -> handle(request, @offer, :accept) end)
+    remember_contact(peer)
+    {:ok, ua} = Sipper.start_link(account: account(peer))
+    {:ok, call} = Sipper.call(ua, "sip:600@127.0.0.1", offer: @offer)
+    assert_receive {:sipper_call, ^call, {:connected, _}}, 2_000
+    assert :ok = Sipper.hangup(ua, call)
+    assert_receive {:sipper_call, ^call, {:ended, _, _}}, 2_000
+    ref = Process.monitor(call.flow)
+    Process.exit(call.flow, :kill)
+    assert_receive {:DOWN, ^ref, :process, _, _}
+    assert {:error, %Sipper.Error{kind: :stale_handle}} = Sipper.hangup(ua, call)
+    assert :ok = Sipper.close(ua)
+  end
+
   test "call crash status omits media and credentials" do
     peer = Peer.start(fn request -> handle(request, @offer, :accept) end)
     remember_contact(peer)
