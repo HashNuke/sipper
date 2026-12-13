@@ -30,7 +30,6 @@ defmodule Sipper.Endpoint do
             acks: %{},
             dialogs: %{},
             nonce_counts: %{},
-            nonce_store: nil,
             handler: nil,
             tls: [],
             tls_reference: nil,
@@ -181,7 +180,6 @@ defmodule Sipper.Endpoint do
       ip: ip,
       advertised: Keyword.get(opts, :advertised),
       port: port,
-      nonce_store: Keyword.get(opts, :nonce_store),
       listen_port: port,
       tls: Keyword.get(opts, :tls, []),
       tls_reference: Keyword.get(opts, :tls_reference),
@@ -300,7 +298,6 @@ defmodule Sipper.Endpoint do
           ip: ip,
           advertised: Keyword.get(opts, :advertised),
           port: bound_port,
-          nonce_store: Keyword.get(opts, :nonce_store),
           user_agent: Keyword.get(opts, :user_agent, "Sipper/0.1"),
           id_source: Keyword.get(opts, :id_source, &default_id/0),
           handler: Keyword.get(opts, :handler),
@@ -1209,26 +1206,6 @@ defmodule Sipper.Endpoint do
     end
   end
 
-  @spec merge_nonce_store(:ets.tid() | nil, map()) :: map()
-  defp merge_nonce_store(nil, counts), do: counts
-
-  defp merge_nonce_store(store, counts) do
-    :ets.foldl(
-      fn {key, value}, acc -> Map.update(acc, key, value, &max(&1, value)) end,
-      counts,
-      store
-    )
-  end
-
-  @spec store_nonce_counts(:ets.tid() | nil, map()) :: :ok
-  defp store_nonce_counts(nil, _counts), do: :ok
-
-  defp store_nonce_counts(store, counts) do
-    Enum.each(counts, fn {key, value} ->
-      :ets.insert(store, {key, value})
-    end)
-  end
-
   @spec auth_context(keyword()) :: map() | nil
   defp auth_context(opts) do
     case opts[:credentials] do
@@ -1240,6 +1217,7 @@ defmodule Sipper.Endpoint do
 
         %{
           credentials: credentials,
+          holder: opts[:credential_holder],
           attempts: attempts,
           counts: counts,
           signed: %{},
@@ -1257,27 +1235,9 @@ defmodule Sipper.Endpoint do
          true <- Enum.any?(effects, &match?({:deliver, ^response}, &1)),
          true <- Message.final_response?(response),
          scope when not is_nil(scope) <- Sipper.Auth.scope(response.status),
-         {:ok, challenge} <-
-           Sipper.Auth.select(
-             Sipper.Auth.challenges(response, scope),
-             auth.credentials,
-             scope
-           ),
-         challenge_key = {scope, challenge.realm},
-         true <- challenge.stale or not MapSet.member?(auth.rejected, challenge_key),
-         :ok <- retry_budget(attempts),
-         counts =
-           Map.merge(auth.counts, state.nonce_counts, fn _key, a, b -> max(a, b) end),
-         counts = merge_nonce_store(state.nonce_store, counts),
-         {:ok, request, counts, _meta} <-
-           Sipper.Auth.retry_request(record.request, response, auth.credentials,
-             branch: new_branch(state),
-             counts: counts,
-             prior: auth.signed,
-             body: record.request.body
-           ),
+         {:ok, request, counts, challenge} <- sign_retry(state, record, response, auth),
          :ok <- check_signed_size(record, request) do
-      store_nonce_counts(state.nonce_store, counts)
+      challenge_key = {scope, challenge.realm}
 
       Enum.each(effects, fn
         {:deliver, _response} -> :ok
@@ -1332,11 +1292,14 @@ defmodule Sipper.Endpoint do
             |> Map.put(key, old_record)
             |> Map.put(new_key, new_record),
           by_ref: Map.put(state.by_ref, new_ref, new_record),
-          nonce_counts: counts
+          nonce_counts: if(auth.holder, do: state.nonce_counts, else: counts)
       }
 
       {:retried, state}
     else
+      {:error, :auth_unavailable} when is_integer(record.options_deadline) ->
+        finish_retry(state, key, record, effects, :auth_unavailable)
+
       {:error, :limit} ->
         finish_retry(state, key, record, effects, :limit)
 
@@ -1350,9 +1313,29 @@ defmodule Sipper.Endpoint do
     end
   end
 
-  @spec retry_budget(non_neg_integer()) :: :ok | {:error, :retry_exhausted}
-  defp retry_budget(attempts) do
-    if Sipper.Auth.retry_allowed?(attempts), do: :ok, else: {:error, :retry_exhausted}
+  @spec sign_retry(t(), map(), Message.t(), map()) :: Sipper.Auth.retry_result()
+  defp sign_retry(state, record, response, %{holder: nil} = auth) do
+    counts = Map.merge(auth.counts, state.nonce_counts, fn _key, a, b -> max(a, b) end)
+
+    Sipper.Auth.checked_retry(
+      record.request,
+      response,
+      auth.credentials,
+      auth,
+      counts,
+      new_branch(state)
+    )
+  end
+
+  defp sign_retry(state, record, response, auth) do
+    Sipper.CredentialHolder.sign_options(
+      auth.holder,
+      record.request,
+      response,
+      auth,
+      new_branch(state),
+      record.options_deadline
+    )
   end
 
   @spec finish_retry(
@@ -1360,7 +1343,7 @@ defmodule Sipper.Endpoint do
           term(),
           map(),
           [Transaction.effect()],
-          :limit | {:auth_exhausted, 401 | 407}
+          :limit | :auth_unavailable | {:auth_exhausted, 401 | 407}
         ) :: {:retried, t()}
   defp finish_retry(state, key, record, effects, event) do
     send(record.pid, {:sipper, record.ref, event})

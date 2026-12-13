@@ -118,6 +118,21 @@ defmodule Sipper.Integration.AsteriskManagedTest do
     assert :ok = Sipper.close(ua)
   end
 
+  test "closing a challenged OPTIONS account retires its credential holder" do
+    env = env()
+    {:ok, ua} = Sipper.start_link(account: account(env))
+    state = :sys.get_state(ua)
+    holder = state.holder
+    ref = Process.monitor(holder)
+    assert {:ok, probe} = Sipper.options(ua, target(env, "600"))
+    assert_receive {:sipper_options, ^probe, {:ok, 200}}, 3_000
+    socket = :sys.get_state(state.endpoint).socket
+    assert {:ok, [send_cnt: sent]} = :inet.getstat(socket, [:send_cnt])
+    assert sent >= 2
+    assert :ok = Sipper.close(ua)
+    assert_receive {:DOWN, ^ref, :process, ^holder, :normal}, 500
+  end
+
   test "managed OPTIONS completes with 200" do
     env = env()
     {:ok, ua} = Sipper.start_link(account: account(env))

@@ -247,10 +247,8 @@ defmodule Sipper.Account do
   @impl true
   @spec init({:config, map()}) :: {:ok, t()} | {:stop, Error.t()}
   def init({:config, config}) do
-    nonce_store = :ets.new(:sipper_nonce_counts, [:public, :set, read_concurrency: true])
-
-    with {:ok, endpoints} <- start_endpoints(config, nonce_store),
-         {:ok, holder} <- start_holder(config.credentials) do
+    with {:ok, endpoints} <- start_endpoints(config),
+         {:ok, holder} <- start_holder(config, endpoints) do
       endpoint = Map.fetch!(endpoints, config.transport)
 
       state =
@@ -278,11 +276,13 @@ defmodule Sipper.Account do
     end
   end
 
-  @spec start_holder([Credential.t()]) :: {:ok, pid() | nil} | {:error, Error.t()}
-  defp start_holder([]), do: {:ok, nil}
+  @spec start_holder(map(), %{transport() => pid()}) :: {:ok, pid() | nil} | {:error, Error.t()}
+  defp start_holder(%{credentials: []}, _endpoints), do: {:ok, nil}
 
-  defp start_holder(credentials) do
-    case CredentialHolder.start(credentials) do
+  defp start_holder(config, endpoints) do
+    proxy = config.outbound_proxy && service_key(URI.to_string(config.outbound_proxy))
+
+    case CredentialHolder.start(config.credentials, Map.values(endpoints), proxy) do
       {:ok, holder} -> {:ok, holder}
       {:error, _reason} -> {:error, Error.new(:auth_unavailable, :admit)}
     end
@@ -547,20 +547,20 @@ defmodule Sipper.Account do
     end
   end
 
-  @spec start_endpoints(map(), :ets.tid()) ::
+  @spec start_endpoints(map()) ::
           {:ok, %{transport() => pid()}} | {:error, Error.t()}
-  defp start_endpoints(config, nonce_store) do
+  defp start_endpoints(config) do
     Enum.reduce_while(config.transports, {:ok, %{}}, fn transport, {:ok, acc} ->
-      case start_endpoint(config, transport, nonce_store) do
+      case start_endpoint(config, transport) do
         {:ok, endpoint} -> {:cont, {:ok, Map.put(acc, transport, endpoint)}}
         {:error, %Error{} = error} -> {:halt, {:error, error}}
       end
     end)
   end
 
-  @spec start_endpoint(map(), transport(), :ets.tid()) ::
+  @spec start_endpoint(map(), transport()) ::
           {:ok, pid()} | {:error, Error.t()}
-  defp start_endpoint(config, transport, nonce_store) do
+  defp start_endpoint(config, transport) do
     endpoint_opts =
       [
         transport: transport,
@@ -571,7 +571,7 @@ defmodule Sipper.Account do
         t4: config.t4
       ] ++
         (config |> Map.take([:tls, :tls_reference, :tls_listen]) |> Map.to_list()) ++
-        [handler: self(), advertised: config.bind.advertised, nonce_store: nonce_store]
+        [handler: self(), advertised: config.bind.advertised]
 
     case Endpoint.start_link(endpoint_opts) do
       {:ok, endpoint} -> {:ok, endpoint}
@@ -1142,6 +1142,11 @@ defmodule Sipper.Account do
     {:noreply, drop_pending(state, ref)}
   end
 
+  defp handle_event(ref, pending, :auth_unavailable, state) do
+    emit(pending, {:error, Error.new(:auth_unavailable, :authenticate)})
+    {:noreply, drop_pending(state, ref)}
+  end
+
   defp handle_event(ref, pending, :limit, state) do
     routes = size_routes(pending.uri, [hd(pending.tried) | pending.candidates], state)
 
@@ -1249,8 +1254,9 @@ defmodule Sipper.Account do
 
   defp filter_credentials(credentials, _uri, _state) when is_list(credentials), do: credentials
 
+  @doc false
   @spec service_key(binary()) :: Credential.service_key() | nil
-  defp service_key(uri_string) do
+  def service_key(uri_string) do
     case URI.parse(uri_string) do
       %URI{} = uri ->
         scheme = if uri.scheme == "sips", do: :sips, else: :sip
@@ -1334,7 +1340,7 @@ defmodule Sipper.Account do
   @spec do_send_options(binary(), nonempty_list(map()), pid(), keyword(), t(), reference(), map()) ::
           {:ok, reference(), map()} | {:error, Error.t()}
   defp do_send_options(uri, [candidate | rest], owner, opts, state, correlation, attempt) do
-    credentials = credentials_for(uri, opts, state)
+    credentials = probe_credentials(uri, opts, state)
     endpoint = Map.get(state.endpoints, candidate.transport, state.endpoint)
 
     request_opts =
@@ -1364,6 +1370,18 @@ defmodule Sipper.Account do
     end
   end
 
+  # Freeze only the eligible descriptors. The holder resolves their secrets
+  # when challenged, with one counter owner for every managed transport.
+  @spec probe_credentials(binary(), keyword(), t()) ::
+          [Credential.t()] | nil | {:error, :auth_unavailable}
+  defp probe_credentials(uri, opts, state) do
+    cond do
+      opts[:auth] == :none or is_nil(state.holder) -> nil
+      not Process.alive?(state.holder) -> {:error, :auth_unavailable}
+      true -> filter_credentials({:ok, state.credentials}, uri, state)
+    end
+  end
+
   @spec credentials_for(binary(), keyword(), t()) :: term()
   defp credentials_for(uri, opts, state) do
     if opts[:auth] == :none do
@@ -1383,6 +1401,7 @@ defmodule Sipper.Account do
       to_uri: uri,
       user: state.user,
       credentials: credentials,
+      credential_holder: state.holder,
       auth_progress: Keyword.get(opts, :auth_progress, {0, %{}}),
       tls_reference: opts[:tls_reference]
     ] ++ carry(opts)
