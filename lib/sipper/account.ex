@@ -940,8 +940,16 @@ defmodule Sipper.Account do
 
       response.status == 503 ->
         pending = note_signed_response(pending, response)
-        pending = Map.put(pending, :suppress_for, retry_after_ms(response) || state.suppress_ttl)
-        retry_or_emit(ref, pending, 503, {:error, sip_error(response, :options)}, state)
+        delay_ms = retry_after_ms(response)
+        pending = Map.put(pending, :suppress_for, delay_ms || state.suppress_ttl)
+
+        error =
+          Error.new(:sip_final, :options,
+            status: 503,
+            retry_after: delay_ms && div(delay_ms + 999, 1_000)
+          )
+
+        retry_or_emit(ref, pending, 503, {:error, error}, state)
 
       response.status in [401, 407] ->
         emit(pending, {:error, auth_error(response, pending, state)})
