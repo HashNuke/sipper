@@ -171,9 +171,7 @@ defmodule Sipper.Protocol.ManagedAccountTest do
       peers
       |> Enum.with_index()
       |> Enum.map(fn {_peer, index} ->
-        {"edge#{index}.example.test", :a} => [
-          %{type: :a, address: {127, 0, 0, 1}, ttl: 60}
-        ]
+        {{"edge#{index}.example.test", :a}, [%{type: :a, address: {127, 0, 0, 1}, ttl: 60}]}
       end)
 
     records =

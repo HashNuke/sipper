@@ -245,7 +245,7 @@ defmodule Sipper.Account do
     retry_or_emit(ref, pending, :transport, {:error, Error.new(:transport, :options)}, state)
   end
 
-  defp handle_event(ref, pending, _other, state) do
+  defp handle_event(ref, _pending, _other, state) do
     {:noreply, drop_pending(state, ref)}
   end
 
