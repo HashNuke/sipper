@@ -87,7 +87,11 @@ defmodule Sipper.Test.DNS do
   end
 
   @spec name_exists?(zone(), binary()) :: boolean()
-  defp name_exists?(zone, domain), do: Enum.any?(Map.keys(zone), &(elem(&1, 0) == domain))
+  defp name_exists?(zone, domain) do
+    Enum.any?(Map.keys(zone), fn {name, _type} ->
+      name == domain or String.ends_with?(name, "." <> domain)
+    end)
+  end
 
   @spec rr(binary(), rr_type(), atom(), zrecord()) :: tuple()
   defp rr(domain, type, class, record) do

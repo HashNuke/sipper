@@ -5,6 +5,8 @@ defmodule Sipper.Account do
 
   use GenServer
 
+  alias Sipper.Discovery.DNS
+
   alias Sipper.{
     Binding,
     BindingFlow,
@@ -266,7 +268,8 @@ defmodule Sipper.Account do
   defp validate_resolver(account, :rfc3263) do
     case Keyword.get(account, :resolver) do
       resolver when is_function(resolver, 2) -> {:ok, resolver}
-      _other -> {:error, Error.new(:invalid_option, :admit, summary: "routing needs resolver")}
+      nil -> {:ok, DNS.resolver()}
+      _other -> {:error, Error.new(:invalid_option, :admit, summary: "invalid resolver")}
     end
   end
 
@@ -417,16 +420,29 @@ defmodule Sipper.Account do
 
   @spec retry_options(reference(), map(), t()) :: {:noreply, t()}
   defp retry_options(ref, pending, state) do
-    [candidate | rest] = pending.candidates
-    opts = Keyword.merge(pending.opts, pending.carry)
+    opts =
+      pending.opts
+      |> Keyword.merge(pending.carry)
+      |> Keyword.put(:credentials, [])
 
+    if System.monotonic_time(:millisecond) >= pending.deadline do
+      emit(pending, {:error, Error.new(:timer_f, :options)})
+      {:noreply, drop_pending(state, ref)}
+    else
+      retry_candidate(ref, pending, pending.candidates, opts, state)
+    end
+  end
+
+  @spec retry_candidate(reference(), map(), [map()], keyword(), t()) :: {:noreply, t()}
+  defp retry_candidate(ref, pending, [candidate | rest], opts, state) do
     case send_options(pending.uri, [candidate | rest], pending.owner, opts, state) do
       {:ok, new_ref, new_pending} ->
         pending = %{
           new_pending
           | probe: pending.probe,
             candidates: rest,
-            tried: [candidate | pending.tried]
+            tried: [candidate | pending.tried],
+            deadline: pending.deadline
         }
 
         state = state |> drop_pending(ref) |> put_pending(new_ref, pending)
@@ -436,6 +452,11 @@ defmodule Sipper.Account do
         emit(pending, {:error, error})
         {:noreply, drop_pending(state, ref)}
     end
+  end
+
+  defp retry_candidate(ref, pending, [], _opts, state) do
+    emit(pending, {:error, Error.new(:no_route, :route)})
+    {:noreply, drop_pending(state, ref)}
   end
 
   @spec send_options(binary(), [map()], pid(), keyword(), t()) ::
@@ -467,7 +488,10 @@ defmodule Sipper.Account do
            tried: [candidate],
            seen_response?: false,
            had_credentials: state.credentials != [],
-           started_at: System.monotonic_time(:millisecond)
+           started_at: System.monotonic_time(:millisecond),
+           deadline:
+             System.monotonic_time(:millisecond) +
+               (opts[:timeout] || 32_000)
          }}
 
       {:error, {:tls_handshake, _reason}} ->
@@ -586,6 +610,9 @@ defmodule Sipper.Account do
         else
           {:ok, supported}
         end
+
+      {:error, :nxdomain} ->
+        {:error, Error.new(:no_route, :route)}
 
       {:error, reason} ->
         {:error, Error.new(reason, :route)}

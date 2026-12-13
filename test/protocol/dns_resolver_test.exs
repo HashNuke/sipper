@@ -80,12 +80,34 @@ defmodule Sipper.Protocol.DNSResolverTest do
            ]
   end
 
-  test "an unknown name is no_route and an empty answer falls back" do
+  test "an empty nonterminal owner is NOERROR and falls through" do
+    {:ok, server} =
+      Sipper.Test.DNS.start_link(%{
+        {"_sip._udp.voice.example.test", :srv} => [
+          {:srv, 0, 1, 5099, "edge.example.test"}
+        ],
+        {"edge.example.test", :a} => [{:a, {127, 0, 0, 1}}]
+      })
+
+    resolver = DNS.resolver(nameservers: [Sipper.Test.DNS.address(server)], timeout: 500)
+
+    assert {:ok, [%{port: 5099, transport: :udp}]} =
+             Discovery.resolve("sip:600@voice.example.test", resolver: resolver)
+
+    assert Sipper.Test.DNS.queries(server) == [
+             {"voice.example.test", :naptr},
+             {"_sip._udp.voice.example.test", :srv},
+             {"edge.example.test", :a},
+             {"edge.example.test", :aaaa}
+           ]
+  end
+
+  test "an unknown name is nxdomain" do
     {:ok, server} = Sipper.Test.DNS.start_link(%{})
 
     resolver = DNS.resolver(nameservers: [Sipper.Test.DNS.address(server)], timeout: 500)
 
-    assert {:error, :no_route} =
+    assert {:error, :nxdomain} =
              Discovery.resolve("sip:600@missing.example.test", resolver: resolver)
   end
 end
