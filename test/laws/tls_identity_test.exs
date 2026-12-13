@@ -4,6 +4,17 @@ defmodule Sipper.Laws.TLSIdentityTest do
 
   alias Sipper.TLS.Identity
 
+  # RFC 5630 §5.1.1. A TLS account must resolve and start only TLS endpoints,
+  # whether TLS was explicit or inferred from the SIPS address of record.
+  laws "managed TLS discovery" do
+    law(only_tls_endpoints(explicit),
+      ensures: Sipper.Account.discovery_transports(:tls, explicit) == [:tls],
+      proof: ~LEAN"""
+      simp [«only_tls_endpoints:ensures/1», Elixir.Sipper.Account.«discovery_transports/2»]
+      """
+    )
+  end
+
   # For every logical target and configured proxy, the route service
   # supplies the TLS identity before any socket or DNS substitution.
   laws "TLS route identity" do

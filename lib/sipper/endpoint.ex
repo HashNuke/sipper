@@ -547,7 +547,8 @@ defmodule Sipper.Endpoint do
   defp redact_status(state) do
     %{
       state
-      | transactions: redact_records(state.transactions),
+      | tls: :redacted,
+        transactions: redact_records(state.transactions),
         by_ref: redact_records(state.by_ref),
         servers: redact_records(state.servers),
         acks: redact_acks(state.acks)
@@ -849,7 +850,7 @@ defmodule Sipper.Endpoint do
         ) :: {{:ok, reference()} | {:error, term()}, t()}
   @spec conn_key(t(), {:inet.ip_address(), :inet.port_number()}, keyword()) ::
           {:inet.ip_address(), :inet.port_number()}
-          | {{:inet.ip_address(), :inet.port_number()}, binary() | nil}
+          | {{:inet.ip_address(), :inet.port_number()}, {binary() | nil, reference() | nil}}
   defp conn_key(%{transport: :tls} = state, destination, opts) do
     {destination, {opts[:tls_reference] || state.tls_reference, state.tls_pool_id}}
   end
