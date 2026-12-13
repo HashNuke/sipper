@@ -853,6 +853,86 @@ defmodule Sipper.Protocol.SIPServerDiscoveryTest do
     refute_received {:query, "voice.example.test", :a}
   end
 
+  test "invalid address octets or negative TTLs fail closed as dns_unavailable" do
+    invalid_a =
+      resolver(%{
+        {"voice.example.test", :naptr} => {:error, :nodata},
+        {"_sip._udp.voice.example.test", :srv} => [srv(0, 0, 5060, "edge.example.test")],
+        {"_sip._tcp.voice.example.test", :srv} => {:error, :nodata},
+        {"edge.example.test", :a} => [
+          %{type: :a, address: {999, 0, 0, 1}, ttl: 60}
+        ],
+        {"edge.example.test", :aaaa} => {:error, :nodata}
+      })
+
+    assert {:error, :dns_unavailable} =
+             Discovery.resolve("sip:600@voice.example.test", resolver: invalid_a)
+
+    invalid_ttl =
+      resolver(%{
+        {"voice.example.test", :naptr} => {:error, :nodata},
+        {"_sip._udp.voice.example.test", :srv} => [srv(0, 0, 5060, "edge.example.test")],
+        {"_sip._tcp.voice.example.test", :srv} => {:error, :nodata},
+        {"edge.example.test", :a} => [%{type: :a, address: {192, 0, 2, 1}, ttl: -1}],
+        {"edge.example.test", :aaaa} => {:error, :nodata}
+      })
+
+    assert {:error, :dns_unavailable} =
+             Discovery.resolve("sip:600@voice.example.test", resolver: invalid_ttl)
+  end
+
+  test "a malformed resolver result cannot become absence or be hidden by a usable sibling" do
+    valid_v6 = aaaa({0, 0, 0, 0, 0, 0, 0, 1})
+
+    for malformed <- [
+          {:ok, [a({999, 0, 0, 1})]},
+          {:ok, [valid_v6]},
+          {:ok, [a({127, 0, 0, 1}) | :invalid_tail]},
+          {:ok, []},
+          {:ok, [%{type: :a, address: nil, ttl: 30}]},
+          {:ok, [%{a({127, 0, 0, 1}) | ttl: -1}]},
+          {:error, :unknown},
+          :invalid
+        ] do
+      resolve = fn
+        _, :a -> malformed
+        _, :aaaa -> {:ok, [valid_v6]}
+      end
+
+      assert {:error, :dns_unavailable} =
+               Discovery.resolve("sip:600@voice.example.test:5060", resolver: resolve)
+    end
+  end
+
+  test "mandatory NAPTR fields and 16-bit ordering fields are validated before selection" do
+    valid = naptr(0, 0, "SIP+D2U", "_sip._udp.voice.example.test")
+
+    for bad <- [Map.delete(valid, :flags), %{valid | order: 65_536}, %{valid | preference: -1}] do
+      resolve = resolver(%{{"voice.example.test", :naptr} => [bad]})
+
+      assert {:error, :dns_unavailable} =
+               Discovery.resolve("sip:600@voice.example.test", resolver: resolve)
+    end
+  end
+
+  test "malformed SRV records fail closed but a zero-port root target denies service" do
+    uri = "sip:600@voice.example.test;transport=udp"
+    key = {"_sip._udp.voice.example.test", :srv}
+
+    for bad <- [
+          srv(65_536, 1, 5060, "edge.test"),
+          srv(1, 65_536, 5060, "edge.test"),
+          srv(1, 0, 0, "edge.test"),
+          srv(1, 0, 5060, "bad..test")
+        ] do
+      assert {:error, :dns_unavailable} =
+               Discovery.resolve(uri, resolver: resolver(%{key => [bad]}))
+    end
+
+    assert {:error, :no_route} =
+             Discovery.resolve(uri, resolver: resolver(%{key => [srv(0, 0, 0, ".")]}))
+  end
+
   @spec resolver(map(), pid() | nil) :: Discovery.resolver()
   defp resolver(records, parent \\ nil) do
     fn name, type ->

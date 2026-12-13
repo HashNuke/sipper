@@ -42,8 +42,8 @@ defmodule Sipper.Discovery do
           required(:ttl) => non_neg_integer()
         }
   @type record :: naptr() | srv() | address()
-  @type resolver ::
-          (name(), rr_type() -> {:ok, [record()]} | {:error, :nodata | :nxdomain | :temporary})
+  @type answer :: {:ok, nonempty_list(record())} | {:error, :nodata | :nxdomain | :temporary}
+  @type resolver :: (name(), rr_type() -> answer())
   @type draw :: (non_neg_integer() -> integer())
 
   @type candidate :: %{
@@ -126,6 +126,7 @@ defmodule Sipper.Discovery do
     end
   catch
     {__MODULE__, :question_limit} -> {:error, :dns_unavailable}
+    {__MODULE__, :invalid_answer} -> {:error, :dns_unavailable}
   end
 
   # One counter per resolve/2, shared by every branch of this lookup.
@@ -135,36 +136,135 @@ defmodule Sipper.Discovery do
     counter = :atomics.new(1, [])
 
     fn name, type ->
-      count = :atomics.add_get(counter, 1, 1)
-
-      if within_budget?(:questions, count) do
-        bounded_question(resolver, name, type, deadline)
-      else
-        throw({__MODULE__, :question_limit})
-      end
+      check_questions!(:atomics.add_get(counter, 1, 1))
+      result = bounded_question(resolver, name, type, deadline, counter)
+      check_questions!(:atomics.get(counter, 1))
+      result
     end
+  end
+
+  @spec check_questions!(non_neg_integer()) :: :ok | no_return()
+  defp check_questions!(count) do
+    if within_budget?(:questions, count), do: :ok, else: throw({__MODULE__, :question_limit})
   end
 
   # API-001: one question gets at most 2,000 ms and the whole resolution at
   # most 5,000 ms, both clipped to the operation deadline. A worker crash or
   # timeout is a temporary resolver error.
-  @spec bounded_question(resolver(), binary(), rr_type(), integer()) :: term()
-  defp bounded_question(resolver, name, type, deadline) do
+  @spec bounded_question(resolver(), binary(), rr_type(), integer(), reference()) :: answer()
+  defp bounded_question(resolver, name, type, deadline, counter) do
     remaining = deadline - System.monotonic_time(:millisecond)
 
     if remaining <= 0 do
       {:error, :temporary}
     else
-      task = Task.async(fn -> resolver.(name, type) end)
+      task =
+        Task.async(fn ->
+          # A fresh worker owns exactly one resolver invocation. The private
+          # counter lets the OTP adapter charge CNAME follow-ups without
+          # changing resolver/2 or touching shared VM resolver settings.
+          Process.put({__MODULE__, :question_counter}, counter)
+          resolver.(name, type)
+        end)
+
       timeout = min(@question_timeout_ms, remaining)
 
       case Task.yield(task, timeout) || Task.shutdown(task, :brutal_kill) do
-        {:ok, result} -> result
+        {:ok, result} -> validate_answer(result, type)
         {:exit, _reason} -> {:error, :temporary}
         nil -> {:error, :temporary}
       end
     end
   end
+
+  @doc false
+  @spec reserve_alias_question?() :: boolean()
+  def reserve_alias_question? do
+    case Process.get({__MODULE__, :question_counter}) do
+      nil -> true
+      counter -> within_budget?(:questions, :atomics.add_get(counter, 1, 1))
+    end
+  end
+
+  # Invalid resolver output is a failure of the whole operation. Only a
+  # genuine temporary lookup failure may be masked by a usable sibling.
+  @spec validate_answer(term(), rr_type()) :: answer()
+  defp validate_answer({:error, reason} = result, _type)
+       when reason in [:nodata, :nxdomain, :temporary], do: result
+
+  defp validate_answer({:ok, [_ | _] = records} = result, type) do
+    if valid_records?(records, type),
+      do: result,
+      else: throw({__MODULE__, :invalid_answer})
+  end
+
+  defp validate_answer(_result, _type), do: throw({__MODULE__, :invalid_answer})
+
+  @spec valid_records?(term(), rr_type()) :: boolean()
+  defp valid_records?([], _type), do: true
+
+  defp valid_records?([record | rest], type),
+    do: valid_record?(type, record) and valid_records?(rest, type)
+
+  defp valid_records?(_improper, _type), do: false
+
+  @spec valid_record?(rr_type(), term()) :: boolean()
+  defp valid_record?(:a, %{type: :a, address: address, ttl: ttl}),
+    do: valid_ttl?(ttl) and :inet.is_ipv4_address(address)
+
+  defp valid_record?(:aaaa, %{type: :aaaa, address: address, ttl: ttl}),
+    do: valid_ttl?(ttl) and :inet.is_ipv6_address(address)
+
+  defp valid_record?(:srv, %{
+         type: :srv,
+         priority: p,
+         weight: w,
+         port: port,
+         target: target,
+         ttl: ttl
+       }) do
+    valid_ttl?(ttl) and u16?(p) and u16?(w) and u16?(port) and
+      (target == "." or (port > 0 and valid_name?(target)))
+  end
+
+  defp valid_record?(:naptr, %{
+         type: :naptr,
+         ttl: ttl,
+         order: order,
+         preference: pref,
+         flags: flags,
+         services: services,
+         regexp: regexp,
+         replacement: replacement
+       }) do
+    valid_ttl?(ttl) and u16?(order) and u16?(pref) and
+      Enum.all?([flags, services, regexp], &(is_binary(&1) and byte_size(&1) <= 255)) and
+      is_binary(replacement)
+  end
+
+  defp valid_record?(_type, _record), do: false
+
+  @spec valid_ttl?(term()) :: boolean()
+  defp valid_ttl?(ttl), do: ttl in 0..2_147_483_647
+
+  @spec u16?(term()) :: boolean()
+  defp u16?(value), do: is_integer(value) and valid_u16?(value)
+
+  @doc false
+  @spec valid_u16?(integer()) :: boolean()
+  def valid_u16?(n), do: n >= 0 and n <= 65_535
+
+  @spec valid_name?(term()) :: boolean()
+  defp valid_name?(name) when is_binary(name) do
+    bare = String.replace_suffix(name, ".", "")
+
+    byte_size(bare) in 1..253 and
+      Enum.all?(String.split(bare, "."), fn label ->
+        byte_size(label) in 1..63 and Regex.match?(~r/\A[a-zA-Z0-9_][-a-zA-Z0-9_]*\z/, label)
+      end)
+  end
+
+  defp valid_name?(_name), do: false
 
   @spec resolution_deadline(keyword()) :: integer()
   defp resolution_deadline(opts) do
@@ -716,7 +816,7 @@ defmodule Sipper.Discovery do
   defp valid_replacement?("."), do: false
 
   defp valid_replacement?(replacement),
-    do: is_binary(replacement) and String.trim(replacement) != ""
+    do: valid_name?(replacement)
 
   @spec naptr_transport(naptr()) :: transport() | nil
   defp naptr_transport(%{services: services}) do

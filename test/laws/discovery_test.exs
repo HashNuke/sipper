@@ -4,6 +4,37 @@ defmodule Sipper.Laws.DiscoveryTest do
 
   alias Sipper.Discovery
 
+  # RFC 2181 §5.4.1. Additional data may supply a missing terminal
+  # address only through a CNAME learned from the answer section.
+  laws "alias authority" do
+    law(direct_answer_wins(alias_present),
+      ensures: Discovery.DNS.use_additional?(alias_present, true) == false,
+      proof: ~LEAN"""
+      simp [«direct_answer_wins:ensures/1», Elixir.Sipper.Discovery.DNS.«use_additional?/2»]
+      """
+    )
+
+    law(missing_answer_requires_alias(alias_present),
+      ensures: Discovery.DNS.use_additional?(alias_present, false) == alias_present,
+      proof: ~LEAN"""
+      simp [«missing_answer_requires_alias:ensures/1», Elixir.Sipper.Discovery.DNS.«use_additional?/2»]
+      """
+    )
+  end
+
+  # RFC 2782 and RFC 3403 §4.1 use unsigned, two-octet ordering fields.
+  laws "record validation" do
+    law(ordering_field(n),
+      requires: is_integer(n),
+      ensures: Discovery.valid_u16?(n) == (n >= 0 and n <= 65_535),
+      proof: ~LEAN"""
+      simp [«ordering_field:ensures/1», Elixir.Sipper.Discovery.«valid_u16?/1»,
+        Erlang.erlang.«==/2», Erlang.erlang.«=</2», Erlang.erlang.«>=/2»]
+      split <;> simp_all
+      """
+    )
+  end
+
   # API-001 counts actual resolver invocations and deduplicated destinations
   # per resolution. The limits are local policy for RFC 3263 §§4.1–4.2.
   laws "discovery capacity" do
