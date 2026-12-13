@@ -85,8 +85,8 @@ defmodule Sipper.Protocol.SIPDigestAuthenticationTest do
     requests = TestLoopbackPeer.requests(peer) |> Enum.filter(&(&1.method == "OPTIONS"))
     assert length(requests) == 3
     request = List.last(requests)
-    assert Message.get(request, "Authorization") != nil
-    assert Message.get(request, "Proxy-Authorization") != nil
+    assert Message.get(request, "Authorization") =~ "nc=00000001"
+    assert Message.get(request, "Proxy-Authorization") =~ "nc=00000002"
   end
 
   test "a repeated non-stale 401 stops at the retry budget" do
@@ -172,6 +172,7 @@ defmodule Sipper.Protocol.SIPDigestAuthenticationTest do
   test "a challenged INVITE keeps its Completed transaction for duplicate 401 ACK replay" do
     challenge = challenge("lab", "nonce-invite")
     {:ok, agent} = Agent.start_link(fn -> nil end)
+    {:ok, port_agent} = Agent.start_link(fn -> 0 end)
 
     peer =
       TestLoopbackPeer.start(fn request ->
@@ -183,7 +184,9 @@ defmodule Sipper.Protocol.SIPDigestAuthenticationTest do
 
           {"INVITE", value} ->
             if Digest.verify(value, @origin, "INVITE", request.request_uri, challenge: challenge) do
-              Message.response(request, 200, "OK", [{"Contact", "<sip:600@127.0.0.1:15060>"}])
+              Message.response(request, 200, "OK", [
+                {"Contact", "<sip:600@127.0.0.1:#{Agent.get(port_agent, & &1)}>"}
+              ])
               |> Message.put("To", "<sip:600@127.0.0.1>;tag=peer")
             else
               challenge_response(request, 401, "WWW-Authenticate", challenge)
@@ -194,6 +197,7 @@ defmodule Sipper.Protocol.SIPDigestAuthenticationTest do
         end
       end)
 
+    Agent.update(port_agent, fn _ -> peer.port end)
     {:ok, client} = Client.start_link(ip: {127, 0, 0, 1})
 
     {:ok, ref} =
@@ -218,7 +222,7 @@ defmodule Sipper.Protocol.SIPDigestAuthenticationTest do
     assert Enum.count(requests, &(&1.method == "INVITE")) == 2
 
     acks = Enum.filter(requests, &(&1.method == "ACK"))
-    assert length(acks) == 2
+    assert length(acks) == 3
 
     assert Enum.count(acks, &(Message.top_via_branch(&1) == Message.top_via_branch(first_ack))) ==
              2

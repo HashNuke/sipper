@@ -19,6 +19,7 @@ defmodule Sipper.TestLoopbackPeer do
              | Sipper.Message.t()
              | {:raw, binary()}
              | {:replies, [Sipper.Message.t() | {:raw, binary()}]}
+             | {:replies, [Sipper.Message.t() | {:raw, binary()}], handler()}
              | {:reply, Sipper.Message.t() | nil, handler()})
 
   @type t :: %__MODULE__{

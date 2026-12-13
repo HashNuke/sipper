@@ -20,6 +20,8 @@ defmodule Sipper.Client do
           | {:authentication_challenge, Sipper.Message.t()}
           | {:timeout, atom()}
           | {:transport_error, term()}
+          | {:missing_answer, map()}
+          | {:answer_required, map()}
 
   @spec start_link(keyword()) :: GenServer.on_start()
   defdelegate start_link(opts \\ []), to: Endpoint
@@ -454,13 +456,20 @@ defmodule Sipper.Client do
         response_event(client, ref, state, response, status, opts)
 
       {:ok, {:timeout, reason}} ->
-        rollback_error(state, ref, {:timeout, reason})
+        {:ok, _state} = Sipper.OfferAnswer.reject(state, ref)
+        cancel = cancel(client, ref)
+        {:error, {:timeout, %{reason: reason, ref: ref, cancel: cancel}}}
 
       {:ok, {:transport_error, reason}} ->
         rollback_error(state, ref, {:transport_error, reason})
 
       {:ok, event} ->
         {:error, {:unexpected, event}}
+
+      {:error, :timeout} ->
+        {:ok, _state} = Sipper.OfferAnswer.reject(state, ref)
+        cancel = cancel(client, ref)
+        {:error, {:timeout, %{reason: :local_deadline, ref: ref, cancel: cancel}}}
 
       {:error, reason} ->
         {:error, reason}
@@ -475,12 +484,8 @@ defmodule Sipper.Client do
           integer(),
           keyword()
         ) :: {:ok, map()} | {:needs_answer, map()} | {:error, error()}
-  defp response_event(client, ref, state, response, 180, opts) do
-    if opts[:on_provisional], do: opts[:on_provisional].(response, ref)
-    wait_for_answer(client, ref, state, opts)
-  end
-
   defp response_event(client, ref, state, response, status, opts) when status < 200 do
+    if status == 180 and opts[:on_provisional], do: opts[:on_provisional].(response, ref)
     body = Sipper.Message.body(response)
 
     state =
@@ -522,7 +527,7 @@ defmodule Sipper.Client do
       body == "" and opts[:body] == nil ->
         finish_call(client, ref, state, response, nil, nil, opts)
 
-      body != "" and opts[:body] == nil ->
+      body != "" and opts[:body] == nil and Sipper.OfferAnswer.session_body?(content_type) ->
         delayed_answer(client, ref, state, response, body, content_type, opts)
 
       state.agreed != nil ->
@@ -536,12 +541,17 @@ defmodule Sipper.Client do
   defp handle_success(client, ref, %{pending: %{direction: :local}} = state, response, opts) do
     body = Sipper.OfferAnswer.body(response)
     content_type = Sipper.Message.get(response, "Content-Type")
-    answer_body = Sipper.OfferAnswer.early_answer(state, Sipper.Message.to_tag(response)) || body
 
-    if answer_body == "" do
+    {answer_body, answer_type} =
+      case Sipper.OfferAnswer.early_answer(state, Sipper.Message.to_tag(response)) do
+        {early_body, early_type} -> {early_body, early_type}
+        nil -> {body, content_type}
+      end
+
+    if answer_body == "" or not Sipper.OfferAnswer.session_body?(answer_type) do
       reject_success(client, ref, state, response, opts, :missing_answer)
     else
-      case Sipper.OfferAnswer.accept_answer(state, ref, answer_body, content_type) do
+      case Sipper.OfferAnswer.accept_answer(state, ref, answer_body, answer_type) do
         {:ok, state, answer, _status} ->
           finish_call(client, ref, state, response, nil, answer, opts)
 
@@ -555,10 +565,12 @@ defmodule Sipper.Client do
     do: {:error, :offer_already_pending}
 
   defp reject_success(client, ref, state, response, opts, reason) do
+    {:ok, rolled_back} = Sipper.OfferAnswer.reject(state, ref)
+
     case ack(client, ref, response, body: opts[:answer] || "", content_type: "application/sdp") do
       {:ok, %{dialog: dialog}} ->
         _ = bye(client, dialog)
-        {:error, {reason, %{ref: ref, response: response, offer_answer: state}}}
+        {:error, {reason, %{ref: ref, response: response, offer_answer: rolled_back}}}
 
       {:error, error} ->
         {:error, error}

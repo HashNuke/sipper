@@ -118,6 +118,9 @@ defmodule Sipper.Protocol.DialogTest do
     assert {:ok, response} = Client.await(ref, 2_000)
     assert {:ok, %{ack: ack}} = Client.ack(client, ref, response)
 
+    assert {:ok, %{ack: replayed}} = Client.ack(client, ref, response)
+    assert Message.encode(replayed) == Message.encode(ack)
+
     branch = Message.top_via_branch(ack)
     assert String.starts_with?(branch, "z9hG4bK")
     assert branch != Message.top_via_branch(TestLoopbackPeer.requests(peer) |> hd())
@@ -130,7 +133,7 @@ defmodule Sipper.Protocol.DialogTest do
       TestLoopbackPeer.requests(peer)
       |> Enum.filter(&(&1.method == "ACK"))
 
-    assert length(acks) == 2
+    assert length(acks) == 3
     assert Enum.all?(acks, &(Message.top_via_branch(&1) == branch))
     assert Enum.all?(acks, &(Message.encode(&1) == Message.encode(ack)))
   end
@@ -176,7 +179,7 @@ defmodule Sipper.Protocol.DialogTest do
     assert {:ok, _} = Client.ack(client, ref, response)
     assert map_size(:sys.get_state(client).acks) == 1
 
-    Process.sleep(700)
+    Process.sleep(1500)
     assert :sys.get_state(client).acks == %{}
 
     before = TestLoopbackPeer.requests(peer) |> Enum.count(&(&1.method == "ACK"))
@@ -184,6 +187,36 @@ defmodule Sipper.Protocol.DialogTest do
     Process.sleep(100)
     after_count = TestLoopbackPeer.requests(peer) |> Enum.count(&(&1.method == "ACK"))
     assert after_count == before
+  end
+
+  test "an oversized ACK send error installs neither dialog nor cache" do
+    {:ok, agent} = Agent.start_link(fn -> 0 end)
+
+    peer =
+      TestLoopbackPeer.start(fn request ->
+        Message.response(request, 200, "OK", [
+          {"Contact", "<sip:600@127.0.0.1:#{Agent.get(agent, & &1)}>"}
+        ])
+        |> Message.put("To", "<sip:600@127.0.0.1>;tag=peer")
+      end)
+
+    Agent.update(agent, fn _ -> peer.port end)
+    {:ok, client} = Client.start_link(ip: {127, 0, 0, 1})
+
+    {:ok, ref} =
+      Client.invite(client, "sip:600@127.0.0.1:#{peer.port}", from_uri: "sip:a@127.0.0.1")
+
+    assert {:ok, response} = Client.await(ref, 1_000)
+
+    assert {:error, {:transport_error, _reason}} =
+             Client.ack(client, ref, response, body: String.duplicate("a", 66_000))
+
+    state = :sys.get_state(client)
+    assert state.acks == %{}
+    assert state.dialogs == %{}
+
+    assert {:ok, %{ack: ack}} = Client.ack(client, ref, response)
+    assert Message.get(ack, "CSeq") == "1 ACK"
   end
 
   defp invite_request do

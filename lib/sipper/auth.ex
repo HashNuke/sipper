@@ -126,45 +126,116 @@ defmodule Sipper.Auth do
          {:ok, challenge} <- select(challenges(response, scope), credentials, scope),
          scoped_credentials = credentials_for(credentials, scope, challenge.realm),
          true <- scoped_credentials != [] do
-      counts = opts[:counts] || %{}
-      key = {scope, challenge.realm, challenge.nonce}
-      cnonce = opts[:cnonce] || :crypto.strong_rand_bytes(16) |> Base.encode16(case: :lower)
-      body = opts[:body] || request.body
-
-      with {:ok, nc} <- Digest.next_nonce_count(Map.get(counts, key, 0)),
-           counts <- bound_counts(counts, key),
-           "Digest " <> _ = value <-
-             Digest.authorization(
-               challenge,
-               scoped_credentials,
-               request.method,
-               request.request_uri,
-               cnonce: cnonce,
-               nc: nc,
-               body: body
-             ) do
-        new_request =
-          request
-          |> increment_cseq()
-          |> replace_via_branch(opts[:branch])
-          |> put_auth_header(scope, value)
-
-        meta = %{scope: scope, challenge: challenge, nc: nc, cnonce: cnonce, key: key}
-        {:ok, new_request, Map.put(counts, key, nc), meta}
-      end
+      retry_with_challenge(request, credentials, scoped_credentials, scope, challenge, opts)
     else
       {:error, reason} -> {:error, reason}
       nil -> {:error, :no_challenge}
     end
   end
 
-  @spec bound_counts(map(), {atom(), binary(), binary()}) :: map()
-  defp bound_counts(counts, key) do
-    if Map.has_key?(counts, key) do
+  @spec retry_with_challenge(
+          Sipper.Message.t(),
+          term(),
+          [map()],
+          atom(),
+          Sipper.Digest.t(),
+          keyword()
+        ) ::
+          {:ok, Sipper.Message.t(), map(), map()} | {:error, term()}
+  defp retry_with_challenge(request, credentials, scoped_credentials, scope, challenge, opts) do
+    counts = opts[:counts] || %{}
+    key = {scope, challenge.realm, challenge.nonce}
+    cnonce = opts[:cnonce] || :crypto.strong_rand_bytes(16) |> Base.encode16(case: :lower)
+    body = opts[:body] || request.body
+
+    with {:ok, nc} <- Digest.next_nonce_count(Map.get(counts, key, 0)),
+         "Digest " <> _ = value <-
+           Digest.authorization(
+             challenge,
+             scoped_credentials,
+             request.method,
+             request.request_uri,
+             cnonce: cnonce,
+             nc: nc,
+             body: body
+           ) do
+      new_request =
+        request
+        |> increment_cseq()
+        |> replace_via_branch(opts[:branch])
+        |> put_auth_header(scope, value)
+
+      counts = Map.put(counts, key, nc)
+      prior = opts[:prior] || %{}
+
+      with {:ok, new_request, counts} <-
+             resign_prior(new_request, prior, credentials, counts, body, scope) do
+        protected =
+          [
+            key
+            | Enum.map(prior, fn {prior_scope, prior_challenge} ->
+                {prior_scope, prior_challenge.realm, prior_challenge.nonce}
+              end)
+          ]
+          |> MapSet.new()
+
+        counts = bound_counts(counts, protected)
+        meta = %{scope: scope, challenge: challenge, nc: nc, cnonce: cnonce, key: key}
+        {:ok, new_request, counts, meta}
+      end
+    end
+  end
+
+  @spec bound_counts(map(), MapSet.t()) :: map()
+  defp bound_counts(counts, protected) do
+    excess = max(map_size(counts) - 64, 0)
+
+    removable =
       counts
+      |> Map.keys()
+      |> Enum.reject(&MapSet.member?(protected, &1))
+
+    Map.drop(counts, Enum.take(removable, excess))
+  end
+
+  @spec resign_prior(Sipper.Message.t(), map(), term(), map(), binary(), atom()) ::
+          {:ok, Sipper.Message.t(), map()} | {:error, atom()}
+  defp resign_prior(request, prior, credentials, counts, body, current_scope) do
+    Enum.reduce_while(prior, {:ok, request, counts}, fn entry, {:ok, acc, counts} ->
+      case resign_one(entry, acc, counts, credentials, body, current_scope) do
+        {:ok, acc, counts} -> {:cont, {:ok, acc, counts}}
+        {:error, reason} -> {:halt, {:error, reason}}
+      end
+    end)
+  end
+
+  defp resign_one(
+         {scope, challenge},
+         request,
+         counts,
+         credentials,
+         body,
+         current_scope
+       ) do
+    if scope == current_scope do
+      {:ok, request, counts}
     else
-      excess = max(map_size(counts) - 63, 0)
-      Map.drop(counts, Enum.take(Map.keys(counts), excess))
+      key = {scope, challenge.realm, challenge.nonce}
+
+      with {:ok, nc} <- Digest.next_nonce_count(Map.get(counts, key, 0)),
+           scoped = credentials_for(credentials, scope, challenge.realm),
+           true <- scoped != [],
+           "Digest " <> _ = value <-
+             Digest.authorization(challenge, scoped, request.method, request.request_uri,
+               cnonce: :crypto.strong_rand_bytes(16) |> Base.encode16(case: :lower),
+               nc: nc,
+               body: body
+             ) do
+        {:ok, put_auth_header(request, scope, value), Map.put(counts, key, nc)}
+      else
+        {:error, reason} -> {:error, reason}
+        _ -> {:error, :no_credential_for_realm}
+      end
     end
   end
 

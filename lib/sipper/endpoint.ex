@@ -56,7 +56,7 @@ defmodule Sipper.Endpoint do
   end
 
   @spec ack(GenServer.server(), reference(), Sipper.Message.t(), keyword()) ::
-          {:ok, map()} | {:error, atom()}
+          {:ok, map()} | {:error, atom() | {:transport_error, term()}}
   def ack(endpoint, invite_ref, response, opts) do
     GenServer.call(endpoint, {:ack, invite_ref, response, opts, self()}, 5_000)
   end
@@ -144,23 +144,15 @@ defmodule Sipper.Endpoint do
     with {:ok, record} <- Map.fetch(state.by_ref, invite_ref),
          :ok <- valid_ack(record, response) do
       dialog = Dialog.from_response(record.request, response)
-      via = "SIP/2.0/UDP #{format_host(state.ip)}:#{state.port};rport;branch=#{new_branch(state)}"
-      ack = Sipper.Ack.build(dialog, record.request, opts, via)
-      route_target = Dialog.routing(dialog).destination
+      key = Sipper.Ack.key(response)
 
-      case resolve_uri(route_target) do
-        {:ok, destination} ->
-          send_datagram(state, destination, ack)
-          key = Sipper.Ack.key(response)
-          state = put_in(state.acks[key], {ack, destination})
+      case Map.get(state.acks, key) do
+        nil ->
+          {result, state} = build_and_send_ack(state, record, dialog, response, opts, key)
+          {:reply, result, state}
 
-          state =
-            put_in(state.dialogs[{dialog.call_id, dialog.local_tag, dialog.remote_tag}], dialog)
-
-          {:reply, {:ok, %{dialog: dialog, ack: ack}}, state}
-
-        {:error, reason} ->
-          {:reply, {:error, reason}, state}
+        cached ->
+          cached_ack_reply(state, dialog, cached)
       end
     else
       :error -> {:reply, {:error, :unknown_transaction}, state}
@@ -318,6 +310,38 @@ defmodule Sipper.Endpoint do
   defp remove_dialog(state, dialog) do
     key = {dialog.call_id, dialog.local_tag, dialog.remote_tag}
     %{state | dialogs: Map.delete(state.dialogs, key)}
+  end
+
+  defp cached_ack_reply(state, dialog, {ack, destination}) do
+    case send_datagram(state, destination, ack) do
+      :ok -> {:reply, {:ok, %{dialog: dialog, ack: ack}}, state}
+      {:error, reason} -> {:reply, {:error, {:transport_error, reason}}, state}
+    end
+  end
+
+  defp build_and_send_ack(state, record, dialog, _response, opts, key) do
+    via = "SIP/2.0/UDP #{format_host(state.ip)}:#{state.port};rport;branch=#{new_branch(state)}"
+    ack = Sipper.Ack.build(dialog, record.request, opts, via)
+    route_target = Dialog.routing(dialog).destination
+
+    case resolve_uri(route_target) do
+      {:ok, destination} ->
+        case send_datagram(state, destination, ack) do
+          :ok ->
+            state = put_in(state.acks[key], {ack, destination})
+
+            state =
+              put_in(state.dialogs[{dialog.call_id, dialog.local_tag, dialog.remote_tag}], dialog)
+
+            {{:ok, %{dialog: dialog, ack: ack}}, state}
+
+          {:error, reason} ->
+            {{:error, {:transport_error, reason}}, state}
+        end
+
+      {:error, reason} ->
+        {{:error, reason}, state}
+    end
   end
 
   # -- client requests ------------------------------------------------------
@@ -567,6 +591,7 @@ defmodule Sipper.Endpoint do
           credentials: credentials,
           attempts: 0,
           counts: %{},
+          signed: %{},
           rejected: MapSet.new()
         }
     end
@@ -593,6 +618,7 @@ defmodule Sipper.Endpoint do
            Sipper.Auth.retry_request(record.request, response, auth.credentials,
              branch: new_branch(state),
              counts: counts,
+             prior: auth.signed,
              body: record.request.body
            ) do
       Enum.each(effects, fn
@@ -616,7 +642,13 @@ defmodule Sipper.Endpoint do
         | tx: tx,
           request: request,
           timer_refs: %{},
-          auth: %{auth | attempts: attempts + 1, counts: counts, rejected: rejected}
+          auth: %{
+            auth
+            | attempts: attempts + 1,
+              counts: counts,
+              rejected: rejected,
+              signed: Map.put(auth.signed, scope, challenge)
+          }
       }
 
       new_record = sync_timers(new_record)

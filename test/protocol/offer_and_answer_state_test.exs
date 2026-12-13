@@ -59,16 +59,19 @@ defmodule Sipper.Protocol.OfferAndAnswerStateTest do
   end
 
   test "INVITE and 200 exchange opaque SDP without interpretation" do
+    {:ok, agent} = Agent.start_link(fn -> 0 end)
+
     peer =
       TestLoopbackPeer.start(fn request ->
         Message.response(request, 200, "OK", [
-          {"Contact", "<sip:600@127.0.0.1:#{peer_port(request)}>"},
+          {"Contact", "<sip:600@127.0.0.1:#{Agent.get(agent, & &1)}>"},
           {"Content-Type", "application/sdp"}
         ])
         |> Message.put("To", "<sip:600@127.0.0.1>;tag=peer")
         |> Message.set_body(@answer, "application/sdp")
       end)
 
+    Agent.update(agent, fn _ -> peer.port end)
     {:ok, client} = Client.start_link(ip: {127, 0, 0, 1})
 
     assert {:ok, call} =
@@ -149,7 +152,7 @@ defmodule Sipper.Protocol.OfferAndAnswerStateTest do
     assert Message.body(context.response) == @answer
     assert {:ok, call} = Client.answer(client, context.ref, context.response, @offer)
 
-    Process.sleep(300)
+    Process.sleep(1000)
     acks = TestLoopbackPeer.requests(peer) |> Enum.filter(&(&1.method == "ACK"))
     assert [ack] = acks
     assert Message.body(ack) == @offer
@@ -161,6 +164,7 @@ defmodule Sipper.Protocol.OfferAndAnswerStateTest do
 
   test "the first session description in 183 is kept over a later 200 body" do
     early = String.replace(@answer, "50000", "51000")
+    {:ok, agent} = Agent.start_link(fn -> 0 end)
 
     peer =
       TestLoopbackPeer.start(fn request ->
@@ -174,7 +178,7 @@ defmodule Sipper.Protocol.OfferAndAnswerStateTest do
 
           ok =
             Message.response(request, 200, "OK", [
-              {"Contact", "<sip:600@127.0.0.1:15060>"},
+              {"Contact", "<sip:600@127.0.0.1:#{Agent.get(agent, & &1)}>"},
               {"Content-Type", "application/sdp"}
             ])
             |> Message.put("To", "<sip:600@127.0.0.1>;tag=peer")
@@ -186,6 +190,7 @@ defmodule Sipper.Protocol.OfferAndAnswerStateTest do
         end
       end)
 
+    Agent.update(agent, fn _ -> peer.port end)
     {:ok, client} = Client.start_link(ip: {127, 0, 0, 1})
 
     assert {:ok, call} =
@@ -201,6 +206,7 @@ defmodule Sipper.Protocol.OfferAndAnswerStateTest do
 
   test "a 183 from another To tag does not answer the 200 leg" do
     early = String.replace(@answer, "50000", "51000")
+    {:ok, agent} = Agent.start_link(fn -> 0 end)
 
     peer =
       TestLoopbackPeer.start(fn request ->
@@ -214,7 +220,7 @@ defmodule Sipper.Protocol.OfferAndAnswerStateTest do
 
           ok =
             Message.response(request, 200, "OK", [
-              {"Contact", "<sip:600@127.0.0.1:15060>"},
+              {"Contact", "<sip:600@127.0.0.1:#{Agent.get(agent, & &1)}>"},
               {"Content-Type", "application/sdp"}
             ])
             |> Message.put("To", "<sip:600@127.0.0.1>;tag=peer")
@@ -226,6 +232,7 @@ defmodule Sipper.Protocol.OfferAndAnswerStateTest do
         end
       end)
 
+    Agent.update(agent, fn _ -> peer.port end)
     {:ok, client} = Client.start_link(ip: {127, 0, 0, 1})
 
     assert {:ok, call} =
@@ -270,10 +277,122 @@ defmodule Sipper.Protocol.OfferAndAnswerStateTest do
              )
 
     assert context.ref != nil
-    Process.sleep(100)
-    methods = TestLoopbackPeer.requests(peer) |> Enum.map(& &1.method)
-    assert "ACK" in methods
-    assert "BYE" in methods
+
+    wait_until(
+      fn ->
+        methods = TestLoopbackPeer.requests(peer) |> Enum.map(& &1.method)
+        "ACK" in methods and "BYE" in methods
+      end,
+      40
+    )
+  end
+
+  test "early SDP bytes and type stay paired even when the 200 body is text" do
+    early = String.replace(@answer, "50000", "51500")
+    {:ok, agent} = Agent.start_link(fn -> 0 end)
+
+    peer =
+      TestLoopbackPeer.start(fn request ->
+        if request.method == "INVITE" do
+          ringing =
+            Message.response(request, 180, "Ringing", [
+              {"Content-Type", "application/sdp; charset=UTF-8"}
+            ])
+            |> Message.put("To", "<sip:600@127.0.0.1>;tag=peer")
+            |> Message.set_body(early, "application/sdp; charset=UTF-8")
+
+          later =
+            Message.response(request, 183, "Session Progress", [
+              {"Content-Type", "application/sdp"}
+            ])
+            |> Message.put("To", "<sip:600@127.0.0.1>;tag=peer")
+            |> Message.set_body(String.replace(early, "51500", "51600"), "application/sdp")
+
+          ok =
+            Message.response(request, 200, "OK", [
+              {"Contact", "<sip:600@127.0.0.1:#{Agent.get(agent, & &1)}>"},
+              {"Content-Type", "text/plain"}
+            ])
+            |> Message.put("To", "<sip:600@127.0.0.1>;tag=peer")
+            |> Message.set_body("not a session description", "text/plain")
+
+          {:replies, [ringing, later, ok], fn _ -> nil end}
+        else
+          nil
+        end
+      end)
+
+    Agent.update(agent, fn _ -> peer.port end)
+    {:ok, client} = Client.start_link(ip: {127, 0, 0, 1})
+
+    assert {:ok, call} =
+             Client.dial(client, "sip:600@127.0.0.1:#{peer.port}",
+               from_uri: "sip:sipper@127.0.0.1",
+               body: @offer,
+               content_type: "application/sdp"
+             )
+
+    assert call.answer == early
+    assert call.offer_answer.agreed_content_type =~ "application/sdp"
+  end
+
+  test "rollback clears early answers before the next offer with the same tag" do
+    state = OfferAnswer.new(:dialog)
+    {:ok, state} = OfferAnswer.offer(state, :exchange, @offer)
+    state = OfferAnswer.note_early(state, "peer", @answer, "application/sdp")
+    assert OfferAnswer.early_answer(state, "peer") == {@answer, "application/sdp"}
+
+    {:ok, state} = OfferAnswer.reject(state, :exchange)
+    assert OfferAnswer.early_answer(state, "peer") == nil
+    {:ok, state} = OfferAnswer.offer(state, :exchange, @offer)
+    assert OfferAnswer.early_answer(state, "peer") == nil
+  end
+
+  test "a dial timeout after 180 keeps the ref and can ACK and end a late 200" do
+    {:ok, agent} = Agent.start_link(fn -> 0 end)
+    {:ok, invite_agent} = Agent.start_link(fn -> nil end)
+
+    peer =
+      TestLoopbackPeer.start(fn request ->
+        case request.method do
+          "INVITE" ->
+            Agent.update(invite_agent, fn _ -> request end)
+
+            Message.response(request, 180, "Ringing", [])
+            |> Message.put("To", "<sip:600@127.0.0.1>;tag=peer")
+
+          "BYE" ->
+            Message.response(request, 200, "OK", [])
+
+          _ ->
+            nil
+        end
+      end)
+
+    Agent.update(agent, fn _ -> peer.port end)
+    {:ok, client} = Client.start_link(ip: {127, 0, 0, 1}, t1: 5)
+
+    assert {:error, {:timeout, %{ref: ref, cancel: {:ok, _cancel_ref}}}} =
+             Client.dial(client, "sip:600@127.0.0.1:#{peer.port}",
+               from_uri: "sip:sipper@127.0.0.1",
+               timeout: 60
+             )
+
+    invite = Agent.get(invite_agent, & &1)
+
+    response =
+      Message.response(invite, 200, "OK", [
+        {"Contact", "<sip:600@127.0.0.1:#{peer.port}>"},
+        {"Content-Type", "application/sdp"}
+      ])
+      |> Message.put("To", "<sip:600@127.0.0.1>;tag=peer")
+      |> Message.set_body(@answer, "application/sdp")
+
+    :ok = TestLoopbackPeer.send_message(peer, response)
+    assert {:ok, %{status: 200} = late} = await_final(ref)
+    assert {:ok, %{dialog: dialog}} = Client.ack(client, ref, late)
+    {:ok, bye_ref} = Client.bye(client, dialog)
+    assert {:ok, %{status: 200}} = await_final(bye_ref)
   end
 
   test "a rejected change leaves the prior negotiation intact" do
@@ -293,6 +412,28 @@ defmodule Sipper.Protocol.OfferAndAnswerStateTest do
              )
 
     assert response.status == 488
+  end
+
+  defp wait_until(fun, 0), do: assert(fun.())
+
+  defp wait_until(fun, attempts) do
+    if fun.() do
+      true
+    else
+      Process.sleep(50)
+      wait_until(fun, attempts - 1)
+    end
+  end
+
+  defp await_final(ref, attempts \\ 40)
+  defp await_final(_ref, 0), do: {:error, :timeout}
+
+  defp await_final(ref, attempts) do
+    case Client.await_event(ref, 1_000) do
+      {:ok, {:response, %{status: status} = response}} when status >= 200 -> {:ok, response}
+      {:ok, {:response, _provisional}} -> await_final(ref, attempts - 1)
+      other -> other
+    end
   end
 
   defp peer_port(request) do

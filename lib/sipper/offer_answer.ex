@@ -94,7 +94,8 @@ defmodule Sipper.OfferAnswer do
           | pending: nil,
             agreed: answer,
             agreed_content_type: content_type,
-            last: %{exchange_id: exchange_id, body: answer}
+            last: %{exchange_id: exchange_id, body: answer},
+            early: %{}
         }
 
         {:ok, state, answer, :applied}
@@ -159,7 +160,7 @@ defmodule Sipper.OfferAnswer do
   @spec reject(t(), term()) :: {:ok, t()} | {:error, term()}
   def reject(%__MODULE__{} = state, exchange_id) do
     case state.pending do
-      %{exchange_id: ^exchange_id} -> {:ok, %{state | pending: nil}}
+      %{exchange_id: ^exchange_id} -> {:ok, %{state | pending: nil, early: %{}}}
       %{exchange_id: other} -> {:error, {:unrelated_answer, other}}
       nil -> {:ok, state}
     end
@@ -178,22 +179,30 @@ defmodule Sipper.OfferAnswer do
   def note_early(%__MODULE__{} = state, nil, _body, _content_type), do: state
 
   def note_early(%__MODULE__{} = state, to_tag, body, content_type) do
-    if body != "" and session_body?(content_type, body) do
-      %{state | early: Map.put(state.early, to_tag, {body, content_type})}
-    else
-      state
+    cond do
+      body == "" -> state
+      Map.has_key?(state.early, to_tag) -> state
+      not session_body?(content_type) -> state
+      true -> %{state | early: Map.put(state.early, to_tag, {body, content_type})}
     end
   end
 
-  @doc "Returns the provisional session description for a To tag."
-  @spec early_answer(t(), binary() | nil) :: binary() | nil
-  def early_answer(%__MODULE__{early: early}, to_tag),
-    do: early |> Map.get(to_tag) |> then(&(&1 && elem(&1, 0)))
+  @doc "Returns the provisional session description and type for a To tag."
+  @spec early_answer(t(), binary() | nil) :: {binary(), binary() | nil} | nil
+  def early_answer(%__MODULE__{early: early}, to_tag), do: Map.get(early, to_tag)
 
-  defp session_body?(nil, body), do: String.starts_with?(body, "v=")
+  @doc "True when the content type is application/sdp, ignoring parameters."
+  @spec session_body?(binary() | nil) :: boolean()
+  def session_body?(nil), do: false
 
-  defp session_body?(content_type, _body),
-    do: String.starts_with?(String.downcase(content_type), "application/sdp")
+  def session_body?(content_type) do
+    content_type
+    |> String.split(";", parts: 2)
+    |> hd()
+    |> String.trim()
+    |> String.downcase()
+    |> Kernel.==("application/sdp")
+  end
 
   @doc "Compares an exchange identity against the pending one."
   @spec matching_exchange?(term(), term()) :: boolean()
