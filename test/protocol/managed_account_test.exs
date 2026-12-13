@@ -111,6 +111,20 @@ defmodule Sipper.Protocol.ManagedAccountTest do
     assert is_pid(ua)
   end
 
+  test "invalid fixed sockets are rejected before formatting or binding" do
+    for socket <- [
+          {{127, 0, 0}, 5060},
+          {{127, 0, 0, 256}, 5060},
+          {{-1, 0, 0, 1}, 5060},
+          {{0, 0, 0, 0, 0, 0, 0, 65_536}, 5060},
+          {{127, 0, 0, 1}, 0},
+          {{127, 0, 0, 1}, 65_536}
+        ] do
+      assert {:error, %Error{kind: :invalid_option, stage: :admit}} =
+               Sipper.start_link(account: [aor: "sip:600@voice.example.test", next_hop: socket])
+    end
+  end
+
   test "invalid account configuration is rejected before binding" do
     assert {:error, %Error{kind: :invalid_option}} = Sipper.start_link(account: [])
   end
