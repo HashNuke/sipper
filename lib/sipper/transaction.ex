@@ -279,7 +279,7 @@ defmodule Sipper.Transaction do
   end
 
   defp invite_pending(tx, %Message{status: status} = response) when status in 300..699 do
-    timer_d = if tx.reliable, do: 0, else: max(32_000, 64 * tx.t1)
+    timer_d = timer_d(tx.reliable, tx.t1)
     timers = tx.timers |> Map.delete(:a) |> Map.delete(:b) |> Map.put(:d, timer_d)
     ack = Message.ack_for_non_2xx(tx.request, response)
     tx = %{tx | state: :completed, timers: timers, last_response: response, last_ack: ack}
@@ -536,6 +536,11 @@ defmodule Sipper.Transaction do
   @spec put_unless_zero(map(), atom(), non_neg_integer()) :: map()
   defp put_unless_zero(map, _key, 0), do: map
   defp put_unless_zero(map, key, value), do: Map.put(map, key, value)
+
+  @doc "Timer D duration from RFC 3261 section 17.1.1.2."
+  @spec timer_d(boolean(), pos_integer()) :: non_neg_integer()
+  def timer_d(true, _t1), do: 0
+  def timer_d(false, t1), do: max(32_000, 64 * t1)
 
   @doc "The number of milliseconds a timer should wait from now."
   @spec timeout_ms(t(), atom()) :: non_neg_integer()
