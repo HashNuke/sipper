@@ -101,6 +101,24 @@ defmodule Sipper.Laws.AccountTest do
     )
   end
 
+  # RFC 3261 §8.1.2 and API-000. A direct proxy's socket override must
+  # survive selection exactly, but never override secure route refusal.
+  laws "direct proxy sockets" do
+    law(secure_refusal_wins(hop),
+      ensures: Account.proxy_socket(true, hop) == :refuse,
+      proof: ~LEAN"""
+      simp [«secure_refusal_wins:ensures/1», Elixir.Sipper.Account.«proxy_socket/2»]
+      """
+    )
+
+    law(allowed_route_preserves_pin(ip, port),
+      ensures: Account.proxy_socket(false, {ip, port}) == {ip, port},
+      proof: ~LEAN"""
+      simp [«allowed_route_preserves_pin:ensures/2», Elixir.Sipper.Account.«proxy_socket/2»]
+      """
+    )
+  end
+
   # Input domain: any boolean secure-request flag and any transport security.
   # Expected result: a secure request is refused on a plaintext transport and
   # allowed on a secure one; a plain request is never refused by this rule.

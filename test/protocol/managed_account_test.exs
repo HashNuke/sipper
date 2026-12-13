@@ -446,22 +446,49 @@ defmodule Sipper.Protocol.ManagedAccountTest do
     assert :ok = Sipper.close(ua)
   end
 
+  test "a direct fixed socket replaces only the address of the configured proxy" do
+    logical = Peer.start(fn request -> Message.response(request, 404, "Unexpected") end)
+    pinned = Peer.start(fn request -> Message.response(request, 200, "OK") end)
+    target = "sip:600@origin.example.test"
+    proxy = "sip:127.0.0.1:#{logical.port}"
+
+    {:ok, ua} = Sipper.start_link(account: direct_account(pinned, outbound_proxy: proxy))
+    assert {:ok, probe} = Sipper.options(ua, target)
+    assert_receive {:sipper_options, ^probe, result}, 2_000
+    assert result == {:ok, 200}
+    assert [%Message{request_uri: ^target}] = Peer.requests(pinned)
+    assert Peer.requests(logical) == []
+    assert :ok = Sipper.close(ua)
+  end
+
+  test "a pinned UDP hop cannot bypass a secure proxy" do
+    peer = Peer.start(fn request -> Message.response(request, 200, "OK") end)
+    account = direct_account(peer, outbound_proxy: "sips:edge.example.test")
+    {:ok, ua} = Sipper.start_link(account: account)
+
+    assert {:error, %Error{kind: :secure_route_required, stage: :admit}} =
+             Sipper.options(ua, "sip:600@origin.example.test")
+
+    assert Peer.requests(peer) == []
+    assert :ok = Sipper.close(ua)
+  end
+
   test "a configured outbound proxy receives the request instead of the target hop" do
     proxy = Peer.start(fn request -> Message.response(request, 200, "OK") end)
     target = Peer.start(fn request -> Message.response(request, 200, "OK") end)
+    target_uri = "sip:600@127.0.0.1:#{target.port}"
 
     {:ok, ua} =
       Sipper.start_link(
         account: [
           aor: "sip:600@127.0.0.1",
-          next_hop: {target.ip, target.port},
           outbound_proxy: "sip:127.0.0.1:#{proxy.port}"
         ]
       )
 
-    assert {:ok, probe} = Sipper.options(ua, "sip:600@127.0.0.1")
+    assert {:ok, probe} = Sipper.options(ua, target_uri)
     assert_receive {:sipper_options, ^probe, {:ok, 200}}, 2_000
-    assert [_request] = Peer.requests(proxy)
+    assert [%Message{request_uri: ^target_uri}] = Peer.requests(proxy)
     assert Peer.requests(target) == []
   end
 
