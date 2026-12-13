@@ -765,6 +765,13 @@ defmodule Sipper.Account do
     end
   end
 
+  # RFC 5630 §§3.1.4 and 5.1.1. Explicit TCP on SIPS still requires TLS.
+  # Select the secure policy error before checking ordinary URI overrides.
+  @doc false
+  @spec sips_transport_allowed?(transport(), boolean()) :: boolean()
+  def sips_transport_allowed?(_transport, true), do: false
+  def sips_transport_allowed?(transport, false), do: Identity.secure_route?(true, transport)
+
   @spec transport_override_error(URI.t(), t()) :: Error.t() | nil
   defp transport_override_error(parsed, state) do
     case uri_param(parsed, "transport") do
@@ -774,11 +781,11 @@ defmodule Sipper.Account do
       "tls" ->
         Error.new(:invalid_target, :admit, summary: "transport=tls is not a URI parameter")
 
-      "tcp" when parsed.scheme == "sips" ->
-        if :tls in state.supported do
+      value when parsed.scheme == "sips" and value in ["tcp", "udp"] ->
+        if sips_transport_allowed?(state.transport, value == "udp") do
           nil
         else
-          Error.new(:invalid_option, :admit, summary: "transport conflicts with the account")
+          Error.new(:secure_route_required, :admit)
         end
 
       value when value in ["udp", "tcp"] ->

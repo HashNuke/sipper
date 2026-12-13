@@ -6,6 +6,33 @@ defmodule Sipper.Protocol.TLSProfileTest do
   @service "sips:600@voice.example.test"
   @account [aor: @service, transport: :tls]
 
+  test "an explicit SIPS TCP target requires a TLS account before any route" do
+    for transport <- [:udp, :tcp] do
+      account = [aor: "sip:600@voice.example.test", transport: transport]
+      {:ok, ua} = Sipper.start_link(account: account, observer: self())
+
+      assert {:error, %Error{kind: :secure_route_required, stage: :admit, correlation: ref}} =
+               Sipper.options(ua, @service <> ";transport=tcp")
+
+      assert is_reference(ref)
+      refute_received {:route, _, _, _}
+      assert :ok = Sipper.close(ua)
+    end
+  end
+
+  test "a UDP parameter conflicts with SIPS before direct or discovered routing" do
+    for routing <- [:direct, :rfc3263] do
+      {:ok, ua} = Sipper.start_link(account: @account ++ [routing: routing], observer: self())
+
+      assert {:error, %Error{kind: :secure_route_required, stage: :admit, correlation: ref}} =
+               Sipper.options(ua, @service <> ";transport=UDP")
+
+      assert is_reference(ref)
+      refute_received {:route, _, _, _}
+      assert :ok = Sipper.close(ua)
+    end
+  end
+
   test "outbound TLS cannot configure a listener or silently use plaintext" do
     for opts <- [
           @account ++ [tls: [trust: :system], tls_listen: []],

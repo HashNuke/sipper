@@ -172,6 +172,22 @@ defmodule Sipper.Integration.AsteriskManagedTest do
     assert_receive {:sipper_registration, ^binding, {:ended, :removed}}, 5_000
   end
 
+  test "a leased UDP account refuses SIPS TCP without sending to the fixed hop" do
+    env = env()
+    {:ok, ua} = Sipper.start_link(account: account(env))
+    {:ok, probe} = Sipper.options(ua, target(env, "600"))
+    assert_receive {:sipper_options, ^probe, {:ok, 200}}, 3_000
+    socket = :sys.get_state(:sys.get_state(ua).endpoint).socket
+    assert {:ok, [send_cnt: before]} = :inet.getstat(socket, [:send_cnt])
+    assert before > 0
+
+    uri = "sips:600@voice.example.test;transport=tcp"
+    result = Sipper.options(ua, uri)
+    assert {:ok, [send_cnt: ^before]} = :inet.getstat(socket, [:send_cnt])
+    assert {:error, %Sipper.Error{kind: :secure_route_required, stage: :admit}} = result
+    assert :ok = Sipper.close(ua)
+  end
+
   defp account(env) do
     {:ok, ip} = :inet.parse_address(String.to_charlist(env.host))
 

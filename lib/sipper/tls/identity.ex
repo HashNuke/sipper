@@ -95,8 +95,7 @@ defmodule Sipper.TLS.Identity do
   at this reducer.
   """
   @spec secure_route?(boolean(), Sipper.Discovery.transport()) :: boolean()
-  def secure_route?(true, :tls), do: true
-  def secure_route?(true, _transport), do: false
+  def secure_route?(true, transport), do: transport == :tls
   def secure_route?(false, _transport), do: true
 
   @spec plain_cert(binary() | tuple()) :: tuple()
