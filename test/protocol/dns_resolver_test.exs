@@ -123,7 +123,8 @@ defmodule Sipper.Protocol.DNSResolverTest do
              {"voice.example.test", :naptr},
              {"_sip._udp.voice.example.test", :srv},
              {"edge.example.test", :a},
-             {"edge.example.test", :aaaa}
+             {"edge.example.test", :aaaa},
+             {"_sip._tcp.voice.example.test", :srv}
            ]
   end
 

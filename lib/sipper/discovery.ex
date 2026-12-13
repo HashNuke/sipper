@@ -56,7 +56,7 @@ defmodule Sipper.Discovery do
         }
 
   @type error ::
-          :no_route | :dns_unavailable | :nxdomain | :invalid_target | :secure_route_required
+          :no_route | :dns_unavailable | :invalid_target | :secure_route_required | :nxdomain
   @type retry_reason :: :timer_b | :timer_f | :transport | 503
 
   @default_supported [:udp, :tcp, :tls]
@@ -70,6 +70,11 @@ defmodule Sipper.Discovery do
   @spec candidate_allowed?(boolean(), boolean()) :: boolean()
   def candidate_allowed?(true, secure_transport?), do: secure_transport?
   def candidate_allowed?(false, _secure_transport?), do: true
+
+  @doc false
+  @spec secure_transport_conflict?(boolean(), boolean()) :: boolean()
+  def secure_transport_conflict?(true, true), do: true
+  def secure_transport_conflict?(_secure_request?, _plaintext_transport?), do: false
 
   @doc "True when a response or provisional was received on the attempt."
   @spec eligible_failure?(retry_reason()) :: boolean()
@@ -85,8 +90,9 @@ defmodule Sipper.Discovery do
   """
   @spec retry_after_failure?(boolean(), retry_reason()) :: boolean()
   def retry_after_failure?(_response_seen?, 503), do: true
+  def retry_after_failure?(_response_seen?, :transport), do: true
 
-  def retry_after_failure?(false, reason) when reason in [:timer_b, :timer_f, :transport],
+  def retry_after_failure?(false, reason) when reason in [:timer_b, :timer_f],
     do: true
 
   def retry_after_failure?(_response_seen?, _reason), do: false
@@ -105,25 +111,24 @@ defmodule Sipper.Discovery do
     with %URI{} = uri <- URI.parse(uri_string),
          {:ok, config} <- config(uri, opts),
          {:ok, candidates, temporary?} <- resolve_uri(uri, config) do
-      candidates |> secure_filter(config.secure?) |> finish(temporary?)
+      finish(candidates, temporary?)
     else
       nil -> {:error, :invalid_target}
       {:error, reason} -> {:error, reason}
     end
   end
 
-  @spec secure_filter([candidate()], boolean()) :: [candidate()]
-  defp secure_filter(candidates, true), do: Enum.filter(candidates, & &1.secure?)
-  defp secure_filter(candidates, false), do: candidates
-
   @spec finish([candidate()], boolean()) :: {:ok, [candidate()]} | {:error, error()}
-  defp finish(candidates, temporary?) do
-    candidates = Enum.uniq_by(candidates, &{&1.transport, &1.address, &1.port})
+  defp finish([], true), do: {:error, :dns_unavailable}
+  defp finish([], false), do: {:error, :no_route}
 
-    case candidates do
-      [] -> if temporary?, do: {:error, :dns_unavailable}, else: {:error, :no_route}
-      candidates -> {:ok, candidates}
-    end
+  defp finish(candidates, _temporary?) do
+    unique =
+      Enum.uniq_by(candidates, fn candidate ->
+        {candidate.transport, candidate.address, candidate.port}
+      end)
+
+    {:ok, unique}
   end
 
   @spec config(URI.t(), keyword()) :: {:ok, map()} | {:error, error()}
@@ -138,45 +143,55 @@ defmodule Sipper.Discovery do
       |> Enum.uniq()
 
     draw = opts[:draw] || fn sum -> :rand.uniform(sum + 1) - 1 end
-    transport = explicit_transport(uri)
-
-    with :ok <- validate_resolver(resolver),
-         :ok <- validate_transport(uri, transport),
-         :ok <- validate_secure(uri, transport, supported) do
-      {:ok,
-       %{
-         resolver: resolver,
-         draw: draw,
-         supported: supported,
-         transport: transport,
-         secure?: uri.scheme == "sips",
-         host: target_host(uri),
-         port: uri.port
-       }}
-    end
+    validate_config(uri, resolver, explicit_transport(uri), supported, draw)
   end
 
-  @spec validate_resolver(term()) :: :ok | {:error, error()}
-  defp validate_resolver(resolver) when is_function(resolver, 2), do: :ok
-  defp validate_resolver(_resolver), do: {:error, :invalid_target}
+  @spec validate_config(URI.t(), term(), transport() | nil | :invalid, [transport()], draw()) ::
+          {:ok, map()} | {:error, error()}
+  defp validate_config(_uri, resolver, _transport, _supported, _draw)
+       when not is_function(resolver, 2),
+       do: {:error, :invalid_target}
 
-  @spec validate_transport(URI.t(), transport() | nil | :invalid) :: :ok | {:error, error()}
-  defp validate_transport(_uri, :invalid), do: {:error, :invalid_target}
-  defp validate_transport(%URI{scheme: "sip"}, :tls), do: {:error, :invalid_target}
-  defp validate_transport(_uri, _transport), do: :ok
+  defp validate_config(_uri, _resolver, :invalid, _supported, _draw),
+    do: {:error, :invalid_target}
 
-  @spec validate_secure(URI.t(), transport() | nil | :invalid, [transport()]) ::
-          :ok | {:error, error()}
-  defp validate_secure(%URI{scheme: scheme}, _transport, _supported) when scheme != "sips",
-    do: :ok
-
-  defp validate_secure(%URI{}, transport, supported) do
+  defp validate_config(uri, resolver, transport, supported, draw) do
     cond do
-      :tls not in supported -> {:error, :secure_route_required}
-      transport != nil and transport != :tls -> {:error, :secure_route_required}
-      true -> :ok
+      transport == :tls ->
+        # RFC 5630 section 5.1.1: TLS is a transport policy, not a URI parameter.
+        {:error, :invalid_target}
+
+      transport != nil and transport not in supported ->
+        {:error, :invalid_target}
+
+      param(uri, "maddr") != nil ->
+        {:error, :invalid_target}
+
+      secure_scheme_error(uri.scheme, transport, supported) != nil ->
+        {:error, secure_scheme_error(uri.scheme, transport, supported)}
+
+      true ->
+        {:ok,
+         %{
+           resolver: resolver,
+           draw: draw,
+           supported: supported,
+           transport: transport,
+           secure?: uri.scheme == "sips",
+           host: target_host(uri),
+           port: uri.port
+         }}
     end
   end
+
+  @spec secure_scheme_error(binary(), transport() | nil, [transport()]) :: error() | nil
+  defp secure_scheme_error("sips", :udp, _supported), do: :secure_route_required
+
+  defp secure_scheme_error("sips", _transport, supported) do
+    if :tls in supported, do: nil, else: :secure_route_required
+  end
+
+  defp secure_scheme_error(_scheme, _transport, _supported), do: nil
 
   @spec target_host(URI.t()) :: binary()
   defp target_host(%URI{} = uri) do
@@ -221,32 +236,43 @@ defmodule Sipper.Discovery do
   @spec resolve_uri(URI.t(), map()) :: {:ok, [candidate()], boolean()} | {:error, error()}
   defp resolve_uri(%URI{} = uri, config) do
     cond do
-      URI.ip(uri) != nil ->
-        resolve_literal(uri, config)
-
-      config.port != nil ->
-        addresses(uri, config, config.transport || preferred_transport(uri, config), config.port)
-
-      config.transport != nil ->
-        resolve_explicit(uri, config)
-
-      true ->
-        resolve_naptr(uri, config)
+      URI.ip(uri) != nil -> literal_uri(uri, config)
+      config.port != nil -> explicit_port_uri(uri, config)
+      config.transport != nil -> explicit_transport_uri(uri, config)
+      true -> resolve_naptr(uri, config)
     end
   end
 
-  @spec resolve_literal(URI.t(), map()) :: {:ok, [candidate()], boolean()}
-  defp resolve_literal(%URI{} = uri, config) do
-    transport = config.transport || preferred_transport(uri, config)
-    port = config.port || default_port(transport)
-    {:ok, [candidate(transport, uri.host, URI.ip(uri), port, 0)], false}
+  @spec literal_uri(URI.t(), map()) :: {:ok, [candidate()], boolean()} | {:error, error()}
+  defp literal_uri(uri, config) do
+    case config.transport || preferred_transport(uri.scheme, config.supported) do
+      nil ->
+        {:error, :no_route}
+
+      transport ->
+        port = config.port || default_port(transport)
+
+        {:ok, [candidate(wire_transport(uri.scheme, transport), uri.host, URI.ip(uri), port, 0)],
+         false}
+    end
   end
 
-  @spec resolve_explicit(URI.t(), map()) :: {:ok, [candidate()], boolean()} | {:error, error()}
-  defp resolve_explicit(%URI{} = uri, config) do
+  @spec explicit_port_uri(URI.t(), map()) ::
+          {:ok, [candidate()], boolean()} | {:error, error()}
+  defp explicit_port_uri(uri, config) do
+    case config.transport || preferred_transport(uri.scheme, config.supported) do
+      nil -> {:error, :no_route}
+      transport -> addresses(uri, config, wire_transport(uri.scheme, transport), config.port)
+    end
+  end
+
+  @spec explicit_transport_uri(URI.t(), map()) ::
+          {:ok, [candidate()], boolean()} | {:error, error()}
+  defp explicit_transport_uri(uri, config) do
     case resolve_srv(uri, config, config.transport) do
       {:ok, [], false, false} ->
-        addresses(uri, config, config.transport, default_port(config.transport))
+        transport = wire_transport(uri.scheme, config.transport)
+        addresses(uri, config, transport, default_port(transport))
 
       {:ok, found, temporary?, _denied?} ->
         {:ok, found, temporary?}
@@ -263,26 +289,19 @@ defmodule Sipper.Discovery do
   defp resolve_naptr(%URI{} = uri, config) do
     case config.resolver.(config.host, :naptr) do
       {:ok, records} ->
-        applicable =
+        naptrs =
           records
           |> Enum.filter(
             &(match?(%{type: :naptr}, &1) and
                 naptr_applicable?(&1, uri.scheme, config.supported))
           )
+          |> Enum.sort_by(&{&1.order, &1.preference})
 
-        case applicable do
-          [] ->
-            resolve_srv_fallback(uri, config)
-
-          _records ->
-            lowest = applicable |> Enum.map(& &1.order) |> Enum.min()
-
-            selected =
-              applicable
-              |> Enum.filter(&(&1.order == lowest))
-              |> Enum.sort_by(&{&1.order, &1.preference})
-
-            resolve_naptr_records(config, selected)
+        if naptrs == [] do
+          resolve_srv_fallback(uri, config)
+        else
+          lowest = naptrs |> Enum.map(& &1.order) |> Enum.min()
+          resolve_naptr_records(config, Enum.filter(naptrs, &(&1.order == lowest)))
         end
 
       {:error, :temporary} ->
@@ -291,7 +310,7 @@ defmodule Sipper.Discovery do
       {:error, :nxdomain} ->
         {:error, :nxdomain}
 
-      {:error, _nodata} ->
+      {:error, :nodata} ->
         resolve_srv_fallback(uri, config)
     end
   end
@@ -301,7 +320,7 @@ defmodule Sipper.Discovery do
   defp resolve_naptr_records(config, naptrs) do
     {candidates, temporary?} =
       Enum.reduce(naptrs, {[], false}, fn naptr, {acc, temp?} ->
-        case resolve_srv_name(naptr.replacement, naptr_transport(naptr), config, naptr.ttl) do
+        case resolve_srv_name(naptr.replacement, naptr_transport(naptr), config) do
           {:ok, found, found_temp?, _found_denied?} -> {acc ++ found, temp? or found_temp?}
           :denied -> {acc, temp?}
           {:error, :temporary} -> {acc, true}
@@ -336,7 +355,7 @@ defmodule Sipper.Discovery do
   defp resolve_transports(_uri, _config, [], [], _temporary?, true), do: {:error, :no_route}
 
   defp resolve_transports(uri, config, [], [], false, false) do
-    transport = preferred_transport(uri, config)
+    transport = default_transport(uri.scheme)
     addresses(uri, config, transport, default_port(transport))
   end
 
@@ -344,99 +363,125 @@ defmodule Sipper.Discovery do
     do: {:ok, found, temporary?}
 
   defp resolve_transports(uri, config, [transport | rest], found, temporary?, denied?) do
-    case resolve_srv(uri, config, transport) do
-      {:ok, [], found_temp?, found_denied?} ->
-        resolve_transports(
-          uri,
-          config,
-          rest,
-          found,
-          temporary? or found_temp?,
-          denied? or found_denied?
-        )
+    result = resolve_srv(uri, config, transport)
+    continue_transports(uri, config, rest, found, temporary?, denied?, result)
+  end
 
-      {:ok, records, found_temp?, _found_denied?} ->
-        {:ok, found ++ records, temporary? or found_temp?}
+  @spec continue_transports(
+          URI.t(),
+          map(),
+          [transport()],
+          [candidate()],
+          boolean(),
+          boolean(),
+          term()
+        ) :: {:ok, [candidate()], boolean()} | {:error, error()}
+  defp continue_transports(uri, config, rest, found, temp?, denied?, {:ok, [], ft, fd}) do
+    resolve_transports(uri, config, rest, found, temp? or ft, denied? or fd)
+  end
 
-      :denied ->
-        resolve_transports(uri, config, rest, found, temporary?, true)
+  defp continue_transports(uri, config, rest, found, temp?, denied?, {:ok, records, ft, fd}) do
+    resolve_transports(uri, config, rest, found ++ records, temp? or ft, denied? or fd)
+  end
 
-      {:error, :temporary} ->
-        resolve_transports(uri, config, rest, found, true, denied?)
-    end
+  defp continue_transports(uri, config, rest, found, temp?, _denied?, :denied) do
+    resolve_transports(uri, config, rest, found, temp?, true)
+  end
+
+  defp continue_transports(uri, config, rest, found, _temp?, denied?, {:error, :no_route}) do
+    resolve_transports(uri, config, rest, found, false, denied?)
+  end
+
+  defp continue_transports(uri, config, rest, found, _temp?, denied?, {:error, :temporary}) do
+    resolve_transports(uri, config, rest, found, true, denied?)
   end
 
   @spec resolve_srv(URI.t(), map(), transport()) ::
           {:ok, [candidate()], boolean(), boolean()} | :denied | {:error, :temporary}
   defp resolve_srv(%URI{} = uri, config, transport) do
-    resolve_srv_name(
-      "#{srv_service(uri.scheme, transport)}.#{config.host}",
-      transport,
-      config,
-      nil
-    )
+    name = "#{srv_service(uri.scheme, transport)}.#{config.host}"
+    resolve_srv_name(name, wire_transport(uri.scheme, transport), config)
   end
 
-  @spec resolve_srv_name(binary(), transport(), map(), non_neg_integer() | nil) ::
+  @spec resolve_srv_name(binary(), transport(), map()) ::
           {:ok, [candidate()], boolean(), boolean()} | :denied | {:error, :temporary}
-  defp resolve_srv_name(".", _transport, _config, _ttl), do: :denied
+  defp resolve_srv_name(".", _transport, _config), do: :denied
 
-  defp resolve_srv_name(name, transport, config, ttl_limit) do
+  defp resolve_srv_name(name, transport, config) do
     case config.resolver.(name, :srv) do
-      {:ok, records} -> usable_srv(records, transport, config, ttl_limit)
+      {:ok, records} -> srv_records(records, transport, config)
       {:error, :temporary} -> {:error, :temporary}
       {:error, _absence} -> {:ok, [], false, false}
     end
   end
 
-  @spec usable_srv([record()], transport(), map(), non_neg_integer() | nil) ::
+  @spec srv_records([record()], transport(), map()) ::
           {:ok, [candidate()], boolean(), boolean()} | :denied | {:error, :temporary}
-  defp usable_srv(records, transport, config, ttl_limit) do
-    srv_records = records |> Enum.filter(&match?(%{type: :srv}, &1)) |> weighted(config.draw)
-    denied? = Enum.any?(srv_records, &(&1.target == "."))
-    usable = Enum.reject(srv_records, &(&1.target == "."))
-    {candidates, temporary?} = resolve_srv_addresses(usable, transport, config, ttl_limit)
+  defp srv_records(records, transport, config) do
+    case weighted(Enum.filter(records, &match?(%{type: :srv}, &1)), config.draw) do
+      {:ok, ordered} ->
+        denied? = Enum.any?(ordered, &(&1.target == "."))
+        usable = Enum.reject(ordered, &(&1.target == "."))
+        {candidates, temporary?} = srv_addresses(usable, transport, config)
 
-    cond do
-      candidates != [] -> {:ok, candidates, temporary?, denied?}
-      temporary? -> {:error, :temporary}
-      denied? -> :denied
-      true -> {:ok, [], false, false}
+        cond do
+          denied? -> :denied
+          candidates != [] -> {:ok, candidates, temporary?, false}
+          temporary? -> {:error, :temporary}
+          true -> {:ok, [], false, false}
+        end
+
+      :error ->
+        {:error, :no_route}
     end
   end
 
-  @spec resolve_srv_addresses([srv()], transport(), map(), non_neg_integer() | nil) ::
-          {[candidate()], boolean()}
-  defp resolve_srv_addresses(records, transport, config, ttl_limit) do
+  @spec srv_addresses([srv()], transport(), map()) :: {[candidate()], boolean()}
+  defp srv_addresses(records, transport, config) do
     Enum.reduce(records, {[], false}, fn record, {acc, temp?} ->
-      chain_ttl = min_ttl(ttl_limit, record.ttl)
-
-      case addresses_for(record.target, config, transport, record.port, chain_ttl) do
+      case addresses_for(record.target, config, transport, record.port, record.ttl) do
         {:ok, found, found_temp?} -> {acc ++ found, temp? or found_temp?}
         {:error, :temporary} -> {acc, true}
       end
     end)
   end
 
-  @spec addresses(URI.t(), map(), transport(), :inet.port_number(), non_neg_integer() | nil) ::
+  @spec addresses(URI.t(), map(), transport(), :inet.port_number()) ::
           {:ok, [candidate()], boolean()} | {:error, error()}
-  defp addresses(%URI{host: host}, config, transport, port, ttl_limit \\ nil) do
-    addresses_for(host, config, transport, port, ttl_limit)
+  defp addresses(%URI{host: host}, config, transport, port) do
+    addresses_for(host, config, transport, port, nil)
   end
 
   @spec addresses_for(binary(), map(), transport(), :inet.port_number(), non_neg_integer() | nil) ::
           {:ok, [candidate()], boolean()} | {:error, :temporary}
-  defp addresses_for(host, config, transport, port, ttl_limit) do
-    with {:ok, v4, temp4} <- lookup(host, :a, config),
-         {:ok, v6, temp6} <- lookup(host, :aaaa, config) do
+  defp addresses_for(host, config, transport, port, srv_ttl) do
+    with {:ok, v4, temp4} <- lookup_or_empty(host, :a, config),
+         {:ok, v6, temp6} <- lookup_or_empty(host, :aaaa, config) do
       records = v4 ++ v6
+      ttl = chain_ttl(srv_ttl, records)
 
       candidates =
         Enum.map(records, fn record ->
-          candidate(transport, host, record.address, port, min_ttl(ttl_limit, record.ttl))
+          candidate(transport, host, record.address, port, min(ttl, record.ttl))
         end)
 
       {:ok, candidates, temp4 or temp6}
+    end
+  end
+
+  @spec chain_ttl(non_neg_integer() | nil, [address()]) :: non_neg_integer()
+  defp chain_ttl(srv_ttl, records) do
+    values = Enum.map(records, & &1.ttl)
+    values = if srv_ttl, do: [srv_ttl | values], else: values
+    if values == [], do: 0, else: Enum.min(values)
+  end
+
+  @spec lookup_or_empty(binary(), :a | :aaaa, map()) ::
+          {:ok, [address()], boolean()}
+  defp lookup_or_empty(host, type, config) do
+    case lookup(host, type, config) do
+      {:ok, records, temporary?} -> {:ok, records, temporary?}
+      {:error, :temporary} -> {:ok, [], true}
     end
   end
 
@@ -446,10 +491,8 @@ defmodule Sipper.Discovery do
     case config.resolver.(host, type) do
       {:ok, records} ->
         found =
-          Enum.filter(
-            records,
-            &(match?(%{type: ^type}, &1) and valid_address?(&1.address, type))
-          )
+          records
+          |> Enum.filter(&(match?(%{type: ^type}, &1) and valid_address?(&1.address, type)))
 
         {:ok, found, false}
 
@@ -496,43 +539,51 @@ defmodule Sipper.Discovery do
 
   @spec srv_service(binary(), transport()) :: binary()
   defp srv_service("sips", :tls), do: "_sips._tcp"
+  defp srv_service("sips", :tcp), do: "_sips._tcp"
   defp srv_service("sip", :tls), do: "_sips._tcp"
   defp srv_service(_scheme, :udp), do: "_sip._udp"
   defp srv_service(_scheme, :tcp), do: "_sip._tcp"
 
   @spec fallback_transports(binary(), [transport()]) :: [transport()]
+  @spec preferred_transport(binary(), [transport()]) :: transport() | nil
+  defp preferred_transport("sips", supported) do
+    if :tls in supported, do: :tls
+  end
+
+  defp preferred_transport("sip", supported) do
+    cond do
+      :udp in supported -> :udp
+      :tcp in supported -> :tcp
+      :tls in supported -> :tls
+      true -> nil
+    end
+  end
+
   defp fallback_transports("sips", supported), do: Enum.filter(supported, &(&1 == :tls))
   defp fallback_transports("sip", supported), do: Enum.filter(supported, &(&1 in [:udp, :tcp]))
 
   @spec default_transport(binary()) :: transport()
+  @spec wire_transport(binary(), transport()) :: transport()
+  defp wire_transport("sips", _transport), do: :tls
+  defp wire_transport(_scheme, transport), do: transport
+
+  @spec candidate_transport(transport()) :: transport()
+  defp candidate_transport(:tcp), do: :tcp
+  defp candidate_transport(:udp), do: :udp
+  defp candidate_transport(:tls), do: :tls
+
   defp default_transport("sips"), do: :tls
   defp default_transport(_scheme), do: :udp
-
-  @spec preferred_transport(URI.t(), map()) :: transport()
-  defp preferred_transport(%URI{scheme: "sips"}, _config), do: :tls
-
-  defp preferred_transport(%URI{} = uri, config) do
-    cond do
-      :udp in config.supported -> :udp
-      :tcp in config.supported -> :tcp
-      :tls in config.supported -> :tls
-      true -> default_transport(uri.scheme)
-    end
-  end
 
   @spec default_port(transport()) :: :inet.port_number()
   defp default_port(:tls), do: 5061
   defp default_port(_transport), do: 5060
 
-  @spec min_ttl(non_neg_integer() | nil, non_neg_integer()) :: non_neg_integer()
-  defp min_ttl(nil, ttl), do: ttl
-  defp min_ttl(limit, ttl), do: min(limit, ttl)
-
   @spec candidate(transport(), binary(), :inet.ip_address(), integer(), non_neg_integer()) ::
           candidate()
   defp candidate(transport, host, address, port, ttl) do
     %{
-      transport: transport,
+      transport: candidate_transport(transport),
       host: host,
       address: address,
       port: port,
@@ -541,33 +592,48 @@ defmodule Sipper.Discovery do
     }
   end
 
-  @spec weighted([srv()], draw()) :: [srv()]
+  @spec weighted([srv()], draw()) :: {:ok, [srv()]} | :error
   defp weighted(records, draw) do
     records
     |> Enum.group_by(& &1.priority)
     |> Enum.sort_by(fn {priority, _records} -> priority end)
-    |> Enum.flat_map(fn {_priority, group} -> select_weighted(group, draw) end)
+    |> Enum.reduce_while({:ok, []}, fn {_priority, group}, {:ok, acc} ->
+      case select_weighted(group, draw) do
+        {:ok, selected} -> {:cont, {:ok, acc ++ selected}}
+        :error -> {:halt, :error}
+      end
+    end)
   end
 
-  @spec select_weighted([srv()], draw()) :: [srv()]
-  defp select_weighted([], _draw), do: []
+  @spec select_weighted([srv()], draw()) :: {:ok, [srv()]} | :error
+  defp select_weighted([], _draw), do: {:ok, []}
 
   defp select_weighted(records, draw) do
-    sum = Enum.sum(Enum.map(records, & &1.weight))
-    draw_value = apply_draw(draw, sum)
-    {selected, rest} = take_weighted(records, draw_value)
-    [selected | select_weighted(rest, draw)]
+    ordered = Enum.sort_by(records, &(&1.weight != 0))
+    sum = Enum.sum(Enum.map(ordered, & &1.weight))
+
+    case apply_draw(draw, sum) do
+      :error ->
+        :error
+
+      draw_value ->
+        {selected, rest} = take_weighted(ordered, draw_value)
+
+        case select_weighted(rest, draw) do
+          {:ok, tail} -> {:ok, [selected | tail]}
+          :error -> :error
+        end
+    end
   end
 
-  @spec apply_draw(draw(), non_neg_integer()) :: non_neg_integer()
+  @spec apply_draw(draw(), non_neg_integer()) :: non_neg_integer() | :error
   defp apply_draw(draw, sum) do
     value = draw.(sum)
 
-    cond do
-      not is_integer(value) -> 0
-      value < 0 -> 0
-      value > sum -> sum
-      true -> value
+    if is_integer(value) and value >= 0 and value <= sum do
+      value
+    else
+      :error
     end
   end
 
