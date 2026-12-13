@@ -129,26 +129,20 @@ defmodule Sipper.Protocol.ManagedAccountTest do
 
   @spec direct_account(Peer.t(), keyword()) :: keyword()
   defp direct_account(peer, opts \\ []) do
-    account =
-      [
-        aor: "sip:600@127.0.0.1",
-        next_hop: {peer.ip, peer.port}
-      ] ++ opts
-
-    [account: account]
+    [
+      aor: "sip:600@127.0.0.1",
+      next_hop: {peer.ip, peer.port}
+    ] ++ opts
   end
 
   @spec resolver_account(function(), keyword()) :: keyword()
   defp resolver_account(resolver, opts) do
-    account =
-      [
-        aor: "sip:600@voice.example.test",
-        routing: :rfc3263,
-        resolver: resolver,
-        supported: [:udp]
-      ] ++ opts
-
-    [account: account]
+    [
+      aor: "sip:600@voice.example.test",
+      routing: :rfc3263,
+      resolver: resolver,
+      supported: [:udp]
+    ] ++ opts
   end
 
   @spec two_candidate_resolver([Peer.t()]) :: (binary(), atom() -> term())
