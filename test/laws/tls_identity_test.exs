@@ -4,6 +4,25 @@ defmodule Sipper.Laws.TLSIdentityTest do
 
   alias Sipper.TLS.Identity
 
+  # RFC 5630 §§3.1.4 and 5.1.1. For a SIPS URI, transport=tcp
+  # selects TLS over TCP. An explicit UDP parameter always conflicts.
+  laws "managed SIPS transport admission" do
+    law(sips_rejects_forced_udp(transport),
+      ensures: Sipper.Account.sips_transport_allowed?(transport, true) == false,
+      proof: ~LEAN"""
+      simp [«sips_rejects_forced_udp:ensures/1», Elixir.Sipper.Account.«sips_transport_allowed?/2»]
+      """
+    )
+
+    law(sips_requires_tls(transport),
+      ensures: Sipper.Account.sips_transport_allowed?(transport, false) == (transport == :tls),
+      proof: ~LEAN"""
+      simp [«sips_requires_tls:ensures/1», Elixir.Sipper.Account.«sips_transport_allowed?/2»,
+        Elixir.Sipper.TLS.Identity.«secure_route?/2», Erlang.erlang.«==/2»]
+      """
+    )
+  end
+
   # RFC 3261 §17.1.2.2. UDP is the only unreliable client transport.
   laws "SIP stream reliability" do
     law(stream_uses_reliable_timers(transport),
