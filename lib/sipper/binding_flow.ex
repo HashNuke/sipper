@@ -69,7 +69,7 @@ defmodule Sipper.BindingFlow do
   @impl true
   @spec handle_continue(:start, t()) :: {:noreply, t()}
   def handle_continue(:start, state) do
-    state = %{state | flows: build_flows(state)}
+    state = %{state | binding: %{state.binding | flow: self()}, flows: build_flows(state)}
     {:noreply, register_all(state)}
   end
 
@@ -187,7 +187,7 @@ defmodule Sipper.BindingFlow do
           {:ok, t(), reference()} | {:error, Error.t(), t()}
   defp send_register(state, flow, expires, outbound?) do
     contact = contact(state, flow, outbound?)
-    headers = supported_headers(state, outbound?)
+    headers = supported_headers(state, outbound?) ++ [{"Expires", Integer.to_string(expires)}]
 
     opts =
       [
