@@ -32,6 +32,31 @@ defmodule Sipper.Protocol.DNSResolverTest do
            ]
   end
 
+  test "a truncated UDP answer is requeried over TCP and tracked" do
+    {:ok, server} =
+      Sipper.Test.DNS.start_link(
+        %{
+          {"voice.example.test", :naptr} => [
+            {:naptr, 10, 10, "s", "SIP+D2U", "", "_sip._udp.voice.example.test"}
+          ]
+        },
+        truncate: true
+      )
+
+    address = Sipper.Test.DNS.address(server)
+
+    assert {:ok, [%{type: :naptr, services: "sip+d2u"}]} =
+             DNS.resolve("voice.example.test", :naptr,
+               nameservers: [address],
+               timeout: 1_000
+             )
+
+    assert Sipper.Test.DNS.query_log(server) == [
+             {:udp, "voice.example.test", :naptr},
+             {:tcp, "voice.example.test", :naptr}
+           ]
+  end
+
   test "an empty nonterminal owner is NOERROR and falls through" do
     {:ok, server} =
       Sipper.Test.DNS.start_link(%{

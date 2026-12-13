@@ -96,13 +96,13 @@ defmodule Sipper.Discovery do
   including no provisional, was received.
   """
   @spec retry_after_failure?(boolean(), retry_reason()) :: boolean()
-  def retry_after_failure?(_response_seen?, 503), do: true
-  def retry_after_failure?(_response_seen?, :transport), do: true
-
-  def retry_after_failure?(false, reason) when reason in [:timer_b, :timer_f],
-    do: true
-
-  def retry_after_failure?(_response_seen?, _reason), do: false
+  def retry_after_failure?(response_seen?, reason) do
+    cond do
+      not eligible_failure?(reason) -> false
+      reason in [:timer_b, :timer_f] -> not response_seen?
+      true -> true
+    end
+  end
 
   @doc """
   Resolves `uri` to ordered next-hop candidates.
@@ -223,10 +223,10 @@ defmodule Sipper.Discovery do
   defp effective_transport(_scheme, transport), do: transport
 
   @spec secure_scheme_error(binary(), transport() | nil, [transport()]) :: error() | nil
-  defp secure_scheme_error("sips", :udp, _supported), do: :secure_route_required
-
-  defp secure_scheme_error("sips", _transport, supported) do
-    if :tls in supported, do: nil, else: :secure_route_required
+  defp secure_scheme_error("sips", transport, supported) do
+    if secure_transport_conflict?(true, transport == :udp) or :tls not in supported do
+      :secure_route_required
+    end
   end
 
   defp secure_scheme_error(_scheme, _transport, _supported), do: nil

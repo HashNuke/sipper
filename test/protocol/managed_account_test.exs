@@ -209,6 +209,56 @@ defmodule Sipper.Protocol.ManagedAccountTest do
            )
   end
 
+  test "a 503 Retry-After suppresses the destination for the next probe" do
+    peer =
+      Peer.start(fn request ->
+        Message.response(request, 503, "Service Unavailable", [{"Retry-After", "60"}])
+      end)
+
+    {:ok, ua} =
+      Sipper.start_link(
+        account: [
+          aor: "sip:600@127.0.0.1",
+          next_hop: {peer.ip, peer.port}
+        ]
+      )
+
+    assert {:ok, probe} = Sipper.options(ua, "sip:600@127.0.0.1")
+
+    assert_receive {:sipper_options, ^probe, {:error, %Error{kind: :sip_final, status: 503}}},
+                   2_000
+
+    before = length(Peer.requests(peer))
+    assert before > 0
+
+    assert {:ok, probe2} = Sipper.options(ua, "sip:600@127.0.0.1")
+    assert_receive {:sipper_options, ^probe2, {:error, %Error{kind: :targets_exhausted}}}, 2_000
+    assert length(Peer.requests(peer)) == before
+  end
+
+  test "an options deadline kills the resolver worker" do
+    parent = self()
+
+    resolver = fn _name, _type ->
+      send(parent, {:resolver_pid, self()})
+      Process.sleep(5_000)
+      {:error, :nodata}
+    end
+
+    {:ok, ua} =
+      Account.start_link(
+        [account: [aor: "sip:600@voice.example.test", routing: :rfc3263]],
+        resolver
+      )
+
+    assert {:ok, probe} = Sipper.options(ua, "sip:600@voice.example.test", timeout_ms: 50)
+
+    assert_receive {:sipper_options, ^probe, {:error, %Error{kind: :options_deadline}}}, 2_000
+    assert_receive {:resolver_pid, pid}, 1_000
+    Process.sleep(50)
+    refute Process.alive?(pid)
+  end
+
   test "the last 503 is reported when no candidate remains" do
     refusing = Peer.start(fn request -> Message.response(request, 503, "Service Unavailable") end)
     resolver = two_candidate_resolver([refusing])

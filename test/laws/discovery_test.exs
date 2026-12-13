@@ -75,7 +75,8 @@ defmodule Sipper.Laws.DiscoveryTest do
       ensures: Discovery.retry_after_failure?(true, :timer_f) == false,
       proof: ~LEAN"""
       simp [«observed_response_blocks_timeout_failover:ensures/0»,
-        Elixir.Sipper.Discovery.«retry_after_failure?/2»]
+        Elixir.Sipper.Discovery.«retry_after_failure?/2»,
+        Elixir.Sipper.Discovery.«eligible_failure?/1», Erlang.erlang.«not/1», Lynx.Term.atom]
       """
     )
 
@@ -86,7 +87,8 @@ defmodule Sipper.Laws.DiscoveryTest do
           Discovery.retry_after_failure?(false, :transport) == true,
       proof: ~LEAN"""
       simp [«no_response_timeout_allows_failover:ensures/0»,
-        Elixir.Sipper.Discovery.«retry_after_failure?/2»]
+        Elixir.Sipper.Discovery.«retry_after_failure?/2»,
+        Elixir.Sipper.Discovery.«eligible_failure?/1», Erlang.erlang.«not/1», Lynx.Term.atom]
       """
     )
 
@@ -94,7 +96,8 @@ defmodule Sipper.Laws.DiscoveryTest do
       ensures: Discovery.retry_after_failure?(true, 503) == true,
       proof: ~LEAN"""
       simp [«service_unavailable_advances_even_after_response:ensures/0»,
-        Elixir.Sipper.Discovery.«retry_after_failure?/2»]
+        Elixir.Sipper.Discovery.«retry_after_failure?/2»,
+        Elixir.Sipper.Discovery.«eligible_failure?/1», Erlang.erlang.«not/1», Lynx.Term.atom]
       """
     )
 

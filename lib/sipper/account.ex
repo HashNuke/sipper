@@ -71,6 +71,8 @@ defmodule Sipper.Account do
             bindings: %{},
             registrar: nil,
             outbound: nil,
+            suppressed: %{},
+            suppress_ttl: 30_000,
             monitors: %{},
             admin: nil,
             max_probes: 128
@@ -269,6 +271,7 @@ defmodule Sipper.Account do
          next_hop: next_hop,
          outbound_proxy: outbound_proxy,
          registrar: Keyword.get(account, :registrar),
+         suppress_ttl: Keyword.get(account, :suppress_ttl, 30_000),
          outbound: Keyword.get(account, :outbound),
          resolver: if(routing == :rfc3263, do: resolver),
          supported: [transport],
@@ -486,6 +489,9 @@ defmodule Sipper.Account do
         emit(pending, {:error, Error.new(:closing, :options)})
       end)
 
+      state =
+        Enum.reduce(Map.keys(state.pending), state, fn key, acc -> drop_pending(acc, key) end)
+
       stop_endpoint(state.endpoint)
       {:stop, :normal, :ok, %{state | closing: true, pending: %{}}}
     else
@@ -663,6 +669,28 @@ defmodule Sipper.Account do
   @spec admit_direct(binary(), [map()], pid(), keyword(), t(), reference()) ::
           {:ok, Probe.t(), t()} | {:error, Error.t(), t()}
   defp admit_direct(uri, candidates, owner, opts, state, correlation) do
+    now = System.monotonic_time(:millisecond)
+    suppressed = Sipper.Retry.prune(state.suppressed, now)
+    candidates = Sipper.Retry.filter(candidates, suppressed, now)
+
+    if candidates == [] do
+      probe = Probe.new(self(), state.incarnation, correlation)
+
+      send(
+        owner,
+        {:sipper_options, probe,
+         {:error, Error.new(:targets_exhausted, :route, correlation: correlation)}}
+      )
+
+      {:ok, probe, state}
+    else
+      admit_direct_candidates(uri, candidates, owner, opts, state, correlation)
+    end
+  end
+
+  @spec admit_direct_candidates(binary(), [map()], pid(), keyword(), t(), reference()) ::
+          {:ok, Probe.t(), t()} | {:error, Error.t(), t()}
+  defp admit_direct_candidates(uri, candidates, owner, opts, state, correlation) do
     probe = Probe.new(self(), state.incarnation, correlation)
 
     pending = %{
@@ -705,13 +733,16 @@ defmodule Sipper.Account do
       phase: :resolving
     }
 
-    state = install_pending(state, correlation, pending)
     account = self()
 
-    Task.start(fn ->
-      send(account, {:probe_resolved, correlation, resolve_for_options(uri, state)})
-    end)
+    {:ok, task} =
+      Task.start(fn ->
+        send(account, {:probe_resolved, correlation, resolve_for_options(uri, state)})
+      end)
 
+    task_monitor = Process.monitor(task)
+    pending = Map.merge(pending, %{task_pid: task, task_monitor: task_monitor})
+    state = install_pending(state, correlation, pending)
     {:ok, probe, state}
   end
 
@@ -797,7 +828,29 @@ defmodule Sipper.Account do
     {:noreply, %{state | calls: calls}}
   end
 
-  def handle_info({:DOWN, monitor, :process, flow, _reason}, state) do
+  def handle_info({:DOWN, monitor, :process, pid, reason}, state) do
+    case Enum.find(state.pending, fn {_key, pending} -> pending[:task_monitor] == monitor end) do
+      {key, pending} ->
+        if pid == pending[:task_pid] do
+          emit(pending, {:error, Error.new(:dns_unavailable, :route)})
+          {:noreply, drop_pending(state, key)}
+        else
+          {:noreply, state}
+        end
+
+      nil ->
+        down_flow(state, monitor, pid, reason)
+    end
+  end
+
+  def handle_info({:sipper_server, {:request, request, key}}, state) do
+    {:noreply, handle_server_request(request, key, state)}
+  end
+
+  def handle_info(_message, state), do: {:noreply, state}
+
+  @spec down_flow(t(), reference(), pid(), term()) :: {:noreply, t()}
+  defp down_flow(state, monitor, flow, _reason) do
     calls = state.calls |> Enum.reject(fn {_ref, call} -> call.flow == flow end) |> Map.new()
 
     case Map.pop(state.monitors, monitor) do
@@ -814,12 +867,6 @@ defmodule Sipper.Account do
     end
   end
 
-  def handle_info({:sipper_server, {:request, request, key}}, state) do
-    {:noreply, handle_server_request(request, key, state)}
-  end
-
-  def handle_info(_message, state), do: {:noreply, state}
-
   @spec continue_resolved(t(), term(), map(), term()) :: t()
   defp continue_resolved(state, key, pending, {:error, %Error{} = error}) do
     emit(pending, {:error, error})
@@ -827,10 +874,17 @@ defmodule Sipper.Account do
   end
 
   defp continue_resolved(state, key, pending, {:ok, candidates}) do
-    supported = Enum.filter(candidates, &(&1.transport == state.transport))
+    now = System.monotonic_time(:millisecond)
+    suppressed = Sipper.Retry.prune(state.suppressed, now)
+    state = %{state | suppressed: suppressed}
+
+    supported =
+      candidates
+      |> Enum.filter(&(&1.transport == state.transport))
+      |> Sipper.Retry.filter(suppressed, now)
 
     if supported == [] do
-      emit(pending, {:error, Error.new(:no_route, :route)})
+      emit(pending, {:error, Error.new(:targets_exhausted, :route)})
       drop_pending(state, key)
     else
       start_pending(state, key, %{pending | candidates: supported, phase: :sending})
@@ -886,6 +940,7 @@ defmodule Sipper.Account do
 
       response.status == 503 ->
         pending = note_signed_response(pending, response)
+        pending = Map.put(pending, :suppress_for, retry_after_ms(response) || state.suppress_ttl)
         retry_or_emit(ref, pending, 503, {:error, sip_error(response, :options)}, state)
 
       response.status in [401, 407] ->
@@ -919,11 +974,54 @@ defmodule Sipper.Account do
   @spec retry_or_emit(reference(), map(), term(), {:ok, integer()} | {:error, Error.t()}, t()) ::
           {:noreply, t()}
   defp retry_or_emit(ref, pending, reason, result, state) do
+    state =
+      if Discovery.eligible_failure?(reason), do: suppress_failed(state, pending), else: state
+
     if Discovery.retry_after_failure?(pending.seen_response?, reason) and pending.candidates != [] do
       retry_options(ref, pending, state)
     else
       emit(pending, result)
       {:noreply, drop_pending(state, ref)}
+    end
+  end
+
+  @spec suppress_failed(t(), map()) :: t()
+  defp suppress_failed(state, pending) do
+    case pending.tried do
+      [candidate | _rest] ->
+        ttl = pending[:suppress_for] || state.suppress_ttl
+        now = System.monotonic_time(:millisecond)
+
+        %{
+          state
+          | suppressed:
+              Sipper.Retry.suppress(
+                state.suppressed,
+                {candidate.address, candidate.port},
+                now,
+                max(ttl, 1)
+              )
+        }
+
+      [] ->
+        state
+    end
+  end
+
+  @spec comment?(binary()) :: boolean()
+  defp comment?(rest) do
+    rest = String.trim_leading(rest)
+    String.starts_with?(rest, "(") or String.starts_with?(rest, ";")
+  end
+
+  @spec retry_after_ms(Sipper.Message.t()) :: non_neg_integer() | nil
+  defp retry_after_ms(response) do
+    with value when is_binary(value) <- Message.get(response, "Retry-After"),
+         {seconds, rest} when seconds >= 0 <- Integer.parse(String.trim(value)),
+         true <- rest == "" or comment?(rest) do
+      seconds * 1_000
+    else
+      _other -> nil
     end
   end
 
@@ -1344,6 +1442,14 @@ defmodule Sipper.Account do
 
   @spec abort_pending(t(), map()) :: :ok
   defp abort_pending(state, pending) do
+    if pending[:task_pid] && Process.alive?(pending.task_pid) do
+      Process.exit(pending.task_pid, :kill)
+    end
+
+    if pending[:task_monitor] do
+      Process.demonitor(pending.task_monitor, [:flush])
+    end
+
     if state.endpoint && pending[:tx_ref] do
       Endpoint.abort(state.endpoint, pending.tx_ref)
     end
