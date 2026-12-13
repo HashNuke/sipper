@@ -1164,23 +1164,29 @@ defmodule Sipper.Account do
     end
   end
 
-  @spec route_destination(t(), tuple() | nil) ::
-          {:ok, {tuple(), integer()}, binary()} | :none | {:error, Error.t()}
-  defp route_destination(%{outbound_proxy: %URI{} = proxy, transport: :tls}, {ip, port}) do
-    {:ok, {ip, port}, proxy.host}
-  end
+  # RFC 3261 §8.1.2 and API-000. Check security before applying a
+  # socket pin. The logical proxy remains the authentication authority.
+  @typep socket_address :: {:inet.ip_address(), :inet.port_number()}
 
-  defp route_destination(%{outbound_proxy: %URI{} = proxy, transport: transport}, _destination) do
-    cond do
-      proxy_refusal?(proxy.scheme == "sips", transport == :tls) ->
+  @doc false
+  @spec proxy_socket(boolean(), socket_address() | nil) :: :refuse | socket_address() | nil
+  def proxy_socket(true, _destination), do: :refuse
+  def proxy_socket(false, destination), do: destination
+
+  @spec route_destination(t(), socket_address() | nil) ::
+          {:ok, socket_address(), binary()} | :none | {:error, Error.t()}
+  defp route_destination(%{outbound_proxy: %URI{} = proxy, transport: transport}, destination) do
+    refused? = proxy_refusal?(proxy.scheme == "sips", transport == :tls)
+
+    case proxy_socket(refused?, destination) do
+      :refuse ->
         {:error, Error.new(:secure_route_required, :admit)}
 
-      URI.ip(proxy) != nil ->
-        port = proxy.port || if(transport == :tls, do: 5061, else: 5060)
-        {:ok, {URI.ip(proxy), port}, proxy.host}
+      nil ->
+        proxy_address(proxy, transport)
 
-      true ->
-        {:error, Error.new(:no_route, :admit)}
+      pinned ->
+        {:ok, pinned, proxy.host}
     end
   end
 
@@ -1188,6 +1194,19 @@ defmodule Sipper.Account do
 
   defp route_destination(_state, {ip, port}) do
     {:ok, {ip, port}, format_ip(ip)}
+  end
+
+  @spec proxy_address(URI.t(), transport()) ::
+          {:ok, socket_address(), binary()} | {:error, Error.t()}
+  defp proxy_address(proxy, transport) do
+    case URI.ip(proxy) do
+      nil ->
+        {:error, Error.new(:no_route, :admit)}
+
+      ip ->
+        port = proxy.port || if(transport == :tls, do: 5061, else: 5060)
+        {:ok, {ip, port}, proxy.host}
+    end
   end
 
   @spec literal_or_no_route(URI.t(), t()) :: {:ok, [map()]} | {:error, Error.t()}
