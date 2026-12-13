@@ -12,10 +12,6 @@ defmodule Sipper.Ack do
 
   @type identity :: %{via: binary(), cseq: integer(), branch: binary()}
 
-  @doc "True when the ACK branch is distinct from the INVITE branch."
-  @spec fresh_branch?(binary(), binary()) :: boolean()
-  def fresh_branch?(ack_branch, invite_branch), do: ack_branch != invite_branch
-
   @doc "Regenerates a colliding ACK branch deterministically."
   @spec fresh_branch(binary(), binary()) :: binary()
   def fresh_branch(ack_branch, invite_branch) do

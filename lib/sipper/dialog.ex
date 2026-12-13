@@ -101,7 +101,7 @@ defmodule Sipper.Dialog do
     end
   end
 
-  @spec route_uri(term()) :: term()
+  @spec route_uri(binary()) :: binary()
   defp route_uri(value) do
     case Address.parse(value) do
       nil -> String.trim(value)
@@ -109,7 +109,7 @@ defmodule Sipper.Dialog do
     end
   end
 
-  @spec loose_route?(term()) :: term()
+  @spec loose_route?(binary()) :: boolean()
   defp loose_route?(route) do
     case URI.parse(route) do
       nil -> false
@@ -126,7 +126,7 @@ defmodule Sipper.Dialog do
   def format_address(uri, nil), do: "<#{uri}>"
   def format_address(uri, tag), do: "<#{uri}>;tag=#{tag}"
 
-  @spec maybe_body(term(), term(), term()) :: term()
+  @spec maybe_body(Sipper.Message.t(), binary() | nil, binary() | nil) :: Sipper.Message.t()
   defp maybe_body(request, nil, _content_type), do: request
 
   defp maybe_body(request, body, content_type) when is_binary(body) do

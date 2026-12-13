@@ -8,14 +8,16 @@ defmodule Sipper.AckFields do
   """
 
   @type headers :: [{binary(), binary()}]
-  @type cached :: {term(), term()} | nil
+  @type destination :: {:inet.ip_address(), :inet.port_number()}
+  @type fresh_ack :: {Sipper.Message.t(), destination()} | :none
+  @type cached :: {Sipper.Message.t(), destination()} | nil
 
   @doc "Prepends the single top Via to an ACK header list."
   @spec finalize(headers(), binary()) :: headers()
   def finalize(headers, via), do: [{"Via", via} | headers]
 
   @doc "Returns the cached ACK verbatim, or the fresh ACK when none is cached."
-  @spec choose(cached(), term()) :: term()
+  @spec choose(cached(), fresh_ack()) :: fresh_ack()
   def choose(nil, fresh), do: fresh
   def choose(cached, _fresh), do: cached
 end

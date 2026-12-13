@@ -52,7 +52,7 @@ defmodule Sipper.URI do
     end
   end
 
-  @spec split_headers(term()) :: term()
+  @spec split_headers(binary()) :: {binary(), binary() | nil}
   defp split_headers(rest) do
     case :binary.split(rest, "?") do
       [main, headers] -> {main, headers}
@@ -60,7 +60,7 @@ defmodule Sipper.URI do
     end
   end
 
-  @spec split_userinfo(term()) :: term()
+  @spec split_userinfo(binary()) :: {binary() | nil, binary()}
   defp split_userinfo(main) do
     # A literal '@' delimits userinfo. Escaped user characters use '%40' and
     # therefore contain no literal delimiter. The user part may itself contain
@@ -75,7 +75,7 @@ defmodule Sipper.URI do
     end
   end
 
-  @spec split_password(term()) :: term()
+  @spec split_password(binary() | nil) :: {binary() | nil, binary() | nil}
   defp split_password(nil), do: {nil, nil}
 
   defp split_password(userinfo) do
@@ -85,7 +85,7 @@ defmodule Sipper.URI do
     end
   end
 
-  @spec parse_headers(term()) :: term()
+  @spec parse_headers(binary() | nil) :: [{binary(), binary() | nil}]
   defp parse_headers(nil), do: []
 
   defp parse_headers(headers) do
@@ -99,7 +99,7 @@ defmodule Sipper.URI do
     end)
   end
 
-  @spec split_hostport(term()) :: term()
+  @spec split_hostport(binary()) :: {:ok, binary(), integer() | nil} | :error
   defp split_hostport("[" <> rest) do
     case :binary.split(rest, "]") do
       [inner, ""] ->
@@ -133,7 +133,7 @@ defmodule Sipper.URI do
     end
   end
 
-  @spec ipv6?(term()) :: term()
+  @spec ipv6?(binary()) :: boolean()
   defp ipv6?(host) do
     case :inet.parse_address(String.to_charlist(host)) do
       {:ok, address} -> tuple_size(address) == 8
@@ -141,12 +141,12 @@ defmodule Sipper.URI do
     end
   end
 
-  @spec valid_plain_host?(term()) :: term()
+  @spec valid_plain_host?(binary()) :: boolean()
   defp valid_plain_host?(host) do
     host != "" and not String.contains?(host, [":", "@", " ", "\t", "[", "]"])
   end
 
-  @spec parse_port(term()) :: term()
+  @spec parse_port(binary()) :: {:ok, integer()} | :error
   defp parse_port(port) do
     case Integer.parse(port) do
       {number, ""} when number in 1..65_535 -> {:ok, number}
@@ -181,7 +181,7 @@ defmodule Sipper.URI do
       formatted_headers(uri.headers)
   end
 
-  @spec userinfo(term()) :: term()
+  @spec userinfo(t()) :: binary()
   defp userinfo(%__MODULE__{user: nil}), do: ""
 
   defp userinfo(%__MODULE__{user: user, password: nil}), do: user <> "@"
@@ -189,7 +189,7 @@ defmodule Sipper.URI do
   defp userinfo(%__MODULE__{user: user, password: password}),
     do: user <> ":" <> password <> "@"
 
-  @spec formatted_host(term()) :: term()
+  @spec formatted_host(binary()) :: binary()
   defp formatted_host(host) do
     if String.contains?(host, ":") and not String.starts_with?(host, "[") do
       "[" <> host <> "]"
@@ -198,11 +198,11 @@ defmodule Sipper.URI do
     end
   end
 
-  @spec formatted_port(term()) :: term()
+  @spec formatted_port(integer() | nil) :: binary()
   defp formatted_port(nil), do: ""
   defp formatted_port(port), do: ":" <> Integer.to_string(port)
 
-  @spec formatted_params(term()) :: term()
+  @spec formatted_params([{binary(), binary() | nil}]) :: binary()
   defp formatted_params(params) do
     Enum.map_join(params, "", fn
       {name, nil} -> ";" <> name
@@ -210,7 +210,7 @@ defmodule Sipper.URI do
     end)
   end
 
-  @spec formatted_headers(term()) :: term()
+  @spec formatted_headers([{binary(), binary() | nil}]) :: binary()
   defp formatted_headers([]), do: ""
 
   defp formatted_headers(headers) do

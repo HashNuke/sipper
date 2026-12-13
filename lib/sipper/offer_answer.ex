@@ -168,6 +168,7 @@ defmodule Sipper.OfferAnswer do
 
   @doc "Returns the outstanding offer, or nil."
   @spec pending(t()) :: map() | nil
+  @spec pending(term(), :local | :remote, binary(), binary() | nil) :: map()
   def pending(%__MODULE__{pending: pending}), do: pending
 
   @doc "Returns true while an offer awaits an answer."
@@ -218,12 +219,12 @@ defmodule Sipper.OfferAnswer do
   @spec body?(Sipper.Message.t()) :: boolean()
   def body?(%Message{body: body}), do: byte_size(body) > 0
 
-  @spec pending(term(), term(), term(), term()) :: term()
+  @spec pending(term(), :local | :remote, binary(), binary() | nil) :: map()
   defp pending(exchange_id, direction, body, content_type) do
     %{exchange_id: exchange_id, direction: direction, body: body, content_type: content_type}
   end
 
-  @spec duplicate?(term(), term(), term()) :: term()
+  @spec duplicate?(t(), term(), binary()) :: boolean()
   defp duplicate?(%__MODULE__{last: %{exchange_id: id, body: body}}, exchange_id, body),
     do: id == exchange_id
 

@@ -28,6 +28,22 @@ defmodule Sipper.Laws.AckTest do
       """
     )
 
+    law(distinct_branch_is_preserved(ack_branch, invite_branch),
+      requires:
+        is_binary(ack_branch) and is_binary(invite_branch) and ack_branch != invite_branch,
+      ensures: Ack.fresh_branch(ack_branch, invite_branch) == ack_branch,
+      proof: ~LEAN"""
+      simp only [«distinct_branch_is_preserved:ensures/2»,
+        Elixir.Sipper.Ack.«fresh_branch/2»]
+      simp only [«distinct_branch_is_preserved:requires/2», Lynx.Term.true,
+        Lynx.Except.andAlso_eq_true] at requires
+      rw [requires.1.1, requires.1.2] at *
+      simp only [Erlang.erlang.«/=/2», Erlang.erlang.«==/2»] at *
+      by_cases heq : Lynx.Term.compare (ack_branch.fuel invite_branch) ack_branch invite_branch = Ordering.eq <;>
+        simp [heq] at *
+      """
+    )
+
     law(non_2xx_ack_keeps_via_and_cseq(via, cseq),
       requires: is_binary(via) and is_integer(cseq) and cseq >= 0,
       ensures:

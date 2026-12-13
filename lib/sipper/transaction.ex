@@ -204,7 +204,7 @@ defmodule Sipper.Transaction do
 
   def matches_server?(_tx, _request), do: false
 
-  @spec server_method_match?(term(), term()) :: term()
+  @spec server_method_match?(t(), binary()) :: boolean()
   defp server_method_match?(%__MODULE__{kind: :server_invite}, method),
     do: method == "INVITE" or method == "ACK"
 
@@ -233,7 +233,7 @@ defmodule Sipper.Transaction do
     end
   end
 
-  @spec do_receive_matched(term(), term()) :: term()
+  @spec do_receive_matched(t(), Sipper.Message.t()) :: {t(), [effect()]}
   defp do_receive_matched(%__MODULE__{kind: :client_invite} = tx, response),
     do: do_receive_invite(tx, response)
 
@@ -257,7 +257,7 @@ defmodule Sipper.Transaction do
   def decide_response(true, true, state), do: {:accept, state}
   def decide_response(_is_response, _matches, state), do: {:ignore, state}
 
-  @spec do_receive_invite(term(), term()) :: term()
+  @spec do_receive_invite(t(), Sipper.Message.t()) :: {t(), [effect()]}
   defp do_receive_invite(%__MODULE__{kind: :client_invite} = tx, response) do
     case tx.state do
       state when state in [:calling, :proceeding] -> invite_pending(tx, response)
@@ -267,7 +267,7 @@ defmodule Sipper.Transaction do
     end
   end
 
-  @spec invite_pending(term(), term()) :: term()
+  @spec invite_pending(t(), Sipper.Message.t()) :: {t(), [effect()]}
   defp invite_pending(tx, %Message{status: status} = response) when status in 100..199 do
     timers = tx.timers |> Map.delete(:a) |> Map.delete(:b)
     {%{tx | state: :proceeding, timers: timers}, [{:deliver, response}]}
@@ -292,14 +292,14 @@ defmodule Sipper.Transaction do
 
   defp invite_pending(tx, _response), do: {tx, []}
 
-  @spec invite_accepted(term(), term()) :: term()
+  @spec invite_accepted(t(), Sipper.Message.t()) :: {t(), [effect()]}
   defp invite_accepted(tx, %Message{status: status} = response) when status in 200..299 do
     {tx, [{:deliver, response}]}
   end
 
   defp invite_accepted(tx, _response), do: {tx, []}
 
-  @spec do_receive_non_invite(term(), term()) :: term()
+  @spec do_receive_non_invite(t(), Sipper.Message.t()) :: {t(), [effect()]}
   defp do_receive_non_invite(%__MODULE__{kind: :client_non_invite} = tx, response) do
     case tx.state do
       :trying -> non_invite_trying(tx, response)
@@ -308,7 +308,7 @@ defmodule Sipper.Transaction do
     end
   end
 
-  @spec non_invite_trying(term(), term()) :: term()
+  @spec non_invite_trying(t(), Sipper.Message.t()) :: {t(), [effect()]}
   defp non_invite_trying(tx, %Message{status: status} = response) when status in 100..199 do
     timers = if tx.reliable, do: tx.timers, else: Map.put(tx.timers, :e, tx.t2)
     {%{tx | state: :proceeding, timers: timers}, [{:deliver, response}]}
@@ -316,14 +316,14 @@ defmodule Sipper.Transaction do
 
   defp non_invite_trying(tx, response), do: non_invite_final(tx, response)
 
-  @spec non_invite_proceeding(term(), term()) :: term()
+  @spec non_invite_proceeding(t(), Sipper.Message.t()) :: {t(), [effect()]}
   defp non_invite_proceeding(tx, %Message{status: status} = response) when status in 100..199 do
     {tx, [{:deliver, response}]}
   end
 
   defp non_invite_proceeding(tx, response), do: non_invite_final(tx, response)
 
-  @spec non_invite_final(term(), term()) :: term()
+  @spec non_invite_final(t(), Sipper.Message.t()) :: {t(), [effect()]}
   defp non_invite_final(tx, %Message{status: status} = response) when status in 200..699 do
     timers =
       tx.timers
@@ -352,7 +352,7 @@ defmodule Sipper.Transaction do
     end
   end
 
-  @spec retransmission(term()) :: term()
+  @spec retransmission(t()) :: {t(), [effect()]}
   defp retransmission(%__MODULE__{state: :accepted} = tx), do: {tx, []}
 
   defp retransmission(%__MODULE__{last_response: nil} = tx), do: {tx, []}
@@ -361,7 +361,7 @@ defmodule Sipper.Transaction do
     {tx, [{:send_response, response}]}
   end
 
-  @spec receive_ack(term(), term()) :: term()
+  @spec receive_ack(t(), Sipper.Message.t()) :: {t(), [effect()]}
   defp receive_ack(%__MODULE__{state: :accepted} = tx, ack) do
     {tx, [{:deliver, ack}]}
   end
@@ -453,7 +453,7 @@ defmodule Sipper.Transaction do
     end
   end
 
-  @spec client_invite_timer(term(), term()) :: term()
+  @spec client_invite_timer(t(), atom()) :: {t(), [effect()]}
   defp client_invite_timer(%__MODULE__{state: :calling} = tx, :a) do
     tx = %{tx | timers: Map.put(tx.timers, :a, timer_a_interval(tx))}
     {tx, [{:send_request, tx.request}]}
@@ -468,7 +468,7 @@ defmodule Sipper.Transaction do
 
   defp client_invite_timer(tx, _name), do: {tx, []}
 
-  @spec client_non_invite_timer(term(), term()) :: term()
+  @spec client_non_invite_timer(t(), atom()) :: {t(), [effect()]}
   defp client_non_invite_timer(%__MODULE__{state: :trying} = tx, :e) do
     timer = min(2 * tx.timers[:e], tx.t2)
     tx = %{tx | timers: Map.put(tx.timers, :e, timer)}
@@ -490,7 +490,7 @@ defmodule Sipper.Transaction do
 
   defp client_non_invite_timer(tx, _name), do: {tx, []}
 
-  @spec server_invite_timer(term(), term()) :: term()
+  @spec server_invite_timer(t(), atom()) :: {t(), [effect()]}
   defp server_invite_timer(%__MODULE__{state: :completed} = tx, :g) do
     timer = min(2 * tx.timers[:g], tx.t2)
     tx = %{tx | timers: Map.put(tx.timers, :g, timer)}
@@ -506,7 +506,7 @@ defmodule Sipper.Transaction do
 
   defp server_invite_timer(tx, _name), do: {tx, []}
 
-  @spec server_non_invite_timer(term(), term()) :: term()
+  @spec server_non_invite_timer(t(), atom()) :: {t(), [effect()]}
   defp server_non_invite_timer(%__MODULE__{state: :completed} = tx, :j) do
     {%{tx | state: :terminated, timers: %{}}, [:terminated]}
   end
@@ -522,18 +522,18 @@ defmodule Sipper.Transaction do
 
   def transport_error(tx, _reason), do: {tx, []}
 
-  @spec terminated(term(), term()) :: term()
+  @spec terminated(t(), atom()) :: {t(), [effect()]}
   defp terminated(tx, timer) do
     {%{tx | state: :terminated, timers: %{}}, [{:timeout, timer}]}
   end
 
-  @spec timer_a_interval(term()) :: term()
+  @spec timer_a_interval(t()) :: non_neg_integer()
   defp timer_a_interval(tx) do
     # RFC 3261 section 17.1.1.2 doubles INVITE retransmissions without T2 cap.
     2 * tx.timers[:a]
   end
 
-  @spec put_unless_zero(term(), term(), term()) :: term()
+  @spec put_unless_zero(map(), atom(), non_neg_integer()) :: map()
   defp put_unless_zero(map, _key, 0), do: map
   defp put_unless_zero(map, key, value), do: Map.put(map, key, value)
 

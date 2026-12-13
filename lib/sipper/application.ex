@@ -3,7 +3,7 @@ defmodule Sipper.Application do
   use Application
 
   @impl true
-  @spec start(term(), term()) :: term()
+  @spec start(Application.start_type(), term()) :: {:ok, pid()} | {:error, term()}
   def start(_type, _args) do
     Supervisor.start_link([], strategy: :one_for_one, name: Sipper.Supervisor)
   end

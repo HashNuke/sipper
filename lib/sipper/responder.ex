@@ -28,7 +28,7 @@ defmodule Sipper.Responder do
     deadline(0, t1, t2)
   end
 
-  @spec deadline(term(), term(), term()) :: term()
+  @spec deadline(non_neg_integer(), pos_integer(), pos_integer()) :: non_neg_integer()
   defp deadline(elapsed, interval, t2) when interval >= t2, do: elapsed
 
   defp deadline(elapsed, interval, t2) do

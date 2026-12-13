@@ -44,7 +44,7 @@ defmodule Sipper.Address do
 
   def parse(_), do: nil
 
-  @spec angle_brackets(term()) :: term()
+  @spec angle_brackets(binary()) :: {binary(), binary(), binary()} | nil
   defp angle_brackets(value) do
     case find_unquoted(value, ?<) do
       nil ->
@@ -65,12 +65,12 @@ defmodule Sipper.Address do
     end
   end
 
-  @spec find_unquoted(term(), term()) :: term()
+  @spec find_unquoted(binary(), byte()) :: non_neg_integer() | nil
   defp find_unquoted(value, char) do
     do_find(value, char, 0, false)
   end
 
-  @spec do_find(term(), term(), term(), term()) :: term()
+  @spec do_find(binary(), byte(), non_neg_integer(), boolean()) :: non_neg_integer() | nil
   defp do_find(<<>>, _char, _index, _quoted), do: nil
 
   defp do_find(<<?\\, _next, rest::binary>>, char, index, true) do
@@ -87,7 +87,7 @@ defmodule Sipper.Address do
     do_find(rest, char, index + 1, quoted)
   end
 
-  @spec addr_spec(term()) :: term()
+  @spec addr_spec(binary()) :: t() | nil
   defp addr_spec(value) do
     case String.split(value, ";") do
       [uri_text | rest] ->
@@ -110,7 +110,8 @@ defmodule Sipper.Address do
   # the URI; everything else belongs to the header field.
   @uri_params ~w(transport user method ttl maddr lr comp sigcomp-id gr ob)
 
-  @spec split_params(term(), term(), term()) :: term()
+  @spec split_params([binary()], [{binary(), binary() | nil}], [{binary(), binary() | nil}]) ::
+          {[{binary(), binary() | nil}], [{binary(), binary() | nil}]}
   defp split_params([], header, uri), do: {Enum.reverse(header), uri}
 
   defp split_params([text | rest], header, uri) do
@@ -124,14 +125,14 @@ defmodule Sipper.Address do
     end
   end
 
-  @spec after_params(term()) :: term()
+  @spec after_params(binary()) :: [{binary(), binary() | nil}]
   defp after_params(suffix) do
     suffix
     |> Message.parameters()
     |> elem(1)
   end
 
-  @spec nilify(term()) :: term()
+  @spec nilify(binary()) :: binary() | nil
   defp nilify(""), do: nil
   defp nilify(value), do: value
 

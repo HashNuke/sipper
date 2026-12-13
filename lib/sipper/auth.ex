@@ -51,7 +51,7 @@ defmodule Sipper.Auth do
     end)
   end
 
-  @spec filter_scope(term(), term()) :: term()
+  @spec filter_scope(credentials(), scope() | nil) :: [credential()]
   defp filter_scope(credentials, nil), do: credentials
 
   defp filter_scope(credentials, scope) do
@@ -60,7 +60,7 @@ defmodule Sipper.Auth do
     |> Enum.filter(fn credential -> Map.get(credential, :scope) in [nil, scope] end)
   end
 
-  @spec credentials_for(term(), term(), term()) :: term()
+  @spec credentials_for(credentials(), scope(), binary()) :: [credential()]
   defp credentials_for(credentials, scope, realm) do
     credentials
     |> credential_list()
@@ -69,7 +69,7 @@ defmodule Sipper.Auth do
     end)
   end
 
-  @spec credential_list(term()) :: term()
+  @spec credential_list(term()) :: [credential()]
   defp credential_list(credentials) when is_map(credentials), do: [credentials]
 
   defp credential_list(credentials) when is_list(credentials) do
@@ -80,7 +80,8 @@ defmodule Sipper.Auth do
 
   defp credential_list(_credentials), do: []
 
-  @spec select_for_algorithm(term(), term(), term()) :: term()
+  @spec select_for_algorithm([Sipper.Digest.t()], credentials(), binary()) ::
+          {:ok, Sipper.Digest.t()} | nil
   defp select_for_algorithm(challenges, credentials, algorithm) do
     Enum.find_value(challenges, fn challenge ->
       if algorithm_matches?(challenge.algorithm, algorithm) and
@@ -90,7 +91,7 @@ defmodule Sipper.Auth do
     end)
   end
 
-  @spec supports?(term(), term()) :: term()
+  @spec supports?(Sipper.Digest.t(), credentials()) :: boolean()
   defp supports?(challenge, credentials) do
     case Digest.authorization(challenge, credentials, "OPTIONS", "sip:placeholder") do
       "Digest " <> _ -> true
@@ -98,14 +99,14 @@ defmodule Sipper.Auth do
     end
   end
 
-  @spec algorithm_matches?(term(), term()) :: term()
+  @spec algorithm_matches?(binary() | nil, binary()) :: boolean()
   defp algorithm_matches?(nil, "MD5"), do: true
 
   defp algorithm_matches?(algorithm, expected) do
     normalize(algorithm) == expected
   end
 
-  @spec normalize(term()) :: term()
+  @spec normalize(binary()) :: binary()
   defp normalize(algorithm) do
     case String.downcase(algorithm) do
       "md5" -> "MD5"
@@ -265,7 +266,7 @@ defmodule Sipper.Auth do
     end
   end
 
-  @spec increment_cseq(term()) :: term()
+  @spec increment_cseq(Sipper.Message.t()) :: Sipper.Message.t()
   defp increment_cseq(%Message{} = request) do
     case Message.cseq(request) do
       {number, method} -> Message.put(request, "CSeq", "#{number + 1} #{method}")
@@ -273,7 +274,7 @@ defmodule Sipper.Auth do
     end
   end
 
-  @spec replace_via_branch(term(), term()) :: term()
+  @spec replace_via_branch(Sipper.Message.t(), binary() | nil) :: Sipper.Message.t()
   defp replace_via_branch(request, nil), do: request
 
   defp replace_via_branch(request, branch) do
@@ -291,12 +292,12 @@ defmodule Sipper.Auth do
     end
   end
 
-  @spec replace_branch(term(), term(), term()) :: term()
+  @spec replace_branch(binary(), boolean(), binary()) :: {binary(), boolean()}
   defp replace_branch(param, replaced?, branch) do
     if branch_parameter?(param), do: {"branch=" <> branch, true}, else: {param, replaced?}
   end
 
-  @spec branch_parameter?(term()) :: term()
+  @spec branch_parameter?(binary()) :: boolean()
   defp branch_parameter?(param) do
     param
     |> String.split("=", parts: 2)
@@ -306,7 +307,7 @@ defmodule Sipper.Auth do
     |> Kernel.==("branch")
   end
 
-  @spec put_auth_header(term(), term(), term()) :: term()
+  @spec put_auth_header(Sipper.Message.t(), scope(), binary()) :: Sipper.Message.t()
   defp put_auth_header(request, :origin, value) do
     Message.put(request, "Authorization", value)
   end

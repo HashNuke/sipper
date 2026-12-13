@@ -233,7 +233,7 @@ defmodule Sipper.Protocol.DialogTest do
 
     response =
       Message.response(invite, 200, "OK", [{"Contact", "<sip:600@127.0.0.1:#{port}>"}])
-      |> Message.put("To", "<sip:600@127.0.0.1>;tag=peer")
+      |> Message.put("To", "<sip:600@127.0.0.1>;tag=fork-b")
 
     :ok =
       :gen_udp.send(
@@ -251,6 +251,7 @@ defmodule Sipper.Protocol.DialogTest do
     ack = Message.parse!(ack_raw, framing: :datagram)
     assert Message.top_via_branch(ack) != invite_branch
     assert String.starts_with?(Message.top_via_branch(ack), "z9hG4bK")
+    assert Message.to_tag(ack) == "fork-b"
 
     second =
       Message.response(invite, 200, "OK", [{"Contact", "<sip:600@127.0.0.1:#{port}>"}])
