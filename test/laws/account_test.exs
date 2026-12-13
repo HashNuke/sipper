@@ -86,4 +86,36 @@ defmodule Sipper.Laws.AccountTest do
       """
     )
   end
+
+  # Given service-filtered credentials, only an exact role and realm
+  # match can make a supported challenge eligible. Parsing is an ExUnit boundary.
+  laws "managed challenge scope" do
+    law(matching_challenge(role, realm),
+      ensures: Account.challenge_matches?(role, realm, role, realm),
+      proof: ~LEAN"""
+      simp [«matching_challenge:ensures/2», Elixir.Sipper.Account.«challenge_matches?/4»]
+      """
+    )
+
+    law(other_realm_excluded(realm, other),
+      requires: realm != other,
+      ensures: not Account.challenge_matches?(:origin, realm, :origin, other),
+      proof: ~LEAN"""
+      simp [«other_realm_excluded:requires/2», «other_realm_excluded:ensures/2»,
+        Elixir.Sipper.Account.«challenge_matches?/4», Erlang.erlang.«==/2»,
+        Erlang.erlang.«/=/2», Erlang.erlang.«not/1», Lynx.Term.true, Lynx.Term.false] at *
+      split <;> simp_all
+      """
+    )
+
+    law(proxy_cannot_match_origin(realm),
+      ensures: not Account.challenge_matches?(:proxy, realm, :origin, realm),
+      proof: ~LEAN"""
+      simp [«proxy_cannot_match_origin:ensures/1»,
+        Elixir.Sipper.Account.«challenge_matches?/4», Erlang.erlang.«not/1»,
+        Lynx.Term.true, Lynx.Term.false]
+      rfl
+      """
+    )
+  end
 end

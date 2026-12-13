@@ -6,6 +6,7 @@ defmodule Sipper.Account do
   use GenServer
 
   alias Sipper.{
+    Auth,
     Call,
     CallFlow,
     Credential,
@@ -949,9 +950,7 @@ defmodule Sipper.Account do
           state: state,
           correlation: correlation,
           probe: probe,
-          scope_filtered?:
-            opts[:auth] != :none and is_list(credentials) and credentials == [] and
-              state.credentials != []
+          authorities: Enum.map(credentials || [], &{&1.scope, &1.realm})
         }
 
         pending = pending_send(ref, rest, candidate, context)
@@ -1005,7 +1004,7 @@ defmodule Sipper.Account do
       tried: [candidate],
       seen_response?: false,
       had_credentials: opts[:auth] != :none and state.credentials != [],
-      scope_filtered?: context.scope_filtered?,
+      authorities: context.authorities,
       signed?: false,
       started_at: System.monotonic_time(:millisecond)
     }
@@ -1179,22 +1178,43 @@ defmodule Sipper.Account do
     Error.new(:sip_final, stage, status: response.status)
   end
 
-  @spec auth_error(Sipper.Message.t(), map(), t()) :: Error.t()
+  # RFC 3261 §§22.1–22.3 and RFC 8760 §2.4. A configured credential for
+  # another role or realm does not imply a failed authentication attempt.
   @doc false
-  @spec auth_outcome(integer(), atom(), boolean(), boolean(), boolean()) :: Error.kind()
+  @spec challenge_matches?(Auth.scope(), binary(), Auth.scope(), binary()) :: boolean()
+  def challenge_matches?(scope, realm, role, offered), do: scope == role and realm == offered
+
+  @spec eligible_challenge?(Message.t(), [{Auth.scope(), binary()}]) :: boolean()
+  defp eligible_challenge?(response, authorities) do
+    role = Auth.scope(response.status)
+
+    Enum.any?(Auth.challenges(response, role), fn challenge ->
+      challenge.algorithm in Sipper.Digest.supported_algorithms() and
+        Enum.any?(authorities, fn {scope, realm} ->
+          challenge_matches?(scope, realm, role, challenge.realm)
+        end)
+    end)
+  end
+
+  @doc false
+  @spec auth_outcome(401 | 407, :account | :none, boolean(), boolean(), boolean()) ::
+          :auth_required | :auth_scope | :auth_rejected
   def auth_outcome(_status, :none, _proxy?, _filtered?, _had?), do: :auth_required
   def auth_outcome(407, _auth, false, _filtered?, _had?), do: :auth_scope
   def auth_outcome(_status, _auth, _proxy?, true, _had?), do: :auth_scope
   def auth_outcome(_status, _auth, _proxy?, false, true), do: :auth_rejected
   def auth_outcome(_status, _auth, _proxy?, false, false), do: :auth_required
 
+  @spec auth_error(Message.t(), map(), t()) :: Error.t()
   defp auth_error(response, pending, state) do
+    filtered? = pending.had_credentials and not eligible_challenge?(response, pending.authorities)
+
     kind =
       auth_outcome(
         response.status,
         pending.opts[:auth],
         state.outbound_proxy != nil,
-        pending[:scope_filtered?] || false,
+        filtered?,
         pending.had_credentials
       )
 
