@@ -51,8 +51,7 @@ defmodule Sipper.Protocol.TLSTransportIntegrationTest do
     key: key,
     ca: ca
   } do
-    port = free_port()
-    python = start_python_peer(cert, key, port)
+    {python, port} = start_python_peer(cert, key)
     {:ok, ua} = Sipper.start_link(account: tls_account(%{port: port}, ca))
 
     assert {:ok, probe1} = Sipper.options(ua, "sips:600@voice.example.test")
@@ -69,6 +68,7 @@ defmodule Sipper.Protocol.TLSTransportIntegrationTest do
 
   test "a verified TLS connection is bound to the service name" do
     dir = Path.join(System.tmp_dir!(), "sipper_tls_bind_#{System.unique_integer([:positive])}")
+    on_exit(fn -> File.rm_rf!(dir) end)
 
     {cert, key, ca} =
       TLSPeer.generate_cert(dir, "voice.example.test", [
@@ -76,8 +76,76 @@ defmodule Sipper.Protocol.TLSTransportIntegrationTest do
         "other.example.test"
       ])
 
-    port = free_port()
-    python = start_python_peer(cert, key, port, ["2", "1"])
+    {python, port} = start_python_peer(cert, key, ["2", "1"])
+    account = tls_account(%{port: port}, ca)
+    {:ok, ua} = Sipper.start_link(account: account)
+
+    for service <- ["voice.example.test", "other.example.test"] do
+      {:ok, ref} = Sipper.options(ua, "sips:600@" <> service)
+      assert_receive {:sipper_options, ^ref, {:ok, 200}}, 3_000
+    end
+
+    output = collect_peer_output(python, "")
+    assert output =~ "CONNECTIONS 2"
+
+    assert Regex.scan(~r/SNI (\S+)/, output, capture: :all_but_first) ==
+             [["voice.example.test"], ["other.example.test"]]
+
+    assert length(Regex.scan(~r/PROTOCOL TLSv1\.3/, output)) == 2
+    assert :ok = Sipper.close(ua)
+  end
+
+  test "a caller cannot replace the TLS service with an override or a numeric name", %{
+    ca: ca
+  } do
+    account = tls_account(%{port: 5061}, ca)
+    override = Keyword.put(account, :tls_reference, "other.example.test")
+    assert {:error, %Error{kind: :invalid_option}} = Sipper.start_link(account: override)
+    {:ok, ua} = Sipper.start_link(account: account)
+
+    assert {:error, %Error{kind: :invalid_option}} =
+             Sipper.options(ua, "sips:600@voice.example.test",
+               tls_reference: "other.example.test"
+             )
+
+    for host <- ["127.0.0.1", "[::1]", "127.0.0.1.", "bad..example.test", "*.example.test"] do
+      assert {:error, %Error{kind: :secure_route_required}} =
+               Sipper.options(ua, "sips:600@" <> host)
+    end
+
+    assert :ok = Sipper.close(ua)
+  end
+
+  test "a proxy supplies the reference identity for a fixed TLS hop", %{
+    cert: cert,
+    key: key,
+    ca: ca
+  } do
+    peer = TLSPeer.start(fn request -> Message.response(request, 200, "OK") end, cert, key)
+    account = tls_account(peer, ca)
+
+    {:ok, ua} =
+      Sipper.start_link(account: Keyword.put(account, :outbound_proxy, "sips:voice.example.test"))
+
+    {:ok, probe} = Sipper.options(ua, "sips:600@other.example.test")
+    assert_receive {:sipper_options, ^probe, {:ok, 200}}, 3_000
+    assert TLSPeer.sni(peer) == "voice.example.test"
+    assert [%Message{request_uri: "sips:600@other.example.test"}] = TLSPeer.requests(peer)
+    assert :ok = Sipper.close(ua)
+  end
+
+  test "raw endpoint separates two explicit references at one TLS socket address" do
+    dir = Path.join(System.tmp_dir!(), "sipper_tls_bind_#{System.unique_integer([:positive])}")
+
+    on_exit(fn -> File.rm_rf!(dir) end)
+
+    {cert, key, ca} =
+      TLSPeer.generate_cert(dir, "voice.example.test", [
+        "voice.example.test",
+        "other.example.test"
+      ])
+
+    {python, port} = start_python_peer(cert, key, ["2", "1"])
     {:ok, endpoint} = Sipper.Endpoint.start_link(transport: :tls, tls: [cacertfile: ca])
 
     {:ok, ref1} =
@@ -230,16 +298,8 @@ defmodule Sipper.Protocol.TLSTransportIntegrationTest do
              Sipper.options(ua, "sips:600@voice.example.test")
   end
 
-  @spec free_port() :: :inet.port_number()
-  defp free_port do
-    {:ok, socket} = :gen_tcp.listen(0, [])
-    {:ok, port} = :inet.port(socket)
-    :gen_tcp.close(socket)
-    port
-  end
-
-  @spec start_python_peer(binary(), binary(), :inet.port_number(), [binary()]) :: port()
-  defp start_python_peer(cert, key, port, extra \\ []) do
+  @spec start_python_peer(binary(), binary(), [binary()]) :: {port(), :inet.port_number()}
+  defp start_python_peer(cert, key, extra \\ []) do
     script = Path.expand("../support/tls_sip_peer.py", __DIR__)
     python = System.find_executable("python3")
 
@@ -247,30 +307,31 @@ defmodule Sipper.Protocol.TLSTransportIntegrationTest do
       Port.open({:spawn_executable, python}, [
         :binary,
         :exit_status,
-        args: [script, cert, key, Integer.to_string(port) | extra]
+        {:line, 512},
+        args: [script, cert, key, "0" | extra]
       ])
 
-    assert_receive {^peer, {:data, "READY" <> _}}, 5_000
-    peer
+    assert_receive {^peer, {:data, {:eol, "READY " <> port}}}, 5_000
+    {peer, String.to_integer(port)}
   end
 
   @spec collect_peer_output(port(), binary()) :: binary()
   defp collect_peer_output(peer, acc) do
     receive do
-      {^peer, {:data, data}} -> collect_peer_output(peer, acc <> data)
-      {^peer, {:exit_status, _status}} -> acc
+      {^peer, {:data, {:eol, line}}} -> collect_peer_output(peer, acc <> line <> "\n")
+      {^peer, {:exit_status, 0}} -> acc
+      {^peer, {:exit_status, status}} -> flunk("TLS peer exited with status #{status}")
     after
-      5_000 -> acc
+      5_000 -> flunk("TLS peer did not exit")
     end
   end
 
-  @spec tls_account(TLSPeer.t(), binary()) :: keyword()
+  @spec tls_account(TLSPeer.t() | %{port: :inet.port_number()}, binary()) :: keyword()
   defp tls_account(peer, ca_file) do
     [
       aor: "sips:600@voice.example.test",
       transport: :tls,
       tls: [trust: {:cacertfile, ca_file}],
-      tls_reference: "voice.example.test",
       next_hop: {{127, 0, 0, 1}, peer.port},
       supported: [:tls]
     ]

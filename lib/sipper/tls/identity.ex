@@ -13,6 +13,13 @@ defmodule Sipper.TLS.Identity do
   @type identity :: {:sip, binary()} | {:dns, binary()}
   @type error :: {:error, :tls_identity}
 
+  # RFC 5922 §7.3 and RFC 9525 §6.1. Select the logical service before
+  # resolution. A numeric socket or SRV target never supplies the name.
+  @doc false
+  @spec reference_service(binary(), binary() | nil) :: binary()
+  def reference_service(target, nil), do: target
+  def reference_service(_target, proxy), do: proxy
+
   @doc """
   Extracts acceptable SIP identities from a DER certificate.
 

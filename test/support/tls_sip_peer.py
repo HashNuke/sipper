@@ -2,7 +2,7 @@
 """Minimal independent TLS SIP peer for Sipper acceptance tests.
 
 Usage: tls_sip_peer.py CERT KEY PORT [CONNECTIONS] [REQUESTS_PER_CONNECTION]
-Prints READY, then PROTOCOL/EARLY per connection, then BYTES, REQUESTS and
+Prints READY with the bound port, then SNI/PROTOCOL/EARLY per connection, then BYTES, REQUESTS and
 CONNECTIONS. Answers each request with 200 OK and exits after the configured
 number of connections.
 """
@@ -19,12 +19,14 @@ context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
 context.minimum_version = ssl.TLSVersion.TLSv1_3
 context.maximum_version = ssl.TLSVersion.TLSv1_3
 context.load_cert_chain(cert, key)
+context.set_servername_callback(lambda _socket, name, _context: print("SNI", name, flush=True))
 
 listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
 listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
 listener.bind(("127.0.0.1", port))
 listener.listen(connections)
-print("READY", flush=True)
+listener.settimeout(8)
+print("READY", listener.getsockname()[1], flush=True)
 
 total_bytes = 0
 total_requests = 0
@@ -44,9 +46,12 @@ def read_message(tls, buffer):
         buffer += data
 
 
+sessions = []
 for _ in range(connections):
     connection, _address = listener.accept()
+    connection.settimeout(8)
     tls = context.wrap_socket(connection, server_side=True)
+    sessions.append(tls)
     print("PROTOCOL", tls.version(), flush=True)
     print("EARLY", tls.pending(), flush=True)
 
@@ -76,6 +81,8 @@ for _ in range(connections):
         tls.sendall(response)
         total_requests += 1
 
+# Leave every session available for reuse until all names have been tried.
+for tls in sessions:
     tls.close()
 
 print("BYTES", total_bytes, flush=True)

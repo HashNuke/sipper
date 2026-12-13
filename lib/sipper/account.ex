@@ -5,6 +5,8 @@ defmodule Sipper.Account do
 
   use GenServer
 
+  alias Sipper.TLS.Identity
+
   alias Sipper.{
     Auth,
     Binding,
@@ -22,7 +24,7 @@ defmodule Sipper.Account do
     URI
   }
 
-  @type transport :: :udp | :tcp
+  @type transport :: :udp | :tcp | :tls
   @type routing :: :direct | :rfc3263
 
   @type t :: %__MODULE__{
@@ -36,6 +38,7 @@ defmodule Sipper.Account do
           resolver: Discovery.resolver() | nil,
           supported: [Discovery.transport()],
           transport: transport(),
+          outbound_proxy: URI.t() | nil,
           closing: boolean(),
           pending: %{reference() => map()},
           calls: %{reference() => map()},
@@ -264,7 +267,7 @@ defmodule Sipper.Account do
          supported: Keyword.get(account, :supported, [transport]),
          transport: transport,
          tls: tls_options(account),
-         tls_reference: Keyword.get(account, :tls_reference),
+         tls_reference: nil,
          tls_listen: Keyword.get(account, :tls_listen),
          session_timer: Keyword.get(account, :session_timer, :disabled),
          t1: Keyword.get(account, :t1, 500),
@@ -293,6 +296,9 @@ defmodule Sipper.Account do
     transport = Keyword.get(account, :transport, if(uri.scheme == "sips", do: :tls, else: :udp))
 
     cond do
+      Keyword.has_key?(account, :tls_reference) ->
+        {:error, Error.new(:invalid_option, :admit)}
+
       transport in [:udp, :tcp] ->
         {:ok, transport}
 
@@ -600,6 +606,7 @@ defmodule Sipper.Account do
           {:ok, Probe.t(), t()} | {:error, Error.t(), t()}
   defp do_admit_options(uri, opts, owner, state, correlation) do
     with {:ok, opts} <- probe_options(opts, correlation),
+         {:ok, opts} <- bind_reference(uri, opts, state),
          {:ok, prepared} <- prepare_options(uri, opts, state, correlation) do
       case prepared do
         {:direct, candidates} ->
@@ -613,6 +620,22 @@ defmodule Sipper.Account do
         {:error, put_correlation(error, correlation), state}
     end
   end
+
+  @spec bind_reference(binary(), keyword(), t()) :: {:ok, keyword()} | {:error, Error.t()}
+  defp bind_reference(uri, opts, %{transport: :tls} = state) when is_binary(uri) do
+    proxy = state.outbound_proxy && URI.to_string(state.outbound_proxy)
+    service = Identity.reference_service(uri, proxy)
+
+    with %URI{} = route <- URI.parse(service),
+         {:ok, name} when is_binary(name) <- Credential.normalize_host(route.host) do
+      {:ok, Keyword.put(opts, :tls_reference, name)}
+    else
+      nil -> {:error, Error.new(:invalid_target, :admit)}
+      _other -> {:error, Error.new(:secure_route_required, :admit)}
+    end
+  end
+
+  defp bind_reference(_uri, opts, _state), do: {:ok, opts}
 
   @spec admit_direct(binary(), [map()], pid(), keyword(), t(), reference()) ::
           {:ok, Probe.t(), t()} | {:error, Error.t(), t()}
@@ -997,7 +1020,7 @@ defmodule Sipper.Account do
       to_uri: uri,
       user: state.user,
       credentials: credentials,
-      tls_reference: state.tls_reference
+      tls_reference: opts[:tls_reference]
     ] ++ carry(opts)
   end
 
@@ -1054,7 +1077,7 @@ defmodule Sipper.Account do
           from_uri: state.aor,
           to_uri: uri,
           credentials: state.credentials,
-          tls_reference: state.tls_reference
+          tls_reference: opts[:tls_reference]
         ]
 
       _other ->
@@ -1114,6 +1137,10 @@ defmodule Sipper.Account do
 
   @spec route_destination(t(), tuple() | nil) ::
           {:ok, {tuple(), integer()}, binary()} | :none | {:error, Error.t()}
+  defp route_destination(%{outbound_proxy: %URI{} = proxy, transport: :tls}, {ip, port}) do
+    {:ok, {ip, port}, proxy.host}
+  end
+
   defp route_destination(%{outbound_proxy: %URI{} = proxy, transport: transport}, _destination) do
     cond do
       proxy_refusal?(proxy.scheme == "sips", transport == :tls) ->
