@@ -111,7 +111,7 @@ defmodule Sipper.Message do
   def response?(%__MODULE__{status: status}) when is_integer(status), do: true
   def response?(%__MODULE__{}), do: false
 
-  @spec header_name(term(), term()) :: term()
+  @spec header_name(t(), binary()) :: binary()
   defp header_name(message, name) do
     Enum.find_value(message.headers, name, fn {header, _value} ->
       if normalize_name(header) == normalize_name(name), do: header
@@ -324,7 +324,8 @@ defmodule Sipper.Message do
     ArgumentError -> {:error, :malformed_encoding}
   end
 
-  @spec do_parse(term(), term()) :: term()
+  @spec do_parse(binary(), keyword()) ::
+          {:ok, t(), binary()} | {:incomplete, term()} | {:error, atom()}
   defp do_parse(data, opts) do
     framing = Keyword.get(opts, :framing, :stream)
 
@@ -357,7 +358,7 @@ defmodule Sipper.Message do
     end
   end
 
-  @spec check_pending(term(), term()) :: term()
+  @spec check_pending(binary(), keyword()) :: :ok | {:error, atom()}
   defp check_pending(data, opts) do
     if byte_size(data) > limit(opts, :max_pending) do
       {:error, :pending_too_large}
@@ -366,7 +367,8 @@ defmodule Sipper.Message do
     end
   end
 
-  @spec take_start_line(term(), term()) :: term()
+  @spec take_start_line(binary(), keyword()) ::
+          {:ok, binary(), binary()} | {:incomplete, atom()} | {:error, atom()}
   defp take_start_line(data, opts) do
     case :binary.match(data, "\r\n") do
       :nomatch ->
@@ -387,12 +389,14 @@ defmodule Sipper.Message do
     end
   end
 
-  @spec take_headers(term(), term()) :: term()
+  @spec take_headers(binary(), keyword()) ::
+          {:ok, [header()], binary()} | {:incomplete, term()} | {:error, atom()}
   defp take_headers(rest, opts) do
     do_take_headers(rest, opts, [], 0, 0)
   end
 
-  @spec do_take_headers(term(), term(), term(), term(), term()) :: term()
+  @spec do_take_headers(binary(), keyword(), [header()], non_neg_integer(), non_neg_integer()) ::
+          {:ok, [header()], binary()} | {:incomplete, term()} | {:error, atom()}
   defp do_take_headers(data, opts, acc, bytes, count) do
     case :binary.match(data, "\r\n") do
       :nomatch -> incomplete_headers(data, opts)
@@ -401,7 +405,7 @@ defmodule Sipper.Message do
     end
   end
 
-  @spec incomplete_headers(term(), term()) :: term()
+  @spec incomplete_headers(binary(), keyword()) :: {:incomplete, atom()} | {:error, atom()}
   defp incomplete_headers(data, opts) do
     if byte_size(data) > limit(opts, :max_header_line) do
       {:error, :header_line_too_long}
@@ -410,7 +414,7 @@ defmodule Sipper.Message do
     end
   end
 
-  @spec header_block_end(term(), term()) :: term()
+  @spec header_block_end(binary(), [header()]) :: {:ok, [header()], binary()}
   defp header_block_end(data, acc) do
     rest =
       if data == "\r\n" do
@@ -422,7 +426,14 @@ defmodule Sipper.Message do
     {:ok, Enum.reverse(acc), rest}
   end
 
-  @spec take_header_line(term(), term(), term(), term(), term(), term()) :: term()
+  @spec take_header_line(
+          binary(),
+          keyword(),
+          [header()],
+          non_neg_integer(),
+          non_neg_integer(),
+          non_neg_integer()
+        ) :: {:ok, [header()], binary()} | {:incomplete, term()} | {:error, atom()}
   defp take_header_line(data, opts, acc, bytes, count, pos) do
     cond do
       pos > limit(opts, :max_header_line) ->
@@ -445,7 +456,7 @@ defmodule Sipper.Message do
     end
   end
 
-  @spec add_header_line(term(), term()) :: term()
+  @spec add_header_line([header()], binary()) :: {:ok, [header()]} | {:error, atom()}
   defp add_header_line([], line) do
     parse_header_line(line, [])
   end
@@ -460,7 +471,7 @@ defmodule Sipper.Message do
 
   defp add_header_line(acc, line), do: parse_header_line(line, acc)
 
-  @spec parse_header_line(term(), term()) :: term()
+  @spec parse_header_line(binary(), [header()]) :: {:ok, [header()]} | {:error, atom()}
   defp parse_header_line(line, acc) do
     case :binary.split(line, ":") do
       [name, value] ->
@@ -477,17 +488,18 @@ defmodule Sipper.Message do
     end
   end
 
-  @spec trim_ows(term()) :: term()
+  @spec trim_ows(binary()) :: binary()
   defp trim_ows(value), do: String.replace(value, ~r/^[ \t]+|[ \t]+$/u, "")
 
-  @spec valid_header_name?(term()) :: term()
+  @spec valid_header_name?(binary()) :: boolean()
   defp valid_header_name?(name) do
     Enum.all?(:binary.bin_to_list(name), fn byte ->
       byte in ?a..?z or byte in ?A..?Z or byte in ?0..?9 or byte in ~c"-._!%*+`'~"
     end)
   end
 
-  @spec build(term(), term(), term(), term(), term()) :: term()
+  @spec build(binary(), [header()], binary(), :stream | :datagram, keyword()) ::
+          {:ok, t(), non_neg_integer()} | {:incomplete, term()} | {:error, atom()}
   defp build(start_line, headers, body_part, framing, opts) do
     with {:ok, fields} <- start_line_fields(start_line),
          {:ok, content_length} <- content_length(headers),
@@ -511,7 +523,7 @@ defmodule Sipper.Message do
     end
   end
 
-  @spec start_line_fields(term()) :: term()
+  @spec start_line_fields(binary()) :: {:ok, map()} | {:error, atom()}
   defp start_line_fields(line) do
     case String.split(line, " ", parts: 3) do
       ["SIP/2.0", status, reason] ->
@@ -536,10 +548,10 @@ defmodule Sipper.Message do
     end
   end
 
-  @spec valid_method?(term()) :: term()
+  @spec valid_method?(binary()) :: boolean()
   defp valid_method?(method), do: String.match?(method, ~r/^[A-Za-z][A-Za-z0-9.!%*_+`'~-]*$/)
 
-  @spec content_length(term()) :: term()
+  @spec content_length([header()]) :: {:ok, non_neg_integer() | nil} | {:error, atom()}
   defp content_length(headers) do
     values =
       for {name, value} <- headers, normalize_name(name) == "content-length", do: value
@@ -551,7 +563,7 @@ defmodule Sipper.Message do
     end
   end
 
-  @spec parse_content_length(term()) :: term()
+  @spec parse_content_length(binary()) :: {:ok, non_neg_integer()} | {:error, atom()}
   defp parse_content_length(value) do
     if String.match?(value, ~r/^[0-9]+$/) do
       case Integer.parse(value) do
@@ -563,7 +575,8 @@ defmodule Sipper.Message do
     end
   end
 
-  @spec body_for(term(), term(), term(), term()) :: term()
+  @spec body_for(:stream | :datagram, binary(), non_neg_integer() | nil, keyword()) ::
+          {:ok, binary(), non_neg_integer(), true} | {:incomplete, term()} | {:error, atom()}
   defp body_for(:datagram, data, nil, opts) do
     if byte_size(data) > limit(opts, :max_body) do
       {:error, :body_too_large}
@@ -595,7 +608,7 @@ defmodule Sipper.Message do
     end
   end
 
-  @spec limit(term(), term()) :: term()
+  @spec limit(keyword(), atom()) :: non_neg_integer()
   defp limit(opts, name), do: Keyword.get(opts, name, Map.fetch!(@default_limits, name))
 
   @doc "Returns the Via and CSeq identity for a non-2xx ACK."
@@ -635,7 +648,7 @@ defmodule Sipper.Message do
     end
   end
 
-  @spec copy_auth_headers(term(), term()) :: term()
+  @spec copy_auth_headers(t(), t()) :: t()
   defp copy_auth_headers(source, target) do
     Enum.reduce(["Authorization", "Proxy-Authorization"], target, fn name, acc ->
       Enum.reduce(get_all(source, name), acc, fn value, inner -> add(inner, name, value) end)
@@ -651,7 +664,7 @@ defmodule Sipper.Message do
     [start, headers, "\r\n", message.body]
   end
 
-  @spec start_line(term()) :: term()
+  @spec start_line(t()) :: iodata()
   defp start_line(%__MODULE__{method: method, request_uri: uri, version: version})
        when is_binary(method) do
     [method, " ", uri, " ", version]
@@ -661,7 +674,7 @@ defmodule Sipper.Message do
     ["SIP/2.0 ", Integer.to_string(status), " ", reason || reason_phrase(status)]
   end
 
-  @spec put_content_length(term()) :: term()
+  @spec put_content_length(t()) :: t()
   defp put_content_length(message) do
     length = Integer.to_string(byte_size(message.body))
 
@@ -705,7 +718,7 @@ defmodule Sipper.Message do
     end
   end
 
-  @spec strip_quotes(term()) :: term()
+  @spec strip_quotes(binary()) :: binary()
   defp strip_quotes("\"" <> rest) do
     case String.split(rest, "\"", parts: 2) do
       [value, ""] -> value
@@ -724,7 +737,7 @@ defmodule Sipper.Message do
     |> Enum.map(&IO.iodata_to_binary/1)
   end
 
-  @spec do_split(term(), term(), term(), term(), term()) :: term()
+  @spec do_split(binary(), byte(), boolean(), iolist(), [iolist()]) :: [iolist()]
   defp do_split(<<>>, _sep, _quoted, current, acc) do
     [Enum.reverse(current) | acc]
   end
@@ -786,7 +799,7 @@ defmodule Sipper.Message do
     end
   end
 
-  @spec port_string(term(), term()) :: term()
+  @spec port_string(binary(), integer() | nil) :: integer() | nil
   defp port_string("", default), do: default
 
   defp port_string(value, default) do
@@ -796,7 +809,7 @@ defmodule Sipper.Message do
     end
   end
 
-  @spec address_header_parameter(term(), term()) :: term()
+  @spec address_header_parameter(binary() | nil, binary()) :: binary() | nil
   defp address_header_parameter(value, name) do
     param_source =
       case :binary.split(value, ">") do

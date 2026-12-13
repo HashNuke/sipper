@@ -9,19 +9,22 @@ defmodule Sipper.Laws.AckTest do
   # branch, the INVITE CSeq number under ACK, and a branch that differs from
   # the INVITE branch. A non-2xx ACK keeps the original Via identity and CSeq.
   laws "ACK construction and replay identity" do
-    law(fresh_branch_rejects_equal(ack_branch, invite_branch),
-      requires:
-        is_binary(ack_branch) and is_binary(invite_branch) and ack_branch != invite_branch,
-      ensures: Ack.fresh_branch?(ack_branch, invite_branch),
+    law(collision_appends_token(branch),
+      requires: is_binary(branch),
+      ensures: Ack.fresh_branch(branch, branch) == branch <> "x",
       proof: ~LEAN"""
-      simp only [«fresh_branch_rejects_equal:ensures/2»,
-        Elixir.Sipper.Ack.«fresh_branch?/2»]
-      simp only [«fresh_branch_rejects_equal:requires/2», Lynx.Term.true,
-        Lynx.Except.andAlso_eq_true] at requires
-      rw [requires.1.1, requires.1.2] at *
-      simp only [Erlang.erlang.«/=/2», Erlang.erlang.«==/2»] at *
-      by_cases heq : Lynx.Term.compare (ack_branch.fuel invite_branch) ack_branch invite_branch = Ordering.eq <;>
-        simp [heq] at *
+      simp only [«collision_appends_token:requires/1»] at requires
+      cases branch <;> simp [Erlang.erlang.«is_binary/1», Lynx.Term.true, Lynx.Term.false] at requires
+      rename_i bytes last valid
+      split at requires
+      case h_2 => simp at requires
+      rename_i x b v heq
+      cases heq
+      have hx : Lynx.Term.Bitstring.integerSegment (.integer 120) (.integer 8) 1 Bool.false =
+          .ok (.bitstring ⟨#[120]⟩ 0 (Lynx.Term.Bitstring.valid_aligned _)) :=
+        Lynx.Term.Bitstring.integerSegment_byte 120
+      simp [«collision_appends_token:ensures/1», Elixir.Sipper.Ack.«fresh_branch/2»,
+        Lynx.Term.Bitstring.binarySegment_aligned, hx, Lynx.Term.Bitstring.append, Except.bind]
       """
     )
 

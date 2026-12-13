@@ -288,6 +288,8 @@ defmodule Sipper.Protocol.OfferAndAnswerStateTest do
       end,
       40
     )
+
+    :ok
   end
 
   test "early SDP bytes and type stay paired even when the 200 body is text" do
@@ -460,6 +462,8 @@ defmodule Sipper.Protocol.OfferAndAnswerStateTest do
       end,
       40
     )
+
+    :ok
   end
 
   @spec rejected_leg_response(Sipper.Message.t(), binary(), binary() | nil, :inet.port_number()) ::

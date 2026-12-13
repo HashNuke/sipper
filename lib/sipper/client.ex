@@ -105,7 +105,8 @@ defmodule Sipper.Client do
   end
 
   @doc "Builds and sends the ACK for a dialog-establishing 2xx response."
-  @spec ack(t(), reference(), Sipper.Message.t(), keyword()) :: {:ok, map()} | {:error, atom()}
+  @spec ack(t(), reference(), Sipper.Message.t(), keyword()) ::
+          {:ok, map()} | {:error, atom() | {:transport_error, term()}}
   def ack(client, invite_ref, response, opts \\ []) do
     Endpoint.ack(client, invite_ref, response, opts)
   end

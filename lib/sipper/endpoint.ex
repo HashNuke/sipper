@@ -1112,7 +1112,7 @@ defmodule Sipper.Endpoint do
   end
 
   @spec run_server_effect(t(), map(), Sipper.Transaction.effect()) ::
-          :ok | {:error, term()} | {:sipper_server, term(), term()} | nil
+          :ok | {:error, term()} | {:sipper_server, term(), term()} | nil | t()
   defp run_server_effect(state, record, {:send_response, response}) do
     send_response(state, record.source, response)
 
