@@ -78,12 +78,17 @@ defmodule Sipper.Discovery do
   @doc """
   True when a failed attempt may advance to the next candidate.
 
-  RFC 3263 section 4.3: fail over on a 503, a transport failure, or timer B/F
-  expiry only when no response at all, including no provisional, was received.
+  RFC 3263 section 4.3: a 503 advances even though a final response arrived.
+  A transport failure or timer B/F advances only when no response at all,
+  including no provisional, was received.
   """
-  @spec retry_allowed?(boolean(), boolean()) :: boolean()
-  def retry_allowed?(false, true), do: true
-  def retry_allowed?(_response_seen?, _eligible?), do: false
+  @spec retry_after_failure?(boolean(), retry_reason()) :: boolean()
+  def retry_after_failure?(_response_seen?, 503), do: true
+
+  def retry_after_failure?(false, reason) when reason in [:timer_b, :timer_f, :transport],
+    do: true
+
+  def retry_after_failure?(_response_seen?, _reason), do: false
 
   @doc """
   Resolves `uri` to ordered next-hop candidates.

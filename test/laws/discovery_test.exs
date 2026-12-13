@@ -23,19 +23,30 @@ defmodule Sipper.Laws.DiscoveryTest do
       """
     )
 
-    law(observed_response_blocks_failover(eligible?),
-      ensures: Discovery.retry_allowed?(true, eligible?) == false,
+    law(observed_response_blocks_timeout_failover,
+      ensures: Discovery.retry_after_failure?(true, :timer_f) == false,
       proof: ~LEAN"""
-      simp [«observed_response_blocks_failover:ensures/1»,
-        Elixir.Sipper.Discovery.«retry_allowed?/2»]
+      simp [«observed_response_blocks_timeout_failover:ensures/0»,
+        Elixir.Sipper.Discovery.«retry_after_failure?/2»]
       """
     )
 
-    law(no_response_eligible_failure_allows_failover,
-      ensures: Discovery.retry_allowed?(false, true) == true,
+    law(no_response_timeout_allows_failover,
+      ensures:
+        Discovery.retry_after_failure?(false, :timer_b) == true and
+          Discovery.retry_after_failure?(false, :timer_f) == true and
+          Discovery.retry_after_failure?(false, :transport) == true,
       proof: ~LEAN"""
-      simp [«no_response_eligible_failure_allows_failover:ensures/0»,
-        Elixir.Sipper.Discovery.«retry_allowed?/2»]
+      simp [«no_response_timeout_allows_failover:ensures/0»,
+        Elixir.Sipper.Discovery.«retry_after_failure?/2»]
+      """
+    )
+
+    law(service_unavailable_advances_even_after_response,
+      ensures: Discovery.retry_after_failure?(true, 503) == true,
+      proof: ~LEAN"""
+      simp [«service_unavailable_advances_even_after_response:ensures/0»,
+        Elixir.Sipper.Discovery.«retry_after_failure?/2»]
       """
     )
 
