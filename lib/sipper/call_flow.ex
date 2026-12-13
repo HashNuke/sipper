@@ -126,6 +126,7 @@ defmodule Sipper.CallFlow do
   @spec init(map()) :: {:ok, t(), {:continue, :start}}
   def init(config) do
     state = struct(__MODULE__, config)
+    state = %{state | call: %{state.call | flow: self()}}
     state = monitor_account(state)
     state = schedule_setup(state)
     {:ok, state, {:continue, :start}}
@@ -147,15 +148,15 @@ defmodule Sipper.CallFlow do
   end
 
   @impl true
-  @spec handle_continue(:start, t()) :: {:noreply, t()}
+  @spec handle_continue(:start, t()) :: {:noreply, t()} | {:stop, :normal, t()}
   def handle_continue(:start, state) do
     case send_invite(state) do
       {:ok, state} -> {:noreply, state}
-      {:error, error} -> finish(state, {:failed, error}, :no_request)
+      {:error, error} -> {:stop, :normal, finish(state, {:failed, error}, :no_request)}
     end
   catch
     :exit, _reason ->
-      {:noreply, finish(state, {:failed, Error.new(:ua_down, :call)}, :no_request)}
+      {:stop, :normal, finish(state, {:failed, Error.new(:ua_down, :invite)}, :no_request)}
   end
 
   @impl true
@@ -253,9 +254,10 @@ defmodule Sipper.CallFlow do
   end
 
   @impl true
-  @spec format_status(term(), [term()]) :: [term()]
+  @spec format_status(:normal | :terminate, [list() | t()]) ::
+          [%{state: :redacted, phase: phase(), call_ref: reference(), owner: pid()}]
   def format_status(_reason, [_pdict, state]) do
-    [%{state: :redacted, phase: state.phase, call: state.call, owner: state.owner}]
+    [%{state: :redacted, phase: state.phase, call_ref: state.call.ref, owner: state.owner}]
   end
 
   @impl true
@@ -343,8 +345,6 @@ defmodule Sipper.CallFlow do
 
     case Endpoint.request(state.endpoint, "INVITE", state.uri, request_opts) do
       {:ok, ref} ->
-        call = %{state.call | flow: self()}
-
         {invite, invite_cseq} =
           case Endpoint.request_info(state.endpoint, ref) do
             {:ok, %{request: request}} ->
@@ -365,12 +365,14 @@ defmodule Sipper.CallFlow do
         {:ok,
          %{
            state
-           | call: call,
-             invite: invite,
+           | invite: invite,
              invite_ref: ref,
              invite_cseq: invite_cseq,
              pending: Map.put(state.pending, ref, pending)
          }}
+
+      {:error, :limit} ->
+        {:error, Error.new(:limit, :invite)}
 
       {:error, _reason} ->
         {:error, Error.new(:transport, :invite, summary: "INVITE rejected")}

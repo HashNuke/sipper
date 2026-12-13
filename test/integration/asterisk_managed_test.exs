@@ -200,6 +200,29 @@ defmodule Sipper.Integration.AsteriskManagedTest do
     assert :ok = Sipper.close(other)
   end
 
+  test "managed 600 reports the INVITE size limit on the admitted handle without a write" do
+    env = env()
+    {:ok, ua} = Sipper.start_link(account: account(env))
+    socket = :sys.get_state(:sys.get_state(ua).endpoint).socket
+    body = pcmu_offer(1, 40_000) <> "a=x-" <> String.duplicate("x", 1_300) <> "\r\n"
+
+    {call, _logs} =
+      ExUnit.CaptureLog.with_log(fn ->
+        {:ok, call} = Sipper.call(ua, target(env, "600"), offer: body)
+        ref = Process.monitor(call.flow)
+        assert_receive {:DOWN, ^ref, :process, _, _}, 2_000
+        call
+      end)
+
+    assert {:ok, [send_cnt: 0]} = :inet.getstat(socket, [:send_cnt])
+
+    assert_receive {:sipper_call, ^call,
+                    {:ended, {:failed, %Sipper.Error{kind: :limit, stage: :invite}}, :no_request}},
+                   1_000
+
+    assert :ok = Sipper.close(ua)
+  end
+
   test "managed registration grants and removes a contact" do
     env = env()
     {:ok, ua} = Sipper.start_link(account: account(env))
