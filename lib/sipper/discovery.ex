@@ -136,27 +136,37 @@ defmodule Sipper.Discovery do
     counter = :atomics.new(1, [])
 
     fn name, type ->
-      count = :atomics.add_get(counter, 1, 1)
-
-      if within_budget?(:questions, count) do
-        bounded_question(resolver, name, type, deadline)
-      else
-        throw({__MODULE__, :question_limit})
-      end
+      check_questions!(:atomics.add_get(counter, 1, 1))
+      result = bounded_question(resolver, name, type, deadline, counter)
+      check_questions!(:atomics.get(counter, 1))
+      result
     end
+  end
+
+  @spec check_questions!(non_neg_integer()) :: :ok | no_return()
+  defp check_questions!(count) do
+    if within_budget?(:questions, count), do: :ok, else: throw({__MODULE__, :question_limit})
   end
 
   # API-001: one question gets at most 2,000 ms and the whole resolution at
   # most 5,000 ms, both clipped to the operation deadline. A worker crash or
   # timeout is a temporary resolver error.
-  @spec bounded_question(resolver(), binary(), rr_type(), integer()) :: answer()
-  defp bounded_question(resolver, name, type, deadline) do
+  @spec bounded_question(resolver(), binary(), rr_type(), integer(), reference()) :: answer()
+  defp bounded_question(resolver, name, type, deadline, counter) do
     remaining = deadline - System.monotonic_time(:millisecond)
 
     if remaining <= 0 do
       {:error, :temporary}
     else
-      task = Task.async(fn -> resolver.(name, type) end)
+      task =
+        Task.async(fn ->
+          # A fresh worker owns exactly one resolver invocation. The private
+          # counter lets the OTP adapter charge CNAME follow-ups without
+          # changing resolver/2 or touching shared VM resolver settings.
+          Process.put({__MODULE__, :question_counter}, counter)
+          resolver.(name, type)
+        end)
+
       timeout = min(@question_timeout_ms, remaining)
 
       case Task.yield(task, timeout) || Task.shutdown(task, :brutal_kill) do
@@ -164,6 +174,15 @@ defmodule Sipper.Discovery do
         {:exit, _reason} -> {:error, :temporary}
         nil -> {:error, :temporary}
       end
+    end
+  end
+
+  @doc false
+  @spec reserve_alias_question?() :: boolean()
+  def reserve_alias_question? do
+    case Process.get({__MODULE__, :question_counter}) do
+      nil -> true
+      counter -> within_budget?(:questions, :atomics.add_get(counter, 1, 1))
     end
   end
 

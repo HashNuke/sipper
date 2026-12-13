@@ -20,6 +20,7 @@ defmodule Sipper.Test.DNS do
           | {:a, :inet.ip4_address()}
           | {:aaaa, :inet.ip6_address()}
           | {:cname, binary()}
+          | {:cname, binary(), non_neg_integer()}
   @type zone :: %{{binary(), rr_type()} => [zrecord()]}
   @type question :: {binary(), rr_type()}
   @type t :: pid()
@@ -61,6 +62,7 @@ defmodule Sipper.Test.DNS do
        address: {{127, 0, 0, 1}, port},
        zone: zone,
        extra: Keyword.get(opts, :extra, []),
+       additional: Keyword.get(opts, :additional, []),
        truncate: Keyword.get(opts, :truncate, false),
        queries: [],
        log: []
@@ -144,7 +146,8 @@ defmodule Sipper.Test.DNS do
       |> put_elem(7, false)
       |> put_elem(9, rcode)
 
-    body = {:dns_rec, response_header, questions, answers, [], []}
+    additional = if truncate?, do: [], else: extras(state.additional)
+    body = {:dns_rec, response_header, questions, answers, [], additional}
     logged = Enum.map(questions, &{transport, to_string(elem(&1, 1)), elem(&1, 2)})
     {:inet_dns.encode(body), logged}
   end
@@ -195,6 +198,10 @@ defmodule Sipper.Test.DNS do
 
         {records, :ok}
 
+      Map.has_key?(zone, {domain, :cname}) ->
+        aliases = Map.fetch!(zone, {domain, :cname})
+        {Enum.map(aliases, &rr(domain, :cname, class, &1)), :ok}
+
       name_exists?(zone, domain) ->
         {[], :ok}
 
@@ -217,6 +224,10 @@ defmodule Sipper.Test.DNS do
   end
 
   @spec rr(binary(), rr_type(), atom(), zrecord()) :: tuple()
+  defp rr(domain, :cname, class, {:cname, target, ttl}) do
+    rr(domain, :cname, class, {:cname, target}) |> put_elem(5, ttl)
+  end
+
   defp rr(domain, type, class, record) do
     {:dns_rr, to_charlist(domain), type, class, 0, 60, data(type, record), :undefined, ~c"",
      false}

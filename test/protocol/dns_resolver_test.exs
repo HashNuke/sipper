@@ -100,10 +100,10 @@ defmodule Sipper.Protocol.DNSResolverTest do
     {:ok, server} =
       Sipper.Test.DNS.start_link(
         %{
-          {"voice.example.test", :cname} => [{:cname, "edge.example.test"}]
+          {"voice.example.test", :cname} => [{:cname, "edge.example.test"}],
+          {"edge.example.test", :a} => [{:a, {127, 0, 0, 1}}]
         },
         extra: [
-          {"voice.example.test", :cname, {:cname, "edge.example.test"}},
           {"edge.example.test", :a, {:a, {127, 0, 0, 1}}}
         ]
       )
@@ -114,6 +114,71 @@ defmodule Sipper.Protocol.DNSResolverTest do
              Discovery.resolve("sip:600@voice.example.test", resolver: resolver)
 
     assert Enum.count(Sipper.Test.DNS.queries(server), fn {_name, type} -> type == :a end) == 1
+  end
+
+  test "an answer CNAME authorizes its target only and bounds the additional address TTL" do
+    {:ok, zone} =
+      Sipper.Test.DNS.start_link(
+        %{{"voice.test", :cname} => [{:cname, "edge.test", 9}]},
+        additional: [
+          {"edge.test", :a, {:a, {127, 0, 0, 1}}},
+          {"other.test", :a, {:a, {192, 0, 2, 1}}}
+        ]
+      )
+
+    r = DNS.resolver(nameservers: [Sipper.Test.DNS.address(zone)])
+    assert {:ok, [%{address: {127, 0, 0, 1}, ttl: 9}]} = r.("voice.test", :a)
+    assert Sipper.Test.DNS.queries(zone) == [{"voice.test", :a}]
+  end
+
+  test "the additional section cannot create an alias or extend the answer RRset" do
+    {:ok, zone} =
+      Sipper.Test.DNS.start_link(
+        %{{"voice.test", :a} => [{:a, {127, 0, 0, 1}}]},
+        additional: [
+          {"voice.test", :cname, {:cname, "other.test"}},
+          {"voice.test", :a, {:a, {192, 0, 2, 8}}},
+          {"other.test", :a, {:a, {192, 0, 2, 9}}}
+        ]
+      )
+
+    r = DNS.resolver(nameservers: [Sipper.Test.DNS.address(zone)])
+    assert {:ok, [%{address: {127, 0, 0, 1}}]} = r.("voice.test", :a)
+  end
+
+  test "follow a CNAME-only answer in the same private zone and detect cross-packet cycles" do
+    {:ok, zone} =
+      Sipper.Test.DNS.start_link(%{
+        {"voice.test", :cname} => [{:cname, "edge.test", 7}],
+        {"edge.test", :a} => [{:a, {127, 0, 0, 1}}]
+      })
+
+    r = DNS.resolver(nameservers: [Sipper.Test.DNS.address(zone)])
+    assert {:ok, [%{address: {127, 0, 0, 1}, ttl: 7}]} = r.("voice.test", :a)
+    assert Sipper.Test.DNS.queries(zone) == [{"voice.test", :a}, {"edge.test", :a}]
+
+    :ok =
+      Sipper.Test.DNS.put_zone(zone, %{
+        {"voice.test", :cname} => [{:cname, "edge.test"}],
+        {"edge.test", :cname} => [{:cname, "voice.test"}]
+      })
+
+    assert {:error, :temporary} = r.("voice.test", :a)
+    assert length(Sipper.Test.DNS.queries(zone)) == 4
+  end
+
+  test "CNAME follow-ups share the 32-question budget with sibling lookups" do
+    aliases =
+      Map.new(1..20, fn i ->
+        {{"host#{i}.test", :cname}, [{:cname, "host#{i + 1}.test"}]}
+      end)
+
+    {:ok, zone} =
+      Sipper.Test.DNS.start_link(Map.put(aliases, {"host21.test", :a}, [{:a, {127, 0, 0, 1}}]))
+
+    r = DNS.resolver(nameservers: [Sipper.Test.DNS.address(zone)])
+    assert {:error, :dns_unavailable} = Discovery.resolve("sip:600@host1.test:5060", resolver: r)
+    assert length(Sipper.Test.DNS.queries(zone)) == 32
   end
 
   test "an unknown name is nxdomain" do
