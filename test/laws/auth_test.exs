@@ -4,6 +4,19 @@ defmodule Sipper.Laws.AuthTest do
 
   alias Sipper.Auth
 
+  # A validated service and a scope/realm pair identify at most one account
+  # credential. A selected address, endpoint or operation never changes it.
+  laws "managed nonce identity" do
+    law(scoped_counter(service, scope, realm, nonce),
+      ensures:
+        Sipper.CredentialHolder.nonce_key(service, {scope, realm, nonce}) ==
+          {service, scope, realm, nonce},
+      proof: ~LEAN"""
+      simp [«scoped_counter:ensures/4», Elixir.Sipper.CredentialHolder.«nonce_key/2»]
+      """
+    )
+  end
+
   laws "authentication retry budget" do
     law(exhausted_budget(n),
       requires: is_integer(n) and n >= 3,

@@ -154,6 +154,137 @@ defmodule Sipper.Protocol.OptionsRoutesTest do
     assert :ok = Sipper.close(ua)
   end
 
+  test "independent UDP and TCP probes cannot allocate the same nonce count" do
+    owner = self()
+
+    udp =
+      Peer.start(fn request ->
+        if Message.get(request, "Authorization") do
+          send(owner, {:udp_nc, nonce_count(request)})
+          Message.response(request, 200, "OK")
+        else
+          send(owner, {:waiting, self()})
+
+          receive do
+            :challenge -> challenge(request)
+          after
+            2_000 -> nil
+          end
+        end
+      end)
+
+    {listener, port} = listener()
+    {:ok, ua} = start_account(udp.port, port, credentials: [credential()])
+    assert {:ok, first} = Sipper.options(ua, "sip:600@voice.example.test;transport=udp")
+    assert_receive {:waiting, peer}, 1_000
+    assert {:ok, second} = Sipper.options(ua, "sip:600@voice.example.test;transport=tcp")
+    {socket, request} = accept_options(listener)
+    send(peer, :challenge)
+    assert :ok = :gen_tcp.send(socket, Message.encode(challenge(request)))
+    signed = read_options(socket, "")
+    assert :ok = :gen_tcp.send(socket, Message.encode(Message.response(signed, 200, "OK")))
+    assert_receive {:udp_nc, udp_count}, 1_000
+    tcp_count = nonce_count(signed)
+    assert Enum.sort([udp_count, tcp_count]) == ["00000001", "00000002"]
+    assert_receive {:sipper_options, ^first, {:ok, 200}}, 1_000
+    assert_receive {:sipper_options, ^second, {:ok, 200}}, 1_000
+    assert {:ok, third} = Sipper.options(ua, "sip:600@voice.example.test;transport=udp")
+    assert_receive {:waiting, ^peer}, 1_000
+    send(peer, :challenge)
+    assert_receive {:udp_nc, "00000003"}, 1_000
+    assert_receive {:sipper_options, ^third, {:ok, 200}}, 1_000
+    assert :ok = Sipper.close(ua)
+  end
+
+  test "two services with the same realm and nonce keep independent counts" do
+    owner = self()
+
+    peer =
+      Peer.start(fn request ->
+        if Message.get(request, "Authorization") do
+          send(owner, {:count, nonce_count(request)})
+          Message.response(request, 200, "OK")
+        else
+          challenge(request)
+        end
+      end)
+
+    first = credential()
+    second = %{first | service: "sip:voice.example.test:5060", username: "601"}
+
+    {:ok, ua} =
+      Sipper.start_link(
+        account: [
+          aor: "sip:600@voice.example.test",
+          next_hop: {peer.ip, peer.port},
+          credentials: [first, second]
+        ]
+      )
+
+    for suffix <- ["", ":5060"] do
+      assert {:ok, probe} = Sipper.options(ua, "sip:600@voice.example.test" <> suffix)
+      assert_receive {:count, "00000001"}, 500
+      assert_receive {:sipper_options, ^probe, {:ok, 200}}
+    end
+
+    assert :ok = Sipper.close(ua)
+  end
+
+  test "a holder cannot be queried by other processes for a managed password" do
+    {:ok, ua} = Sipper.start_link(account: @account ++ [credentials: [credential()]])
+    holder = :sys.get_state(ua).holder
+    denied = Sipper.CredentialHolder.credentials(holder) == {:error, :auth_unavailable}
+    assert denied
+    assert :ok = Sipper.close(ua)
+  end
+
+  test "a queued signature cannot consume the next probe count after the signing wait expires" do
+    {listener, port} = listener()
+    {:ok, ua} = start_account(5060, port, credentials: [credential()])
+    target = "sip:600@voice.example.test;transport=tcp"
+    assert {:ok, first} = Sipper.options(ua, target)
+    {socket, request} = accept_options(listener)
+    holder = :sys.get_state(ua).holder
+    :ok = :sys.suspend(holder)
+
+    try do
+      assert :ok = :gen_tcp.send(socket, Message.encode(challenge(request)))
+      assert_receive {:sipper_options, ^first, {:error, %Error{kind: :auth_unavailable}}}, 2_000
+    after
+      :ok = :sys.resume(holder)
+    end
+
+    assert {:ok, second} = Sipper.options(ua, target)
+    unsigned = read_options(socket, "")
+    assert :ok = :gen_tcp.send(socket, Message.encode(challenge(unsigned)))
+    signed = read_options(socket, "")
+    count = nonce_count(signed)
+    assert count == "00000001"
+    assert :ok = :gen_tcp.send(socket, Message.encode(Message.response(signed, 200, "OK")))
+    assert_receive {:sipper_options, ^second, {:ok, 200}}
+    assert :ok = Sipper.close(ua)
+  end
+
+  test "a holder lost between OPTIONS and challenge cannot leave an endpoint able to sign" do
+    {listener, port} = listener()
+    {:ok, ua} = start_account(5060, port, credentials: [credential()])
+    assert {:ok, probe} = Sipper.options(ua, "sip:600@voice.example.test;transport=tcp")
+    {socket, request} = accept_options(listener)
+    holder = :sys.get_state(ua).holder
+    ref = Process.monitor(holder)
+    Process.exit(holder, :kill)
+    assert_receive {:DOWN, ^ref, :process, ^holder, _}
+    assert :ok = :gen_tcp.send(socket, Message.encode(challenge(request)))
+    signed = match?({:ok, _}, :gen_tcp.recv(socket, 0, 100))
+    refute signed
+
+    assert_receive {:sipper_options, ^probe,
+                    {:error, %Error{kind: :auth_unavailable, stage: :authenticate}}},
+                   1_000
+
+    assert :ok = Sipper.close(ua)
+  end
+
   test "outgoing TCP binds the configured source and uses the advertised sent-by" do
     {listener, port} = listener()
     ip = {127, 0, 0, 2}
@@ -168,6 +299,16 @@ defmodule Sipper.Protocol.OptionsRoutesTest do
     assert :ok = :gen_tcp.send(socket, Message.encode(Message.response(request, 200, "OK")))
     assert_receive {:sipper_options, ^probe, {:ok, 200}}
     assert :ok = Sipper.close(ua)
+  end
+
+  @spec nonce_count(Message.t()) :: binary() | nil
+  defp nonce_count(request) do
+    authorization = Message.get(request, "Authorization")
+
+    case Sipper.Digest.parse_authorization_result(authorization) do
+      {:ok, params} -> params["nc"]
+      _ -> nil
+    end
   end
 
   @spec credential() :: Sipper.Credential.t()

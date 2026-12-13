@@ -22,6 +22,31 @@ defmodule Sipper.Auth do
   @max_retries 3
   @preference ["SHA-512-256", "SHA-256", "MD5"]
 
+  @type retry_result :: {:ok, Message.t(), counts(), Digest.t()} | {:error, atom()}
+
+  @doc false
+  @spec checked_retry(Message.t(), Message.t(), credentials(), map(), counts(), binary()) ::
+          retry_result()
+  def checked_retry(request, response, credentials, progress, counts, branch) do
+    role = scope(response.status)
+
+    with {:ok, challenge} <- select(challenges(response, role), credentials, role),
+         true <- challenge.stale or not MapSet.member?(progress.rejected, {role, challenge.realm}),
+         true <- retry_allowed?(progress.attempts) || {:error, :retry_exhausted},
+         {:ok, signed, updated, _meta} <-
+           retry_request(request, response, credentials,
+             branch: branch,
+             counts: counts,
+             prior: progress.signed,
+             body: request.body
+           ) do
+      {:ok, signed, updated, challenge}
+    else
+      false -> {:error, :auth_rejected}
+      {:error, reason} -> {:error, reason}
+    end
+  end
+
   @doc "Returns all challenges for a response status scope."
   @spec challenges(Sipper.Message.t(), :origin | :proxy) :: [Sipper.Digest.t()]
   def challenges(%Message{} = response, scope) when scope in [:origin, :proxy] do

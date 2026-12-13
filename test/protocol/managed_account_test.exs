@@ -969,7 +969,23 @@ defmodule Sipper.Protocol.ManagedAccountTest do
     end
 
     peer1 = Peer.start(fn request -> Message.response(request, 200, "OK") end)
-    peer2 = Peer.start(fn request -> Message.response(request, 200, "OK") end)
+
+    peer2 =
+      Peer.start(fn request ->
+        case Message.get(request, "Authorization") do
+          nil ->
+            Message.response(request, 401, "Unauthorized", [
+              {"WWW-Authenticate", ~s(Digest realm="lab", nonce="isolated", qop="auth")}
+            ])
+
+          value ->
+            credential = %{username: "601", password: "secret-two", realm: "lab"}
+
+            if Sipper.Digest.verify(value, credential, "OPTIONS", request.request_uri),
+              do: Message.response(request, 200, "OK"),
+              else: Message.response(request, 403, "Forbidden")
+        end
+      end)
 
     {:ok, ua1} =
       Sipper.start_link(
@@ -986,12 +1002,14 @@ defmodule Sipper.Protocol.ManagedAccountTest do
     assert is_pid(holder1) and is_pid(holder2)
     assert holder1 != holder2
 
+    ref = Process.monitor(holder1)
     Process.exit(holder1, :kill)
-    Process.sleep(20)
+    assert_receive {:DOWN, ^ref, :process, ^holder1, _}
 
     assert {:ok, probe} = Sipper.options(ua2, "sip:600@127.0.0.1")
     assert_receive {:sipper_options, ^probe, {:ok, 200}}, 2_000
     assert Process.alive?(holder2)
+    assert length(Peer.requests(peer2)) == 2
 
     assert :ok = Sipper.close(ua1)
     assert :ok = Sipper.close(ua2)
@@ -1125,17 +1143,17 @@ defmodule Sipper.Protocol.ManagedAccountTest do
             ])
 
           authorization ->
-            send(parent, {:authorization, authorization})
+            {:ok, params} = Sipper.Digest.parse_authorization_result(authorization)
+            send(parent, {:nonce_count, params["nc"]})
             Message.response(request, 200, "OK")
         end
       end)
 
     {:ok, ua} = Sipper.start_link(account: direct_account(peer) ++ [credentials: [credential]])
 
-    for expected <- ["nc=00000001", "nc=00000002"] do
+    for expected <- ["00000001", "00000002"] do
       assert {:ok, probe} = Sipper.options(ua, "sip:600@127.0.0.1")
-      assert_receive {:authorization, authorization}, 2_000
-      assert authorization =~ expected
+      assert_receive {:nonce_count, ^expected}, 2_000
       assert_receive {:sipper_options, ^probe, {:ok, 200}}, 2_000
     end
 

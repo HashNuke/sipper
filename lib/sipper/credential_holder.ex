@@ -2,15 +2,43 @@ defmodule Sipper.CredentialHolder do
   @moduledoc false
   use GenServer
 
-  alias Sipper.Credential
+  alias Sipper.{Account, Auth, Credential, Message}
 
   @type t :: pid()
 
   @spec start_link([Credential.t()]) :: GenServer.on_start()
-  def start_link(credentials), do: GenServer.start_link(__MODULE__, credentials)
+  def start_link(credentials),
+    do: GenServer.start_link(__MODULE__, {self(), credentials, [], nil})
 
   @spec start([Credential.t()]) :: GenServer.on_start()
-  def start(credentials), do: GenServer.start(__MODULE__, credentials)
+  def start(credentials), do: start(credentials, [], nil)
+
+  @spec start([Credential.t()], [pid()], Credential.service_key() | nil) :: GenServer.on_start()
+  def start(credentials, endpoints, proxy) do
+    GenServer.start(__MODULE__, {self(), credentials, endpoints, proxy})
+  end
+
+  @type key :: {Credential.service_key(), Auth.scope(), binary(), binary()}
+
+  @doc false
+  @spec nonce_key(Credential.service_key(), {Auth.scope(), binary(), binary()}) :: key()
+  def nonce_key(service, {scope, realm, nonce}), do: {service, scope, realm, nonce}
+
+  @spec sign_options(pid(), Message.t(), Message.t(), map(), binary(), integer()) ::
+          Auth.retry_result()
+  def sign_options(holder, request, response, progress, branch, deadline) do
+    now = System.monotonic_time(:millisecond)
+    timeout = min(1_000, deadline - now)
+
+    if timeout > 0 do
+      job = {:options, request, response, progress, branch, now + timeout}
+      GenServer.call(holder, job, timeout)
+    else
+      {:error, :auth_unavailable}
+    end
+  catch
+    :exit, _ -> {:error, :auth_unavailable}
+  end
 
   @spec credentials(t()) :: {:ok, [map()]} | {:error, :auth_unavailable}
   def credentials(holder) when is_pid(holder) do
@@ -20,15 +48,98 @@ defmodule Sipper.CredentialHolder do
   end
 
   @impl true
-  @spec init([Credential.t()]) :: {:ok, map()} | {:stop, :auth_unavailable}
-  def init(credentials) do
-    {:ok, %{credentials: credentials}}
+  @spec init({pid(), [Credential.t()], [pid()], Credential.service_key() | nil}) :: {:ok, map()}
+  def init({owner, credentials, endpoints, proxy}) do
+    {:ok,
+     %{
+       owner: owner,
+       monitor: Process.monitor(owner),
+       endpoints: endpoints,
+       proxy: proxy,
+       credentials: credentials,
+       counts: %{}
+     }}
   end
 
   @impl true
+  @spec handle_info(term(), map()) :: {:stop, :normal, map()} | {:noreply, map()}
+  def handle_info({:DOWN, ref, :process, _, _}, %{monitor: ref} = state),
+    do: {:stop, :normal, state}
+
+  def handle_info(_event, state), do: {:noreply, state}
+
+  @impl true
   @spec handle_call(term(), GenServer.from(), map()) :: {:reply, term(), map()}
-  def handle_call(:credentials, _from, state) do
+  # Only the owning account uses the legacy call and binding path.
+  def handle_call(:credentials, {owner, _}, %{owner: owner} = state) do
     {:reply, resolve(state.credentials), state}
+  end
+
+  def handle_call(
+        {:options, %Message{method: "OPTIONS"} = request, response, progress, branch, deadline},
+        {pid, _},
+        state
+      ) do
+    if pid in state.endpoints and Process.alive?(state.owner) and
+         Sipper.Endpoint.write_open?(System.monotonic_time(:millisecond), deadline) do
+      sign(request, response, progress, branch, state)
+    else
+      {:reply, {:error, :auth_unavailable}, state}
+    end
+  end
+
+  def handle_call(_request, _from, state), do: {:reply, {:error, :auth_unavailable}, state}
+
+  # The entire read, signed increment and publication is one GenServer call.
+  # Select by the logical service, never a resolved endpoint or SRV port.
+  @spec sign(Message.t(), Message.t(), map(), binary(), map()) ::
+          {:reply, Auth.retry_result(), map()}
+  defp sign(request, response, progress, branch, state) do
+    services = %{origin: Account.service_key(request.request_uri), proxy: state.proxy}
+
+    eligible =
+      Enum.filter(state.credentials, fn credential ->
+        credential in progress.credentials and
+          Account.service_key(credential.service) == services[credential.scope]
+      end)
+
+    counts = scoped_counts(state.counts, services, progress, response)
+
+    with {:ok, credentials} <- resolve(eligible),
+         {:ok, signed, updated, challenge} <-
+           Auth.checked_retry(request, response, credentials, progress, counts, branch) do
+      active = Map.put(progress.signed, Auth.scope(response.status), challenge)
+      keys = Enum.map(active, fn {role, current} -> {role, current.realm, current.nonce} end)
+      used = Map.take(updated, keys)
+
+      committed =
+        Enum.reduce(used, state.counts, fn {{role, _, _} = key, count}, acc ->
+          Map.put(acc, nonce_key(services[role], key), count)
+        end)
+
+      {:reply, {:ok, signed, used, challenge}, %{state | counts: committed}}
+    else
+      {:error, _} = failure -> {:reply, failure, state}
+    end
+  end
+
+  # Look up only the presented challenges and the prior signatures that
+  # must be renewed. Work per retry is independent of historical nonces.
+  @spec scoped_counts(%{optional(key()) => pos_integer()}, map(), map(), Message.t()) ::
+          Auth.counts()
+  defp scoped_counts(counts, services, progress, response) do
+    scope = Auth.scope(response.status)
+    offered = Enum.map(Auth.challenges(response, scope), &{scope, &1})
+
+    Enum.reduce(offered ++ Map.to_list(progress.signed), progress.counts, fn {role, challenge},
+                                                                             acc ->
+      key = {role, challenge.realm, challenge.nonce}
+
+      case Map.fetch(counts, nonce_key(services[role], key)) do
+        {:ok, count} -> Map.update(acc, key, count, &max(&1, count))
+        :error -> acc
+      end
+    end)
   end
 
   @impl true
