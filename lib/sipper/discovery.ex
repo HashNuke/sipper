@@ -55,6 +55,8 @@ defmodule Sipper.Discovery do
           ttl: non_neg_integer()
         }
 
+  @type socket_key :: {transport(), :inet.ip_address(), :inet.port_number()}
+
   @type error ::
           :no_route | :dns_unavailable | :invalid_target | :secure_route_required | :nxdomain
   @type retry_reason :: :timer_b | :timer_f | :transport | 503
@@ -124,11 +126,12 @@ defmodule Sipper.Discovery do
   def valid_draw?(draw, sum), do: is_integer(draw) and draw >= 0 and draw <= sum
 
   @doc false
-  @spec socket_key(candidate()) :: {transport(), :inet.ip_address(), :inet.port_number()}
+  @spec socket_key(candidate()) :: socket_key()
   def socket_key(candidate), do: {candidate.transport, candidate.address, candidate.port}
 
   @doc false
-  @spec socket_step(boolean(), tuple(), candidate()) :: {:emit, tuple(), candidate()} | :skip
+  @spec socket_step(boolean(), socket_key(), candidate()) ::
+          {:emit, socket_key(), candidate()} | :skip
   def socket_step(false, key, candidate), do: {:emit, key, candidate}
   def socket_step(true, _key, _candidate), do: :skip
 
@@ -139,10 +142,6 @@ defmodule Sipper.Discovery do
   @doc false
   @spec naptr_preference_key(naptr()) :: non_neg_integer()
   def naptr_preference_key(naptr), do: naptr.preference
-
-  @doc false
-  @spec first_socket_use?(boolean()) :: boolean()
-  def first_socket_use?(seen?), do: not seen?
 
   @doc "True for failure classes eligible for RFC 3263 section 4.3 failover."
   @spec eligible_failure?(retry_reason()) :: boolean()
