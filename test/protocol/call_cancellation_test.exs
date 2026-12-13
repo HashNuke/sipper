@@ -57,23 +57,23 @@ defmodule Sipper.Protocol.CallCancellationTest do
 
   test "the setup timer survives 183 and two ringing legs without restarting either timer" do
     {ua, call, peer, invite} = dial(setup_timeout: 750, ring_timeout: 2_000)
-    setup = :sys.get_state(call.flow).setup_timer
+    setup = :sys.get_state(call.flow).deadlines.setup_timer
     assert is_reference(setup)
     :ok = Peer.send_message(peer, response(invite, 183, "Session Progress"))
     assert_receive {:sipper_call, ^call, {:progress, _, 183}}, 1_000
-    assert is_nil(:sys.get_state(call.flow).ring_timer)
+    assert is_nil(:sys.get_state(call.flow).deadlines.ring_timer)
 
     first = response(invite, 180, "Ringing")
     :ok = Peer.send_message(peer, first)
     assert_receive {:sipper_call, ^call, {:progress, _, 180}}, 1_000
-    ring = :sys.get_state(call.flow).ring_timer
+    ring = :sys.get_state(call.flow).deadlines.ring_timer
     assert is_reference(ring)
 
     second = Message.put_first(first, "To", Message.get(invite, "To") <> ";tag=second")
     :ok = Peer.send_message(peer, second)
     assert_receive {:sipper_call, ^call, {:progress, _, 180}}, 1_000
-    assert :sys.get_state(call.flow).setup_timer == setup
-    assert :sys.get_state(call.flow).ring_timer == ring
+    assert :sys.get_state(call.flow).deadlines.setup_timer == setup
+    assert :sys.get_state(call.flow).deadlines.ring_timer == ring
     assert_receive {:sipper_call, ^call, {:ending, :setup_timeout}}, 1_000
     assert_receive {:request, %{method: "CANCEL"} = cancel}, 1_000
     :ok = Peer.send_message(peer, response(cancel, 200, "OK"))

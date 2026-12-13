@@ -146,6 +146,63 @@ defmodule Sipper.Protocol.ManagedCallTest do
     assert :ok = Sipper.close(ua)
   end
 
+  test "only the call owner may command the handle" do
+    peer = Peer.start(fn request -> handle(request, @offer, :accept) end)
+    remember_contact(peer)
+    {:ok, ua} = Sipper.start_link(account: account(peer))
+    assert {:ok, call} = Sipper.call(ua, "sip:600@127.0.0.1", offer: @offer)
+    assert_receive {:sipper_call, ^call, {:connected, _}}, 2_000
+
+    parent = self()
+
+    spawn(fn ->
+      send(parent, {:foreign_hangup, Sipper.hangup(ua, call)})
+      send(parent, {:foreign_reoffer, Sipper.reoffer(ua, call, @changed)})
+    end)
+
+    assert_receive {:foreign_hangup, {:error, %Sipper.Error{kind: :not_owner}}}, 1_000
+    assert_receive {:foreign_reoffer, {:error, %Sipper.Error{kind: :not_owner}}}, 1_000
+    assert :ok = Sipper.hangup(ua, call)
+    assert :ok = Sipper.close(ua)
+  end
+
+  test "call crash status omits media and credentials" do
+    peer = Peer.start(fn request -> handle(request, @offer, :accept) end)
+    remember_contact(peer)
+    {:ok, ua} = Sipper.start_link(account: account(peer))
+    assert {:ok, call} = Sipper.call(ua, "sip:600@127.0.0.1", offer: @offer)
+    assert_receive {:sipper_call, ^call, {:connected, _}}, 2_000
+
+    flow = call.flow
+    state = :sys.get_state(flow)
+    status = Sipper.CallFlow.format_status(:normal, [[], state])
+
+    refute inspect(status) =~ "v=0"
+    assert inspect(status) =~ ":redacted"
+    assert :ok = Sipper.hangup(ua, call)
+    assert :ok = Sipper.close(ua)
+  end
+
+  test "account loss ends an active call with ua_down" do
+    previous = Process.flag(:trap_exit, true)
+    on_exit(fn -> Process.flag(:trap_exit, previous) end)
+    peer = Peer.start(fn _request -> nil end)
+    {:ok, ua} = Sipper.start_link(account: account(peer))
+    assert {:ok, _call} = Sipper.call(ua, "sip:600@127.0.0.1", offer: @offer)
+    ref = Process.monitor(ua)
+    Process.exit(ua, :kill)
+
+    assert_receive {:DOWN, ^ref, :process, ^ua, _reason}, 1_000
+
+    assert_receive {:sipper_call, _event_call,
+                    {:ending, {:failed, %Sipper.Error{kind: :ua_down}}}},
+                   1_000
+
+    assert_receive {:sipper_call, _event_call,
+                    {:ended, {:failed, %Sipper.Error{kind: :ua_down}}, _}},
+                   1_000
+  end
+
   defp account(peer), do: [aor: "sip:600@127.0.0.1", next_hop: {peer.ip, peer.port}]
 
   defp remember_contact(peer) do

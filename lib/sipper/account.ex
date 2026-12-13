@@ -188,27 +188,27 @@ defmodule Sipper.Account do
   end
 
   @spec hangup(GenServer.server(), Call.t()) :: :ok | {:error, Error.t()}
-  def hangup(_account, %Call{flow: flow}) when is_pid(flow), do: CallFlow.hangup(flow)
+  def hangup(_account, %Call{flow: flow}) when is_pid(flow), do: CallFlow.hangup(flow, self())
   def hangup(_account, _call), do: {:error, Error.new(:stale_handle, :bye)}
 
   @spec reoffer(GenServer.server(), Call.t(), binary()) ::
           {:ok, reference()} | {:error, Error.t()}
   def reoffer(_account, %Call{flow: flow}, body) when is_pid(flow),
-    do: CallFlow.reoffer(flow, body)
+    do: CallFlow.reoffer(flow, body, self())
 
   def reoffer(_account, _call, _body), do: {:error, Error.new(:stale_handle, :negotiate)}
 
   @spec update(GenServer.server(), Call.t(), term(), keyword()) ::
           {:ok, reference()} | {:error, Error.t()}
   def update(_account, %Call{flow: flow}, leg, opts) when is_pid(flow),
-    do: CallFlow.update(flow, leg, opts)
+    do: CallFlow.update(flow, leg, opts, self())
 
   def update(_account, _call, _leg, _opts), do: {:error, Error.new(:stale_handle, :update)}
 
   @spec refer(GenServer.server(), Call.t(), binary()) ::
           {:ok, reference()} | {:error, Error.t()}
   def refer(_account, %Call{flow: flow}, target) when is_pid(flow),
-    do: CallFlow.refer(flow, target)
+    do: CallFlow.refer(flow, target, self())
 
   def refer(_account, _call, _target), do: {:error, Error.new(:stale_handle, :refer)}
 
@@ -2009,8 +2009,13 @@ defmodule Sipper.Account do
         candidates: candidates,
         reliable: opts[:reliable] || :disabled,
         session_timer: opts[:session_timer] || state.session_timer,
-        setup_timeout: Keyword.get(opts, :setup_timeout, 60_000),
-        ring_timeout: Keyword.get(opts, :ring_timeout, :infinity),
+        deadlines: %{
+          setup_timeout: Keyword.get(opts, :setup_timeout, 60_000),
+          ring_timeout: Keyword.get(opts, :ring_timeout, :infinity),
+          setup_timer: nil,
+          ring_timer: nil,
+          ring_started?: false
+        },
         tls_reference: state.tls_reference,
         account: self()
       }

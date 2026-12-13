@@ -42,14 +42,17 @@ defmodule Sipper.CallFlow do
           transfer: map() | nil,
           tls_reference: binary() | nil,
           account: pid() | nil,
+          account_monitor: reference() | nil,
           ending?: boolean(),
-          setup_timeout: pos_integer() | :infinity,
-          ring_timeout: pos_integer() | :infinity,
-          setup_timer: reference() | nil,
-          ring_timer: reference() | nil,
           cancel_timer: reference() | nil,
           cancel_cause: CallCancellation.cause() | nil,
-          ring_started?: boolean()
+          deadlines: %{
+            setup_timeout: pos_integer() | :infinity,
+            ring_timeout: pos_integer() | :infinity,
+            setup_timer: reference() | nil,
+            ring_timer: reference() | nil,
+            ring_started?: boolean()
+          }
         }
 
   defstruct endpoint: nil,
@@ -75,46 +78,60 @@ defmodule Sipper.CallFlow do
             transfer: nil,
             tls_reference: nil,
             account: nil,
+            account_monitor: nil,
             ending?: false,
-            setup_timeout: :infinity,
-            ring_timeout: :infinity,
-            setup_timer: nil,
-            ring_timer: nil,
             cancel_timer: nil,
             cancel_cause: nil,
-            ring_started?: false
+            deadlines: %{
+              setup_timeout: :infinity,
+              ring_timeout: :infinity,
+              setup_timer: nil,
+              ring_timer: nil,
+              ring_started?: false
+            }
 
   @spec start(map()) :: GenServer.on_start()
   def start(config) do
     GenServer.start(__MODULE__, config)
   end
 
-  @spec hangup(GenServer.server()) :: :ok | {:error, Error.t()}
-  def hangup(flow), do: GenServer.call(flow, :hangup, 65_000)
+  @spec hangup(GenServer.server(), pid()) :: :ok | {:error, Error.t()}
+  def hangup(flow, caller \\ self()), do: GenServer.call(flow, {:hangup, caller}, 65_000)
 
-  @spec reoffer(GenServer.server(), binary()) :: {:ok, reference()} | {:error, Error.t()}
-  def reoffer(flow, body), do: GenServer.call(flow, {:reoffer, body})
-
-  @spec update(GenServer.server(), term(), keyword()) ::
+  @spec reoffer(GenServer.server(), binary(), pid()) ::
           {:ok, reference()} | {:error, Error.t()}
-  def update(flow, leg, opts), do: GenServer.call(flow, {:update, leg, opts})
+  def reoffer(flow, body, caller \\ self()), do: GenServer.call(flow, {:reoffer, caller, body})
 
-  @spec refer(GenServer.server(), binary()) :: {:ok, reference()} | {:error, Error.t()}
-  def refer(flow, target), do: GenServer.call(flow, {:refer, target})
+  @spec update(GenServer.server(), term(), keyword(), pid()) ::
+          {:ok, reference()} | {:error, Error.t()}
+  def update(flow, leg, opts, caller \\ self()),
+    do: GenServer.call(flow, {:update, caller, leg, opts})
+
+  @spec refer(GenServer.server(), binary(), pid()) :: {:ok, reference()} | {:error, Error.t()}
+  def refer(flow, target, caller \\ self()), do: GenServer.call(flow, {:refer, caller, target})
 
   @impl true
   @spec init(map()) :: {:ok, t(), {:continue, :start}}
   def init(config) do
     state = struct(__MODULE__, config)
+    state = monitor_account(state)
     state = schedule_setup(state)
     {:ok, state, {:continue, :start}}
   end
 
-  @spec schedule_setup(t()) :: t()
-  defp schedule_setup(%{setup_timeout: :infinity} = state), do: state
+  @spec monitor_account(t()) :: t()
+  defp monitor_account(%{account: account} = state) when is_pid(account),
+    do: %{state | account_monitor: Process.monitor(account)}
 
-  defp schedule_setup(%{setup_timeout: timeout} = state) when is_integer(timeout) do
-    %{state | setup_timer: Process.send_after(self(), {:call_deadline, :setup}, timeout)}
+  defp monitor_account(state), do: state
+
+  @spec schedule_setup(t()) :: t()
+  defp schedule_setup(%{deadlines: %{setup_timeout: :infinity}} = state), do: state
+
+  defp schedule_setup(%{deadlines: %{setup_timeout: timeout}} = state)
+       when is_integer(timeout) do
+    timer = Process.send_after(self(), {:call_deadline, :setup}, timeout)
+    %{state | deadlines: %{state.deadlines | setup_timer: timer}}
   end
 
   @impl true
@@ -124,22 +141,32 @@ defmodule Sipper.CallFlow do
       {:ok, state} -> {:noreply, state}
       {:error, error} -> finish(state, {:failed, error}, :no_request)
     end
+  catch
+    :exit, _reason ->
+      {:noreply, finish(state, {:failed, Error.new(:ua_down, :call)}, :no_request)}
   end
 
   @impl true
   @spec handle_call(term(), GenServer.from(), t()) :: {:reply, term(), t()}
-  def handle_call(:hangup, _from, %{phase: :confirmed} = state) do
+  def handle_call({:hangup, caller}, _from, %{owner: owner} = state) when caller != owner,
+    do: {:reply, {:error, Error.new(:not_owner, :bye)}, state}
+
+  def handle_call({:hangup, _caller}, _from, %{phase: :confirmed} = state) do
     {:noreply, state} = send_bye(state, :local)
     {:reply, :ok, state}
   end
 
-  def handle_call(:hangup, _from, %{phase: :calling} = state) do
+  def handle_call({:hangup, _caller}, _from, %{phase: :calling} = state) do
     {:reply, :ok, begin_cancel(state, :local)}
   end
 
-  def handle_call(:hangup, _from, state), do: {:reply, :ok, state}
+  def handle_call({:hangup, _caller}, _from, state), do: {:reply, :ok, state}
 
-  def handle_call({:reoffer, body}, _from, %{phase: :confirmed} = state)
+  def handle_call({:reoffer, caller, _body}, _from, %{owner: owner} = state)
+      when caller != owner,
+      do: {:reply, {:error, Error.new(:not_owner, :negotiate)}, state}
+
+  def handle_call({:reoffer, _caller, body}, _from, %{phase: :confirmed} = state)
       when is_binary(body) and body != "" do
     if busy?(state) do
       {:reply, {:error, Error.new(:busy, :negotiate)}, state}
@@ -157,20 +184,24 @@ defmodule Sipper.CallFlow do
     end
   end
 
-  def handle_call({:reoffer, _body}, _from, state) do
+  def handle_call({:reoffer, _caller, _body}, _from, state) do
     {:reply, {:error, Error.new(:invalid_target, :negotiate)}, state}
   end
 
-  def handle_call({:update, _leg, _opts}, _from, %{phase: phase} = state)
+  def handle_call({:update, caller, _leg, _opts}, _from, %{owner: owner} = state)
+      when caller != owner,
+      do: {:reply, {:error, Error.new(:not_owner, :update)}, state}
+
+  def handle_call({:update, _caller, _leg, _opts}, _from, %{phase: phase} = state)
       when phase != :confirmed do
     {:reply, {:error, Error.new(:update_disallowed, :update)}, state}
   end
 
-  def handle_call({:update, _leg, _opts}, _from, %{allow_update: false} = state) do
+  def handle_call({:update, _caller, _leg, _opts}, _from, %{allow_update: false} = state) do
     {:reply, {:error, Error.new(:update_disallowed, :update)}, state}
   end
 
-  def handle_call({:update, _leg, opts}, _from, state) do
+  def handle_call({:update, _caller, _leg, opts}, _from, state) do
     if busy?(state) do
       {:reply, {:error, Error.new(:busy, :update)}, state}
     else
@@ -181,7 +212,11 @@ defmodule Sipper.CallFlow do
     end
   end
 
-  def handle_call({:refer, target}, _from, %{phase: :confirmed} = state)
+  def handle_call({:refer, caller, _target}, _from, %{owner: owner} = state)
+      when caller != owner,
+      do: {:reply, {:error, Error.new(:not_owner, :refer)}, state}
+
+  def handle_call({:refer, _caller, target}, _from, %{phase: :confirmed} = state)
       when is_binary(target) do
     if state.transfer != nil do
       {:reply, {:error, Error.new(:busy, :refer)}, state}
@@ -205,8 +240,14 @@ defmodule Sipper.CallFlow do
     end
   end
 
-  def handle_call({:refer, _target}, _from, state) do
+  def handle_call({:refer, _caller, _target}, _from, state) do
     {:reply, {:error, Error.new(:protocol, :refer)}, state}
+  end
+
+  @impl true
+  @spec format_status(term(), [term()]) :: [term()]
+  def format_status(_reason, [_pdict, state]) do
+    [%{state: :redacted, phase: state.phase, call: state.call, owner: state.owner}]
   end
 
   @impl true
@@ -602,16 +643,17 @@ defmodule Sipper.CallFlow do
   end
 
   @spec maybe_start_ring(t(), Message.t()) :: t()
-  defp maybe_start_ring(%{ring_started?: true} = state, _response), do: state
+  defp maybe_start_ring(%{deadlines: %{ring_started?: true}} = state, _response), do: state
 
-  defp maybe_start_ring(%{ring_timeout: :infinity} = state, _response), do: state
+  defp maybe_start_ring(%{deadlines: %{ring_timeout: :infinity}} = state, _response), do: state
 
   defp maybe_start_ring(state, response) do
     if response.status == 180 do
+      timer = Process.send_after(self(), {:call_deadline, :ring}, state.deadlines.ring_timeout)
+
       %{
         state
-        | ring_started?: true,
-          ring_timer: Process.send_after(self(), {:call_deadline, :ring}, state.ring_timeout)
+        | deadlines: %{state.deadlines | ring_started?: true, ring_timer: timer}
       }
     else
       state
@@ -1054,9 +1096,9 @@ defmodule Sipper.CallFlow do
 
   @spec cancel_deadlines(t()) :: t()
   defp cancel_deadlines(state) do
-    if state.setup_timer, do: Process.cancel_timer(state.setup_timer)
-    if state.ring_timer, do: Process.cancel_timer(state.ring_timer)
-    %{state | setup_timer: nil, ring_timer: nil}
+    if state.deadlines.setup_timer, do: Process.cancel_timer(state.deadlines.setup_timer)
+    if state.deadlines.ring_timer, do: Process.cancel_timer(state.deadlines.ring_timer)
+    %{state | deadlines: %{state.deadlines | setup_timer: nil, ring_timer: nil}}
   end
 
   @spec finish(t(), term(), term(), reference() | nil) :: t()
