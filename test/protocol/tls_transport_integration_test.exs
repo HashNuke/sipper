@@ -54,8 +54,8 @@ defmodule Sipper.Protocol.TLSTransportIntegrationTest do
 
     {:ok, ua} = Sipper.start_link(account: tls_account(peer, wrong_ca))
 
-    assert {:error, %Error{kind: :tls_handshake}} =
-             Sipper.options(ua, "sips:600@voice.example.test")
+    assert {:ok, probe} = Sipper.options(ua, "sips:600@voice.example.test")
+    assert_receive {:sipper_options, ^probe, {:error, %Error{kind: :tls_handshake}}}, 3_000
 
     Process.sleep(100)
     assert TLSPeer.handshake_failures(peer) == 1
@@ -70,8 +70,8 @@ defmodule Sipper.Protocol.TLSTransportIntegrationTest do
     peer = TLSPeer.start(fn request -> Message.response(request, 200, "OK") end, cert, key)
     {:ok, ua} = Sipper.start_link(account: tls_account(peer, other_ca))
 
-    assert {:error, %Error{kind: :tls_handshake}} =
-             Sipper.options(ua, "sips:600@voice.example.test")
+    assert {:ok, probe} = Sipper.options(ua, "sips:600@voice.example.test")
+    assert_receive {:sipper_options, ^probe, {:error, %Error{kind: :tls_handshake}}}, 3_000
 
     Process.sleep(100)
     assert TLSPeer.handshake_failures(peer) == 1

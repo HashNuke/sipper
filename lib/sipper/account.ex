@@ -85,7 +85,20 @@ defmodule Sipper.Account do
   @spec options(GenServer.server(), binary(), keyword()) ::
           {:ok, Probe.t()} | {:error, Error.t()}
   def options(account, uri, opts \\ []) do
-    GenServer.call(account, {:options, uri, opts, self()}, :infinity)
+    correlation = make_ref()
+
+    try do
+      GenServer.call(account, {:options, uri, opts, self(), correlation}, 1_000)
+    catch
+      :exit, {:timeout, _call} ->
+        {:error, Error.new(:admission_unknown, :admit, correlation: correlation)}
+
+      :exit, {:noproc, _call} ->
+        {:error, Error.new(:ua_down, :admit, correlation: correlation)}
+
+      :exit, _reason ->
+        {:error, Error.new(:ua_down, :admit, correlation: correlation)}
+    end
   end
 
   @spec call(GenServer.server(), binary(), keyword()) :: {:ok, Call.t()} | {:error, Error.t()}
@@ -302,17 +315,26 @@ defmodule Sipper.Account do
   @impl true
   @spec handle_call(term(), GenServer.from(), t()) ::
           {:reply, term(), t()} | {:stop, term(), term(), t()}
-  def handle_call({:options, _uri, _opts, _owner}, _from, %{closing: true} = state) do
+  def handle_call({:options, _uri, _opts, _owner, _correlation}, _from, %{closing: true} = state) do
     {:reply, {:error, Error.new(:closing, :admit)}, state}
   end
 
-  def handle_call({:options, uri, opts, owner}, _from, state) do
-    with {:ok, candidates} <- candidates(uri, opts, state),
-         {:ok, ref, pending} <- send_options(uri, candidates, owner, opts, state) do
-      {:reply, {:ok, pending.probe}, %{state | pending: Map.put(state.pending, ref, pending)}}
-    else
-      {:error, %Error{} = error} -> {:reply, {:error, error}, state}
+  def handle_call({:options, uri, opts, owner, _correlation}, _from, %{routing: :direct} = state) do
+    case direct_candidates(uri, opts, state) do
+      {:ok, candidates} ->
+        probe = Probe.new(self(), state.incarnation, make_ref())
+        send(self(), {:admit_candidates, probe, uri, opts, owner, candidates})
+        {:reply, {:ok, probe}, state}
+
+      {:error, %Error{} = error} ->
+        {:reply, {:error, error}, state}
     end
+  end
+
+  def handle_call({:options, uri, opts, owner, _correlation}, _from, state) do
+    probe = Probe.new(self(), state.incarnation, make_ref())
+    send(self(), {:admit_options, probe, uri, opts, owner})
+    {:reply, {:ok, probe}, state}
   end
 
   def handle_call({:call, _uri, _opts, _owner}, _from, %{closing: true} = state) do
@@ -348,6 +370,35 @@ defmodule Sipper.Account do
     case Map.fetch(state.pending, ref) do
       :error -> {:noreply, state}
       {:ok, pending} -> handle_event(ref, pending, event, state)
+    end
+  end
+
+  def handle_info({:admit_candidates, probe, uri, opts, owner, candidates}, state) do
+    case send_options(uri, candidates, owner, opts, state, probe) do
+      {:ok, ref, pending} ->
+        {:noreply, %{state | pending: Map.put(state.pending, ref, pending)}}
+
+      {:error, %Error{} = error} ->
+        send(owner, {:sipper_options, probe, {:error, error}})
+        {:noreply, state}
+    end
+  end
+
+  def handle_info({:admit_options, probe, uri, opts, owner}, state) do
+    case candidates(uri, opts, state) do
+      {:ok, candidates} ->
+        case send_options(uri, candidates, owner, opts, state, probe) do
+          {:ok, ref, pending} ->
+            {:noreply, %{state | pending: Map.put(state.pending, ref, pending)}}
+
+          {:error, %Error{} = error} ->
+            send(owner, {:sipper_options, probe, {:error, error}})
+            {:noreply, state}
+        end
+
+      {:error, %Error{} = error} ->
+        send(owner, {:sipper_options, probe, {:error, error}})
+        {:noreply, state}
     end
   end
 
@@ -477,7 +528,7 @@ defmodule Sipper.Account do
 
   @spec retry_candidate(reference(), map(), [map()], keyword(), t()) :: {:noreply, t()}
   defp retry_candidate(ref, pending, [candidate | rest], opts, state) do
-    case send_options(pending.uri, [candidate | rest], pending.owner, opts, state) do
+    case send_options(pending.uri, [candidate | rest], pending.owner, opts, state, pending.probe) do
       {:ok, new_ref, new_pending} ->
         pending = %{
           new_pending
@@ -501,9 +552,9 @@ defmodule Sipper.Account do
     {:noreply, drop_pending(state, ref)}
   end
 
-  @spec send_options(binary(), [map()], pid(), keyword(), t()) ::
+  @spec send_options(binary(), [map()], pid(), keyword(), t(), Probe.t()) ::
           {:ok, reference(), map()} | {:error, Error.t()}
-  defp send_options(uri, [candidate | rest], owner, opts, state) do
+  defp send_options(uri, [candidate | rest], owner, opts, state, probe) do
     credentials = credentials_for(opts, state)
 
     request_opts =
@@ -518,7 +569,6 @@ defmodule Sipper.Account do
 
     case Endpoint.request(state.endpoint, "OPTIONS", uri, request_opts) do
       {:ok, ref} ->
-        probe = Probe.new(self(), state.incarnation, ref)
         carry = request_carry(state, ref, uri, opts)
 
         {:ok, ref,
@@ -549,7 +599,7 @@ defmodule Sipper.Account do
     end
   end
 
-  defp send_options(_uri, [], _owner, _opts, _state) do
+  defp send_options(_uri, [], _owner, _opts, _state, _probe) do
     {:error, Error.new(:no_route, :route)}
   end
 

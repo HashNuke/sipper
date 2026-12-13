@@ -75,7 +75,7 @@ defmodule Sipper.Protocol.ManagedAccountTest do
     assert_receive {:DOWN, ^ref, :process, ^ua, :normal}, 2_000
   end
 
-  test "a rejected admission sends no request" do
+  test "a rejected direct target fails locally without a request" do
     {:ok, ua} = Sipper.start_link(account: [aor: "sip:600@voice.example.test"])
 
     assert {:error, %Error{kind: :no_route}} =
@@ -128,12 +128,12 @@ defmodule Sipper.Protocol.ManagedAccountTest do
            )
   end
 
-  test "managed NXDOMAIN is a local no_route admission error" do
+  test "managed NXDOMAIN ends on the operation as no_route" do
     resolver = fn _name, _type -> {:error, :nxdomain} end
     {:ok, ua} = Sipper.start_link(account: resolver_account(resolver, t1: 10))
 
-    assert {:error, %Error{kind: :no_route}} =
-             Sipper.options(ua, "sip:600@voice.example.test")
+    assert {:ok, probe} = Sipper.options(ua, "sip:600@voice.example.test")
+    assert_receive {:sipper_options, ^probe, {:error, %Error{kind: :no_route}}}, 2_000
   end
 
   test "auth: :none does not use account credentials" do
@@ -232,8 +232,10 @@ defmodule Sipper.Protocol.ManagedAccountTest do
     assert_receive {:sipper_options, ^probe, {:error, %Error{kind: :sip_final, status: 503}}},
                    2_000
 
-    assert {:error, %Error{kind: :targets_exhausted}} =
-             Sipper.options(ua, "sip:600@voice.example.test")
+    assert {:ok, probe2} = Sipper.options(ua, "sip:600@voice.example.test")
+
+    assert_receive {:sipper_options, ^probe2, {:error, %Error{kind: :targets_exhausted}}},
+                   2_000
   end
 
   test "the last 503 is reported when no candidate remains" do
