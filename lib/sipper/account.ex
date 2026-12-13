@@ -1173,17 +1173,23 @@ defmodule Sipper.Account do
   end
 
   @spec auth_error(Sipper.Message.t(), map(), t()) :: Error.t()
-  defp auth_error(%{status: 407}, _pending, %{outbound_proxy: nil}) do
-    Error.new(:auth_scope, :authenticate, status: 407)
-  end
+  defp auth_error(response, pending, state) do
+    cond do
+      pending.opts[:auth] == :none ->
+        Error.new(:auth_required, :authenticate, status: response.status)
 
-  defp auth_error(response, %{scope_filtered?: true}, _state) do
-    Error.new(:auth_scope, :authenticate, status: response.status)
-  end
+      response.status == 407 and state.outbound_proxy == nil ->
+        Error.new(:auth_scope, :authenticate, status: 407)
 
-  defp auth_error(response, pending, _state) do
-    kind = if pending.had_credentials, do: :auth_rejected, else: :auth_required
-    Error.new(kind, :authenticate, status: response.status)
+      pending[:scope_filtered?] ->
+        Error.new(:auth_scope, :authenticate, status: response.status)
+
+      pending.had_credentials ->
+        Error.new(:auth_rejected, :authenticate, status: response.status)
+
+      true ->
+        Error.new(:auth_required, :authenticate, status: response.status)
+    end
   end
 
   @spec timer_kind(atom(), map()) :: Error.kind()

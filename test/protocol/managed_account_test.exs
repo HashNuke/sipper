@@ -667,6 +667,53 @@ defmodule Sipper.Protocol.ManagedAccountTest do
              Sipper.start_link(account: base ++ [credentials: many])
   end
 
+  test "auth none takes precedence over the no-proxy 407 rule" do
+    variable = "SIPPER_TEST_407_NONE_#{System.unique_integer([:positive])}"
+    System.put_env(variable, "secret-canary")
+    on_exit(fn -> System.delete_env(variable) end)
+
+    credential =
+      Sipper.Credential.new!(
+        scope: :proxy,
+        realm: "lab",
+        username: "600",
+        service: "sip:127.0.0.1",
+        source: {:env, variable}
+      )
+
+    peer =
+      Peer.start(fn request ->
+        Message.response(request, 407, "Proxy Authentication Required", [
+          {"Proxy-Authenticate", "Digest realm=\"lab\", nonce=\"abc\""}
+        ])
+      end)
+
+    {:ok, ua} = Sipper.start_link(account: direct_account(peer) ++ [credentials: [credential]])
+    assert {:ok, probe} = Sipper.options(ua, "sip:600@127.0.0.1", auth: :none)
+
+    assert_receive {:sipper_options, ^probe,
+                    {:error, %Error{kind: :auth_required, stage: :authenticate, status: 407}}},
+                   2_000
+
+    assert Enum.all?(Peer.requests(peer), fn request ->
+             Message.get(request, "Authorization") == nil and
+               Message.get(request, "Proxy-Authorization") == nil
+           end)
+  end
+
+  test "a hand-built malformed credential struct is rejected before binding" do
+    credential = %Sipper.Credential{
+      scope: :proxy,
+      realm: "lab",
+      username: "600",
+      service: "malformed",
+      source: {:env, "SIPPER_TEST_NONE"}
+    }
+
+    assert {:error, %Error{kind: :invalid_option, stage: :admit}} =
+             Sipper.start_link(account: [aor: "sip:600@127.0.0.1", credentials: [credential]])
+  end
+
   @spec direct_account(Peer.t(), keyword()) :: keyword()
   defp direct_account(peer, opts \\ []) do
     [
