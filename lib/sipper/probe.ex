@@ -17,6 +17,10 @@ defmodule Sipper.Probe do
   def new(account, incarnation, ref) do
     %__MODULE__{account: account, incarnation: incarnation, ref: ref}
   end
+
+  @doc "Returns the local correlation reference for this probe."
+  @spec correlation(t()) :: reference()
+  def correlation(%__MODULE__{ref: ref}), do: ref
 end
 
 defimpl Inspect, for: Sipper.Probe do

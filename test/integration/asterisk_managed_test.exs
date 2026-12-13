@@ -15,10 +15,7 @@ defmodule Sipper.Integration.AsteriskManagedTest do
     env = env()
     {:ok, ua} = Sipper.start_link(account: account(env))
 
-    assert {:ok, probe} =
-             Sipper.options(ua, target(env, "600"),
-               credentials: [username: env.user, password: env.password]
-             )
+    assert {:ok, probe} = Sipper.options(ua, target(env, "600"))
 
     assert_receive {:sipper_options, ^probe, {:ok, 200}}, 3_000
   end
@@ -56,11 +53,20 @@ defmodule Sipper.Integration.AsteriskManagedTest do
   defp account(env) do
     {:ok, ip} = :inet.parse_address(String.to_charlist(env.host))
 
+    credential =
+      Sipper.Credential.new!(
+        scope: :origin,
+        realm: "asterisk",
+        service: "sip:#{env.host}:#{env.port}",
+        username: env.user,
+        source: {:env, "SIPPER_ASTERISK_PASSWORD"}
+      )
+
     [
       aor: "sip:#{env.user}@#{env.host}:#{env.port}",
       registrar: "sip:#{env.host}:#{env.port}",
       next_hop: {ip, String.to_integer(env.port)},
-      credentials: [username: env.user, password: env.password]
+      credentials: [credential]
     ]
   end
 

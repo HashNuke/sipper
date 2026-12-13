@@ -29,15 +29,24 @@ defmodule Sipper do
     Account.start_link(opts)
   end
 
-  @doc "Returns a child specification for `start_link/1`."
+  @doc """
+  Returns a child specification for `start_link/1`.
+
+  A supervised account requires an explicit local `:admin` process so that
+  shutdown authority never follows a supervisor or script caller implicitly.
+  """
   @spec child_spec(keyword()) :: Supervisor.child_spec()
   def child_spec(opts) do
+    unless Keyword.has_key?(opts, :admin) do
+      raise ArgumentError, "managed child_spec requires an explicit :admin PID"
+    end
+
     %{
       id: Keyword.get(opts, :name, __MODULE__),
       start: {__MODULE__, :start_link, [opts]},
       type: :worker,
       restart: :transient,
-      shutdown: 65_000
+      shutdown: 70_000
     }
   end
 
@@ -81,7 +90,7 @@ defmodule Sipper do
   @spec refer(ua(), Call.t(), binary()) :: {:ok, reference()} | {:error, Error.t()}
   def refer(ua, call, target), do: Account.refer(ua, call, target)
 
-  @doc "Starts or refreshes a managed registration binding."
+  @doc "Starts a managed registration binding."
   @spec register(ua(), keyword()) :: {:ok, Binding.t()} | {:error, Error.t()}
   def register(ua, opts \\ []), do: Account.register(ua, opts)
 

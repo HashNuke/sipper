@@ -34,12 +34,14 @@ defmodule Sipper.Error do
           | :transport
           | :timer_b
           | :timer_f
+          | :options_deadline
           | :sip_final
           | :malformed_response
           | :auth_required
           | :auth_scope
           | :auth_rejected
           | :auth_exhausted
+          | :auth_unavailable
           | :binding_missing
           | :invalid_expiry
           | :missing_answer
@@ -117,6 +119,8 @@ defmodule Sipper.Error do
   defp default_summary(:invalid_target, stage), do: "invalid target at #{stage}"
   defp default_summary(:transport, stage), do: "transport failure at #{stage}"
   defp default_summary(:timer_f, stage), do: "transaction expired at #{stage}"
+  defp default_summary(:options_deadline, stage), do: "operation deadline expired at #{stage}"
+  defp default_summary(:auth_unavailable, stage), do: "credential holder unavailable at #{stage}"
   defp default_summary(:timer_b, stage), do: "INVITE transaction expired at #{stage}"
   defp default_summary(:sip_final, stage), do: "SIP final response at #{stage}"
   defp default_summary(:auth_required, stage), do: "credentials required at #{stage}"

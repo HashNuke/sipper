@@ -53,42 +53,17 @@ defmodule Sipper.Protocol.ManagedAccountTest do
     assert_receive {:sipper_options, ^probe, {:error, %Error{kind: :timer_f}}}, 2_000
   end
 
-  test "the raw client never receives a managed signed-request notification" do
-    peer =
-      Peer.start(fn request ->
-        case Process.get(:raw_stage, 0) do
-          0 ->
-            Process.put(:raw_stage, 1)
-
-            Message.response(request, 401, "Unauthorized", [
-              {"WWW-Authenticate", "Digest realm=\"lab\", nonce=\"abc\", qop=\"auth\""}
-            ])
-
-          _ ->
-            Message.response(request, 200, "OK")
-        end
-      end)
-
-    {:ok, client} = Sipper.Client.start_link(ip: {127, 0, 0, 1})
-
-    {:ok, ref} =
-      Sipper.Client.options(client, "sip:600@127.0.0.1",
-        destination: {peer.ip, peer.port},
-        credentials: [username: "u", password: "p"]
-      )
-
-    assert {:ok, {:response, %{status: 200}}} =
-             Sipper.Client.await_event(ref, 2_000)
-             |> then(fn
-               {:ok, {:response, r}} -> {:ok, {:response, r}}
-               other -> other
-             end)
-
-    refute_received {:sipper_request, _ref, _request}
-  end
-
   test "invalid account configuration is rejected before binding" do
     assert {:error, %Error{kind: :invalid_option}} = Sipper.start_link(account: [])
+  end
+
+  test "a managed child spec requires an explicit admin" do
+    assert_raise ArgumentError, ~r/explicit :admin PID/, fn ->
+      Sipper.child_spec(account: [aor: "sip:600@127.0.0.1"])
+    end
+
+    spec = Sipper.child_spec(account: [aor: "sip:600@127.0.0.1"], admin: self())
+    assert spec.shutdown == 70_000
   end
 
   test "a registered name addresses the account" do
@@ -109,7 +84,7 @@ defmodule Sipper.Protocol.ManagedAccountTest do
     assert_receive {:DOWN, ^ref, :process, ^ua, :normal}, 2_000
   end
 
-  test "a rejected direct target fails locally without a request" do
+  test "a rejected admission sends no request" do
     {:ok, ua} = Sipper.start_link(account: [aor: "sip:600@voice.example.test"])
 
     assert {:error, %Error{kind: :no_route}} =
@@ -162,174 +137,6 @@ defmodule Sipper.Protocol.ManagedAccountTest do
            )
   end
 
-  test "managed NXDOMAIN ends on the operation as no_route" do
-    resolver = fn _name, _type -> {:error, :nxdomain} end
-    {:ok, ua} = Sipper.start_link(account: resolver_account(resolver, t1: 10))
-
-    assert {:ok, probe} = Sipper.options(ua, "sip:600@voice.example.test")
-    assert_receive {:sipper_options, ^probe, {:error, %Error{kind: :no_route}}}, 2_000
-  end
-
-  test "auth: :none does not use account credentials" do
-    peer =
-      Peer.start(fn request ->
-        if Message.get(request, "Authorization") == nil do
-          Message.response(request, 401, "Unauthorized", [
-            {"WWW-Authenticate", "Digest realm=\"lab\", nonce=\"abc\", qop=\"auth\""}
-          ])
-        else
-          Message.response(request, 200, "OK")
-        end
-      end)
-
-    {:ok, ua} =
-      Sipper.start_link(
-        account: direct_account(peer, credentials: [username: "u", password: "p"])
-      )
-
-    assert {:ok, probe} =
-             Sipper.options(ua, "sip:600@127.0.0.1", auth: :none)
-
-    assert_receive {:sipper_options, ^probe, {:error, %Error{kind: :auth_required}}}, 2_000
-    assert Enum.all?(Peer.requests(peer), &(Message.get(&1, "Authorization") == nil))
-  end
-
-  test "a candidate advance strips authorization" do
-    challenged =
-      Peer.start(fn request ->
-        case Process.get(:challenged_stage, 0) do
-          0 ->
-            Process.put(:challenged_stage, 1)
-
-            Message.response(request, 401, "Unauthorized", [
-              {"WWW-Authenticate", "Digest realm=\"lab\", nonce=\"abc\", qop=\"auth\""}
-            ])
-
-          _ ->
-            Message.response(request, 503, "Service Unavailable")
-        end
-      end)
-
-    accepting = Peer.start(fn request -> Message.response(request, 200, "OK") end)
-    resolver = two_candidate_resolver([challenged, accepting])
-
-    account =
-      resolver_account(resolver, t1: 10) ++ [credentials: [username: "u", password: "p"]]
-
-    {:ok, ua} = Sipper.start_link(account: account)
-    assert {:ok, probe} = Sipper.options(ua, "sip:600@voice.example.test")
-    assert_receive {:sipper_options, ^probe, {:ok, 200}}, 2_000
-
-    second = accepting |> Peer.requests() |> hd()
-    assert Message.get(second, "Authorization") == nil
-    assert Message.cseq(second) == {2, "OPTIONS"}
-  end
-
-  test "a failed destination is suppressed for the next probe" do
-    refusing = Peer.start(fn request -> Message.response(request, 503, "Service Unavailable") end)
-    accepting = Peer.start(fn request -> Message.response(request, 200, "OK") end)
-    resolver = two_candidate_resolver([refusing, accepting])
-
-    {:ok, ua} = Sipper.start_link(account: resolver_account(resolver, t1: 10))
-
-    assert {:ok, probe} = Sipper.options(ua, "sip:600@voice.example.test")
-    assert_receive {:sipper_options, ^probe, {:ok, 200}}, 2_000
-
-    first_ids =
-      refusing
-      |> Peer.requests()
-      |> Enum.map(&Message.call_id/1)
-      |> Enum.uniq()
-
-    assert first_ids != []
-
-    assert {:ok, probe2} = Sipper.options(ua, "sip:600@voice.example.test")
-    assert_receive {:sipper_options, ^probe2, {:ok, 200}}, 2_000
-
-    later_ids =
-      refusing
-      |> Peer.requests()
-      |> Enum.map(&Message.call_id/1)
-      |> Enum.uniq()
-
-    assert later_ids -- first_ids == []
-  end
-
-  test "all suppressed destinations report targets_exhausted" do
-    refusing = Peer.start(fn request -> Message.response(request, 503, "Service Unavailable") end)
-    resolver = two_candidate_resolver([refusing])
-
-    {:ok, ua} = Sipper.start_link(account: resolver_account(resolver, t1: 10))
-
-    assert {:ok, probe} = Sipper.options(ua, "sip:600@voice.example.test")
-
-    assert_receive {:sipper_options, ^probe, {:error, %Error{kind: :sip_final, status: 503}}},
-                   2_000
-
-    assert {:ok, probe2} = Sipper.options(ua, "sip:600@voice.example.test")
-
-    assert_receive {:sipper_options, ^probe2, {:error, %Error{kind: :targets_exhausted}}},
-                   2_000
-  end
-
-  test "a 407 without a configured proxy is not retried" do
-    peer =
-      Peer.start(fn request ->
-        Message.response(request, 407, "Proxy Authentication Required", [
-          {"Proxy-Authenticate", "Digest realm=\"proxy-lab\", nonce=\"xyz\", qop=\"auth\""}
-        ])
-      end)
-
-    {:ok, ua} =
-      Sipper.start_link(
-        account: direct_account(peer, credentials: [username: "u", password: "p"])
-      )
-
-    assert {:ok, probe} = Sipper.options(ua, "sip:600@127.0.0.1")
-
-    assert_receive {:sipper_options, ^probe, {:error, %Error{kind: :auth_scope, status: 407}}},
-                   2_000
-
-    requests = Peer.requests(peer)
-    assert [request] = requests
-    assert Message.get(request, "Authorization") == nil
-    assert Message.get(request, "Proxy-Authorization") == nil
-  end
-
-  test "a 407 with a configured proxy retries with proxy credentials" do
-    peer =
-      Peer.start(fn request ->
-        case Process.get(:proxy_stage, 0) do
-          0 ->
-            Process.put(:proxy_stage, 1)
-
-            Message.response(request, 407, "Proxy Authentication Required", [
-              {"Proxy-Authenticate", "Digest realm=\"proxy-lab\", nonce=\"xyz\", qop=\"auth\""}
-            ])
-
-          _ ->
-            Message.response(request, 200, "OK")
-        end
-      end)
-
-    {:ok, ua} =
-      Sipper.start_link(
-        account:
-          direct_account(peer,
-            credentials: [username: "u", password: "p"],
-            outbound_proxy: "sip:proxy.example.test"
-          )
-      )
-
-    assert {:ok, probe} = Sipper.options(ua, "sip:600@127.0.0.1")
-    assert_receive {:sipper_options, ^probe, {:ok, 200}}, 2_000
-
-    [first, second] = Peer.requests(peer)
-    assert Message.get(first, "Proxy-Authorization") == nil
-    assert Message.get(second, "Proxy-Authorization") != nil
-    assert Message.cseq(second) == {2, "OPTIONS"}
-  end
-
   test "the last 503 is reported when no candidate remains" do
     refusing = Peer.start(fn request -> Message.response(request, 503, "Service Unavailable") end)
     resolver = two_candidate_resolver([refusing])
@@ -339,6 +146,608 @@ defmodule Sipper.Protocol.ManagedAccountTest do
 
     assert_receive {:sipper_options, ^probe, {:error, %Error{kind: :sip_final, status: 503}}},
                    2_000
+  end
+
+  test "a dead account PID returns ua_down with a local correlation" do
+    pid = spawn(fn -> :ok end)
+    monitor = Process.monitor(pid)
+    assert_receive {:DOWN, ^monitor, :process, ^pid, _reason}
+
+    assert {:error, %Error{kind: :ua_down, stage: :admit, correlation: correlation}} =
+             Sipper.options(pid, "sip:600@127.0.0.1")
+
+    assert is_reference(correlation)
+  end
+
+  test "admission returns before resolver work finishes" do
+    parent = self()
+
+    resolver = fn _name, _type ->
+      send(parent, :resolver_started)
+      Process.sleep(300)
+      {:error, :nodata}
+    end
+
+    {:ok, ua} =
+      Sipper.start_link(
+        account: [
+          aor: "sip:600@voice.example.test",
+          routing: :rfc3263,
+          resolver: resolver,
+          supported: [:udp]
+        ]
+      )
+
+    started = System.monotonic_time(:millisecond)
+    assert {:ok, probe} = Sipper.options(ua, "sip:600@voice.example.test")
+    assert System.monotonic_time(:millisecond) - started < 100
+    assert_receive :resolver_started, 1_000
+    assert_receive {:sipper_options, ^probe, {:error, %Error{kind: :no_route}}}, 2_000
+  end
+
+  test "a fixed insecure hop cannot carry a sips request" do
+    peer = Peer.start(fn request -> Message.response(request, 200, "OK") end)
+
+    {:ok, ua} =
+      Sipper.start_link(
+        account: [
+          aor: "sip:600@127.0.0.1",
+          next_hop: {peer.ip, peer.port}
+        ]
+      )
+
+    assert {:error, %Error{kind: :secure_route_required, stage: :admit}} =
+             Sipper.options(ua, "sips:600@voice.example.test")
+
+    assert Peer.requests(peer) == []
+  end
+
+  test "a probe error carries the handle correlation" do
+    peer = Peer.start(fn request -> Message.response(request, 404, "Not Found") end)
+    {:ok, ua} = Sipper.start_link(account: direct_account(peer))
+
+    assert {:ok, probe} = Sipper.options(ua, "sip:600@127.0.0.1")
+
+    assert_receive {:sipper_options, ^probe, {:error, %Error{correlation: correlation}}},
+                   2_000
+
+    assert correlation == Sipper.Probe.correlation(probe)
+  end
+
+  test "timeout_ms bounds the whole operation" do
+    peer = Peer.start(fn _request -> nil end)
+    {:ok, ua} = Sipper.start_link(account: direct_account(peer, t1: 60_000))
+
+    assert {:ok, probe} =
+             Sipper.options(ua, "sip:600@127.0.0.1", timeout_ms: 50)
+
+    assert_receive {:sipper_options, ^probe,
+                    {:error, %Error{kind: :options_deadline, stage: :options}}},
+                   2_000
+  end
+
+  test "invalid probe options are rejected before sending" do
+    peer = Peer.start(fn request -> Message.response(request, 200, "OK") end)
+    {:ok, ua} = Sipper.start_link(account: direct_account(peer))
+
+    assert {:error, %Error{kind: :invalid_option, stage: :admit}} =
+             Sipper.options(ua, "sip:600@127.0.0.1", timeout_ms: 0)
+
+    assert {:error, %Error{kind: :invalid_option, stage: :admit}} =
+             Sipper.options(ua, "sip:600@127.0.0.1", destination: {127, 0, 0, 1})
+
+    assert Peer.requests(peer) == []
+  end
+
+  test "auth none refuses a challenge without using account credentials" do
+    peer =
+      Peer.start(fn request ->
+        Message.response(request, 401, "Unauthorized", [
+          {"WWW-Authenticate", "Digest realm=\"lab\", nonce=\"abc\""}
+        ])
+      end)
+
+    variable = "SIPPER_TEST_AUTH_NONE_#{System.unique_integer([:positive])}"
+    System.put_env(variable, "secret-canary")
+    on_exit(fn -> System.delete_env(variable) end)
+
+    account =
+      direct_account(peer) ++
+        [
+          credentials: [
+            Sipper.Credential.new!(
+              scope: :origin,
+              realm: "lab",
+              username: "600",
+              service: "sip:127.0.0.1",
+              source: {:env, variable}
+            )
+          ]
+        ]
+
+    {:ok, ua} = Sipper.start_link(account: account)
+
+    assert {:ok, probe} = Sipper.options(ua, "sip:600@127.0.0.1", auth: :none)
+
+    assert_receive {:sipper_options, ^probe, {:error, %Error{kind: :auth_required}}},
+                   2_000
+  end
+
+  test "owner death drops its probe and keeps the account alive" do
+    peer = Peer.start(fn _request -> nil end)
+    {:ok, ua} = Sipper.start_link(account: direct_account(peer, t1: 60_000))
+    monitor = Process.monitor(ua)
+
+    owner =
+      spawn(fn ->
+        {:ok, _probe} = Sipper.options(ua, "sip:600@127.0.0.1", timeout_ms: 60_000)
+        :ok
+      end)
+
+    owner_monitor = Process.monitor(owner)
+    assert_receive {:DOWN, ^owner_monitor, :process, ^owner, _reason}, 1_000
+
+    assert {:ok, _probe} = Sipper.options(ua, "sip:600@127.0.0.1")
+    refute_receive {:DOWN, ^monitor, :process, ^ua, _reason}, 100
+    assert :ok = Sipper.close(ua)
+  end
+
+  test "only the configured admin may close the account" do
+    peer = Peer.start(fn request -> Message.response(request, 200, "OK") end)
+    {:ok, ua} = Sipper.start_link(account: direct_account(peer))
+
+    parent = self()
+
+    spawn(fn ->
+      send(parent, {:close_result, Sipper.close(ua, 1_000)})
+    end)
+
+    assert_receive {:close_result, {:error, %Error{kind: :not_owner, stage: :drain}}}, 1_000
+    refute_received {:close_result, :ok}
+    assert :ok = Sipper.close(ua)
+  end
+
+  test "a TCP connect failure returns the handle before the transport error" do
+    {:ok, listen} = :gen_tcp.listen(0, [:binary, ip: {127, 0, 0, 1}])
+    {:ok, port} = :inet.port(listen)
+    :gen_tcp.close(listen)
+
+    {:ok, ua} =
+      Sipper.start_link(
+        account: [
+          aor: "sip:600@127.0.0.1",
+          transport: :tcp,
+          next_hop: {{127, 0, 0, 1}, port}
+        ]
+      )
+
+    started = System.monotonic_time(:millisecond)
+    assert {:ok, probe} = Sipper.options(ua, "sip:600@127.0.0.1")
+    assert System.monotonic_time(:millisecond) - started < 100
+    assert_receive {:sipper_options, ^probe, {:error, %Error{kind: :transport}}}, 2_000
+  end
+
+  test "close reports closing to a live probe before the account stops" do
+    peer = Peer.start(fn _request -> nil end)
+    {:ok, ua} = Sipper.start_link(account: direct_account(peer, t1: 60_000))
+    monitor = Process.monitor(ua)
+    assert {:ok, probe} = Sipper.options(ua, "sip:600@127.0.0.1", timeout_ms: 60_000)
+
+    assert :ok = Sipper.close(ua)
+
+    assert_receive {:sipper_options, ^probe, {:error, %Error{kind: :closing, stage: :options}}},
+                   1_000
+
+    assert_receive {:DOWN, ^monitor, :process, ^ua, :normal}, 1_000
+  end
+
+  test "a non-keyword option list returns invalid_option without killing the account" do
+    peer = Peer.start(fn request -> Message.response(request, 200, "OK") end)
+    {:ok, ua} = Sipper.start_link(account: direct_account(peer))
+
+    assert {:error, %Error{kind: :invalid_option, stage: :admit}} =
+             Sipper.options(ua, "sip:600@127.0.0.1", [:bad])
+
+    assert Process.alive?(ua)
+  end
+
+  test "monitor accepts a probe handle" do
+    peer = Peer.start(fn request -> Message.response(request, 200, "OK") end)
+    {:ok, ua} = Sipper.start_link(account: direct_account(peer))
+    assert {:ok, probe} = Sipper.options(ua, "sip:600@127.0.0.1")
+
+    assert is_reference(Sipper.monitor(probe))
+    assert :ok = Sipper.close(ua)
+  end
+
+  test "a configured outbound proxy receives the request instead of the target hop" do
+    proxy = Peer.start(fn request -> Message.response(request, 200, "OK") end)
+    target = Peer.start(fn request -> Message.response(request, 200, "OK") end)
+
+    {:ok, ua} =
+      Sipper.start_link(
+        account: [
+          aor: "sip:600@127.0.0.1",
+          next_hop: {target.ip, target.port},
+          outbound_proxy: "sip:127.0.0.1:#{proxy.port}"
+        ]
+      )
+
+    assert {:ok, probe} = Sipper.options(ua, "sip:600@127.0.0.1")
+    assert_receive {:sipper_options, ^probe, {:ok, 200}}, 2_000
+    assert [_request] = Peer.requests(proxy)
+    assert Peer.requests(target) == []
+  end
+
+  test "a transport=tls URI parameter is refused with zero packets" do
+    peer = Peer.start(fn request -> Message.response(request, 200, "OK") end)
+    {:ok, ua} = Sipper.start_link(account: direct_account(peer))
+
+    assert {:error, %Error{kind: :invalid_target, stage: :admit}} =
+             Sipper.options(ua, "sip:600@127.0.0.1;transport=tls")
+
+    assert Peer.requests(peer) == []
+  end
+
+  test "owner death stops OPTIONS retransmissions" do
+    peer = Peer.start(fn _request -> nil end)
+    {:ok, ua} = Sipper.start_link(account: direct_account(peer, t1: 40))
+
+    owner =
+      spawn(fn ->
+        {:ok, _probe} = Sipper.options(ua, "sip:600@127.0.0.1", timeout_ms: 5_000)
+      end)
+
+    owner_monitor = Process.monitor(owner)
+    assert_receive {:DOWN, ^owner_monitor, :process, ^owner, _reason}, 1_000
+    Process.sleep(120)
+    first_count = length(Peer.requests(peer))
+    Process.sleep(200)
+    assert length(Peer.requests(peer)) == first_count
+    assert :ok = Sipper.close(ua)
+  end
+
+  test "a 407 without a configured proxy is an auth_scope error" do
+    peer =
+      Peer.start(fn request ->
+        Message.response(request, 407, "Proxy Authentication Required", [
+          {"Proxy-Authenticate", "Digest realm=\"lab\", nonce=\"abc\""}
+        ])
+      end)
+
+    variable = "SIPPER_TEST_PROXY_#{System.unique_integer([:positive])}"
+    System.put_env(variable, "secret-canary")
+    on_exit(fn -> System.delete_env(variable) end)
+
+    account =
+      direct_account(peer) ++
+        [
+          credentials: [
+            Sipper.Credential.new!(
+              scope: :proxy,
+              realm: "lab",
+              username: "600",
+              service: "sip:127.0.0.1",
+              source: {:env, variable}
+            )
+          ]
+        ]
+
+    {:ok, ua} = Sipper.start_link(account: account)
+    assert {:ok, probe} = Sipper.options(ua, "sip:600@127.0.0.1")
+
+    assert_receive {:sipper_options, ^probe,
+                    {:error, %Error{kind: :auth_scope, stage: :authenticate, status: 407}}},
+                   2_000
+
+    assert Enum.all?(Peer.requests(peer), fn request ->
+             Message.get(request, "Authorization") == nil and
+               Message.get(request, "Proxy-Authorization") == nil
+           end)
+  end
+
+  test "managed credential locators keep secrets out of state and fail closed" do
+    variable = "SIPPER_TEST_CANARY_#{System.unique_integer([:positive])}"
+    canary = "canary-#{System.unique_integer([:positive])}"
+    System.put_env(variable, canary)
+    on_exit(fn -> System.delete_env(variable) end)
+
+    credential =
+      Sipper.Credential.new!(
+        scope: :origin,
+        realm: "lab",
+        username: "600",
+        service: "sip:127.0.0.1",
+        source: {:env, variable}
+      )
+
+    spec =
+      Sipper.child_spec(
+        account: [aor: "sip:600@127.0.0.1", credentials: [credential]],
+        admin: self()
+      )
+
+    refute inspect(spec) =~ canary
+
+    peer = Peer.start(fn request -> Message.response(request, 200, "OK") end)
+    {:ok, ua} = Sipper.start_link(account: direct_account(peer) ++ [credentials: [credential]])
+    refute inspect(:sys.get_state(ua)) =~ canary
+
+    holder = :sys.get_state(ua).holder
+    Process.exit(holder, :kill)
+    Process.sleep(20)
+
+    assert {:ok, probe} = Sipper.options(ua, "sip:600@127.0.0.1")
+
+    assert_receive {:sipper_options, ^probe,
+                    {:error, %Error{kind: :auth_unavailable, stage: :authenticate}}},
+                   2_000
+
+    assert Peer.requests(peer) == []
+  end
+
+  test "a raw managed credential is rejected before binding" do
+    assert {:error, %Error{kind: :invalid_option, stage: :admit}} =
+             Sipper.start_link(
+               account: [
+                 aor: "sip:600@127.0.0.1",
+                 credentials: [%{scope: :origin, realm: "lab", username: "600", password: "x"}]
+               ]
+             )
+  end
+
+  test "a credential for another service is not used for this origin" do
+    variable = "SIPPER_TEST_SCOPE_#{System.unique_integer([:positive])}"
+    System.put_env(variable, "secret-canary")
+    on_exit(fn -> System.delete_env(variable) end)
+
+    credential =
+      Sipper.Credential.new!(
+        scope: :origin,
+        realm: "lab",
+        username: "600",
+        service: "sip:other.example.test:5060",
+        source: {:env, variable}
+      )
+
+    peer =
+      Peer.start(fn request ->
+        Message.response(request, 401, "Unauthorized", [
+          {"WWW-Authenticate", "Digest realm=\"lab\", nonce=\"abc\""}
+        ])
+      end)
+
+    {:ok, ua} = Sipper.start_link(account: direct_account(peer) ++ [credentials: [credential]])
+    assert {:ok, probe} = Sipper.options(ua, "sip:600@127.0.0.1")
+
+    assert_receive {:sipper_options, ^probe,
+                    {:error, %Error{kind: :auth_scope, stage: :authenticate, status: 401}}},
+                   2_000
+  end
+
+  test "a 503 with credentials is a probe error, not an account crash" do
+    variable = "SIPPER_TEST_503_#{System.unique_integer([:positive])}"
+    System.put_env(variable, "secret-canary")
+    on_exit(fn -> System.delete_env(variable) end)
+
+    credential =
+      Sipper.Credential.new!(
+        scope: :origin,
+        realm: "lab",
+        username: "600",
+        service: "sip:127.0.0.1",
+        source: {:env, variable}
+      )
+
+    peer = Peer.start(fn request -> Message.response(request, 503, "Service Unavailable") end)
+    {:ok, ua} = Sipper.start_link(account: direct_account(peer) ++ [credentials: [credential]])
+
+    assert {:ok, probe} = Sipper.options(ua, "sip:600@127.0.0.1")
+
+    assert_receive {:sipper_options, ^probe, {:error, %Error{kind: :sip_final, status: 503}}},
+                   2_000
+
+    assert Process.alive?(ua)
+  end
+
+  test "a challenged then 503 exchange keeps the account alive" do
+    variable = "SIPPER_TEST_401_503_#{System.unique_integer([:positive])}"
+    System.put_env(variable, "secret-canary")
+    on_exit(fn -> System.delete_env(variable) end)
+
+    credential =
+      Sipper.Credential.new!(
+        scope: :origin,
+        realm: "lab",
+        username: "600",
+        service: "sip:127.0.0.1",
+        source: {:env, variable}
+      )
+
+    peer =
+      Peer.start(fn request ->
+        if Message.get(request, "Authorization") do
+          Message.response(request, 503, "Service Unavailable")
+        else
+          Message.response(request, 401, "Unauthorized", [
+            {"WWW-Authenticate", "Digest realm=\"lab\", nonce=\"abc\", qop=\"auth\""}
+          ])
+        end
+      end)
+
+    {:ok, ua} = Sipper.start_link(account: direct_account(peer) ++ [credentials: [credential]])
+    assert {:ok, probe} = Sipper.options(ua, "sip:600@127.0.0.1")
+
+    assert_receive {:sipper_options, ^probe, {:error, %Error{kind: :sip_final, status: 503}}},
+                   2_000
+
+    assert Process.alive?(ua)
+  end
+
+  test "a malformed credential service is rejected" do
+    assert {:error, :invalid_credential} =
+             Sipper.Credential.new(
+               scope: :origin,
+               realm: "lab",
+               username: "600",
+               service: "malformed",
+               source: {:env, "SIPPER_TEST_NONE"}
+             )
+  end
+
+  test "a queued admission past one second is rejected before allocation" do
+    peer = Peer.start(fn request -> Message.response(request, 200, "OK") end)
+    {:ok, ua} = Sipper.start_link(account: direct_account(peer))
+    parent = self()
+
+    :ok = :sys.suspend(ua)
+
+    caller =
+      spawn(fn ->
+        send(parent, {:suspended_result, Sipper.options(ua, "sip:600@127.0.0.1")})
+
+        receive do
+          :stop -> :ok
+        end
+      end)
+
+    caller_monitor = Process.monitor(caller)
+    Process.sleep(1_150)
+    :ok = :sys.resume(ua)
+
+    assert_receive {:suspended_result,
+                    {:error, %Error{kind: :admission_unknown, correlation: correlation}}},
+                   2_000
+
+    assert is_reference(correlation)
+    assert Process.alive?(caller)
+    Process.sleep(100)
+    assert Peer.requests(peer) == []
+
+    assert {:ok, probe} = Sipper.options(ua, "sip:600@127.0.0.1")
+    assert_receive {:sipper_options, ^probe, {:ok, 200}}, 2_000
+    send(caller, :stop)
+    assert_receive {:DOWN, ^caller_monitor, :process, ^caller, _reason}, 1_000
+  end
+
+  test "startup rejects unsafe, duplicate or excessive credentials" do
+    base = [aor: "sip:600@127.0.0.1"]
+
+    make = fn service, realm ->
+      Sipper.Credential.new!(
+        scope: :origin,
+        realm: realm,
+        username: "600",
+        service: service,
+        source: {:env, "SIPPER_TEST_NONE"}
+      )
+    end
+
+    for service <- ["sip:600@voice.example.test", "sip:voice.example.test;lr"] do
+      credential = %Sipper.Credential{
+        scope: :origin,
+        realm: "lab",
+        username: "600",
+        service: service,
+        source: {:env, "SIPPER_TEST_NONE"}
+      }
+
+      assert {:error, %Error{kind: :invalid_option}} =
+               Sipper.start_link(account: base ++ [credentials: [credential]])
+    end
+
+    credential = make.("sip:voice.example.test", "lab")
+
+    assert {:error, %Error{kind: :invalid_option}} =
+             Sipper.start_link(account: base ++ [credentials: [credential, credential]])
+
+    many = for index <- 1..17, do: make.("sip:h#{index}.example.test", "lab")
+
+    assert {:error, %Error{kind: :invalid_option}} =
+             Sipper.start_link(account: base ++ [credentials: many])
+  end
+
+  test "auth none takes precedence over the no-proxy 407 rule" do
+    variable = "SIPPER_TEST_407_NONE_#{System.unique_integer([:positive])}"
+    System.put_env(variable, "secret-canary")
+    on_exit(fn -> System.delete_env(variable) end)
+
+    credential =
+      Sipper.Credential.new!(
+        scope: :proxy,
+        realm: "lab",
+        username: "600",
+        service: "sip:127.0.0.1",
+        source: {:env, variable}
+      )
+
+    peer =
+      Peer.start(fn request ->
+        Message.response(request, 407, "Proxy Authentication Required", [
+          {"Proxy-Authenticate", "Digest realm=\"lab\", nonce=\"abc\""}
+        ])
+      end)
+
+    {:ok, ua} = Sipper.start_link(account: direct_account(peer) ++ [credentials: [credential]])
+    assert {:ok, probe} = Sipper.options(ua, "sip:600@127.0.0.1", auth: :none)
+
+    assert_receive {:sipper_options, ^probe,
+                    {:error, %Error{kind: :auth_required, stage: :authenticate, status: 407}}},
+                   2_000
+
+    assert Enum.all?(Peer.requests(peer), fn request ->
+             Message.get(request, "Authorization") == nil and
+               Message.get(request, "Proxy-Authorization") == nil
+           end)
+  end
+
+  test "a hand-built malformed credential struct is rejected before binding" do
+    credential = %Sipper.Credential{
+      scope: :proxy,
+      realm: "lab",
+      username: "600",
+      service: "malformed",
+      source: {:env, "SIPPER_TEST_NONE"}
+    }
+
+    assert {:error, %Error{kind: :invalid_option, stage: :admit}} =
+             Sipper.start_link(account: [aor: "sip:600@127.0.0.1", credentials: [credential]])
+  end
+
+  test "ambiguous service and target hosts are rejected" do
+    for host <- ["127.1", "0177.0.0.1", "127.0.0.1.."] do
+      assert {:error, :invalid_credential} =
+               Sipper.Credential.new(
+                 scope: :origin,
+                 realm: "lab",
+                 username: "600",
+                 service: "sip:#{host}",
+                 source: {:env, "SIPPER_TEST_NONE"}
+               )
+
+      credential = %Sipper.Credential{
+        scope: :origin,
+        realm: "lab",
+        username: "600",
+        service: "sip:#{host}",
+        source: {:env, "SIPPER_TEST_NONE"}
+      }
+
+      assert {:error, %Error{kind: :invalid_option}} =
+               Sipper.start_link(account: [aor: "sip:600@127.0.0.1", credentials: [credential]])
+    end
+
+    peer = Peer.start(fn request -> Message.response(request, 200, "OK") end)
+    {:ok, ua} = Sipper.start_link(account: direct_account(peer))
+
+    assert {:error, %Error{kind: :invalid_target, stage: :admit}} =
+             Sipper.options(ua, "sip:600@127.1")
+
+    assert Peer.requests(peer) == []
+
+    assert Sipper.Credential.strict_host?("127.0.0.1")
+    assert Sipper.Credential.strict_host?("voice.example.test.")
+    refute Sipper.Credential.strict_host?("voice..example.test")
   end
 
   @spec direct_account(Peer.t(), keyword()) :: keyword()

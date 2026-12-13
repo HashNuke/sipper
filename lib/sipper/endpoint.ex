@@ -69,6 +69,12 @@ defmodule Sipper.Endpoint do
     GenServer.call(endpoint, {:cancel, invite_ref}, 5_000)
   end
 
+  @doc false
+  @spec abort(GenServer.server(), reference()) :: :ok
+  def abort(endpoint, ref) do
+    GenServer.call(endpoint, {:abort, ref}, 5_000)
+  end
+
   @spec ack(GenServer.server(), reference(), Sipper.Message.t(), keyword()) ::
           {:ok, map()} | {:error, atom() | {:transport_error, term()}}
   def ack(endpoint, invite_ref, response, opts) do
@@ -147,8 +153,11 @@ defmodule Sipper.Endpoint do
     }
 
     case Keyword.get(opts, :tls_listen) do
-      nil -> {:ok, state}
-      listen_opts -> listen_tls(state, ip, port, listen_opts)
+      nil ->
+        {:ok, state}
+
+      listen_opts ->
+        listen_tls(state, ip, port, listen_opts)
     end
   end
 
@@ -296,6 +305,24 @@ defmodule Sipper.Endpoint do
     {:reply, reply, state}
   end
 
+  def handle_call({:abort, ref}, _from, state) do
+    case Map.fetch(state.by_ref, ref) do
+      {:ok, record} ->
+        Enum.each(record.timer_refs, fn {_name, {_ms, timer}} -> Process.cancel_timer(timer) end)
+        key = {Message.top_via_branch(record.request), record.request.method}
+
+        {:reply, :ok,
+         %{
+           state
+           | transactions: Map.delete(state.transactions, key),
+             by_ref: Map.delete(state.by_ref, ref)
+         }}
+
+      :error ->
+        {:reply, :ok, state}
+    end
+  end
+
   def handle_call({:ack, invite_ref, response, opts, _pid}, _from, state) do
     with {:ok, record} <- Map.fetch(state.by_ref, invite_ref),
          :ok <- valid_ack(record, response) do
@@ -339,8 +366,17 @@ defmodule Sipper.Endpoint do
 
   def handle_call({:request_info, ref}, _from, state) do
     case Map.fetch(state.by_ref, ref) do
-      {:ok, record} -> {:reply, {:ok, %{request: record.request, tx: record.tx}}, state}
-      :error -> {:reply, {:error, :unknown_transaction}, state}
+      {:ok, record} ->
+        signed? =
+          case record[:auth] do
+            %{signed: signed} -> map_size(signed) > 0
+            _other -> false
+          end
+
+        {:reply, {:ok, %{request: record.request, tx: record.tx, signed?: signed?}}, state}
+
+      :error ->
+        {:reply, {:error, :unknown_transaction}, state}
     end
   end
 
@@ -454,6 +490,56 @@ defmodule Sipper.Endpoint do
   end
 
   def handle_info(_message, state), do: {:noreply, state}
+
+  @impl true
+  @spec format_status(term(), [term()]) :: [term()]
+  def format_status(_reason, [_pdict, state]) do
+    [%{state: :redacted}, redact_status(state)]
+  end
+
+  @spec redact_status(t()) :: t()
+  defp redact_status(state) do
+    %{
+      state
+      | transactions: redact_records(state.transactions),
+        by_ref: redact_records(state.by_ref),
+        servers: redact_records(state.servers),
+        acks: redact_acks(state.acks)
+    }
+  end
+
+  @spec redact_records(map()) :: map()
+  defp redact_records(records) do
+    Map.new(records, fn {key, record} -> {key, redact_record(record)} end)
+  end
+
+  @spec redact_record(term()) :: term()
+  defp redact_record(%{request: request} = record) do
+    %{record | request: redact_message(request)}
+  end
+
+  defp redact_record(record), do: record
+
+  @spec redact_acks(map()) :: map()
+  defp redact_acks(acks) do
+    Map.new(acks, fn {key, {message, destination}} ->
+      {key, {redact_message(message), destination}}
+    end)
+  end
+
+  @spec redact_message(Sipper.Message.t()) :: Sipper.Message.t()
+  defp redact_message(message) do
+    headers =
+      Enum.map(message.headers, fn {name, value} ->
+        if Message.normalize_name(name) in ["authorization", "proxy-authorization"] do
+          {name, "[redacted]"}
+        else
+          {name, value}
+        end
+      end)
+
+    %{message | headers: headers, body: ""}
+  end
 
   @spec message_destination(t(), Sipper.Message.t(), keyword()) ::
           {:ok, {:inet.ip_address(), :inet.port_number()}} | {:error, atom()}
@@ -1061,8 +1147,7 @@ defmodule Sipper.Endpoint do
           attempts: 0,
           counts: %{},
           signed: %{},
-          rejected: MapSet.new(),
-          allow_proxy?: Keyword.get(opts, :allow_proxy_auth, true)
+          rejected: MapSet.new()
         }
     end
   end
@@ -1075,7 +1160,6 @@ defmodule Sipper.Endpoint do
          true <- Enum.any?(effects, &match?({:deliver, ^response}, &1)),
          true <- Message.final_response?(response),
          scope when not is_nil(scope) <- Sipper.Auth.scope(response.status),
-         true <- scope != :proxy or auth.allow_proxy?,
          {:ok, challenge} <-
            Sipper.Auth.select(
              Sipper.Auth.challenges(response, scope),

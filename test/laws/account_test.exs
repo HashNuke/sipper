@@ -59,5 +59,31 @@ defmodule Sipper.Laws.AccountTest do
         Lynx.Term.true]
       """
     )
+
+    law(disabled_auth_is_required_for_401_and_407,
+      ensures:
+        Account.auth_outcome(401, :none, true, false, true) == :auth_required and
+          Account.auth_outcome(407, :none, true, false, true) == :auth_required,
+      proof: ~LEAN"""
+      simp [«disabled_auth_is_required_for_401_and_407:ensures/0»,
+        Elixir.Sipper.Account.«auth_outcome/5»]
+      """
+    )
+
+    law(no_proxy_407_is_scope,
+      ensures: Account.auth_outcome(407, :account, false, false, true) == :auth_scope,
+      proof: ~LEAN"""
+      simp [«no_proxy_407_is_scope:ensures/0»,
+        Elixir.Sipper.Account.«auth_outcome/5»]
+      """
+    )
+
+    law(filtered_service_is_scope,
+      ensures: Account.auth_outcome(401, :account, true, true, true) == :auth_scope,
+      proof: ~LEAN"""
+      simp [«filtered_service_is_scope:ensures/0»,
+        Elixir.Sipper.Account.«auth_outcome/5»]
+      """
+    )
   end
 end
