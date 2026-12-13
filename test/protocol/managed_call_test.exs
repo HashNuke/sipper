@@ -223,6 +223,50 @@ defmodule Sipper.Protocol.ManagedCallTest do
                    1_000
   end
 
+  test "owner death after ringing cancels the INVITE" do
+    parent = self()
+
+    peer =
+      Peer.start(fn request ->
+        if request.method == "INVITE" do
+          to = Message.get(request, "To")
+          to = if String.contains?(to, "tag="), do: to, else: to <> ";tag=peer"
+          request |> Message.response(180, "Ringing") |> Message.put_first("To", to)
+        end
+      end)
+
+    {:ok, ua} = Sipper.start_link(account: account(peer))
+
+    owner =
+      spawn(fn ->
+        result = Sipper.call(ua, "sip:600@127.0.0.1", offer: @offer)
+        send(parent, {:owner_started, result})
+      end)
+
+    assert_receive {:owner_started, {:ok, _call}}, 1_000
+    Process.exit(owner, :kill)
+    Process.sleep(200)
+    assert Enum.any?(Peer.requests(peer), &(&1.method == "CANCEL"))
+    assert :ok = Sipper.close(ua)
+  end
+
+  test "account close ends a live call with ua_down" do
+    previous = Process.flag(:trap_exit, true)
+    on_exit(fn -> Process.flag(:trap_exit, previous) end)
+    peer = Peer.start(fn _request -> nil end)
+    {:ok, ua} = Sipper.start_link(account: account(peer))
+    assert {:ok, _call} = Sipper.call(ua, "sip:600@127.0.0.1", offer: @offer)
+    assert :ok = Sipper.close(ua)
+
+    assert_receive {:sipper_call, _event_call,
+                    {:ending, {:failed, %Sipper.Error{kind: :ua_down}}}},
+                   1_000
+
+    assert_receive {:sipper_call, _event_call,
+                    {:ended, {:failed, %Sipper.Error{kind: :ua_down}}, _}},
+                   1_000
+  end
+
   defp account(peer), do: [aor: "sip:600@127.0.0.1", next_hop: {peer.ip, peer.port}]
 
   defp remember_contact(peer) do

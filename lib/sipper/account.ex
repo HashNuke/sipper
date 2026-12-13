@@ -1052,6 +1052,16 @@ defmodule Sipper.Account do
       {nil, _monitors} ->
         {:noreply, %{state | calls: calls}}
 
+      {{:call_owner, ref}, monitors} ->
+        case Map.fetch(calls, ref) do
+          {:ok, record} ->
+            send(record.flow, :owner_down)
+            {:noreply, %{state | calls: calls, monitors: monitors}}
+
+          :error ->
+            {:noreply, %{state | calls: calls, monitors: monitors}}
+        end
+
       {correlation, monitors} ->
         state = %{state | calls: calls, monitors: monitors}
 
@@ -2046,15 +2056,20 @@ defmodule Sipper.Account do
           call = %{call | flow: flow}
           monitor = Process.monitor(flow)
 
+          owner_monitor = Process.monitor(owner)
+
           record = %{
             flow: flow,
             owner: owner,
             call: call,
             call_id: nil,
-            monitor: monitor
+            monitor: monitor,
+            owner_monitor: owner_monitor
           }
 
-          {:ok, call, %{state | calls: Map.put(state.calls, call.ref, record)}}
+          calls = Map.put(state.calls, call.ref, record)
+          monitors = Map.put(state.monitors, owner_monitor, {:call_owner, call.ref})
+          {:ok, call, %{state | calls: calls, monitors: monitors}}
 
         {:error, reason} ->
           {:error, Error.new(:protocol, :admit, summary: inspect(reason))}

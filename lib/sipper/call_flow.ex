@@ -312,6 +312,14 @@ defmodule Sipper.CallFlow do
     end
   end
 
+  def handle_info(:owner_down, state) do
+    {:noreply, terminate_flow(state, {:failed, Error.new(:ua_down, :call)})}
+  end
+
+  def handle_info({:DOWN, ref, :process, _pid, _reason}, %{account_monitor: ref} = state) do
+    {:noreply, terminate_flow(state, {:failed, Error.new(:ua_down, :call)})}
+  end
+
   def handle_info(_message, state), do: {:noreply, state}
 
   @spec send_invite(t()) :: {:ok, t()} | {:error, Error.t()}
@@ -995,6 +1003,20 @@ defmodule Sipper.CallFlow do
   @spec early_dialog(t(), Message.t(), Message.t()) :: Dialog.t()
   defp early_dialog(_state, invite, response) do
     Dialog.from_response(invite, response)
+  end
+
+  @spec terminate_flow(t(), term()) :: t()
+  defp terminate_flow(%{phase: :confirmed} = state, cause) do
+    {:noreply, state} = send_bye(state, cause)
+    state
+  catch
+    :exit, _reason -> finish(state, cause, {:unconfirmed, Error.new(:ua_down, :call)})
+  end
+
+  defp terminate_flow(state, cause) do
+    begin_cancel(state, cause)
+  catch
+    :exit, _reason -> finish(state, cause, {:unconfirmed, Error.new(:ua_down, :call)})
   end
 
   @spec maybe_emit_target(t(), boolean(), binary() | nil) :: t()
