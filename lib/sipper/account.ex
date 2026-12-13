@@ -1180,23 +1180,25 @@ defmodule Sipper.Account do
   end
 
   @spec auth_error(Sipper.Message.t(), map(), t()) :: Error.t()
+  @doc false
+  @spec auth_outcome(integer(), atom(), boolean(), boolean(), boolean()) :: Error.kind()
+  def auth_outcome(_status, :none, _proxy?, _filtered?, _had?), do: :auth_required
+  def auth_outcome(407, _auth, false, _filtered?, _had?), do: :auth_scope
+  def auth_outcome(_status, _auth, _proxy?, true, _had?), do: :auth_scope
+  def auth_outcome(_status, _auth, _proxy?, false, true), do: :auth_rejected
+  def auth_outcome(_status, _auth, _proxy?, false, false), do: :auth_required
+
   defp auth_error(response, pending, state) do
-    cond do
-      pending.opts[:auth] == :none ->
-        Error.new(:auth_required, :authenticate, status: response.status)
+    kind =
+      auth_outcome(
+        response.status,
+        pending.opts[:auth],
+        state.outbound_proxy != nil,
+        pending[:scope_filtered?] || false,
+        pending.had_credentials
+      )
 
-      response.status == 407 and state.outbound_proxy == nil ->
-        Error.new(:auth_scope, :authenticate, status: 407)
-
-      pending[:scope_filtered?] ->
-        Error.new(:auth_scope, :authenticate, status: response.status)
-
-      pending.had_credentials ->
-        Error.new(:auth_rejected, :authenticate, status: response.status)
-
-      true ->
-        Error.new(:auth_required, :authenticate, status: response.status)
-    end
+    Error.new(kind, :authenticate, status: response.status)
   end
 
   @spec timer_kind(atom(), map()) :: Error.kind()
