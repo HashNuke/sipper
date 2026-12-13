@@ -325,7 +325,16 @@ defmodule Sipper.Account do
   defp validate_credentials(account) do
     credentials = Keyword.get(account, :credentials, [])
 
-    if is_list(credentials) and Enum.all?(credentials, &Credential.valid?/1) do
+    valid? = is_list(credentials) and Enum.all?(credentials, &Credential.valid?/1)
+
+    keys =
+      if valid? do
+        Enum.map(credentials, &{&1.scope, service_key(&1.service), &1.realm})
+      else
+        []
+      end
+
+    if valid? and length(credentials) <= 16 and length(keys) == length(Enum.uniq(keys)) do
       {:ok, credentials}
     else
       {:error,
@@ -896,8 +905,18 @@ defmodule Sipper.Account do
   @spec service_key(binary()) :: {binary(), binary(), integer() | :default} | nil
   defp service_key(uri_string) do
     case URI.parse(uri_string) do
-      %URI{} = uri -> {uri.scheme, String.downcase(uri.host), uri.port || :default}
+      %URI{} = uri -> {uri.scheme, normalize_service_host(uri.host), uri.port || :default}
       nil -> nil
+    end
+  end
+
+  @spec normalize_service_host(binary()) :: binary() | tuple()
+  defp normalize_service_host(host) do
+    normalized = host |> String.trim_trailing(".") |> String.downcase()
+
+    case :inet.parse_address(String.to_charlist(normalized)) do
+      {:ok, address} -> address
+      {:error, _reason} -> normalized
     end
   end
 

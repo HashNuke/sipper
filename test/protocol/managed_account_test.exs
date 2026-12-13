@@ -630,6 +630,43 @@ defmodule Sipper.Protocol.ManagedAccountTest do
     assert_receive {:DOWN, ^caller_monitor, :process, ^caller, _reason}, 1_000
   end
 
+  test "startup rejects unsafe, duplicate or excessive credentials" do
+    base = [aor: "sip:600@127.0.0.1"]
+
+    make = fn service, realm ->
+      Sipper.Credential.new!(
+        scope: :origin,
+        realm: realm,
+        username: "600",
+        service: service,
+        source: {:env, "SIPPER_TEST_NONE"}
+      )
+    end
+
+    for service <- ["sip:600@voice.example.test", "sip:voice.example.test;lr"] do
+      credential = %Sipper.Credential{
+        scope: :origin,
+        realm: "lab",
+        username: "600",
+        service: service,
+        source: {:env, "SIPPER_TEST_NONE"}
+      }
+
+      assert {:error, %Error{kind: :invalid_option}} =
+               Sipper.start_link(account: base ++ [credentials: [credential]])
+    end
+
+    credential = make.("sip:voice.example.test", "lab")
+
+    assert {:error, %Error{kind: :invalid_option}} =
+             Sipper.start_link(account: base ++ [credentials: [credential, credential]])
+
+    many = for index <- 1..17, do: make.("sip:h#{index}.example.test", "lab")
+
+    assert {:error, %Error{kind: :invalid_option}} =
+             Sipper.start_link(account: base ++ [credentials: many])
+  end
+
   @spec direct_account(Peer.t(), keyword()) :: keyword()
   defp direct_account(peer, opts \\ []) do
     [

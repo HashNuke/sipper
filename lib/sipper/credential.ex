@@ -53,7 +53,14 @@ defmodule Sipper.Credential do
   @spec valid_service?(binary()) :: boolean()
   defp valid_service?(service) do
     case Sipper.URI.parse(service) do
-      %Sipper.URI{scheme: scheme, host: host, password: nil, headers: []}
+      %Sipper.URI{
+        scheme: scheme,
+        host: host,
+        user: nil,
+        password: nil,
+        params: [],
+        headers: []
+      }
       when scheme in ["sip", "sips"] and host != "" ->
         true
 
