@@ -13,6 +13,13 @@ defmodule Sipper.Ack do
   @type identity :: %{via: binary(), cseq: integer(), branch: binary()}
 
   @doc false
+  @spec receipt(boolean(), Sipper.AckFields.cached(), Message.t()) ::
+          :delegate | {:ack, Message.t()} | {:replay, Message.t(), Sipper.AckFields.destination()}
+  def receipt(false, _cache, _response), do: :delegate
+  def receipt(true, nil, response), do: {:ack, response}
+  def receipt(true, {ack, destination}, _response), do: {:replay, ack, destination}
+
+  @doc false
   @spec late_action(:fresh | :replay, binary() | nil, binary()) :: :done | :bye
   def late_action(:replay, _selected, _received), do: :done
 

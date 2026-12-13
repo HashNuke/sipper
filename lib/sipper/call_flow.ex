@@ -8,6 +8,7 @@ defmodule Sipper.CallFlow do
   alias Sipper.{Ack, Call, CallCancellation, Dialog, Endpoint, Error, Message}
 
   @type phase :: :calling | :confirmed | :ending | :ended
+  @typep invite_ack :: {:ok, Dialog.t()} | :error
   @type reliable :: :disabled | :supported | :required
   @type session_role :: :local | :remote
 
@@ -271,14 +272,19 @@ defmodule Sipper.CallFlow do
     end
   end
 
-  # Selection removes the busy exchange. The original INVITE transaction
-  # still delivers successes until Timer M, even after the visible end.
+  # A fresh managed success has already been ACKed or failed at receipt.
+  # Selection removes the busy exchange, but a further dialog still needs
+  # cleanup even if Timer M fired while this message was in the mailbox.
   def handle_info(
-        {:sipper, ref, {:response, %Message{status: status} = response}},
-        %{invite_ref: ref, pending: pending} = state
+        {:sipper, ref, {:invite_ack, response, ack}},
+        %{invite_ref: ref} = state
       )
-      when is_reference(ref) and not is_map_key(pending, ref) and status in 200..299 do
-    {:noreply, late_success(state, response)}
+      when is_reference(ref) do
+    cond do
+      not Map.has_key?(state.pending, ref) -> {:noreply, late_success(state, ack)}
+      state.cancel_cause != nil -> {:noreply, cancelled_response(state, ref, response, ack)}
+      true -> {:noreply, handle_invite_success(ref, response, ack, state)}
+    end
   end
 
   def handle_info({:sipper, ref, event}, state) do
@@ -503,7 +509,7 @@ defmodule Sipper.CallFlow do
          %{cancel_cause: cause} = state
        )
        when not is_nil(cause) do
-    {:noreply, cancelled_response(state, ref, response)}
+    {:noreply, cancelled_response(state, ref, response, :not_applicable)}
   end
 
   defp handle_transaction(
@@ -596,16 +602,11 @@ defmodule Sipper.CallFlow do
 
   @spec handle_invite_response(reference(), map(), Message.t(), t()) :: t()
   defp handle_invite_response(ref, pending, response, state) do
-    cond do
-      response.status < 200 ->
-        handle_provisional(ref, pending, response, state)
-
-      response.status in 200..299 ->
-        handle_invite_success(ref, response, state)
-
-      true ->
-        error = Error.new(:sip_final, :invite, status: response.status)
-        finish(state, {:failed, error}, :final_acked, ref)
+    if response.status < 200 do
+      handle_provisional(ref, pending, response, state)
+    else
+      error = Error.new(:sip_final, :invite, status: response.status)
+      finish(state, {:failed, error}, :final_acked, ref)
     end
   end
 
@@ -690,10 +691,10 @@ defmodule Sipper.CallFlow do
     end
   end
 
-  @spec handle_invite_success(reference(), Message.t(), t()) :: t()
-  defp handle_invite_success(ref, response, state) do
-    case Endpoint.ack(state.endpoint, state.invite_ref, response, []) do
-      {:ok, %{dialog: dialog}} ->
+  @spec handle_invite_success(reference(), Message.t(), invite_ack(), t()) :: t()
+  defp handle_invite_success(ref, response, ack, state) do
+    case ack do
+      {:ok, dialog} ->
         leg = Message.to_tag(response)
         exchange = exchange(state, leg)
 
@@ -712,7 +713,7 @@ defmodule Sipper.CallFlow do
         state = drop_pending(state, ref)
         start_session(state, response)
 
-      {:error, _reason} ->
+      :error ->
         finish(
           state,
           {:failed, Error.new(:ack_failed, :ack, summary: "ACK failed")},
@@ -722,14 +723,13 @@ defmodule Sipper.CallFlow do
     end
   end
 
-  @spec late_success(t(), Message.t()) :: t()
-  defp late_success(state, response) do
-    # RFC 3261 §13.2.2.4. The ACK cache is scoped to the dialog and
-    # INVITE CSeq. A failed send leaves no entry, so a repeat can retry.
-    with {:ok, %{dialog: dialog} = sent} <-
-           Endpoint.ack(state.endpoint, state.invite_ref, response, []),
-         selected = state.dialog && state.dialog.remote_tag,
-         :bye <- Ack.late_action(Map.get(sent, :source, :fresh), selected, dialog.remote_tag) do
+  @spec late_success(t(), invite_ack()) :: t()
+  defp late_success(state, :error), do: state
+
+  defp late_success(state, {:ok, dialog}) do
+    selected = state.dialog && state.dialog.remote_tag
+
+    if Ack.late_action(:fresh, selected, dialog.remote_tag) == :bye do
       Endpoint.bye(state.endpoint, dialog, credentials: state.opts[:credentials] || [])
     end
 
@@ -1127,11 +1127,11 @@ defmodule Sipper.CallFlow do
     end
   end
 
-  @spec cancelled_response(t(), reference(), Message.t()) :: t()
-  defp cancelled_response(state, _ref, %{status: status}) when status < 200,
+  @spec cancelled_response(t(), reference(), Message.t(), invite_ack() | :not_applicable) :: t()
+  defp cancelled_response(state, _ref, %{status: status}, _ack) when status < 200,
     do: continue_cancel(state)
 
-  defp cancelled_response(state, ref, response) do
+  defp cancelled_response(state, ref, response, ack) do
     event =
       cond do
         response.status < 300 -> :success
@@ -1144,12 +1144,12 @@ defmodule Sipper.CallFlow do
 
     case CallCancellation.step(phase, event, state.cancel_cause) do
       {:ack_bye, cause} ->
-        case Endpoint.ack(state.endpoint, ref, response, []) do
-          {:ok, %{dialog: dialog}} ->
+        case ack do
+          {:ok, dialog} ->
             {:noreply, state} = send_bye(%{drop_pending(state, ref) | dialog: dialog}, cause)
             state
 
-          {:error, _reason} ->
+          :error ->
             finish(state, cause, {:unconfirmed, Error.new(:ack_failed, :ack)}, ref)
         end
 

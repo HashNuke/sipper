@@ -1,7 +1,16 @@
 <?xml version="1.0" encoding="UTF-8" ?>
 <!DOCTYPE scenario SYSTEM "sipp.dtd">
 <scenario name="Managed INVITE selects one dialog and releases the other">
-  <recv request="INVITE"/>
+  <!-- A prompt ACK can arrive during a second consecutive send. Keep the
+       INVITE headers for the later fork and check the first ACK immediately. -->
+  <recv request="INVITE">
+    <action>
+      <ereg regexp=".+" search_in="hdr" header="Via:" check_it="true" assign_to="4"/>
+      <ereg regexp=".+" search_in="hdr" header="To:" check_it="true" assign_to="5"/>
+      <ereg regexp=".+" search_in="hdr" header="From:" check_it="true" assign_to="6"/>
+      <ereg regexp=".+" search_in="hdr" header="CSeq:" check_it="true" assign_to="7"/>
+    </action>
+  </recv>
   <send>
     <![CDATA[
 SIP/2.0 200 OK
@@ -22,14 +31,19 @@ t=0 0
 m=audio 40000 RTP/AVP 0
 ]]>
   </send>
+  <recv request="ACK" timeout="1800">
+    <action>
+      <ereg regexp="tag=fork-a" search_in="hdr" header="To:" check_it="true" assign_to="1"/>
+    </action>
+  </recv>
   <send>
     <![CDATA[
 SIP/2.0 200 OK
-[last_Via:]
-[last_From:]
-[last_To:];tag=fork-b
+Via: [$4]
+From: [$6]
+To: [$5];tag=fork-b
 [last_Call-ID:]
-CSeq: [cseq] INVITE
+CSeq: [$7]
 Contact: <sip:fork-b@[local_ip]:[local_port]>
 Content-Type: application/sdp
 Content-Length: [len]
@@ -42,11 +56,6 @@ t=0 0
 m=audio 40002 RTP/AVP 0
 ]]>
   </send>
-  <recv request="ACK" timeout="1800">
-    <action>
-      <ereg regexp="tag=fork-a" search_in="hdr" header="To:" check_it="true" assign_to="1"/>
-    </action>
-  </recv>
   <recv request="ACK" timeout="1800">
     <action>
       <ereg regexp="tag=fork-b" search_in="hdr" header="To:" check_it="true" assign_to="2"/>

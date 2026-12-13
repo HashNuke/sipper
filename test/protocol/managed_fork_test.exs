@@ -21,21 +21,23 @@ defmodule Sipper.Protocol.ManagedForkTest do
     %{peer: peer, invite: invite, call: call, ua: ua} = ctx
     first = success(peer, invite, "a")
     second = success(peer, invite, "b")
-    send_packet(peer, first)
-    {winner, first_raw} = expect_packet(peer, "ACK", "a")
-    assert_receive {:sipper_call, ^call, {:answer, "a", _, :final, _}}
-    assert_receive {:sipper_call, ^call, {:connected, "a"}}
     :ok = :sys.suspend(call.flow)
 
-    try do
-      send_packet(peer, second)
-      send_packet(peer, second)
-      await_burst(call.flow, 100)
-    after
-      :ok = :sys.resume(call.flow)
-    end
+    {winner, first_raw, loser, second_raw} =
+      try do
+        send_packet(peer, first)
+        send_packet(peer, second)
+        send_packet(peer, second)
+        {winner, first_raw} = expect_packet(peer, "ACK", "a")
+        {loser, second_raw} = expect_packet(peer, "ACK", "b")
+        assert {_, ^second_raw} = expect_packet(peer, "ACK", "b")
+        {winner, first_raw, loser, second_raw}
+      after
+        :ok = :sys.resume(call.flow)
+      end
 
-    {loser, second_raw} = expect_packet(peer, "ACK", "b")
+    assert_receive {:sipper_call, ^call, {:answer, "a", _, :final, _}}
+    assert_receive {:sipper_call, ^call, {:connected, "a"}}
     assert loser.request_uri == target(peer, "b")
     assert Message.cseq(loser) == {elem(Message.cseq(invite), 0), "ACK"}
     assert second_raw =~ "\r\nVia: SIP/2.0/UDP"
@@ -43,6 +45,7 @@ defmodule Sipper.Protocol.ManagedForkTest do
     assert Enum.all?(branches, &String.starts_with?(&1, "z9hG4bK"))
     assert length(Enum.uniq(branches)) == 3
     accept_bye(peer, "b")
+    send_packet(peer, second)
     assert {_, ^second_raw} = expect_packet(peer, "ACK", "b")
     send_packet(peer, first)
     assert {_, ^first_raw} = expect_packet(peer, "ACK", "a")
@@ -51,6 +54,46 @@ defmodule Sipper.Protocol.ManagedForkTest do
     accept_bye(peer, "a")
     assert_receive {:sipper_call, ^call, {:ended, :local, {:bye, :confirmed, _}}}
     assert_quiet(peer)
+    assert :ok = Sipper.close(ua)
+  end
+
+  test "a fresh fork delivered before Timer M survives a worker stalled across expiry", ctx do
+    %{peer: peer, invite: invite, call: call, ua: ua} = ctx
+    first = success(peer, invite, "a")
+    send_packet(peer, first)
+    {_, original} = expect_packet(peer, "ACK", "a")
+    assert_receive {:sipper_call, ^call, {:answer, "a", _, :final, _}}
+    assert_receive {:sipper_call, ^call, {:connected, "a"}}
+    endpoint = :sys.get_state(ua).endpoint
+    key = {Message.top_via_branch(invite), "INVITE"}
+    :ok = :sys.suspend(call.flow)
+
+    try do
+      second = success(peer, invite, "b")
+      send_packet(peer, second)
+      send_packet(peer, second)
+      send_packet(peer, first)
+      {_, raw} = expect_packet(peer, "ACK", "b")
+      assert {_, ^raw} = expect_packet(peer, "ACK", "b")
+      assert {_, ^original} = expect_packet(peer, "ACK", "a")
+      send(endpoint, {:timer, key, :m})
+      expired = :sys.get_state(endpoint)
+      refute Map.has_key?(expired.transactions, key)
+      assert expired.by_ref == %{}
+      assert expired.acks == %{}
+      send_packet(peer, second)
+      send_packet(peer, success(peer, invite, "expired"))
+      assert_quiet(peer)
+    after
+      :ok = :sys.resume(call.flow)
+    end
+
+    accept_bye(peer, "b")
+    refute_receive {:sipper_call, ^call, _}, 50
+    assert_quiet(peer)
+    assert :ok = Sipper.hangup(ua, call)
+    accept_bye(peer, "a")
+    assert_receive {:sipper_call, ^call, {:ended, :local, {:bye, :confirmed, _}}}
     assert :ok = Sipper.close(ua)
   end
 
@@ -118,20 +161,6 @@ defmodule Sipper.Protocol.ManagedForkTest do
     refute_receive {:sipper_call, ^call, _}, 50
     assert_quiet(peer)
     assert :ok = Sipper.close(ua)
-  end
-
-  @spec await_burst(pid(), non_neg_integer()) :: :ok
-  defp await_burst(_flow, 0), do: flunk("expected two unprocessed INVITE successes")
-
-  defp await_burst(flow, attempts) do
-    {:messages, messages} = Process.info(flow, :messages)
-
-    if Enum.count(messages, &match?({:sipper, _, {:response, %{status: 200}}}, &1)) == 2 do
-      :ok
-    else
-      Process.sleep(5)
-      await_burst(flow, attempts - 1)
-    end
   end
 
   @spec check_loser(peer(), Message.t(), binary()) :: :ok

@@ -1413,15 +1413,66 @@ defmodule Sipper.Endpoint do
 
   @spec finish_response(t(), term(), map(), Sipper.Message.t(), [Sipper.Transaction.effect()]) ::
           t()
+  # RFC 6026 §7.2. The transaction delivers each success to the user agent.
+  # Start M before sending. For managed offers an ACK needs no application
+  # answer, so finish the wire duty here even if CallFlow runs after M.
+  defp finish_response(
+         state,
+         key,
+         %{tx: %{kind: :client_invite}} = record,
+         %{status: status} = response,
+         [{:deliver, response}]
+       )
+       when status in 200..299 do
+    state = apply_client_effects(state, key, record, [])
+    offered? = record.managed_invite? and record.request.body != ""
+    cached = Sipper.Ack.cached(state.acks, response)
+
+    case Sipper.Ack.receipt(offered?, cached, response) do
+      :delegate ->
+        run_client_effect(state, record, {:deliver, response})
+        resend_ack(state, response)
+
+      {:ack, success} ->
+        acknowledge_offer(state, record, success)
+
+      {:replay, ack, destination} ->
+        send_datagram(state, destination, ack)
+        state
+    end
+  end
+
   defp finish_response(state, key, record, response, effects) do
     case authenticate_retry(state, key, record, response, effects) do
       {:retried, state} ->
         state
 
       :no_retry ->
-        state = apply_client_effects(state, key, record, effects)
-        maybe_resend_ack(state, response, record.tx)
+        apply_client_effects(state, key, record, effects)
     end
+  end
+
+  @spec acknowledge_offer(t(), map(), Message.t()) :: t()
+  defp acknowledge_offer(state, record, response) do
+    {result, state} =
+      case valid_ack(record, response) do
+        :ok ->
+          dialog = Dialog.from_response(record.request, response)
+          build_and_send_ack(state, record, dialog, response, [], Sipper.Ack.key(response))
+
+        {:error, _reason} = error ->
+          {error, state}
+      end
+
+    # Keep signed ACKs and transport diagnostics inside the endpoint.
+    outcome =
+      case result do
+        {:ok, %{dialog: dialog}} -> {:ok, dialog}
+        {:error, _reason} -> :error
+      end
+
+    send(record.pid, {:sipper, record.ref, {:invite_ack, response, outcome}})
+    state
   end
 
   @spec auth_context(keyword()) :: map() | nil
@@ -1601,15 +1652,6 @@ defmodule Sipper.Endpoint do
     end
   end
 
-  @spec maybe_resend_ack(t(), Sipper.Message.t(), Sipper.Transaction.t()) :: t()
-  defp maybe_resend_ack(state, response, tx) do
-    if Message.success_response?(response) and tx.kind == :client_invite do
-      resend_ack(state, response)
-    else
-      state
-    end
-  end
-
   @spec resend_ack(t(), Sipper.Message.t()) :: t()
   defp resend_ack(state, response) do
     case Sipper.AckFields.choose(Sipper.Ack.cached(state.acks, response), :none) do
@@ -1658,21 +1700,6 @@ defmodule Sipper.Endpoint do
 
   defp run_client_effect(state, record, {:send_ack, ack}) do
     send_datagram(state, record.conn_key || record.destination, ack)
-  end
-
-  # The transaction user replays an already cached ACK in finish_response.
-  # Only uncached managed successes need the call worker. A burst can
-  # queue several before the first ACK, so ack/4 also identifies a replay.
-  defp run_client_effect(
-         state,
-         %{managed_invite?: true} = record,
-         {:deliver, %{status: status} = response}
-       )
-       when status in 200..299 do
-    case Sipper.Ack.cached(state.acks, response) do
-      nil -> send(record.pid, {:sipper, record.ref, {:response, response}})
-      _cached -> :ok
-    end
   end
 
   defp run_client_effect(_state, record, {:deliver, message}) do
