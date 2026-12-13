@@ -9,7 +9,7 @@ defmodule Sipper do
   processing outside Sipper.
   """
 
-  alias Sipper.{Account, Call, Error, Probe}
+  alias Sipper.{Account, Binding, Call, Error, Probe}
 
   @type ua :: GenServer.server()
   @type start_option ::
@@ -81,6 +81,18 @@ defmodule Sipper do
   @doc "Sends an in-dialog REFER with an implicit refer subscription."
   @spec refer(ua(), Call.t(), binary()) :: {:ok, reference()} | {:error, Error.t()}
   def refer(ua, call, target), do: Account.refer(ua, call, target)
+
+  @doc "Starts or refreshes a managed registration binding."
+  @spec register(ua(), keyword()) :: {:ok, Binding.t()} | {:error, Error.t()}
+  def register(ua, opts \\ []), do: Account.register(ua, opts)
+
+  @doc "Removes the managed binding."
+  @spec unregister(ua(), Binding.t()) :: :ok | {:error, Error.t()}
+  def unregister(ua, binding), do: Account.unregister(ua, binding)
+
+  @doc "Refreshes the managed binding once."
+  @spec refresh(ua(), Binding.t()) :: :ok | {:error, Error.t()}
+  def refresh(ua, binding), do: Account.refresh(ua, binding)
 
   @doc "Monitors the exact account process."
   @spec monitor(ua()) :: reference() | nil

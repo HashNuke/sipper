@@ -5,7 +5,7 @@ defmodule Sipper.Account do
 
   use GenServer
 
-  alias Sipper.{Call, CallFlow, Discovery, Endpoint, Error, Message, Probe, URI}
+  alias Sipper.{Binding, BindingFlow, Call, CallFlow, Discovery, Endpoint, Error, Message, Outbound, Probe, URI}
 
   @type transport :: :udp | :tcp
   @type routing :: :direct | :rfc3263
@@ -24,6 +24,7 @@ defmodule Sipper.Account do
           closing: boolean(),
           pending: %{reference() => map()},
           calls: %{reference() => map()},
+          bindings: %{reference() => map()},
           session_timer: keyword() | atom()
         }
 
@@ -44,9 +45,12 @@ defmodule Sipper.Account do
             t2: 4_000,
             t4: 5_000,
             session_timer: :disabled,
+            registrar: nil,
+            outbound: nil,
             closing: false,
             pending: %{},
-            calls: %{}
+            calls: %{},
+            bindings: %{}
 
   @spec start_link(keyword()) :: GenServer.on_start()
   def start_link(opts) do
@@ -90,6 +94,17 @@ defmodule Sipper.Account do
           {:ok, reference()} | {:error, Error.t()}
   def refer(_account, %Call{flow: flow}, target) when is_pid(flow), do: CallFlow.refer(flow, target)
   def refer(_account, _call, _target), do: {:error, Error.new(:stale_handle, :refer)}
+
+  @spec register(GenServer.server(), keyword()) :: {:ok, Binding.t()} | {:error, Error.t()}
+  def register(account, opts), do: GenServer.call(account, {:register, opts, self()}, :infinity)
+
+  @spec unregister(GenServer.server(), Binding.t()) :: :ok | {:error, Error.t()}
+  def unregister(_account, %Binding{flow: flow}) when is_pid(flow), do: BindingFlow.unregister(flow)
+  def unregister(_account, _binding), do: {:error, Error.new(:stale_handle, :remove)}
+
+  @spec refresh(GenServer.server(), Binding.t()) :: :ok | {:error, Error.t()}
+  def refresh(_account, %Binding{flow: flow}) when is_pid(flow), do: BindingFlow.refresh(flow)
+  def refresh(_account, _binding), do: {:error, Error.new(:stale_handle, :register)}
 
   @spec close(GenServer.server(), timeout()) :: :ok | {:error, Error.t()}
   def close(account, timeout) do
@@ -148,6 +163,8 @@ defmodule Sipper.Account do
          tls: tls_options(account),
          tls_reference: Keyword.get(account, :tls_reference),
          tls_listen: Keyword.get(account, :tls_listen),
+         registrar: Keyword.get(account, :registrar, "sip:#{uri.host}"),
+         outbound: Keyword.get(account, :outbound),
          session_timer: Keyword.get(account, :session_timer, :disabled),
          t1: Keyword.get(account, :t1, 500),
          t2: Keyword.get(account, :t2, 4_000),
@@ -276,6 +293,17 @@ defmodule Sipper.Account do
   def handle_call({:call, uri, opts, owner}, _from, state) do
     case admit_call(uri, opts, owner, state) do
       {:ok, call, state} -> {:reply, {:ok, call}, state}
+      {:error, %Error{} = error} -> {:reply, {:error, error}, state}
+    end
+  end
+
+  def handle_call({:register, _opts, _owner}, _from, %{closing: true} = state) do
+    {:reply, {:error, Error.new(:closing, :admit)}, state}
+  end
+
+  def handle_call({:register, opts, owner}, _from, state) do
+    case admit_binding(opts, owner, state) do
+      {:ok, binding, state} -> {:reply, {:ok, binding}, state}
       {:error, %Error{} = error} -> {:reply, {:error, error}, state}
     end
   end
@@ -692,6 +720,60 @@ defmodule Sipper.Account do
     Enum.find_value(state.calls, fn {_ref, record} ->
       if record.call_id == call_id, do: record
     end)
+  end
+
+  @spec admit_binding(keyword(), pid(), t()) :: {:ok, Binding.t(), t()} | {:error, Error.t()}
+  defp admit_binding(opts, owner, state) do
+    outbound = opts[:outbound] || state.outbound
+
+    with :ok <- validate_outbound(outbound) do
+      binding = Binding.new(self(), state.incarnation, make_ref(), nil)
+
+      config = %{
+        endpoint: state.endpoint,
+        binding: binding,
+        owner: owner,
+        aor: state.aor,
+        registrar: opts[:registrar] || state.registrar,
+        user: state.user,
+        credentials: opts[:credentials] || state.credentials,
+        outbound: outbound,
+        expires: opts[:expires] || 60,
+        refresh: opts[:refresh] || :manual,
+        tls_reference: state.tls_reference
+      }
+
+      case BindingFlow.start(config) do
+        {:ok, flow} ->
+          monitor = Process.monitor(flow)
+          binding = %{binding | flow: flow}
+
+          record = %{flow: flow, owner: owner, binding: binding, monitor: monitor}
+          {:ok, binding, %{state | bindings: Map.put(state.bindings, binding.ref, record)}}
+
+        {:error, reason} ->
+          {:error, Error.new(:protocol, :admit, summary: inspect(reason))}
+      end
+    end
+  end
+
+  @spec validate_outbound(map() | nil) :: :ok | {:error, Error.t()}
+  defp validate_outbound(nil), do: :ok
+
+  defp validate_outbound(outbound) when is_list(outbound) do
+    instance = outbound[:instance]
+    flows = outbound[:flows] || []
+
+    cond do
+      not Outbound.valid_instance_id?(instance) ->
+        {:error, Error.new(:invalid_option, :admit, summary: "invalid outbound instance")}
+
+      not Enum.all?(flows, fn {id, uri} -> Outbound.valid_reg_id?(id) and is_binary(uri) end) ->
+        {:error, Error.new(:invalid_option, :admit, summary: "invalid outbound flow")}
+
+      true ->
+        :ok
+    end
   end
 
   @spec format_ip(:inet.ip_address()) :: binary()

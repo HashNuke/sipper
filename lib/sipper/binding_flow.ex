@@ -1,0 +1,436 @@
+defmodule Sipper.BindingFlow do
+  @moduledoc false
+  # One managed registration binding. Owns REGISTER refreshes and the flow set.
+
+  use GenServer
+
+  alias Sipper.{Binding, Endpoint, Error, Message}
+
+  @type flow :: %{
+          id: pos_integer(),
+          uri: binary(),
+          destination: {:inet.ip_address(), :inet.port_number()} | nil,
+          call_id: binary(),
+          cseq: non_neg_integer(),
+          state: :new | :registered | :failed,
+          expires_at: integer() | nil,
+          generation: reference(),
+          failures: non_neg_integer()
+        }
+
+  @type t :: %__MODULE__{
+          endpoint: pid(),
+          binding: Binding.t(),
+          owner: pid(),
+          aor: binary(),
+          registrar: binary(),
+          user: binary(),
+          credentials: list(),
+          outbound: map() | nil,
+          expires: pos_integer(),
+          refresh: :manual | :auto,
+          generation: non_neg_integer(),
+          flows: [flow()],
+          pending: %{reference() => map()},
+          tls_reference: binary() | nil
+        }
+
+  defstruct endpoint: nil,
+            binding: nil,
+            owner: nil,
+            aor: nil,
+            registrar: nil,
+            user: nil,
+            credentials: [],
+            outbound: nil,
+            expires: 60,
+            refresh: :manual,
+            generation: 0,
+            flows: [],
+            pending: %{},
+            tls_reference: nil
+
+  @spec start(map()) :: GenServer.on_start()
+  def start(config), do: GenServer.start(__MODULE__, config)
+
+  @spec unregister(GenServer.server()) :: :ok | {:error, Error.t()}
+  def unregister(flow), do: GenServer.call(flow, :unregister, 65_000)
+
+  @spec refresh(GenServer.server()) :: :ok | {:error, Error.t()}
+  def refresh(flow), do: GenServer.call(flow, :refresh, 65_000)
+
+  @impl true
+  @spec init(map()) :: {:ok, t()}
+  def init(config) do
+    state = struct(__MODULE__, config)
+    {:ok, state, {:continue, :start}}
+  end
+
+  @impl true
+  @spec handle_continue(:start, t()) :: {:noreply, t()}
+  def handle_continue(:start, state) do
+    state = %{state | flows: build_flows(state)}
+    {:noreply, register_all(state)}
+  end
+
+  @impl true
+  @spec handle_call(term(), GenServer.from(), t()) :: {:reply, term(), t()}
+  def handle_call(:unregister, _from, state) do
+    {state, refs} =
+      Enum.reduce(state.flows, {state, []}, fn flow, {state, refs} ->
+        case send_register(state, flow, 0, false) do
+          {:ok, state, ref} -> {state, [ref | refs]}
+          {:error, _error, state} -> {state, refs}
+        end
+      end)
+
+    if refs == [] do
+      emit(state, {:ended, {:removal_unconfirmed, Error.new(:transport, :remove)}})
+    else
+      emit(state, {:ending, :remove})
+    end
+
+    {:reply, :ok, state}
+  end
+
+  def handle_call(:refresh, _from, state) do
+    state =
+      case state.flows do
+        [flow | _rest] -> refresh_flow(state, flow)
+        [] -> state
+      end
+
+    {:reply, :ok, state}
+  end
+
+  @impl true
+  @spec handle_info(term(), t()) :: {:noreply, t()}
+  def handle_info({:sipper, ref, event}, state) do
+    case Map.fetch(state.pending, ref) do
+      :error -> {:noreply, state}
+      {:ok, pending} -> {:noreply, handle_event(ref, pending, event, state)}
+    end
+  end
+
+  def handle_info({:refresh, flow_id, generation}, state) do
+    case Enum.find(state.flows, &(&1.id == flow_id and &1.generation == generation)) do
+      nil -> {:noreply, state}
+      flow -> {:noreply, refresh_flow(state, flow)}
+    end
+  end
+
+  def handle_info(_message, state), do: {:noreply, state}
+
+  @spec build_flows(t()) :: [flow()]
+  defp build_flows(state) do
+    configured = (state.outbound && state.outbound[:flows]) || []
+
+    configured
+    |> Enum.map(fn {id, uri} ->
+      %{
+        id: id,
+        uri: uri,
+        destination: nil,
+        call_id: "#{unique_id()}@#{host(state.aor)}",
+        cseq: 1,
+        state: :new,
+        expires_at: nil,
+        generation: make_ref(),
+        failures: 0
+      }
+    end)
+    |> case do
+      [] ->
+        [
+          %{
+            id: 1,
+            uri: state.registrar,
+            destination: nil,
+            call_id: "#{unique_id()}@#{host(state.aor)}",
+            cseq: 1,
+            state: :new,
+            expires_at: nil,
+            generation: make_ref(),
+            failures: 0
+          }
+        ]
+
+      flows ->
+        flows
+    end
+  end
+
+  @spec register_all(t()) :: t()
+  defp register_all(%{flows: []} = state) do
+    emit(state, {:ended, {:failed, Error.new(:no_route, :register)}})
+    state
+  end
+
+  defp register_all(state) do
+    Enum.reduce(state.flows, state, fn flow, state ->
+      case send_register(state, flow, state.expires, true) do
+        {:ok, state, _ref} -> state
+        {:error, error, state} -> mark_failed(state, flow, error)
+      end
+    end)
+  end
+
+  @spec refresh_flow(t(), flow()) :: t()
+  defp refresh_flow(state, flow) do
+    case send_register(state, %{flow | cseq: flow.cseq + 1}, state.expires, true) do
+      {:ok, state, _ref} -> state
+      {:error, error, state} -> mark_failed(state, flow, error)
+    end
+  end
+
+  @spec send_register(t(), flow(), non_neg_integer(), boolean()) ::
+          {:ok, t(), reference()} | {:error, Error.t(), t()}
+  defp send_register(state, flow, expires, outbound?) do
+    contact = contact(state, flow, outbound?)
+    headers = supported_headers(state, outbound?)
+
+    opts =
+      [
+        destination: flow.destination,
+        from_uri: state.aor,
+        to_uri: state.aor,
+        call_id: flow.call_id,
+        cseq: flow.cseq,
+        user: state.user,
+        credentials: state.credentials,
+        expires: expires,
+        contact: contact,
+        headers: headers,
+        tls_reference: state.tls_reference
+      ]
+
+    case Endpoint.request(state.endpoint, "REGISTER", state.registrar, opts) do
+      {:ok, ref} ->
+        pending = %{flow_id: flow.id, expires: expires, outbound?: outbound?, sent_at: now()}
+        {:ok, %{state | pending: Map.put(state.pending, ref, pending)}, ref}
+
+      {:error, reason} ->
+        {:error, Error.new(:transport, :register, summary: inspect(reason)), state}
+    end
+  end
+
+  @spec supported_headers(t(), boolean()) :: [{binary(), binary()}]
+  defp supported_headers(%{outbound: nil}, _outbound?), do: []
+  defp supported_headers(_state, false), do: [{"Supported", "path"}]
+  defp supported_headers(_state, true), do: [{"Supported", "path, outbound"}]
+
+  @spec contact(t(), flow(), boolean()) :: binary()
+  defp contact(state, flow, outbound?) do
+    base = "sip:#{state.user}@#{host(state.aor)}"
+
+    cond do
+      outbound? and state.outbound != nil ->
+        instance = state.outbound[:instance]
+        "#{base};+sip.instance=\"<#{instance}>\";reg-id=#{flow.id};ob"
+
+      state.outbound != nil ->
+        base
+
+      true ->
+        base
+    end
+  end
+
+  @spec handle_event(reference(), map(), term(), t()) :: t()
+  defp handle_event(ref, pending, {:response, response}, state) do
+    flow = Enum.find(state.flows, &(&1.id == pending.flow_id))
+    state = drop_pending(state, ref)
+
+    cond do
+      response.status in 200..299 ->
+        handle_success(state, flow, response, pending)
+
+      response.status == 423 ->
+        retry_min_expires(state, flow, response)
+
+      response.status == 439 and state.outbound != nil and state.outbound[:mode] == :required ->
+        emit(state, {:ended, {:failed, Error.new(:outbound_required, :register, status: 439)}})
+        state
+
+      true ->
+        error = Error.new(:sip_final, :register, status: response.status)
+        emit(state, {:ended, {:failed, error}})
+        state
+    end
+  end
+
+  defp handle_event(ref, pending, {:timeout, _reason}, state) do
+    flow = Enum.find(state.flows, &(&1.id == pending.flow_id))
+    state = drop_pending(state, ref)
+    emit(state, {:refresh_failed, Error.new(:timer_f, :register), info(state, flow)})
+    state
+  end
+
+  defp handle_event(ref, pending, {:transport_error, _reason}, state) do
+    flow = Enum.find(state.flows, &(&1.id == pending.flow_id))
+    state = drop_pending(state, ref)
+    emit(state, {:refresh_failed, Error.new(:transport, :register), info(state, flow)})
+    state
+  end
+
+  defp handle_event(ref, _pending, _other, state), do: drop_pending(state, ref)
+
+  @spec handle_success(t(), flow() | nil, Message.t(), map()) :: t()
+  defp handle_success(state, nil, _response, _pending), do: state
+
+  defp handle_success(state, flow, response, pending) do
+    expires = contact_expiry(response, state.expires)
+
+    flow = %{
+      flow
+      | state: :registered,
+        expires_at: now() + expires * 1_000,
+        failures: 0,
+        generation: make_ref()
+    }
+
+    state = %{state | flows: replace_flow(state.flows, flow), generation: state.generation + 1}
+    info = info(state, flow)
+
+    event =
+      if pending.expires == 0 do
+        {:ended, :removed}
+      else
+        if state.generation == 1, do: {:registered, info}, else: {:refreshed, info}
+      end
+
+    state = emit(state, event)
+    if state.refresh == :auto and expires > 0, do: schedule_refresh(state, flow, expires)
+    state
+  end
+
+  @spec retry_min_expires(t(), flow() | nil, Message.t()) :: t()
+  defp retry_min_expires(state, nil, _response), do: state
+
+  defp retry_min_expires(state, flow, response) do
+    case min_expires(response) do
+      nil ->
+        emit(state, {:ended, {:failed, Error.new(:invalid_expiry, :register, status: 423)}})
+        state
+
+      minimum when flow.failures < 2 ->
+        flow = %{flow | failures: flow.failures + 1, cseq: flow.cseq + 1}
+
+        case send_register(state, flow, max(minimum, state.expires), true) do
+          {:ok, state, _ref} -> %{state | flows: replace_flow(state.flows, flow)}
+          {:error, error, state} -> mark_failed(state, flow, error)
+        end
+
+      _minimum ->
+        emit(state, {:ended, {:failed, Error.new(:invalid_expiry, :register, status: 423)}})
+        state
+    end
+  end
+
+  @spec mark_failed(t(), flow(), Error.t()) :: t()
+  defp mark_failed(state, flow, error) do
+    flow = %{flow | state: :failed, failures: flow.failures + 1, generation: make_ref()}
+    state = %{state | flows: replace_flow(state.flows, flow)}
+    emit(state, {:refresh_failed, error, info(state, flow)})
+    state
+  end
+
+  @spec schedule_refresh(t(), flow(), pos_integer()) :: t()
+  defp schedule_refresh(state, flow, expires) do
+    delay = max(div(expires * 1_000, 2), 10)
+    Process.send_after(self(), {:refresh, flow.id, flow.generation}, delay)
+    state
+  end
+
+  @spec info(t(), flow() | nil) :: map()
+  defp info(state, nil) do
+    %{
+      aor: state.aor,
+      contact: state.aor,
+      expires: 0,
+      expires_at_ms: 0,
+      generation: state.generation,
+      refresh: state.refresh
+    }
+  end
+
+  defp info(state, flow) do
+    %{
+      aor: state.aor,
+      contact: contact(state, flow, state.outbound != nil),
+      expires: if(flow.expires_at, do: max(div(flow.expires_at - now(), 1_000), 0), else: 0),
+      expires_at_ms: flow.expires_at || 0,
+      generation: state.generation,
+      refresh: state.refresh
+    }
+  end
+
+  @spec contact_expiry(Message.t(), pos_integer()) :: pos_integer()
+  defp contact_expiry(response, fallback) do
+    case Message.get(response, "Expires") do
+      nil ->
+        case Message.get(response, "Contact") do
+          nil -> fallback
+          contact -> contact_param(contact, "expires") || fallback
+        end
+
+      value ->
+        parse_positive(value) || fallback
+    end
+  end
+
+  @spec min_expires(Message.t()) :: pos_integer() | nil
+  defp min_expires(response) do
+    response |> Message.get("Min-Expires") |> parse_positive()
+  end
+
+  @spec contact_param(binary(), binary()) :: pos_integer() | nil
+  defp contact_param(value, name) do
+    value
+    |> String.split(";")
+    |> Enum.find_value(fn part ->
+      case String.split(String.trim(part), "=", parts: 2) do
+        [^name, number] -> parse_positive(number)
+        _other -> nil
+      end
+    end)
+  end
+
+  @spec parse_positive(binary() | nil) :: pos_integer() | nil
+  defp parse_positive(nil), do: nil
+
+  defp parse_positive(value) do
+    case Integer.parse(String.trim(value)) do
+      {number, ""} when number > 0 -> number
+      _other -> nil
+    end
+  end
+
+  @spec replace_flow([flow()], flow()) :: [flow()]
+  defp replace_flow(flows, flow) do
+    Enum.map(flows, fn existing -> if existing.id == flow.id, do: flow, else: existing end)
+  end
+
+  @spec emit(t(), term()) :: t()
+  defp emit(state, event) do
+    send(state.owner, {:sipper_registration, state.binding, event})
+    state
+  end
+
+  @spec drop_pending(t(), reference()) :: t()
+  defp drop_pending(state, ref), do: %{state | pending: Map.delete(state.pending, ref)}
+
+  @spec now() :: integer()
+  defp now, do: System.monotonic_time(:millisecond)
+
+  @spec unique_id() :: binary()
+  defp unique_id, do: Base.encode16(:crypto.strong_rand_bytes(8), case: :lower)
+
+  @spec host(binary()) :: binary()
+  defp host(aor) do
+    case Sipper.URI.parse(aor) do
+      nil -> "sipper"
+      uri -> uri.host
+    end
+  end
+end

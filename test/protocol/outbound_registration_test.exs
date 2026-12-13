@@ -1,0 +1,72 @@
+defmodule Sipper.Protocol.OutboundRegistrationTest do
+  use ExUnit.Case, async: false
+
+  alias Sipper.{Binding, Error, Message}
+  alias Sipper.TestLoopbackPeer, as: Peer
+
+  @instance "urn:uuid:0b7c9f5e-1a2b-4c3d-8e9f-0123456789ab"
+
+  test "REGISTER carries outbound identity and reports the grant" do
+    peer = Peer.start(fn request -> register_response(request, 200, 60) end)
+    {:ok, ua} = Sipper.start_link(account: account(peer))
+
+    assert {:ok, %Binding{} = binding} =
+             Sipper.register(ua,
+               expires: 60,
+               outbound: [instance: @instance, flows: [{1, "sip:127.0.0.1:#{peer.port}"}], mode: :required]
+             )
+
+    assert_receive {:sipper_registration, ^binding, {:registered, info}}, 2_000
+    assert info.expires == 60
+
+    [request] = Peer.requests(peer)
+    assert Message.get(request, "Supported") == "path, outbound"
+    contact = Message.get(request, "Contact")
+    assert contact =~ "+sip.instance=\"<#{@instance}>\""
+    assert contact =~ "reg-id=1"
+    assert contact =~ ";ob"
+  end
+
+  test "unregister sends zero expiry and ends the binding" do
+    peer = Peer.start(fn request -> register_response(request, 200, 60) end)
+    {:ok, ua} = Sipper.start_link(account: account(peer))
+
+    assert {:ok, binding} =
+             Sipper.register(ua, expires: 60, outbound: [instance: @instance, flows: [{1, "sip:127.0.0.1:#{peer.port}"}], mode: :required])
+
+    assert_receive {:sipper_registration, ^binding, {:registered, _info}}, 2_000
+    assert :ok = Sipper.unregister(ua, binding)
+    assert_receive {:sipper_registration, ^binding, {:ended, :removed}}, 2_000
+
+    last = Peer.requests(peer) |> List.last()
+    assert Message.get(last, "Expires") == "0"
+  end
+
+  test "required outbound fails with outbound_required on 439" do
+    peer = Peer.start(fn request -> Message.response(request, 439, "First Hop Lacks Outbound Support") end)
+    {:ok, ua} = Sipper.start_link(account: account(peer))
+
+    assert {:ok, binding} =
+             Sipper.register(ua, expires: 60, outbound: [instance: @instance, flows: [{1, "sip:127.0.0.1:#{peer.port}"}], mode: :required])
+
+    assert_receive {:sipper_registration, ^binding, {:ended, {:failed, %Error{kind: :outbound_required}}}},
+                   2_000
+  end
+
+  test "an invalid outbound instance is rejected before sending" do
+    {:ok, ua} = Sipper.start_link(account: [aor: "sip:600@127.0.0.1"])
+
+    assert {:error, %Error{kind: :invalid_option}} =
+             Sipper.register(ua, outbound: [instance: "not-a-urn", flows: [{1, "sip:127.0.0.1"}], mode: :required])
+  end
+
+  defp account(peer) do
+    [aor: "sip:600@127.0.0.1", registrar: "sip:127.0.0.1:#{peer.port}", next_hop: {peer.ip, peer.port}]
+  end
+
+  defp register_response(request, status, expires) do
+    contact = Message.get(request, "Contact") || ""
+
+    Message.response(request, status, "", [{"Contact", contact}, {"Expires", Integer.to_string(expires)}])
+  end
+end
