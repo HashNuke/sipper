@@ -95,7 +95,17 @@ defmodule Sipper.Protocol.ManagedCallTest do
              Sipper.call(ua, "sip:600@127.0.0.1", offer: @offer, setup_timeout: 50)
 
     assert_receive {:sipper_call, ^call, {:ending, :setup_timeout}}, 2_000
-    assert_receive {:sipper_call, ^call, {:ended, :setup_timeout, _}}, 2_000
+    refute_receive {:sipper_call, ^call, {:ended, _, _}}, 50
+    # Deliver the real transaction timer event without waiting 64 * T1.
+    %{endpoint: endpoint, invite: invite} = :sys.get_state(call.flow)
+    key = {Message.top_via_branch(invite), "INVITE"}
+    send(endpoint, {:timer, key, :b})
+
+    assert_receive {:sipper_call, ^call,
+                    {:ended, :setup_timeout, {:unconfirmed, %Sipper.Error{kind: :timer_b}}}},
+                   2_000
+
+    refute Enum.any?(Peer.requests(peer), &(&1.method == "CANCEL"))
     refute_receive {:sipper_call, ^call, {:connected, _}}, 100
     assert :ok = Sipper.close(ua)
   end
@@ -121,7 +131,17 @@ defmodule Sipper.Protocol.ManagedCallTest do
 
     assert_receive {:sipper_call, ^call, {:progress, _leg, 180}}, 2_000
     assert_receive {:sipper_call, ^call, {:ending, :ring_timeout}}, 2_000
-    assert_receive {:sipper_call, ^call, {:ended, :ring_timeout, _}}, 2_000
+    refute_receive {:sipper_call, ^call, {:ended, _, _}}, 100
+    invite = :sys.get_state(call.flow).invite
+    final = Message.response(invite, 487, "Request Terminated")
+
+    :ok =
+      Peer.send_message(
+        peer,
+        Message.put_first(final, "To", Message.get(invite, "To") <> ";tag=peer")
+      )
+
+    assert_receive {:sipper_call, ^call, {:ended, :ring_timeout, :cancelled}}, 2_000
     refute_receive {:sipper_call, ^call, {:connected, _}}, 100
     assert :ok = Sipper.close(ua)
   end

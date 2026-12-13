@@ -158,6 +158,33 @@ defmodule Sipper.Integration.AsteriskManagedTest do
     assert_receive {:sipper_call, ^call, {:ended, :local, {:bye, :confirmed, _}}}, 5_000
   end
 
+  test "managed 601 ring expiry completes CANCEL and ACKs the 487" do
+    env = env()
+    {:ok, ua} = Sipper.start_link(account: account(env))
+    endpoint = :sys.get_state(ua).endpoint
+
+    assert {:ok, call} =
+             Sipper.call(ua, target(env, "601"), offer: pcmu_offer(1, 40_000), ring_timeout: 150)
+
+    assert_receive {:sipper_call, ^call, {:progress, _, 180}}, 5_000
+    assert_receive {:sipper_call, ^call, {:ending, :ring_timeout}}, 2_000
+    assert_receive {:sipper_call, ^call, {:ended, :ring_timeout, :cancelled}}, 3_000
+
+    # Inspect only method, status and ACK presence. Never print signed packets.
+    outcomes =
+      for {_, %{tx: tx}} <- :sys.get_state(endpoint).transactions, tx.last_response != nil do
+        {tx.method, tx.last_response.status, tx.last_ack != nil}
+      end
+
+    assert {"CANCEL", 200, false} in outcomes
+    assert {"INVITE", 487, true} in outcomes
+    # Asterisk can also send an earlier untagged 100 Trying.
+    refute_receive {:sipper_call, ^call, {:connected, _}}, 50
+    refute_receive {:sipper_call, ^call, {:ending, _}}, 50
+    refute_receive {:sipper_call, ^call, {:ended, _, _}}, 50
+    assert :ok = Sipper.close(ua)
+  end
+
   test "managed registration grants and removes a contact" do
     env = env()
     {:ok, ua} = Sipper.start_link(account: account(env))
