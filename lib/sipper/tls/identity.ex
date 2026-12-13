@@ -130,6 +130,9 @@ defmodule Sipper.TLS.Identity do
   end
 
   @spec normalize(binary()) :: binary()
+  defp normalize(name) when is_binary(name),
+    do: name |> String.trim_trailing(".") |> String.downcase()
+
   defp normalize(name), do: name |> to_string() |> String.trim_trailing(".") |> String.downcase()
 
   @spec to_binary(term()) :: binary()
