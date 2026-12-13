@@ -5,7 +5,7 @@ defmodule Sipper.Account do
 
   use GenServer
 
-  alias Sipper.{Discovery, Endpoint, Error, Probe, URI}
+  alias Sipper.{Call, CallFlow, Discovery, Endpoint, Error, Message, Probe, URI}
 
   @type transport :: :udp | :tcp
   @type routing :: :direct | :rfc3263
@@ -22,7 +22,9 @@ defmodule Sipper.Account do
           supported: [Discovery.transport()],
           transport: transport(),
           closing: boolean(),
-          pending: %{reference() => map()}
+          pending: %{reference() => map()},
+          calls: %{reference() => map()},
+          session_timer: keyword() | atom()
         }
 
   defstruct endpoint: nil,
@@ -41,8 +43,10 @@ defmodule Sipper.Account do
             t1: 500,
             t2: 4_000,
             t4: 5_000,
+            session_timer: :disabled,
             closing: false,
-            pending: %{}
+            pending: %{},
+            calls: %{}
 
   @spec start_link(keyword()) :: GenServer.on_start()
   def start_link(opts) do
@@ -60,6 +64,32 @@ defmodule Sipper.Account do
   def options(account, uri, opts \\ []) do
     GenServer.call(account, {:options, uri, opts, self()}, :infinity)
   end
+
+  @spec call(GenServer.server(), binary(), keyword()) :: {:ok, Call.t()} | {:error, Error.t()}
+  def call(account, uri, opts) do
+    GenServer.call(account, {:call, uri, opts, self()}, :infinity)
+  end
+
+  @spec hangup(GenServer.server(), Call.t()) :: :ok | {:error, Error.t()}
+  def hangup(_account, %Call{flow: flow}) when is_pid(flow), do: CallFlow.hangup(flow)
+  def hangup(_account, _call), do: {:error, Error.new(:stale_handle, :bye)}
+
+  @spec reoffer(GenServer.server(), Call.t(), binary()) ::
+          {:ok, reference()} | {:error, Error.t()}
+  def reoffer(_account, %Call{flow: flow}, body) when is_pid(flow), do: CallFlow.reoffer(flow, body)
+  def reoffer(_account, _call, _body), do: {:error, Error.new(:stale_handle, :negotiate)}
+
+  @spec update(GenServer.server(), Call.t(), term(), keyword()) ::
+          {:ok, reference()} | {:error, Error.t()}
+  def update(_account, %Call{flow: flow}, leg, opts) when is_pid(flow),
+    do: CallFlow.update(flow, leg, opts)
+
+  def update(_account, _call, _leg, _opts), do: {:error, Error.new(:stale_handle, :update)}
+
+  @spec refer(GenServer.server(), Call.t(), binary()) ::
+          {:ok, reference()} | {:error, Error.t()}
+  def refer(_account, %Call{flow: flow}, target) when is_pid(flow), do: CallFlow.refer(flow, target)
+  def refer(_account, _call, _target), do: {:error, Error.new(:stale_handle, :refer)}
 
   @spec close(GenServer.server(), timeout()) :: :ok | {:error, Error.t()}
   def close(account, timeout) do
@@ -118,6 +148,7 @@ defmodule Sipper.Account do
          tls: tls_options(account),
          tls_reference: Keyword.get(account, :tls_reference),
          tls_listen: Keyword.get(account, :tls_listen),
+         session_timer: Keyword.get(account, :session_timer, :disabled),
          t1: Keyword.get(account, :t1, 500),
          t2: Keyword.get(account, :t2, 4_000),
          t4: Keyword.get(account, :t4, 5_000)
@@ -214,7 +245,8 @@ defmodule Sipper.Account do
         t2: config.t2,
         t4: config.t4
       ] ++
-        (config |> Map.take([:tls, :tls_reference, :tls_listen]) |> Map.to_list())
+        (config |> Map.take([:tls, :tls_reference, :tls_listen]) |> Map.to_list()) ++
+        [handler: self()]
 
     case Endpoint.start_link(endpoint_opts) do
       {:ok, endpoint} -> {:ok, endpoint}
@@ -237,6 +269,17 @@ defmodule Sipper.Account do
     end
   end
 
+  def handle_call({:call, _uri, _opts, _owner}, _from, %{closing: true} = state) do
+    {:reply, {:error, Error.new(:closing, :admit)}, state}
+  end
+
+  def handle_call({:call, uri, opts, owner}, _from, state) do
+    case admit_call(uri, opts, owner, state) do
+      {:ok, call, state} -> {:reply, {:ok, call}, state}
+      {:error, %Error{} = error} -> {:reply, {:error, error}, state}
+    end
+  end
+
   def handle_call(:close, _from, state) do
     stop_endpoint(state.endpoint)
     {:stop, :normal, :ok, %{state | closing: true}}
@@ -249,6 +292,25 @@ defmodule Sipper.Account do
       :error -> {:noreply, state}
       {:ok, pending} -> handle_event(ref, pending, event, state)
     end
+  end
+
+  def handle_info({:flow_call_id, ref, call_id}, state) do
+    calls =
+      case Map.fetch(state.calls, ref) do
+        {:ok, call} -> Map.put(state.calls, ref, %{call | call_id: call_id})
+        :error -> state.calls
+      end
+
+    {:noreply, %{state | calls: calls}}
+  end
+
+  def handle_info({:DOWN, _monitor, :process, flow, _reason}, state) do
+    calls = state.calls |> Enum.reject(fn {_ref, call} -> call.flow == flow end) |> Map.new()
+    {:noreply, %{state | calls: calls}}
+  end
+
+  def handle_info({:sipper_server, {:request, request, key}}, state) do
+    {:noreply, handle_server_request(request, key, state)}
   end
 
   def handle_info(_message, state), do: {:noreply, state}
@@ -515,6 +577,121 @@ defmodule Sipper.Account do
     :ok
   catch
     :exit, _reason -> :ok
+  end
+
+  @spec admit_call(binary(), keyword(), pid(), t()) :: {:ok, Call.t(), t()} | {:error, Error.t()}
+  defp admit_call(uri, opts, owner, state) do
+    offer = opts[:offer]
+
+    cond do
+      offer == :delayed ->
+        {:error, Error.new(:unsupported, :admit, summary: "delayed offer is not enabled")}
+
+      not is_binary(offer) or offer == "" ->
+        {:error, Error.new(:missing_offer, :admit)}
+
+      true ->
+        case candidates(uri, opts, state) do
+          {:ok, candidates} ->
+            call = %Call{
+              account: self(),
+              incarnation: state.incarnation,
+              ref: make_ref(),
+              account_aor: state.aor
+            }
+
+            config = %{
+              endpoint: state.endpoint,
+              call: call,
+              owner: owner,
+              uri: uri,
+              offer: {opts[:content_type] || "application/sdp", offer},
+              opts: opts,
+              candidates: candidates,
+              reliable: opts[:reliable] || :disabled,
+              session_timer: opts[:session_timer] || state.session_timer,
+              tls_reference: state.tls_reference,
+              account: self()
+            }
+
+            case CallFlow.start(config) do
+              {:ok, flow} ->
+                call = %{call | flow: flow}
+                monitor = Process.monitor(flow)
+
+                record = %{
+                  flow: flow,
+                  owner: owner,
+                  call: call,
+                  call_id: nil,
+                  monitor: monitor
+                }
+
+                {:ok, call, %{state | calls: Map.put(state.calls, call.ref, record)}}
+
+              {:error, reason} ->
+                {:error, Error.new(:protocol, :admit, summary: inspect(reason))}
+            end
+
+          {:error, error} ->
+            {:error, error}
+        end
+    end
+  end
+
+  @spec handle_server_request(Message.t(), term(), t()) :: t()
+  defp handle_server_request(%Message{method: "ACK"}, _key, state), do: state
+
+  defp handle_server_request(%Message{method: "NOTIFY"} = request, key, state) do
+    respond(state, key, Message.response(request, 200, "OK"))
+
+    case find_call(state, request) do
+      nil -> state
+      record -> send(record.flow, {:notify, request}) && state
+    end
+  end
+
+  defp handle_server_request(%Message{method: "BYE"} = request, key, state) do
+    respond(state, key, Message.response(request, 200, "OK"))
+
+    case find_call(state, request) do
+      nil ->
+        state
+
+      record ->
+        send(record.flow, {:remote_bye, request})
+        state
+    end
+  end
+
+  defp handle_server_request(%Message{method: "OPTIONS"} = request, key, state) do
+    respond(state, key, Message.response(request, 200, "OK", [{"Allow", "OPTIONS, INVITE, BYE, UPDATE, PRACK, REFER, NOTIFY"}]))
+    state
+  end
+
+  defp handle_server_request(%Message{method: "INVITE"} = request, key, state) do
+    respond(state, key, Message.response(request, 405, "Method Not Allowed", [{"Allow", "OPTIONS"}]))
+    state
+  end
+
+  defp handle_server_request(request, key, state) do
+    respond(state, key, Message.response(request, 501, "Not Implemented"))
+    state
+  end
+
+  @spec respond(t(), term(), Message.t()) :: :ok
+  defp respond(state, key, response) do
+    _ = Endpoint.respond(state.endpoint, key, response)
+    :ok
+  end
+
+  @spec find_call(t(), Message.t()) :: map() | nil
+  defp find_call(state, request) do
+    call_id = Message.call_id(request)
+
+    Enum.find_value(state.calls, fn {_ref, record} ->
+      if record.call_id == call_id, do: record
+    end)
   end
 
   @spec format_ip(:inet.ip_address()) :: binary()

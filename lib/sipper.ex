@@ -9,7 +9,7 @@ defmodule Sipper do
   processing outside Sipper.
   """
 
-  alias Sipper.{Account, Error, Probe}
+  alias Sipper.{Account, Call, Error, Probe}
 
   @type ua :: GenServer.server()
   @type start_option ::
@@ -52,6 +52,35 @@ defmodule Sipper do
   def options(ua, uri, opts \\ []) do
     Account.options(ua, uri, opts)
   end
+
+
+  @doc """
+  Starts a managed outbound call with an application-supplied offer.
+
+  Events arrive as `{:sipper_call, call, event}` at the calling owner. The
+  account admits the operation or returns a local error before sending.
+  """
+  @spec call(ua(), binary(), keyword()) :: {:ok, Call.t()} | {:error, Error.t()}
+  def call(ua, uri, opts) do
+    Account.call(ua, uri, opts)
+  end
+
+  @doc "Latches call termination. A repeated request is idempotent."
+  @spec hangup(ua(), Call.t()) :: :ok | {:error, Error.t()}
+  def hangup(ua, call), do: Account.hangup(ua, call)
+
+  @doc "Sends a re-INVITE with an application offer on a confirmed call."
+  @spec reoffer(ua(), Call.t(), binary()) :: {:ok, reference()} | {:error, Error.t()}
+  def reoffer(ua, call, body), do: Account.reoffer(ua, call, body)
+
+  @doc "Sends an in-dialog UPDATE with an offer or no body."
+  @spec update(ua(), Call.t(), term(), keyword()) ::
+          {:ok, reference()} | {:error, Error.t()}
+  def update(ua, call, leg, opts \\ []), do: Account.update(ua, call, leg, opts)
+
+  @doc "Sends an in-dialog REFER with an implicit refer subscription."
+  @spec refer(ua(), Call.t(), binary()) :: {:ok, reference()} | {:error, Error.t()}
+  def refer(ua, call, target), do: Account.refer(ua, call, target)
 
   @doc "Monitors the exact account process."
   @spec monitor(ua()) :: reference() | nil

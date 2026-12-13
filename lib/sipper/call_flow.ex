@@ -1,0 +1,863 @@
+defmodule Sipper.CallFlow do
+  @moduledoc false
+  # One managed call. The flow owns its transactions, dialog, outstanding
+  # exchanges and session timer, and emits ordered events to the owner.
+
+  use GenServer
+
+  alias Sipper.{Dialog, Endpoint, Error, Message}
+
+  @type phase :: :calling | :confirmed | :ending | :ended
+  @type reliable :: :disabled | :supported | :required
+  @type session_role :: :local | :remote
+
+  @type session :: %{
+          interval: pos_integer(),
+          role: session_role(),
+          expires_at: integer(),
+          generation: reference()
+        }
+
+  @type t :: %__MODULE__{
+          endpoint: pid(),
+          call: Sipper.Call.t(),
+          owner: pid(),
+          uri: binary(),
+          offer: {binary(), binary()},
+          opts: keyword(),
+          dialog: Dialog.t() | nil,
+          invite: Message.t() | nil,
+          invite_ref: reference() | nil,
+          invite_cseq: integer() | nil,
+          phase: phase(),
+          candidates: [map()],
+          reliable: reliable(),
+          allow_update: boolean(),
+          pending: %{reference() => map()},
+          early: %{binary() => map()},
+          committed: {binary(), binary()} | nil,
+          target_generation: non_neg_integer(),
+          session: session() | nil,
+          session_timer: keyword() | atom(),
+          transfer: map() | nil,
+          tls_reference: binary() | nil,
+          account: pid() | nil,
+          ending?: boolean()
+        }
+
+  defstruct endpoint: nil,
+            call: nil,
+            owner: nil,
+            uri: nil,
+            offer: nil,
+            opts: [],
+            dialog: nil,
+            invite: nil,
+            invite_ref: nil,
+            invite_cseq: nil,
+            phase: :calling,
+            candidates: [],
+            reliable: :disabled,
+            allow_update: false,
+            pending: %{},
+            early: %{},
+            committed: nil,
+            target_generation: 0,
+            session: nil,
+            session_timer: :disabled,
+            transfer: nil,
+            tls_reference: nil,
+            account: nil,
+            ending?: false
+
+  @spec start(map()) :: GenServer.on_start()
+  def start(config) do
+    GenServer.start(__MODULE__, config)
+  end
+
+  @spec hangup(GenServer.server()) :: :ok | {:error, Error.t()}
+  def hangup(flow), do: GenServer.call(flow, :hangup, 65_000)
+
+  @spec reoffer(GenServer.server(), binary()) :: {:ok, reference()} | {:error, Error.t()}
+  def reoffer(flow, body), do: GenServer.call(flow, {:reoffer, body})
+
+  @spec update(GenServer.server(), term(), keyword()) ::
+          {:ok, reference()} | {:error, Error.t()}
+  def update(flow, leg, opts), do: GenServer.call(flow, {:update, leg, opts})
+
+  @spec refer(GenServer.server(), binary()) :: {:ok, reference()} | {:error, Error.t()}
+  def refer(flow, target), do: GenServer.call(flow, {:refer, target})
+
+  @impl true
+  @spec init(map()) :: {:ok, t()} | {:stop, Error.t()}
+  def init(config) do
+    state = struct(__MODULE__, config)
+    {:ok, state, {:continue, :start}}
+  end
+
+  @impl true
+  @spec handle_continue(:start, t()) :: {:noreply, t()}
+  def handle_continue(:start, state) do
+    case send_invite(state) do
+      {:ok, state} -> {:noreply, state}
+      {:error, error} -> finish(state, {:failed, error}, :no_request)
+    end
+  end
+
+  @impl true
+  @spec handle_call(term(), GenServer.from(), t()) :: {:reply, term(), t()}
+  def handle_call(:hangup, _from, %{phase: :confirmed} = state) do
+    {:noreply, state} = send_bye(state, :local)
+    {:reply, :ok, state}
+  end
+
+  def handle_call(:hangup, _from, %{phase: :calling} = state) do
+    _ = Endpoint.cancel(state.endpoint, state.invite_ref)
+    {:reply, :ok, finish(state, :local, :cancelled)}
+  end
+
+  def handle_call(:hangup, _from, state), do: {:reply, :ok, state}
+
+  def handle_call({:reoffer, body}, _from, %{phase: :confirmed} = state)
+      when is_binary(body) and body != "" do
+    if busy?(state) do
+      {:reply, {:error, Error.new(:busy, :negotiate)}, state}
+    else
+      exchange = make_ref()
+      request = Dialog.request(state.dialog, "INVITE", body: body, content_type: "application/sdp")
+
+      case send_in_dialog(state, request, %{kind: :reinvite, exchange: exchange, body: body}) do
+        {:ok, state} -> {:reply, {:ok, exchange}, state}
+        {:error, error} -> {:reply, {:error, error}, state}
+      end
+    end
+  end
+
+  def handle_call({:reoffer, _body}, _from, state) do
+    {:reply, {:error, Error.new(:invalid_target, :negotiate)}, state}
+  end
+
+  def handle_call({:update, _leg, _opts}, _from, %{phase: phase} = state)
+      when phase != :confirmed do
+    {:reply, {:error, Error.new(:update_disallowed, :update)}, state}
+  end
+
+  def handle_call({:update, _leg, _opts}, _from, %{allow_update: false} = state) do
+    {:reply, {:error, Error.new(:update_disallowed, :update)}, state}
+  end
+
+  def handle_call({:update, _leg, opts}, _from, state) do
+    if busy?(state) do
+      {:reply, {:error, Error.new(:busy, :update)}, state}
+    else
+      exchange = make_ref()
+      offer = opts[:offer]
+
+      request =
+        case offer do
+          :none -> Dialog.request(state.dialog, "UPDATE")
+          body when is_binary(body) -> Dialog.request(state.dialog, "UPDATE", body: body, content_type: "application/sdp")
+          _other -> nil
+        end
+
+      if request == nil do
+        {:reply, {:error, Error.new(:missing_offer, :update)}, state}
+      else
+        case send_in_dialog(state, request, %{kind: :update, exchange: exchange, body: offer}) do
+          {:ok, state} -> {:reply, {:ok, exchange}, state}
+          {:error, error} -> {:reply, {:error, error}, state}
+        end
+      end
+    end
+  end
+
+  def handle_call({:refer, target}, _from, %{phase: :confirmed} = state)
+      when is_binary(target) do
+    if state.transfer != nil do
+      {:reply, {:error, Error.new(:busy, :refer)}, state}
+    else
+      request =
+        Dialog.request(state.dialog, "REFER")
+        |> Message.add("Refer-To", "<#{target}>")
+        |> Message.add("Referred-By", "<#{state.call.account_aor}>")
+        |> Message.add("Contact", "<#{state.call.account_aor}>")
+
+      exchange = make_ref()
+
+      case send_in_dialog(state, request, %{kind: :refer, exchange: exchange, target: target}) do
+        {:ok, state} ->
+          state = %{state | transfer: %{exchange: exchange, target: target, result: nil}}
+          {:reply, {:ok, exchange}, state}
+
+        {:error, error} ->
+          {:reply, {:error, error}, state}
+      end
+    end
+  end
+
+  def handle_call({:refer, _target}, _from, state) do
+    {:reply, {:error, Error.new(:protocol, :refer)}, state}
+  end
+
+  @impl true
+  @spec handle_info(term(), t()) :: {:noreply, t()}
+  def handle_info({:sipper, ref, event}, state) do
+    case Map.fetch(state.pending, ref) do
+      :error -> {:noreply, state}
+      {:ok, pending} -> handle_transaction(ref, pending, event, state)
+    end
+  end
+
+  def handle_info({:refresh, generation}, state) do
+    if state.phase == :confirmed and state.session != nil and
+         state.session.generation == generation do
+      {:noreply, start_refresh(state)}
+    else
+      {:noreply, state}
+    end
+  end
+
+  def handle_info({:session_expiry, generation}, state) do
+    if state.phase == :confirmed and state.session != nil and
+         state.session.generation == generation do
+      {:noreply, finish(state, :session_expired, :no_request)}
+    else
+      {:noreply, state}
+    end
+  end
+
+  def handle_info({:notify, request}, state) do
+    {:noreply, handle_notify(state, request)}
+  end
+
+  def handle_info({:remote_bye, _request}, state) do
+    {:noreply, finish(state, :remote, :remote_bye)}
+  end
+
+  def handle_info(_message, state), do: {:noreply, state}
+
+  @spec send_invite(t()) :: {:ok, t()} | {:error, Error.t()}
+  defp send_invite(state) do
+    {content_type, body} = state.offer
+
+    request_opts =
+      [
+        from_uri: state.opts[:from_uri] || state.uri,
+        to_uri: state.uri,
+        user: state.opts[:user],
+        credentials: state.opts[:credentials] || [],
+        body: body,
+        content_type: content_type,
+        tls_reference: state.tls_reference
+      ] ++ reliable_headers(state) ++ timer_headers(state)
+
+    case Endpoint.request(state.endpoint, "INVITE", state.uri, request_opts) do
+      {:ok, ref} ->
+        call = %{state.call | flow: self()}
+
+        {invite, invite_cseq} =
+          case Endpoint.request_info(state.endpoint, ref) do
+            {:ok, %{request: request}} ->
+              {cseq, _method} = Message.cseq(request)
+              {request, cseq}
+
+            _other ->
+              {nil, nil}
+          end
+
+        pending = %{
+          kind: :invite,
+          seen_response?: false,
+          exchange: make_ref(),
+          candidates: state.candidates
+        }
+
+        {:ok,
+         %{
+           state
+           | call: call,
+             invite: invite,
+             invite_ref: ref,
+             invite_cseq: invite_cseq,
+             pending: Map.put(state.pending, ref, pending)
+         }}
+
+      {:error, reason} ->
+        {:error, Error.new(:transport, :invite, summary: "INVITE rejected: #{inspect(reason)}")}
+    end
+  end
+
+  @spec reliable_headers(t()) :: [{binary(), binary()}]
+  defp reliable_headers(%{reliable: :disabled}), do: [{"Allow", "UPDATE"}]
+
+  defp reliable_headers(%{reliable: :supported}) do
+    [{"Supported", "100rel"}, {"Allow", "UPDATE, PRACK"}]
+  end
+
+  defp reliable_headers(%{reliable: :required}) do
+    [{"Require", "100rel"}, {"Supported", "100rel"}, {"Allow", "UPDATE, PRACK"}]
+  end
+
+  @spec timer_headers(t()) :: [{binary(), binary()}]
+  defp timer_headers(%{session_timer: :disabled}), do: [{"Supported", "timer"}]
+
+  defp timer_headers(%{session_timer: config}) when is_list(config) do
+    interval = Keyword.get(config, :interval, 1800)
+    refresher = Keyword.get(config, :refresher, :negotiate)
+
+    value =
+      case refresher do
+        :local -> "#{interval};refresher=uac"
+        :remote -> "#{interval};refresher=uas"
+        _negotiate -> Integer.to_string(interval)
+      end
+
+    [{"Supported", "timer"}, {"Session-Expires", value}]
+  end
+
+  @spec send_in_dialog(t(), Message.t(), map()) :: {:ok, t()} | {:error, Error.t()}
+  defp send_in_dialog(state, request, pending) do
+    case Endpoint.request_message(state.endpoint, request, tls_reference: state.tls_reference) do
+      {:ok, ref} ->
+        {:ok, %{state | pending: Map.put(state.pending, ref, pending)}}
+
+      {:error, reason} ->
+        {:error, Error.new(:transport, stage(pending.kind), summary: inspect(reason))}
+    end
+  end
+
+  @spec stage(atom()) :: Error.stage()
+  defp stage(:reinvite), do: :negotiate
+  defp stage(:update), do: :update
+  defp stage(:refer), do: :refer
+  defp stage(:bye), do: :bye
+  defp stage(_other), do: :invite
+
+  @spec busy?(t()) :: boolean()
+  defp busy?(state) do
+    Enum.any?(state.pending, fn {_ref, pending} ->
+      pending.kind in [:invite, :reinvite, :update]
+    end)
+  end
+
+  @spec handle_transaction(reference(), map(), term(), t()) :: {:noreply, t()}
+  defp handle_transaction(ref, %{kind: :invite} = pending, {:response, response}, state) do
+    {:noreply, handle_invite_response(ref, pending, response, state)}
+  end
+
+  defp handle_transaction(ref, %{kind: :reinvite} = pending, {:response, response}, state) do
+    {:noreply, handle_change_response(ref, pending, response, state)}
+  end
+
+  defp handle_transaction(ref, %{kind: :update} = pending, {:response, response}, state) do
+    {:noreply, handle_change_response(ref, pending, response, state)}
+  end
+
+  defp handle_transaction(ref, %{kind: :prack} = pending, {:response, response}, state) do
+    {:noreply, handle_prack_response(ref, pending, response, state)}
+  end
+
+  defp handle_transaction(ref, %{kind: :refer} = pending, {:response, response}, state) do
+    {:noreply, handle_refer_response(ref, pending, response, state)}
+  end
+
+  defp handle_transaction(ref, %{kind: :bye}, {:response, response}, state) do
+    cleanup =
+      cond do
+        response.status in 200..299 -> {:bye, :confirmed, :unchallenged}
+        response.status == 481 -> {:bye, :gone, :unchallenged}
+        true -> {:failed, Error.new(:sip_final, :bye, status: response.status)}
+      end
+
+    {:noreply, finish(state, :local, cleanup, ref)}
+  end
+
+  defp handle_transaction(ref, %{kind: :refresh} = pending, {:response, response}, state) do
+    {:noreply, handle_refresh_response(ref, pending, response, state)}
+  end
+
+  defp handle_transaction(ref, pending, {:timeout, reason}, state) do
+    case pending.kind do
+      :invite ->
+        {:noreply, finish(state, {:failed, Error.new(timer_kind(reason), :invite)}, :no_request, ref)}
+
+      :bye ->
+        {:noreply,
+         finish(state, :local, {:unconfirmed, Error.new(timer_kind(reason), :bye)}, ref)}
+
+      :prack ->
+        {:noreply, finish(state, {:failed, Error.new(:prack_failed, :prack)}, :no_request, ref)}
+
+      :refer ->
+        {:noreply, finish(state, {:failed, Error.new(:notify_timeout, :notify)}, :no_request, ref)}
+
+      other ->
+        {:noreply,
+         finish(state, {:failed, Error.new(timer_kind(reason), stage(other))}, :no_request, ref)}
+    end
+  end
+
+  defp handle_transaction(ref, pending, {:transport_error, _reason}, state) do
+    kind = if pending.kind == :bye, do: :bye, else: stage(pending.kind)
+    {:noreply, finish(state, {:failed, Error.new(:transport, kind)}, :no_request, ref)}
+  end
+
+  defp handle_transaction(ref, _pending, _other, state) do
+    {:noreply, drop_pending(state, ref)}
+  end
+
+  @spec handle_invite_response(reference(), map(), Message.t(), t()) :: t()
+  defp handle_invite_response(ref, pending, response, state) do
+    cond do
+      response.status < 200 ->
+        handle_provisional(ref, pending, response, state)
+
+      response.status in 200..299 ->
+        handle_invite_success(ref, response, state)
+
+      true ->
+        error = Error.new(:sip_final, :invite, status: response.status)
+        finish(state, {:failed, error}, :final_acked, ref)
+    end
+  end
+
+  @spec handle_provisional(reference(), map(), Message.t(), t()) :: t()
+  defp handle_provisional(ref, pending, response, state) do
+    leg = Message.to_tag(response)
+    state = emit(state, {:progress, leg, response.status})
+
+    state = notify_call_id(state, response)
+
+    state =
+      if Message.get(response, "RSeq") != nil do
+        handle_reliable(state, response, leg)
+      else
+        state
+      end
+
+    case body(response) do
+      nil ->
+        state
+
+      {_content_type, _bytes} = body ->
+        if Map.has_key?(state.early, leg) do
+          state
+        else
+          exchange = exchange(state, leg)
+          state = emit(state, {:answer, leg, exchange, :provisional, body})
+          %{state | early: Map.put(state.early, leg, %{exchange: exchange})}
+        end
+    end
+    |> update_pending(ref, %{pending | seen_response?: true})
+  end
+
+  @spec handle_reliable(t(), Message.t(), binary()) :: t()
+  defp handle_reliable(state, response, leg) do
+    {rseq, _} = response |> Message.get("RSeq") |> Integer.parse()
+    acked = Map.get(state.early, leg, %{acked: []}).acked
+
+    if rseq in acked do
+      state
+    else
+      state = emit(state, {:reliable, leg, rseq})
+      send_prack(state, response, leg, rseq)
+    end
+  end
+
+  @spec send_prack(t(), Message.t(), binary(), integer()) :: t()
+  defp send_prack(state, response, leg, rseq) do
+    invite = state.invite
+    early_dialog = early_dialog(state, invite, response)
+    request = Dialog.request(early_dialog, "PRACK")
+    cseq = state.invite_cseq
+    request = Message.add(request, "RAck", "#{rseq} #{cseq} INVITE")
+
+    case send_in_dialog(state, request, %{kind: :prack, leg: leg, rseq: rseq}) do
+      {:ok, state} -> state
+      {:error, error} -> finish(state, {:failed, error}, :no_request)
+    end
+  end
+
+  @spec handle_invite_success(reference(), Message.t(), t()) :: t()
+  defp handle_invite_success(ref, response, state) do
+    case Endpoint.ack(state.endpoint, state.invite_ref, response, []) do
+      {:ok, %{dialog: dialog}} ->
+        leg = Message.to_tag(response)
+        exchange = exchange(state, leg)
+
+        state =
+          case body(response) do
+            nil -> state
+            body -> emit(state, {:answer, leg, exchange, :final, body})
+          end
+
+        state = %{state | dialog: dialog, phase: :confirmed, committed: state.offer}
+        state = %{state | allow_update: allow_update?(response)}
+        state = emit(state, {:connected, leg})
+        state = notify_call_id(state, response)
+        state = drop_pending(state, ref)
+        start_session(state, response)
+
+      {:error, reason} ->
+        finish(state, {:failed, Error.new(:ack_failed, :ack, summary: inspect(reason))}, :no_request, ref)
+    end
+  end
+
+  @spec handle_change_response(reference(), map(), Message.t(), t()) :: t()
+  defp handle_change_response(ref, pending, response, state) do
+    cond do
+      response.status in 200..299 ->
+        handle_change_success(ref, pending, response, state)
+
+      response.status == 491 ->
+        error = Error.new(:glare, stage(pending.kind), status: 491)
+        commit_failure(state, pending, error, ref)
+
+      true ->
+        error = Error.new(:sip_final, stage(pending.kind), status: response.status)
+        commit_failure(state, pending, error, ref)
+    end
+  end
+
+  @spec handle_change_success(reference(), map(), Message.t(), t()) :: t()
+  defp handle_change_success(ref, %{kind: :reinvite} = pending, response, state) do
+    case Endpoint.ack(state.endpoint, ref, response, []) do
+      {:ok, %{dialog: dialog}} ->
+        target = Dialog.remote_target(response)
+        {dialog, changed?} = refresh_target(state.dialog, dialog, target)
+        state = %{state | dialog: dialog, committed: {content_type(state.committed), pending.body}}
+        state = emit(state, {:change, Message.to_tag(response), pending.exchange, :committed})
+        state = maybe_emit_target(state, changed?, Message.to_tag(response))
+        renew_session(state)
+        drop_pending(state, ref)
+
+      {:error, reason} ->
+        commit_failure(
+          state,
+          pending,
+          Error.new(:ack_failed, :ack, summary: inspect(reason)),
+          ref
+        )
+    end
+  end
+
+  defp handle_change_success(ref, %{kind: :update} = pending, response, state) do
+    target = Dialog.remote_target(response)
+    {dialog, changed?} = refresh_target(state.dialog, nil, target)
+
+    state =
+      case pending.body do
+        :none -> state
+        body when is_binary(body) -> %{state | committed: {content_type(state.committed), body}}
+        _ -> state
+      end
+
+    state = %{state | dialog: dialog}
+    state = emit(state, {:change, Message.to_tag(response), pending.exchange, :committed})
+    state = maybe_emit_target(state, changed?, Message.to_tag(response))
+    renew_session(state)
+    drop_pending(state, ref)
+  end
+
+  @spec commit_failure(t(), map(), Error.t(), reference()) :: t()
+  defp commit_failure(state, pending, error, ref) do
+    state = emit(state, {:change, nil, pending.exchange, {:failed, error}})
+    drop_pending(state, ref)
+  end
+
+  @spec handle_prack_response(reference(), map(), Message.t(), t()) :: t()
+  defp handle_prack_response(ref, pending, response, state) do
+    if response.status in 200..299 do
+      early =
+        Map.update(state.early, pending.leg, %{acked: [pending.rseq]}, fn entry ->
+          Map.update(entry, :acked, [pending.rseq], &[pending.rseq | &1])
+        end)
+
+      drop_pending(%{state | early: early}, ref)
+    else
+      error = Error.new(:prack_failed, :prack, status: response.status)
+      finish(state, {:failed, error}, :no_request, ref)
+    end
+  end
+
+  @spec handle_refer_response(reference(), map(), Message.t(), t()) :: t()
+  defp handle_refer_response(ref, _pending, response, state) do
+    cond do
+      response.status in [200, 202] ->
+        state = emit_transfer(state, :accepted)
+        %{state | transfer: %{state.transfer | result: :accepted}} |> drop_pending(ref)
+
+      true ->
+        error = Error.new(:sip_final, :refer, status: response.status)
+        state = emit_transfer(state, {:ended, {:failed, error}})
+        finish(state, {:failed, error}, :no_request, ref)
+    end
+  end
+
+  @spec handle_refresh_response(reference(), map(), Message.t(), t()) :: t()
+  defp handle_refresh_response(ref, pending, response, state) do
+    if response.status in 200..299 do
+      state = renew_session(state)
+      drop_pending(state, %{pending | kind: pending.kind})
+    else
+      # A refused refresh leaves the current timer in place; the next expiry
+      # check ends the dialog.
+      drop_pending(state, ref)
+    end
+  end
+
+  @spec handle_notify(t(), Message.t()) :: t()
+  defp handle_notify(state, request) do
+    case Message.get(request, "Event") do
+      "refer" -> handle_refer_notify(state, request)
+      _other -> state
+    end
+  end
+
+  @spec handle_refer_notify(t(), Message.t()) :: t()
+  defp handle_refer_notify(%{transfer: nil} = state, _request), do: state
+
+  defp handle_refer_notify(state, request) do
+    body = Message.body(request) || ""
+    status = sipfrag_status(body)
+    subscription = Message.get(request, "Subscription-State") || ""
+
+    cond do
+      status == nil ->
+        state
+
+      String.starts_with?(subscription, "terminated") ->
+        result =
+          if status in 200..299 do
+            :succeeded
+          else
+            {:failed, Error.new(:sip_final, :refer, status: status)}
+          end
+
+        %{state | transfer: %{state.transfer | result: result}} |> emit_transfer({:ended, result})
+
+      status >= 100 and status < 200 ->
+        emit_transfer(state, {:progress, status})
+
+      true ->
+        state
+    end
+  end
+
+  @spec sipfrag_status(binary()) :: integer() | nil
+  defp sipfrag_status("SIP/2.0 " <> rest) do
+    case Integer.parse(rest) do
+      {status, _rest} when status in 100..699 -> status
+      _other -> nil
+    end
+  end
+
+  defp sipfrag_status(_body), do: nil
+
+  @spec send_bye(t(), atom()) :: {:noreply, t()}
+  defp send_bye(state, cause) do
+    state = emit_ending(state, cause)
+
+    case Endpoint.bye(state.endpoint, state.dialog, credentials: state.opts[:credentials] || []) do
+      {:ok, ref} ->
+        state = %{state | phase: :ending}
+        state = %{state | pending: Map.put(state.pending, ref, %{kind: :bye})}
+        {:noreply, state}
+
+      {:error, reason} ->
+        {:noreply,
+         finish(state, cause, {:failed, Error.new(:protocol, :bye, summary: inspect(reason))})}
+    end
+  end
+
+  @spec start_session(t(), Message.t()) :: t()
+  defp start_session(%{session_timer: :disabled} = state, _response), do: state
+
+  defp start_session(state, response) do
+    case Message.get(response, "Session-Expires") do
+      nil ->
+        state
+
+      value ->
+        {interval, rest} = Integer.parse(value)
+        role = refresher(rest)
+
+        session = %{
+          interval: interval,
+          role: role,
+          expires_at: System.monotonic_time(:millisecond) + interval * 1_000,
+          generation: make_ref()
+        }
+
+        state = %{state | session: session}
+        state = emit(state, {:session, role, interval, session.expires_at})
+        schedule_session(state)
+    end
+  end
+
+  @spec refresher(binary()) :: session_role()
+  defp refresher(rest) do
+    if String.contains?(rest, "refresher=uac"), do: :local, else: :remote
+  end
+
+  @spec schedule_session(t()) :: t()
+  defp schedule_session(%{session: nil} = state), do: state
+
+  defp schedule_session(state) do
+    session = state.session
+    generation = session.generation
+
+    if session.role == :local do
+      delay = div(session.interval * 1_000, 2)
+      Process.send_after(self(), {:refresh, generation}, max(delay, 10))
+    else
+      grace = min(32_000, div(session.interval * 1_000, 3))
+      delay = max(session.interval * 1_000 - grace, 10)
+      Process.send_after(self(), {:session_expiry, generation}, delay)
+    end
+
+    state
+  end
+
+  @spec start_refresh(t()) :: t()
+  defp start_refresh(state) do
+    if state.allow_update do
+      request = Dialog.request(state.dialog, "UPDATE")
+
+      case send_in_dialog(state, request, %{kind: :refresh, method: :update}) do
+        {:ok, state} -> state
+        {:error, _error} -> start_reinvite_refresh(state)
+      end
+    else
+      start_reinvite_refresh(state)
+    end
+  end
+
+  @spec start_reinvite_refresh(t()) :: t()
+  defp start_reinvite_refresh(state) do
+    {content_type, body} = state.committed
+
+    request =
+      Dialog.request(state.dialog, "INVITE", body: body, content_type: content_type)
+
+    case send_in_dialog(state, request, %{kind: :refresh, method: :reinvite}) do
+      {:ok, state} -> state
+      {:error, _error} -> state
+    end
+  end
+
+  @spec renew_session(t()) :: t()
+  defp renew_session(%{session: nil} = state), do: state
+
+  defp renew_session(state) do
+    session = state.session
+
+    session = %{
+      session
+      | expires_at: System.monotonic_time(:millisecond) + session.interval * 1_000,
+        generation: make_ref()
+    }
+
+    state = %{state | session: session}
+    state = emit(state, {:session, session.role, session.interval, session.expires_at})
+    schedule_session(state)
+  end
+
+  @spec allow_update?(Message.t()) :: boolean()
+  defp allow_update?(response) do
+    case Message.get(response, "Allow") do
+      nil -> false
+      allow -> allow |> String.upcase() |> String.contains?("UPDATE")
+    end
+  end
+
+  @spec body(Message.t()) :: {binary(), binary()} | nil
+  defp body(response) do
+    case Message.body(response) do
+      nil -> nil
+      "" -> nil
+      bytes -> {Message.get(response, "Content-Type") || "application/sdp", bytes}
+    end
+  end
+
+  @spec content_type({binary(), binary()} | nil) :: binary()
+  defp content_type(nil), do: "application/sdp"
+  defp content_type({type, _bytes}), do: type
+
+  @spec exchange(t(), binary()) :: reference()
+  defp exchange(state, leg) do
+    Map.get(state.early, leg, %{exchange: make_ref()}).exchange
+  end
+
+  @spec early_dialog(t(), Message.t(), Message.t()) :: Dialog.t()
+  defp early_dialog(_state, invite, response) do
+    Dialog.from_response(invite, response)
+  end
+
+  @spec refresh_target(Dialog.t() | nil, Dialog.t() | nil, binary() | nil) ::
+          {Dialog.t() | nil, boolean()}
+  defp refresh_target(current, response_dialog, target) do
+    dialog = response_dialog || current
+
+    cond do
+      dialog == nil ->
+        {nil, false}
+
+      target == nil ->
+        {dialog, false}
+
+      dialog.remote_target == target ->
+        {dialog, false}
+
+      true ->
+        {%{dialog | remote_target: target}, true}
+    end
+  end
+
+  @spec maybe_emit_target(t(), boolean(), binary() | nil) :: t()
+  defp maybe_emit_target(state, true, leg) do
+    state = %{state | target_generation: state.target_generation + 1}
+    emit(state, {:target_changed, leg, state.target_generation})
+  end
+
+  defp maybe_emit_target(state, false, _leg), do: state
+
+  @spec emit(t(), term()) :: t()
+  defp emit(state, event) do
+    send(state.owner, {:sipper_call, state.call, event})
+    state
+  end
+
+  @spec notify_call_id(t(), Message.t()) :: t()
+  defp notify_call_id(%{account: nil} = state, _response), do: state
+
+  defp notify_call_id(state, response) do
+    send(state.account, {:flow_call_id, state.call.ref, Message.call_id(response)})
+    state
+  end
+
+  @spec emit_transfer(t(), term()) :: t()
+  defp emit_transfer(state, event), do: emit(state, {:transfer, event})
+
+  @spec finish(t(), term(), term(), reference() | nil) :: t()
+  defp finish(state, cause, cleanup, ref \\ nil) do
+    state = emit_ending(state, cause)
+    send(state.owner, {:sipper_call, state.call, {:ended, cause, cleanup}})
+    state = %{state | phase: :ended}
+    if ref, do: drop_pending(state, ref), else: state
+  end
+
+  @spec emit_ending(t(), term()) :: t()
+  defp emit_ending(%{ending?: true} = state, _cause), do: state
+  defp emit_ending(state, cause), do: %{emit(state, {:ending, cause}) | ending?: true}
+
+  @spec drop_pending(t(), reference()) :: t()
+  defp drop_pending(state, ref), do: %{state | pending: Map.delete(state.pending, ref)}
+
+  @spec update_pending(t(), reference(), map()) :: t()
+  defp update_pending(state, ref, pending), do: %{state | pending: Map.put(state.pending, ref, pending)}
+
+  @spec timer_kind(atom()) :: Error.kind()
+  defp timer_kind(:timer_b), do: :timer_b
+  defp timer_kind(_reason), do: :timer_f
+end
