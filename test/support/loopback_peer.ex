@@ -85,6 +85,7 @@ defmodule Sipper.TestLoopbackPeer do
 
       {:requests, from, ref} ->
         send(from, {ref, Enum.reverse(requests)})
+        {handler, requests} = drain(socket, handler, requests)
         loop(socket, handler, owner, requests)
 
       {:send, message, from, ref} ->
@@ -115,6 +116,24 @@ defmodule Sipper.TestLoopbackPeer do
           {:error, :timeout} ->
             loop(socket, handler, owner, requests)
         end
+    end
+  end
+
+  @spec send_reply(:gen_udp.socket(), :inet.ip_address(), :inet.port_number(), term()) ::
+          :ok | {:error, term()}
+  @spec drain(:gen_udp.socket(), handler() | {module(), term()}, [Sipper.Message.t()]) ::
+          {handler() | {module(), term()}, [Sipper.Message.t()]}
+  defp drain(socket, handler, requests) do
+    case :gen_udp.recv(socket, 0, 0) do
+      {:ok, {ip, port, data}} ->
+        Process.put(:sipper_loopback_last_source, {ip, port})
+        request = Message.parse!(data, framing: :datagram)
+        {reply, handler} = dispatch(handler, request)
+        send_reply(socket, ip, port, reply)
+        drain(socket, handler, [request | requests])
+
+      {:error, :timeout} ->
+        {handler, requests}
     end
   end
 

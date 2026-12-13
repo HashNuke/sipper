@@ -535,7 +535,6 @@ defmodule Sipper.Transaction do
   end
 
   @spec put_unless_zero(map(), atom(), non_neg_integer()) :: map()
-  defp put_unless_zero(map, _key, 0), do: map
   defp put_unless_zero(map, key, value), do: Map.put(map, key, value)
 
   @doc "Timer D duration from RFC 3261 section 17.1.1.2."

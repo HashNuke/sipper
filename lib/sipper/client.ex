@@ -394,7 +394,8 @@ defmodule Sipper.Client do
   @spec default_contact(t(), keyword()) :: binary()
   defp default_contact(client, opts) do
     user = opts[:user] || "sipper"
-    "sip:#{user}@#{format_ip(local_ip(client))}:#{local_port(client)}"
+    transport = if Endpoint.transport(client) == :tcp, do: ";transport=tcp", else: ""
+    "sip:#{user}@#{format_ip(local_ip(client))}:#{local_port(client)}#{transport}"
   end
 
   @spec unique_id() :: binary()

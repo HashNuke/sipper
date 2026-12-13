@@ -148,6 +148,20 @@ defmodule Sipper.Protocol.MessageTest do
     assert URI.parse("sip:[::1]:5070").port == 5070
   end
 
+  test "stream framing ignores CRLF before a start line" do
+    assert {:incomplete, _} = Message.parse("\r")
+    assert {:ok, message, ""} = Message.parse("\r\n" <> @response_wire)
+    assert message.status == 200
+
+    second = IO.iodata_to_binary(Message.encode(Message.response(202, "Accepted")))
+    coalesced = @response_wire <> "\r\n" <> second
+    assert {:ok, first, rest} = Message.parse(coalesced)
+    assert first.status == 200
+    assert rest == "\r\n" <> second
+    assert {:ok, accepted, ""} = Message.parse(rest)
+    assert accepted.status == 202
+  end
+
   test "invalid header bytes and invalid UTF-8 return bounded errors" do
     invalid_name =
       "OPTIONS sip:b@example.com SIP/2.0\r\nVia: SIP/2.0/UDP 127.0.0.1;branch=z9hG4bK\r\n\xFF: x\r\n\r\n"

@@ -300,6 +300,7 @@ defmodule Sipper.Protocol.DialogTest do
 
   defp wait_for_method(peer, method, attempts \\ 40)
 
+  @spec wait_for_method(Sipper.TestLoopbackPeer.t(), binary(), non_neg_integer()) :: true
   defp wait_for_method(peer, method, attempts) do
     if Enum.any?(TestLoopbackPeer.requests(peer), &(&1.method == method)) do
       true

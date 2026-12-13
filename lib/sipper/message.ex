@@ -328,6 +328,7 @@ defmodule Sipper.Message do
           {:ok, t(), binary()} | {:incomplete, term()} | {:error, atom()}
   defp do_parse(data, opts) do
     framing = Keyword.get(opts, :framing, :stream)
+    data = if framing == :stream, do: strip_leading_crlf(data), else: data
 
     with :ok <- check_pending(data, opts),
          {:ok, start_line, after_start} <- take_start_line(data, opts),
@@ -359,6 +360,10 @@ defmodule Sipper.Message do
   end
 
   @spec check_pending(binary(), keyword()) :: :ok | {:error, atom()}
+  @spec strip_leading_crlf(binary()) :: binary()
+  defp strip_leading_crlf(<<"\r\n", rest::binary>>), do: strip_leading_crlf(rest)
+  defp strip_leading_crlf(data), do: data
+
   defp check_pending(data, opts) do
     if byte_size(data) > limit(opts, :max_pending) do
       {:error, :pending_too_large}

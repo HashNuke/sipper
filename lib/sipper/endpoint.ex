@@ -12,6 +12,9 @@ defmodule Sipper.Endpoint do
             ip: nil,
             port: nil,
             conns: %{},
+            listen_socket: nil,
+            listen_port: nil,
+            inbound: %{},
             buffers: %{},
             user_agent: "Sipper/0.1",
             id_source: nil,
@@ -38,6 +41,9 @@ defmodule Sipper.Endpoint do
 
   @spec local_port(GenServer.server()) :: integer()
   def local_port(endpoint), do: GenServer.call(endpoint, :local_port)
+  @spec transport(GenServer.server()) :: :udp | :tcp
+  def transport(endpoint), do: GenServer.call(endpoint, :transport)
+
   @spec local_ip(GenServer.server()) :: :inet.ip_address()
   def local_ip(endpoint), do: GenServer.call(endpoint, :local_ip)
 
@@ -87,6 +93,22 @@ defmodule Sipper.Endpoint do
     GenServer.call(endpoint, {:respond, server_key, response}, 5_000)
   end
 
+  @spec accept_loop(port(), pid()) :: :ok
+  defp accept_loop(listen_socket, parent) do
+    case :gen_tcp.accept(listen_socket) do
+      {:ok, socket} ->
+        :gen_tcp.controlling_process(socket, parent)
+        send(parent, {:tcp_accepted, socket})
+        accept_loop(listen_socket, parent)
+
+      {:error, :closed} ->
+        :ok
+
+      {:error, _reason} ->
+        accept_loop(listen_socket, parent)
+    end
+  end
+
   @impl true
   @spec init(keyword()) :: {:ok, t()} | {:stop, term()}
   def init(opts) do
@@ -95,24 +117,51 @@ defmodule Sipper.Endpoint do
     transport = Keyword.get(opts, :transport, :udp)
 
     if transport == :tcp do
-      state = %__MODULE__{
-        transport: :tcp,
-        ip: ip,
-        port: port,
-        user_agent: Keyword.get(opts, :user_agent, "Sipper/0.1"),
-        id_source: Keyword.get(opts, :id_source, &default_id/0),
-        handler: Keyword.get(opts, :handler),
-        t1: Keyword.get(opts, :t1, 500),
-        t2: Keyword.get(opts, :t2, 4_000),
-        t4: Keyword.get(opts, :t4, 5_000)
-      }
-
-      {:ok, state}
+      start_tcp(ip, port, opts)
     else
       start_udp(ip, port, opts)
     end
   end
 
+  @spec start_tcp(:inet.ip_address(), :inet.port_number(), keyword()) ::
+          {:ok, t()} | {:stop, term()}
+  defp start_tcp(ip, port, opts) do
+    case :gen_tcp.listen(port, [
+           :binary,
+           active: false,
+           packet: :raw,
+           reuseaddr: true,
+           ip: ip
+         ]) do
+      {:ok, listen_socket} ->
+        {:ok, bound_port} = :inet.port(listen_socket)
+        parent = self()
+        spawn_link(fn -> accept_loop(listen_socket, parent) end)
+
+        state = %__MODULE__{
+          transport: :tcp,
+          socket: listen_socket,
+          listen_socket: listen_socket,
+          listen_port: bound_port,
+          port: bound_port,
+          ip: ip,
+          user_agent: Keyword.get(opts, :user_agent, "Sipper/0.1"),
+          id_source: Keyword.get(opts, :id_source, &default_id/0),
+          handler: Keyword.get(opts, :handler),
+          t1: Keyword.get(opts, :t1, 500),
+          t2: Keyword.get(opts, :t2, 4_000),
+          t4: Keyword.get(opts, :t4, 5_000)
+        }
+
+        {:ok, state}
+
+      {:error, reason} ->
+        {:stop, reason}
+    end
+  end
+
+  @spec start_udp(:inet.ip_address(), :inet.port_number(), keyword()) ::
+          {:ok, t()} | {:stop, term()}
   defp start_udp(ip, port, opts) do
     case :gen_udp.open(port, [:binary, active: true, ip: ip, reuseaddr: true]) do
       {:ok, socket} ->
@@ -139,8 +188,13 @@ defmodule Sipper.Endpoint do
 
   @impl true
   @spec handle_call(term(), GenServer.from(), t()) :: {:reply, term(), t()} | {:noreply, t()}
+  def handle_call(:local_port, _from, %{transport: :tcp} = state) do
+    {:reply, state.listen_port || state.port, state}
+  end
+
   def handle_call(:local_port, _from, state), do: {:reply, state.port, state}
   def handle_call(:local_ip, _from, state), do: {:reply, state.ip, state}
+  def handle_call(:transport, _from, state), do: {:reply, state.transport, state}
 
   def handle_call({:request, method, target, opts, pid}, _from, state) do
     with {:ok, destination} <- destination(target, opts),
@@ -189,8 +243,7 @@ defmodule Sipper.Endpoint do
 
     case resolve_uri(routes.destination) do
       {:ok, destination} ->
-        {reply, state} = do_request_message(state, request, opts, pid, destination)
-        state = if match?({:ok, _}, reply), do: remove_dialog(state, dialog), else: state
+        {reply, state} = send_bye(state, request, opts, pid, destination, dialog)
         {:reply, reply, state}
 
       {:error, reason} ->
@@ -225,6 +278,12 @@ defmodule Sipper.Endpoint do
 
   @impl true
   @spec handle_info(term(), t()) :: {:noreply, t()}
+  def handle_info({:tcp_accepted, socket}, %{transport: :tcp} = state) do
+    :inet.setopts(socket, active: true)
+    peer = tcp_peer(socket)
+    {:noreply, %{state | inbound: Map.put(state.inbound, peer, socket)}}
+  end
+
   def handle_info({:tcp, socket, data}, %{transport: :tcp} = state) do
     buffer = Map.get(state.buffers, socket, "") <> data
     {:noreply, consume_tcp(state, socket, buffer)}
@@ -313,8 +372,7 @@ defmodule Sipper.Endpoint do
                5_000
              ) do
           {:ok, socket} ->
-            {:ok, {_local_ip, local_port}} = :inet.sockname(socket)
-            {:ok, %{state | conns: Map.put(state.conns, destination, socket), port: local_port}}
+            {:ok, %{state | conns: Map.put(state.conns, destination, socket)}}
 
           {:error, reason} ->
             {:error, {:transport_error, reason}}
@@ -373,6 +431,27 @@ defmodule Sipper.Endpoint do
     end
   end
 
+  @spec send_bye(
+          t(),
+          Sipper.Message.t(),
+          keyword(),
+          pid(),
+          {:inet.ip_address(), :inet.port_number()},
+          Sipper.Dialog.t()
+        ) ::
+          {term(), t()}
+  defp send_bye(state, request, opts, pid, destination, dialog) do
+    case ensure_transport(state, destination) do
+      {:ok, state} ->
+        {reply, state} = do_request_message(state, request, opts, pid, destination)
+        state = if match?({:ok, _}, reply), do: remove_dialog(state, dialog), else: state
+        {reply, state}
+
+      {:error, reason} ->
+        {{:error, reason}, state}
+    end
+  end
+
   @spec remove_dialog(t(), Sipper.Dialog.t()) :: t()
   defp remove_dialog(state, dialog) do
     key = {dialog.call_id, dialog.local_tag, dialog.remote_tag}
@@ -386,9 +465,15 @@ defmodule Sipper.Endpoint do
         ) ::
           {:reply, {:ok, map()} | {:error, term()}, t()}
   defp cached_ack_reply(state, dialog, {ack, destination}) do
-    case send_datagram(state, destination, ack) do
-      :ok -> {:reply, {:ok, %{dialog: dialog, ack: ack}}, state}
-      {:error, reason} -> {:reply, {:error, {:transport_error, reason}}, state}
+    case ensure_transport(state, destination) do
+      {:ok, state} ->
+        case send_datagram(state, destination, ack) do
+          :ok -> {:reply, {:ok, %{dialog: dialog, ack: ack}}, state}
+          {:error, reason} -> {:reply, {:error, {:transport_error, reason}}, state}
+        end
+
+      {:error, reason} ->
+        {:reply, {:error, reason}, state}
     end
   end
 
@@ -413,7 +498,8 @@ defmodule Sipper.Endpoint do
         invite_branch,
         dialog.invite_cseq,
         format_host(state.ip),
-        state.port
+        state.port,
+        state.transport
       )
 
     ack = Sipper.Ack.build(dialog, record.request, opts, identity)
@@ -421,21 +507,36 @@ defmodule Sipper.Endpoint do
 
     case resolve_uri(route_target) do
       {:ok, destination} ->
-        case send_datagram(state, destination, ack) do
-          :ok ->
-            state = put_in(state.acks[key], {ack, destination})
-
-            state =
-              put_in(state.dialogs[{dialog.call_id, dialog.local_tag, dialog.remote_tag}], dialog)
-
-            {{:ok, %{dialog: dialog, ack: ack}}, state}
-
-          {:error, reason} ->
-            {{:error, {:transport_error, reason}}, state}
+        case ensure_transport(state, destination) do
+          {:ok, state} -> send_built_ack(state, destination, ack, dialog, key)
+          {:error, reason} -> {{:error, reason}, state}
         end
 
       {:error, reason} ->
         {{:error, reason}, state}
+    end
+  end
+
+  @spec send_built_ack(
+          t(),
+          {:inet.ip_address(), :inet.port_number()},
+          Sipper.Message.t(),
+          Sipper.Dialog.t(),
+          term()
+        ) ::
+          {{:ok, map()} | {:error, term()}, t()}
+  defp send_built_ack(state, destination, ack, dialog, key) do
+    case send_datagram(state, destination, ack) do
+      :ok ->
+        state = put_in(state.acks[key], {ack, destination})
+
+        state =
+          put_in(state.dialogs[{dialog.call_id, dialog.local_tag, dialog.remote_tag}], dialog)
+
+        {{:ok, %{dialog: dialog, ack: ack}}, state}
+
+      {:error, reason} ->
+        {{:error, {:transport_error, reason}}, state}
     end
   end
 
@@ -546,7 +647,8 @@ defmodule Sipper.Endpoint do
   @spec default_contact_uri(t(), keyword()) :: binary()
   defp default_contact_uri(state, opts) do
     user = opts[:user] || "sipper"
-    "sip:#{user}@#{format_host(state.ip)}:#{state.port}"
+    transport = if state.transport == :tcp, do: ";transport=tcp", else: ""
+    "sip:#{user}@#{format_host(state.ip)}:#{state.port}#{transport}"
   end
 
   @spec ensure_via(Sipper.Message.t(), t(), binary()) :: Sipper.Message.t()
@@ -743,7 +845,14 @@ defmodule Sipper.Endpoint do
         effect -> run_client_effect(state, record, effect)
       end)
 
-      tx = Transaction.client(request, t1: state.t1, t2: state.t2, t4: state.t4)
+      tx =
+        Transaction.client(request,
+          t1: state.t1,
+          t2: state.t2,
+          t4: state.t4,
+          reliable: state.transport == :tcp
+        )
+
       new_ref = record.ref
       new_key = {Message.top_via_branch(request), request.method}
 
@@ -993,7 +1102,14 @@ defmodule Sipper.Endpoint do
   end
 
   defp start_server(state, request, source, branch) do
-    tx = Transaction.server(request, t1: state.t1, t2: state.t2, t4: state.t4)
+    tx =
+      Transaction.server(request,
+        t1: state.t1,
+        t2: state.t2,
+        t4: state.t4,
+        reliable: state.transport == :tcp
+      )
+
     sent_by = Message.top_via_sent_by(request)
     key = {branch, sent_by && sent_by.host, sent_by && sent_by.port, request.method}
 
@@ -1041,7 +1157,14 @@ defmodule Sipper.Endpoint do
           map() | nil
         ) :: t()
   defp respond_to_cancel(state, cancel, source, branch, status, to_tag, invite_record) do
-    tx = Transaction.server(cancel, t1: state.t1, t2: state.t2, t4: state.t4)
+    tx =
+      Transaction.server(cancel,
+        t1: state.t1,
+        t2: state.t2,
+        t4: state.t4,
+        reliable: state.transport == :tcp
+      )
+
     sent_by = Message.top_via_sent_by(cancel)
     key = {branch, sent_by && sent_by.host, sent_by && sent_by.port, "CANCEL"}
 
@@ -1109,6 +1232,7 @@ defmodule Sipper.Endpoint do
     end
   end
 
+  @spec server_response_error(map(), Sipper.Message.t()) :: atom() | nil
   defp server_response_error(_record, _response), do: nil
 
   @spec trying_time_reached?(map()) :: boolean()
@@ -1175,6 +1299,13 @@ defmodule Sipper.Endpoint do
 
   @spec send_response(t(), {:inet.ip_address(), :inet.port_number()}, Sipper.Message.t()) ::
           :ok | {:error, term()}
+  defp send_response(%__MODULE__{transport: :tcp} = state, source, response) do
+    case Map.get(state.inbound, source) || Map.get(state.conns, source) do
+      nil -> {:error, :no_connection}
+      socket -> :gen_tcp.send(socket, Message.encode(response))
+    end
+  end
+
   defp send_response(state, {source_ip, source_port}, response) do
     case UDPTransport.response_destination(response, {source_ip, source_port}) do
       {:ok, destination} -> send_datagram(state, destination, response)
@@ -1386,8 +1517,10 @@ defmodule Sipper.Endpoint do
     :gen_udp.send(state.socket, ip, port, Message.encode(message))
   end
 
-  defp send_datagram(%__MODULE__{transport: :tcp} = state, {ip, port}, message) do
-    case Map.get(state.conns, {ip, port}) do
+  defp send_datagram(%__MODULE__{transport: :tcp} = state, {_ip, _port} = destination, message) do
+    socket = Map.get(state.conns, destination) || Map.get(state.inbound, destination)
+
+    case socket do
       nil -> {:error, :no_connection}
       socket -> :gen_tcp.send(socket, Message.encode(message))
     end
@@ -1404,6 +1537,8 @@ defmodule Sipper.Endpoint do
       state
       | conns:
           state.conns |> Enum.reject(fn {_destination, conn} -> conn == socket end) |> Map.new(),
+        inbound:
+          state.inbound |> Enum.reject(fn {_peer, conn} -> conn == socket end) |> Map.new(),
         buffers: Map.delete(state.buffers, socket)
     }
 
@@ -1413,7 +1548,10 @@ defmodule Sipper.Endpoint do
 
       destination ->
         state.transactions
-        |> Enum.filter(fn {_key, record} -> record.destination == destination end)
+        |> Enum.filter(fn {_key, record} ->
+          record.destination == destination and
+            record.tx.state in [:calling, :trying, :proceeding]
+        end)
         |> Enum.reduce(state, fn {key, record}, acc ->
           {tx, effects} = Transaction.transport_error(record.tx, reason)
           apply_client_effects(acc, key, %{record | tx: tx}, effects)
@@ -1436,6 +1574,7 @@ defmodule Sipper.Endpoint do
     end
   end
 
+  @spec consume_tcp_message(t(), port(), Sipper.Message.t()) :: t()
   defp consume_tcp_message(state, socket, message) do
     if Message.response?(message) do
       handle_response(state, message)
@@ -1444,6 +1583,7 @@ defmodule Sipper.Endpoint do
     end
   end
 
+  @spec tcp_peer(port()) :: {:inet.ip_address(), :inet.port_number()}
   defp tcp_peer(socket) do
     case :inet.peername(socket) do
       {:ok, peer} -> peer
