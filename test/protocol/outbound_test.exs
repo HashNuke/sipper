@@ -40,8 +40,22 @@ defmodule Sipper.Protocol.OutboundTest do
     live = generation(:live)
 
     flows = [
-      %{id: 1, uri: "sip:edge1.example.test", transport: :udp, state: :up, failures: 0, generation: old},
-      %{id: 2, uri: "sip:edge2.example.test", transport: :udp, state: :up, failures: 0, generation: live}
+      %{
+        id: 1,
+        uri: "sip:edge1.example.test",
+        transport: :udp,
+        state: :up,
+        failures: 0,
+        generation: old
+      },
+      %{
+        id: 2,
+        uri: "sip:edge2.example.test",
+        transport: :udp,
+        state: :up,
+        failures: 0,
+        generation: live
+      }
     ]
 
     [first, second] = Outbound.apply_disconnect(flows, 2, old)

@@ -4,7 +4,7 @@ defmodule Sipper.BindingFlow do
 
   use GenServer
 
-  alias Sipper.{Binding, Endpoint, Error, Message}
+  alias Sipper.{Binding, Endpoint, Error, Message, URI}
 
   @type flow :: %{
           id: pos_integer(),
@@ -130,7 +130,7 @@ defmodule Sipper.BindingFlow do
       %{
         id: id,
         uri: uri,
-        destination: nil,
+        destination: flow_destination(uri),
         call_id: "#{unique_id()}@#{host(state.aor)}",
         cseq: 1,
         state: :new,
@@ -157,6 +157,20 @@ defmodule Sipper.BindingFlow do
 
       flows ->
         flows
+    end
+  end
+
+  @spec flow_destination(binary()) :: {:inet.ip_address(), :inet.port_number()} | nil
+  defp flow_destination(uri) do
+    case URI.parse(uri) do
+      %URI{} = parsed ->
+        case URI.ip(parsed) do
+          nil -> nil
+          ip -> {ip, parsed.port || 5060}
+        end
+
+      nil ->
+        nil
     end
   end
 
@@ -221,7 +235,9 @@ defmodule Sipper.BindingFlow do
 
   @spec contact(t(), flow(), boolean()) :: binary()
   defp contact(state, flow, outbound?) do
-    base = "sip:#{state.user}@#{host(state.aor)}"
+    ip = state.endpoint |> Endpoint.local_ip() |> format_ip()
+    port = Endpoint.local_port(state.endpoint)
+    base = "sip:#{state.user}@#{ip}:#{port}"
 
     cond do
       outbound? and state.outbound != nil ->
@@ -425,6 +441,9 @@ defmodule Sipper.BindingFlow do
 
   @spec unique_id() :: binary()
   defp unique_id, do: Base.encode16(:crypto.strong_rand_bytes(8), case: :lower)
+
+  @spec format_ip(:inet.ip_address()) :: binary()
+  defp format_ip(ip), do: ip |> :inet.ntoa() |> to_string()
 
   @spec host(binary()) :: binary()
   defp host(aor) do

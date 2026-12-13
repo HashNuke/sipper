@@ -53,7 +53,6 @@ defmodule Sipper do
     Account.options(ua, uri, opts)
   end
 
-
   @doc """
   Starts a managed outbound call with an application-supplied offer.
 

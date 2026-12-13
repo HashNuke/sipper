@@ -91,7 +91,8 @@ defmodule Sipper.Test.DNS do
 
   @spec rr(binary(), rr_type(), atom(), zrecord()) :: tuple()
   defp rr(domain, type, class, record) do
-    {:dns_rr, to_charlist(domain), type, class, 0, 60, data(type, record), :undefined, ~c"", false}
+    {:dns_rr, to_charlist(domain), type, class, 0, 60, data(type, record), :undefined, ~c"",
+     false}
   end
 
   @spec data(rr_type(), zrecord()) :: tuple()

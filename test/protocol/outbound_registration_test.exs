@@ -13,7 +13,11 @@ defmodule Sipper.Protocol.OutboundRegistrationTest do
     assert {:ok, %Binding{} = binding} =
              Sipper.register(ua,
                expires: 60,
-               outbound: [instance: @instance, flows: [{1, "sip:127.0.0.1:#{peer.port}"}], mode: :required]
+               outbound: [
+                 instance: @instance,
+                 flows: [{1, "sip:127.0.0.1:#{peer.port}"}],
+                 mode: :required
+               ]
              )
 
     assert_receive {:sipper_registration, ^binding, {:registered, info}}, 2_000
@@ -32,7 +36,14 @@ defmodule Sipper.Protocol.OutboundRegistrationTest do
     {:ok, ua} = Sipper.start_link(account: account(peer))
 
     assert {:ok, binding} =
-             Sipper.register(ua, expires: 60, outbound: [instance: @instance, flows: [{1, "sip:127.0.0.1:#{peer.port}"}], mode: :required])
+             Sipper.register(ua,
+               expires: 60,
+               outbound: [
+                 instance: @instance,
+                 flows: [{1, "sip:127.0.0.1:#{peer.port}"}],
+                 mode: :required
+               ]
+             )
 
     assert_receive {:sipper_registration, ^binding, {:registered, _info}}, 2_000
     assert :ok = Sipper.unregister(ua, binding)
@@ -43,30 +54,86 @@ defmodule Sipper.Protocol.OutboundRegistrationTest do
   end
 
   test "required outbound fails with outbound_required on 439" do
-    peer = Peer.start(fn request -> Message.response(request, 439, "First Hop Lacks Outbound Support") end)
+    peer =
+      Peer.start(fn request ->
+        Message.response(request, 439, "First Hop Lacks Outbound Support")
+      end)
+
     {:ok, ua} = Sipper.start_link(account: account(peer))
 
     assert {:ok, binding} =
-             Sipper.register(ua, expires: 60, outbound: [instance: @instance, flows: [{1, "sip:127.0.0.1:#{peer.port}"}], mode: :required])
+             Sipper.register(ua,
+               expires: 60,
+               outbound: [
+                 instance: @instance,
+                 flows: [{1, "sip:127.0.0.1:#{peer.port}"}],
+                 mode: :required
+               ]
+             )
 
-    assert_receive {:sipper_registration, ^binding, {:ended, {:failed, %Error{kind: :outbound_required}}}},
+    assert_receive {:sipper_registration, ^binding,
+                    {:ended, {:failed, %Error{kind: :outbound_required}}}},
                    2_000
+  end
+
+  test "one failed flow does not lose a live sibling" do
+    silent = Peer.start(fn _request -> nil end)
+    accepting = Peer.start(fn request -> register_response(request, 200, 60) end)
+
+    {:ok, ua} =
+      Sipper.start_link(
+        account: [
+          aor: "sip:600@127.0.0.1",
+          registrar: "sip:127.0.0.1:5060",
+          t1: 10
+        ]
+      )
+
+    assert {:ok, binding} =
+             Sipper.register(ua,
+               expires: 60,
+               outbound: [
+                 instance: @instance,
+                 flows: [
+                   {1, "sip:127.0.0.1:#{silent.port}"},
+                   {2, "sip:127.0.0.1:#{accepting.port}"}
+                 ],
+                 mode: :required
+               ]
+             )
+
+    assert_receive {:sipper_registration, ^binding, {:registered, _info}}, 2_000
+
+    assert_receive {:sipper_registration, ^binding,
+                    {:refresh_failed, %Error{kind: :timer_f}, _info}},
+                   2_000
+
+    assert Peer.requests(accepting) != []
   end
 
   test "an invalid outbound instance is rejected before sending" do
     {:ok, ua} = Sipper.start_link(account: [aor: "sip:600@127.0.0.1"])
 
     assert {:error, %Error{kind: :invalid_option}} =
-             Sipper.register(ua, outbound: [instance: "not-a-urn", flows: [{1, "sip:127.0.0.1"}], mode: :required])
+             Sipper.register(ua,
+               outbound: [instance: "not-a-urn", flows: [{1, "sip:127.0.0.1"}], mode: :required]
+             )
   end
 
   defp account(peer) do
-    [aor: "sip:600@127.0.0.1", registrar: "sip:127.0.0.1:#{peer.port}", next_hop: {peer.ip, peer.port}]
+    [
+      aor: "sip:600@127.0.0.1",
+      registrar: "sip:127.0.0.1:#{peer.port}",
+      next_hop: {peer.ip, peer.port}
+    ]
   end
 
   defp register_response(request, status, expires) do
     contact = Message.get(request, "Contact") || ""
 
-    Message.response(request, status, "", [{"Contact", contact}, {"Expires", Integer.to_string(expires)}])
+    Message.response(request, status, "", [
+      {"Contact", contact},
+      {"Expires", Integer.to_string(expires)}
+    ])
   end
 end

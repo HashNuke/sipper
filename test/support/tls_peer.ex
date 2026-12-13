@@ -23,10 +23,23 @@ defmodule Sipper.Test.TLSPeer do
       System.cmd(
         "openssl",
         [
-          "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", ca_key, "-out", ca_cert,
-          "-days", "1", "-subj", "/CN=Sipper Test CA",
-          "-addext", "basicConstraints=critical,CA:TRUE",
-          "-addext", "keyUsage=critical,keyCertSign,cRLSign"
+          "req",
+          "-x509",
+          "-newkey",
+          "rsa:2048",
+          "-nodes",
+          "-keyout",
+          ca_key,
+          "-out",
+          ca_cert,
+          "-days",
+          "1",
+          "-subj",
+          "/CN=Sipper Test CA",
+          "-addext",
+          "basicConstraints=critical,CA:TRUE",
+          "-addext",
+          "keyUsage=critical,keyCertSign,cRLSign"
         ],
         stderr_to_stdout: true
       )
@@ -35,8 +48,16 @@ defmodule Sipper.Test.TLSPeer do
       System.cmd(
         "openssl",
         [
-          "req", "-newkey", "rsa:2048", "-nodes", "-keyout", key, "-out", csr,
-          "-subj", "/CN=#{common_name}"
+          "req",
+          "-newkey",
+          "rsa:2048",
+          "-nodes",
+          "-keyout",
+          key,
+          "-out",
+          csr,
+          "-subj",
+          "/CN=#{common_name}"
         ],
         stderr_to_stdout: true
       )
@@ -53,8 +74,21 @@ defmodule Sipper.Test.TLSPeer do
       System.cmd(
         "openssl",
         [
-          "x509", "-req", "-in", csr, "-CA", ca_cert, "-CAkey", ca_key, "-CAcreateserial",
-          "-out", cert, "-days", "1", "-extfile", ext
+          "x509",
+          "-req",
+          "-in",
+          csr,
+          "-CA",
+          ca_cert,
+          "-CAkey",
+          ca_key,
+          "-CAcreateserial",
+          "-out",
+          cert,
+          "-days",
+          "1",
+          "-extfile",
+          ext
         ],
         stderr_to_stdout: true
       )

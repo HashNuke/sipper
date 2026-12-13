@@ -73,8 +73,11 @@ defmodule Sipper.Outbound do
   """
   @spec recovery_delay(boolean(), non_neg_integer(), draw(), keyword()) :: non_neg_integer()
   def recovery_delay(all_failed?, failures, draw, opts \\ []) do
-    base = if all_failed?, do: opts[:all_failed_base] || @default_all_failed_base,
-                       else: opts[:survivor_base] || @default_survivor_base
+    base =
+      if all_failed?,
+        do: opts[:all_failed_base] || @default_all_failed_base,
+        else: opts[:survivor_base] || @default_survivor_base
+
     max_time = opts[:max_time] || @default_max_time
     upper = min(max_time, base * Integer.pow(2, failures))
     lower = div(upper, 2)

@@ -21,7 +21,9 @@ defmodule Sipper.Protocol.TLSIdentityTest do
     identities = [{:sip, "voice.example.test"}, {:dns, "edge.example.test"}]
 
     assert :ok = Identity.authorize_identities(identities, "voice.example.test")
-    assert {:error, :tls_identity} = Identity.authorize_identities(identities, "edge.example.test")
+
+    assert {:error, :tls_identity} =
+             Identity.authorize_identities(identities, "edge.example.test")
   end
 
   test "dNSName identities are used only without a sip identity" do
@@ -61,25 +63,29 @@ defmodule Sipper.Protocol.TLSIdentityTest do
         Path.join(dir, "cert.pem")
 
       {_output, 0} =
-        System.cmd("openssl", [
-          "req",
-          "-x509",
-          "-newkey",
-          "rsa:2048",
-          "-nodes",
-          "-keyout",
-          Path.join(dir, "key.pem"),
-          "-out",
-          cert,
-          "-days",
-          "1",
-          "-subj",
-          "/CN=ignored.example",
-          "-addext",
-          "subjectAltName=URI:sip:voice.example.test,DNS:voice.example.test",
-          "-addext",
-          "extendedKeyUsage=serverAuth"
-        ], stderr_to_stdout: true)
+        System.cmd(
+          "openssl",
+          [
+            "req",
+            "-x509",
+            "-newkey",
+            "rsa:2048",
+            "-nodes",
+            "-keyout",
+            Path.join(dir, "key.pem"),
+            "-out",
+            cert,
+            "-days",
+            "1",
+            "-subj",
+            "/CN=ignored.example",
+            "-addext",
+            "subjectAltName=URI:sip:voice.example.test,DNS:voice.example.test",
+            "-addext",
+            "extendedKeyUsage=serverAuth"
+          ],
+          stderr_to_stdout: true
+        )
 
       der = cert |> File.read!() |> :public_key.pem_decode() |> hd() |> elem(1)
 
@@ -98,21 +104,25 @@ defmodule Sipper.Protocol.TLSIdentityTest do
       cert = Path.join(dir, "cert.pem")
 
       {_output, 0} =
-        System.cmd("openssl", [
-          "req",
-          "-x509",
-          "-newkey",
-          "rsa:2048",
-          "-nodes",
-          "-keyout",
-          Path.join(dir, "key.pem"),
-          "-out",
-          cert,
-          "-days",
-          "1",
-          "-subj",
-          "/CN=voice.example.test"
-        ], stderr_to_stdout: true)
+        System.cmd(
+          "openssl",
+          [
+            "req",
+            "-x509",
+            "-newkey",
+            "rsa:2048",
+            "-nodes",
+            "-keyout",
+            Path.join(dir, "key.pem"),
+            "-out",
+            cert,
+            "-days",
+            "1",
+            "-subj",
+            "/CN=voice.example.test"
+          ],
+          stderr_to_stdout: true
+        )
 
       der = cert |> File.read!() |> :public_key.pem_decode() |> hd() |> elem(1)
 

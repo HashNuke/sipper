@@ -202,30 +202,40 @@ defmodule Sipper.Discovery do
   defp resolve_uri(%URI{} = uri, config) do
     cond do
       URI.ip(uri) != nil ->
-        transport = config.transport || default_transport(uri.scheme)
-        port = config.port || default_port(transport)
-        {:ok, [candidate(transport, uri.host, URI.ip(uri), port, 0)], false}
+        resolve_literal(uri, config)
 
       config.port != nil ->
         addresses(uri, config, config.transport || default_transport(uri.scheme), config.port)
 
       config.transport != nil ->
-        case resolve_srv(uri, config, config.transport) do
-          {:ok, [], false, false} ->
-            addresses(uri, config, config.transport, default_port(config.transport))
-
-          {:ok, found, temporary?, _denied?} ->
-            {:ok, found, temporary?}
-
-          :denied ->
-            {:error, :no_route}
-
-          {:error, :temporary} ->
-            {:error, :dns_unavailable}
-        end
+        resolve_explicit(uri, config)
 
       true ->
         resolve_naptr(uri, config)
+    end
+  end
+
+  @spec resolve_literal(URI.t(), map()) :: {:ok, [candidate()], boolean()}
+  defp resolve_literal(%URI{} = uri, config) do
+    transport = config.transport || default_transport(uri.scheme)
+    port = config.port || default_port(transport)
+    {:ok, [candidate(transport, uri.host, URI.ip(uri), port, 0)], false}
+  end
+
+  @spec resolve_explicit(URI.t(), map()) :: {:ok, [candidate()], boolean()} | {:error, error()}
+  defp resolve_explicit(%URI{} = uri, config) do
+    case resolve_srv(uri, config, config.transport) do
+      {:ok, [], false, false} ->
+        addresses(uri, config, config.transport, default_port(config.transport))
+
+      {:ok, found, temporary?, _denied?} ->
+        {:ok, found, temporary?}
+
+      :denied ->
+        {:error, :no_route}
+
+      {:error, :temporary} ->
+        {:error, :dns_unavailable}
     end
   end
 
@@ -235,8 +245,10 @@ defmodule Sipper.Discovery do
       {:ok, records} ->
         naptrs =
           records
-          |> Enum.filter(&match?(%{type: :naptr}, &1))
-          |> Enum.filter(&naptr_applicable?(&1, uri.scheme, config.supported))
+          |> Enum.filter(
+            &(match?(%{type: :naptr}, &1) and
+                naptr_applicable?(&1, uri.scheme, config.supported))
+          )
           |> Enum.sort_by(&{&1.order, &1.preference})
 
         if naptrs == [] do
@@ -275,7 +287,14 @@ defmodule Sipper.Discovery do
   @spec resolve_srv_fallback(URI.t(), map()) ::
           {:ok, [candidate()], boolean()} | {:error, error()}
   defp resolve_srv_fallback(%URI{} = uri, config) do
-    resolve_transports(uri, config, fallback_transports(uri.scheme, config.supported), [], false, false)
+    resolve_transports(
+      uri,
+      config,
+      fallback_transports(uri.scheme, config.supported),
+      [],
+      false,
+      false
+    )
   end
 
   @spec resolve_transports(URI.t(), map(), [transport()], [candidate()], boolean(), boolean()) ::
@@ -296,12 +315,24 @@ defmodule Sipper.Discovery do
   defp resolve_transports(uri, config, [transport | rest], found, temporary?, denied?) do
     case resolve_srv(uri, config, transport) do
       {:ok, [], found_temp?, found_denied?} ->
-        resolve_transports(uri, config, rest, found, temporary? or found_temp?,
-          denied? or found_denied?)
+        resolve_transports(
+          uri,
+          config,
+          rest,
+          found,
+          temporary? or found_temp?,
+          denied? or found_denied?
+        )
 
       {:ok, records, found_temp?, found_denied?} ->
-        resolve_transports(uri, config, rest, found ++ records, temporary? or found_temp?,
-          denied? or found_denied?)
+        resolve_transports(
+          uri,
+          config,
+          rest,
+          found ++ records,
+          temporary? or found_temp?,
+          denied? or found_denied?
+        )
 
       :denied ->
         resolve_transports(uri, config, rest, found, temporary?, true)
@@ -323,32 +354,36 @@ defmodule Sipper.Discovery do
 
   defp resolve_srv_name(name, transport, config) do
     case config.resolver.(name, :srv) do
-      {:ok, records} ->
-        srv_records = records |> Enum.filter(&match?(%{type: :srv}, &1)) |> weighted(config.draw)
-        denied? = Enum.any?(srv_records, &(&1.target == "."))
-        usable = Enum.reject(srv_records, &(&1.target == "."))
-
-        {candidates, temporary?} =
-          Enum.reduce(usable, {[], false}, fn record, {acc, temp?} ->
-            case addresses_for(record.target, config, transport, record.port) do
-              {:ok, found, found_temp?} -> {acc ++ found, temp? or found_temp?}
-              {:error, :temporary} -> {acc, true}
-            end
-          end)
-
-        cond do
-          candidates != [] -> {:ok, candidates, temporary?, denied?}
-          temporary? -> {:error, :temporary}
-          denied? -> :denied
-          true -> {:ok, [], false, false}
-        end
-
-      {:error, :temporary} ->
-        {:error, :temporary}
-
-      {:error, _absence} ->
-        {:ok, [], false, false}
+      {:ok, records} -> usable_srv(records, transport, config)
+      {:error, :temporary} -> {:error, :temporary}
+      {:error, _absence} -> {:ok, [], false, false}
     end
+  end
+
+  @spec usable_srv([record()], transport(), map()) ::
+          {:ok, [candidate()], boolean(), boolean()} | :denied | {:error, :temporary}
+  defp usable_srv(records, transport, config) do
+    srv_records = records |> Enum.filter(&match?(%{type: :srv}, &1)) |> weighted(config.draw)
+    denied? = Enum.any?(srv_records, &(&1.target == "."))
+    usable = Enum.reject(srv_records, &(&1.target == "."))
+    {candidates, temporary?} = resolve_srv_addresses(usable, transport, config)
+
+    cond do
+      candidates != [] -> {:ok, candidates, temporary?, denied?}
+      temporary? -> {:error, :temporary}
+      denied? -> :denied
+      true -> {:ok, [], false, false}
+    end
+  end
+
+  @spec resolve_srv_addresses([srv()], transport(), map()) :: {[candidate()], boolean()}
+  defp resolve_srv_addresses(records, transport, config) do
+    Enum.reduce(records, {[], false}, fn record, {acc, temp?} ->
+      case addresses_for(record.target, config, transport, record.port) do
+        {:ok, found, found_temp?} -> {acc ++ found, temp? or found_temp?}
+        {:error, :temporary} -> {acc, true}
+      end
+    end)
   end
 
   @spec addresses(URI.t(), map(), transport(), :inet.port_number()) ::
@@ -380,9 +415,10 @@ defmodule Sipper.Discovery do
     case config.resolver.(host, type) do
       {:ok, records} ->
         found =
-          records
-          |> Enum.filter(&match?(%{type: ^type}, &1))
-          |> Enum.filter(&valid_address?(&1.address, type))
+          Enum.filter(
+            records,
+            &(match?(%{type: ^type}, &1) and valid_address?(&1.address, type))
+          )
 
         {:ok, found, false}
 

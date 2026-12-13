@@ -19,7 +19,8 @@ defmodule Sipper.Call do
 
   @doc false
   @spec new(pid(), reference(), reference()) :: t()
-  def new(account, incarnation, ref), do: %__MODULE__{account: account, incarnation: incarnation, ref: ref}
+  def new(account, incarnation, ref),
+    do: %__MODULE__{account: account, incarnation: incarnation, ref: ref}
 end
 
 defimpl Inspect, for: Sipper.Call do

@@ -30,7 +30,9 @@ defmodule Sipper.TLS.Identity do
              _other -> false
            end),
          names when is_list(names) <- :public_key.der_decode(:SubjectAltName, value) do
-      sip = for {:uniformResourceIdentifier, uri} <- names, identity = sip_identity(uri), do: identity
+      sip =
+        for {:uniformResourceIdentifier, uri} <- names, identity = sip_identity(uri), do: identity
+
       dns = for {:dNSName, name} <- names, do: {:dns, to_binary(name)}
 
       if sip == [], do: dns, else: sip
@@ -92,6 +94,7 @@ defmodule Sipper.TLS.Identity do
 
   @spec plain_cert(binary() | tuple()) :: tuple()
   defp plain_cert(der) when is_binary(der), do: :public_key.pkix_decode_cert(der, :plain)
+
   defp plain_cert({:OTPCertificate, _tbs, _algorithm, _signature} = otp) do
     :public_key.pkix_decode_cert(:public_key.pkix_encode(:OTPCertificate, otp, :otp), :plain)
   end

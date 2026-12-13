@@ -8,12 +8,26 @@ defmodule Sipper.Protocol.TLSTransportIntegrationTest do
     dir = Path.join(System.tmp_dir!(), "sipper_tls_peer_#{System.unique_integer([:positive])}")
     {cert, key, ca} = TLSPeer.generate_cert(dir, "voice.example.test", "voice.example.test")
     wrong_dir = Path.join(dir, "wrong")
-    {wrong_cert, wrong_key, wrong_ca} = TLSPeer.generate_cert(wrong_dir, "wrong.example.test", "wrong.example.test")
+
+    {wrong_cert, wrong_key, wrong_ca} =
+      TLSPeer.generate_cert(wrong_dir, "wrong.example.test", "wrong.example.test")
+
     other_dir = Path.join(dir, "other")
-    {_other_cert, _other_key, other_ca} = TLSPeer.generate_cert(other_dir, "other.example.test", "other.example.test")
+
+    {_other_cert, _other_key, other_ca} =
+      TLSPeer.generate_cert(other_dir, "other.example.test", "other.example.test")
 
     on_exit(fn -> File.rm_rf!(dir) end)
-    %{cert: cert, key: key, ca: ca, wrong_cert: wrong_cert, wrong_key: wrong_key, wrong_ca: wrong_ca, other_ca: other_ca}
+
+    %{
+      cert: cert,
+      key: key,
+      ca: ca,
+      wrong_cert: wrong_cert,
+      wrong_key: wrong_key,
+      wrong_ca: wrong_ca,
+      other_ca: other_ca
+    }
   end
 
   test "two OPTIONS exchanges run over one verified TLS session", %{cert: cert, key: key, ca: ca} do
@@ -35,7 +49,9 @@ defmodule Sipper.Protocol.TLSTransportIntegrationTest do
     wrong_key: wrong_key,
     wrong_ca: wrong_ca
   } do
-    peer = TLSPeer.start(fn request -> Message.response(request, 200, "OK") end, wrong_cert, wrong_key)
+    peer =
+      TLSPeer.start(fn request -> Message.response(request, 200, "OK") end, wrong_cert, wrong_key)
+
     {:ok, ua} = Sipper.start_link(account: tls_account(peer, wrong_ca))
 
     assert {:error, %Error{kind: :tls_handshake}} =

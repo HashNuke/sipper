@@ -14,7 +14,8 @@ defmodule Sipper.Protocol.ManagedCallTest do
 
     assert {:ok, %Call{} = call} = Sipper.call(ua, "sip:600@127.0.0.1", offer: @offer)
 
-    assert_receive {:sipper_call, ^call, {:answer, _leg, _exchange, :final, {"application/sdp", _}}},
+    assert_receive {:sipper_call, ^call,
+                    {:answer, _leg, _exchange, :final, {"application/sdp", _}}},
                    2_000
 
     assert_receive {:sipper_call, ^call, {:connected, _leg}}, 2_000

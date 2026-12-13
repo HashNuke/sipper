@@ -119,7 +119,11 @@ defmodule Sipper.Protocol.SIPServerDiscoveryTest do
         {"voice.example.test", :aaaa} => [aaaa({8193, 3512, 0, 0, 0, 0, 0, 71})]
       })
 
-    assert {:ok, [%{port: 5060, address: {192, 0, 2, 71}}, %{port: 5060, address: {8193, 3512, 0, 0, 0, 0, 0, 71}}]} =
+    assert {:ok,
+            [
+              %{port: 5060, address: {192, 0, 2, 71}},
+              %{port: 5060, address: {8193, 3512, 0, 0, 0, 0, 0, 71}}
+            ]} =
              Discovery.resolve("sip:600@voice.example.test", resolver: address_resolver)
   end
 
@@ -181,7 +185,9 @@ defmodule Sipper.Protocol.SIPServerDiscoveryTest do
 
   test "transport=tls is rejected as a URI parameter" do
     assert {:error, :invalid_target} =
-             Discovery.resolve("sip:600@voice.example.test;transport=tls", resolver: resolver(%{}))
+             Discovery.resolve("sip:600@voice.example.test;transport=tls",
+               resolver: resolver(%{})
+             )
   end
 
   test "temporary failure is distinct from an empty answer" do

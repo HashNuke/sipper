@@ -1,0 +1,87 @@
+defmodule Sipper.Integration.AsteriskManagedTest do
+  @moduledoc """
+  Opt-in managed-client interoperability against the shared Asterisk fixture.
+
+  Run through `scripts/asterisk test test/integration/asterisk_managed_test.exs`.
+  """
+
+  use ExUnit.Case, async: false
+
+  alias Sipper.Call
+
+  @moduletag :asterisk
+
+  test "managed OPTIONS completes with 200" do
+    env = env()
+    {:ok, ua} = Sipper.start_link(account: account(env))
+
+    assert {:ok, probe} =
+             Sipper.options(ua, target(env, "600"),
+               credentials: [username: env.user, password: env.password]
+             )
+
+    assert_receive {:sipper_options, ^probe, {:ok, 200}}, 3_000
+  end
+
+  test "managed INVITE 600 establishes and a re-INVITE commits" do
+    env = env()
+    {:ok, ua} = Sipper.start_link(account: account(env))
+
+    assert {:ok, %Call{} = call} =
+             Sipper.call(ua, target(env, "600"), offer: pcmu_offer(1, 40_000))
+
+    assert_receive {:sipper_call, ^call, {:connected, _leg}}, 5_000
+
+    assert {:ok, exchange} = Sipper.reoffer(ua, call, pcmu_offer(2, 40_002))
+    assert_receive {:sipper_call, ^call, {:change, _leg, ^exchange, :committed}}, 5_000
+
+    assert :ok = Sipper.hangup(ua, call)
+    assert_receive {:sipper_call, ^call, {:ended, :local, {:bye, :confirmed, _}}}, 5_000
+  end
+
+  test "managed registration grants and removes a contact" do
+    env = env()
+    {:ok, ua} = Sipper.start_link(account: account(env))
+
+    assert {:ok, binding} = Sipper.register(ua, expires: 60)
+
+    assert_receive {:sipper_registration, ^binding, {:registered, info}}, 5_000
+    assert info.expires > 0
+    assert info.contact =~ "sip:#{env.user}@127.0.0.1:"
+
+    assert :ok = Sipper.unregister(ua, binding)
+    assert_receive {:sipper_registration, ^binding, {:ended, :removed}}, 5_000
+  end
+
+  defp account(env) do
+    {:ok, ip} = :inet.parse_address(String.to_charlist(env.host))
+
+    [
+      aor: "sip:#{env.user}@#{env.host}:#{env.port}",
+      registrar: "sip:#{env.host}:#{env.port}",
+      next_hop: {ip, String.to_integer(env.port)},
+      credentials: [username: env.user, password: env.password]
+    ]
+  end
+
+  defp pcmu_offer(version, port) do
+    "v=0\r\n" <>
+      "o=sipper #{version} #{version} IN IP4 127.0.0.1\r\n" <>
+      "s=Sipper test\r\n" <>
+      "c=IN IP4 127.0.0.1\r\n" <>
+      "t=0 0\r\n" <>
+      "m=audio #{port} RTP/AVP 0\r\n" <>
+      "a=rtpmap:0 PCMU/8000\r\n"
+  end
+
+  defp target(env, extension), do: "sip:#{extension}@#{env.host}:#{env.port}"
+
+  defp env do
+    %{
+      host: System.fetch_env!("SIPPER_ASTERISK_HOST"),
+      port: System.fetch_env!("SIPPER_ASTERISK_PORT"),
+      user: System.fetch_env!("SIPPER_ASTERISK_USER"),
+      password: System.fetch_env!("SIPPER_ASTERISK_PASSWORD")
+    }
+  end
+end
