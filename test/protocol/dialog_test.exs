@@ -220,6 +220,53 @@ defmodule Sipper.Protocol.DialogTest do
   end
 
   @spec invite_request() :: Sipper.Message.t()
+  test "constant id source still yields a fresh raw-wire ACK Via" do
+    {:ok, socket} = :gen_udp.open(0, [:binary, active: false, ip: {127, 0, 0, 1}])
+    {:ok, port} = :inet.port(socket)
+
+    {:ok, client} = Client.start_link(ip: {127, 0, 0, 1}, id_source: fn -> "constant" end)
+    {:ok, ref} = Client.invite(client, "sip:600@127.0.0.1:#{port}", from_uri: "sip:a@127.0.0.1")
+
+    assert {:ok, {_ip, _client_port, invite_raw}} = :gen_udp.recv(socket, 0, 1_000)
+    invite = Message.parse!(invite_raw, framing: :datagram)
+    invite_branch = Message.top_via_branch(invite)
+
+    response =
+      Message.response(invite, 200, "OK", [{"Contact", "<sip:600@127.0.0.1:#{port}>"}])
+      |> Message.put("To", "<sip:600@127.0.0.1>;tag=peer")
+
+    :ok =
+      :gen_udp.send(
+        socket,
+        {127, 0, 0, 1},
+        client |> Client.local_port(),
+        Message.encode(response)
+      )
+
+    assert {:ok, %{status: 200}} = Client.await(ref, 1_000)
+    assert {:ok, _} = Client.ack(client, ref, response)
+
+    assert {:ok, {_ip, _port, ack_raw}} = :gen_udp.recv(socket, 0, 1_000)
+    assert ack_raw =~ "\r\nVia:"
+    ack = Message.parse!(ack_raw, framing: :datagram)
+    assert Message.top_via_branch(ack) != invite_branch
+    assert String.starts_with?(Message.top_via_branch(ack), "z9hG4bK")
+
+    second =
+      Message.response(invite, 200, "OK", [{"Contact", "<sip:600@127.0.0.1:#{port}>"}])
+      |> Message.put("To", "<sip:600@127.0.0.1>;tag=fork-b")
+
+    :ok = :gen_udp.send(socket, {127, 0, 0, 1}, Client.local_port(client), Message.encode(second))
+    assert {:ok, %{status: 200}} = Client.await(ref, 1_000)
+    assert {:ok, _} = Client.ack(client, ref, second)
+
+    assert {:ok, {_ip, _port, second_raw}} = :gen_udp.recv(socket, 0, 1_000)
+    second_ack = Message.parse!(second_raw, framing: :datagram)
+    assert second_raw =~ "\r\nVia:"
+    assert Message.top_via_branch(second_ack) != Message.top_via_branch(ack)
+    assert Message.to_tag(second_ack) == "fork-b"
+  end
+
   defp invite_request do
     Message.request("INVITE", "sip:600@127.0.0.1:15060")
     |> Message.add("Via", "SIP/2.0/UDP 127.0.0.1:5060;rport;branch=z9hG4bK-dialog")

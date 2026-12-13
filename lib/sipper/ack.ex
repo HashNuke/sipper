@@ -10,19 +10,44 @@ defmodule Sipper.Ack do
 
   alias Sipper.{Dialog, Message}
 
-  @doc "Builds the 2xx ACK with the supplied top Via value."
-  @spec build(Sipper.Dialog.t(), Sipper.Message.t(), keyword(), binary()) :: Sipper.Message.t()
-  def build(dialog, invite, opts, via) do
+  @type identity :: %{via: binary(), cseq: integer(), branch: binary()}
+
+  @doc "True when the ACK branch is distinct from the INVITE branch."
+  @spec fresh_branch?(binary(), binary()) :: boolean()
+  def fresh_branch?(ack_branch, invite_branch), do: ack_branch != invite_branch
+
+  @doc "Regenerates a colliding ACK branch deterministically."
+  @spec fresh_branch(binary(), binary()) :: binary()
+  def fresh_branch(ack_branch, invite_branch) do
+    if ack_branch == invite_branch, do: ack_branch <> "x", else: ack_branch
+  end
+
+  @doc """
+  Builds the production ACK identity used for the top Via and CSeq.
+  """
+  @spec identity(binary(), binary(), integer(), binary(), :inet.port_number()) :: identity()
+  def identity(ack_branch, invite_branch, cseq, host, port) do
+    %{
+      via:
+        "SIP/2.0/UDP " <>
+          host <> ":" <> Integer.to_string(port) <> ";rport;branch=" <> ack_branch,
+      cseq: cseq,
+      branch: if(ack_branch == invite_branch, do: invite_branch, else: ack_branch)
+    }
+  end
+
+  @doc "Builds the 2xx ACK with the supplied identity."
+  @spec build(Sipper.Dialog.t(), Sipper.Message.t(), keyword(), identity()) :: Sipper.Message.t()
+  def build(dialog, invite, opts, identity) do
     routes = Dialog.routing(dialog)
 
     request =
       Message.request("ACK", routes.request_uri)
-      |> Message.add("Via", via)
       |> Message.add("Max-Forwards", "70")
       |> Message.add("From", Dialog.format_address(dialog.local_uri, dialog.local_tag))
       |> Message.add("To", Dialog.format_address(dialog.remote_uri, dialog.remote_tag))
       |> Message.add("Call-ID", dialog.call_id)
-      |> Message.add("CSeq", "#{dialog.invite_cseq} ACK")
+      |> Message.add("CSeq", Integer.to_string(identity.cseq) <> " ACK")
 
     request =
       Enum.reduce(routes.route_set, request, fn route, acc -> Message.add(acc, "Route", route) end)
@@ -36,11 +61,14 @@ defmodule Sipper.Ack do
 
     body = opts[:body] || ""
 
-    Message.set_body(
-      request,
-      body,
-      opts[:content_type] || if(body == "", do: nil, else: "application/sdp")
-    )
+    request =
+      Message.set_body(
+        request,
+        body,
+        opts[:content_type] || if(body == "", do: nil, else: "application/sdp")
+      )
+
+    %{request | headers: Sipper.AckFields.finalize(request.headers, identity.via)}
   end
 
   @doc "Returns the cache key for a 2xx response and its dialog."

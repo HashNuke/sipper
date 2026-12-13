@@ -146,8 +146,8 @@ defmodule Sipper.Endpoint do
       dialog = Dialog.from_response(record.request, response)
       key = Sipper.Ack.key(response)
 
-      case Map.get(state.acks, key) do
-        nil ->
+      case Sipper.AckFields.choose(Map.get(state.acks, key), :fresh) do
+        :fresh ->
           {result, state} = build_and_send_ack(state, record, dialog, response, opts, key)
           {:reply, result, state}
 
@@ -335,8 +335,21 @@ defmodule Sipper.Endpoint do
         ) ::
           {{:ok, map()} | {:error, term()}, t()}
   defp build_and_send_ack(state, record, dialog, _response, opts, key) do
-    via = "SIP/2.0/UDP #{format_host(state.ip)}:#{state.port};rport;branch=#{new_branch(state)}"
-    ack = Sipper.Ack.build(dialog, record.request, opts, via)
+    invite_branch = Message.top_via_branch(record.request) || ""
+
+    dialog_suffix = String.replace(dialog.remote_tag || "", ~r/[^A-Za-z0-9]/, "")
+    candidate = new_branch(state) <> "-" <> dialog_suffix
+
+    identity =
+      Sipper.Ack.identity(
+        Sipper.Ack.fresh_branch(candidate, invite_branch),
+        invite_branch,
+        dialog.invite_cseq,
+        format_host(state.ip),
+        state.port
+      )
+
+    ack = Sipper.Ack.build(dialog, record.request, opts, identity)
     route_target = Dialog.routing(dialog).destination
 
     case resolve_uri(route_target) do

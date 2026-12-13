@@ -598,6 +598,10 @@ defmodule Sipper.Message do
   @spec limit(term(), term()) :: term()
   defp limit(opts, name), do: Keyword.get(opts, name, Map.fetch!(@default_limits, name))
 
+  @doc "Returns the Via and CSeq identity for a non-2xx ACK."
+  @spec non_2xx_identity(binary(), integer()) :: %{via: binary(), cseq: integer()}
+  def non_2xx_identity(via, cseq), do: %{via: via, cseq: cseq}
+
   @doc """
   Builds the ACK for a non-2xx final response.
 
@@ -611,22 +615,23 @@ defmodule Sipper.Message do
       nil
     else
       {number, _method} = cseq(request) || {0, request.method}
+      identity = non_2xx_identity(get(request, "Via"), number)
 
       ack =
         request("ACK", request.request_uri)
-        |> add("Via", get(request, "Via"))
         |> add("Max-Forwards", get(request, "Max-Forwards") || "70")
         |> add("From", get(request, "From"))
         |> add("To", get(response, "To"))
         |> add("Call-ID", get(request, "Call-ID"))
-        |> add("CSeq", "#{number} ACK")
+        |> add("CSeq", Integer.to_string(identity.cseq) <> " ACK")
 
       ack =
         Enum.reduce(get_all(request, "Route"), ack, fn route, acc ->
           add(acc, "Route", route)
         end)
 
-      copy_auth_headers(request, ack)
+      ack = copy_auth_headers(request, ack)
+      %{ack | headers: Sipper.AckFields.finalize(ack.headers, identity.via)}
     end
   end
 
