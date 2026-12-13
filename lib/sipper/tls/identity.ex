@@ -20,10 +20,9 @@ defmodule Sipper.TLS.Identity do
   otherwise dNSName values. A missing subjectAltName yields an empty list; the
   CN field is never used.
   """
-  @spec identities(binary()) :: [identity()]
-  def identities(der) when is_binary(der) do
-    with {:Certificate, tbs, _algorithm, _signature} <-
-           :public_key.pkix_decode_cert(der, :plain),
+  @spec identities(binary() | tuple()) :: [identity()]
+  def identities(cert) do
+    with {:Certificate, tbs, _algorithm, _signature} <- plain_cert(cert),
          extensions when is_list(extensions) <- elem(tbs, 10),
          {:Extension, _oid, _critical, value} <-
            Enum.find(extensions, fn
@@ -90,6 +89,12 @@ defmodule Sipper.TLS.Identity do
   def secure_route?(true, :tls), do: true
   def secure_route?(true, _transport), do: false
   def secure_route?(false, _transport), do: true
+
+  @spec plain_cert(binary() | tuple()) :: tuple()
+  defp plain_cert(der) when is_binary(der), do: :public_key.pkix_decode_cert(der, :plain)
+  defp plain_cert({:OTPCertificate, _tbs, _algorithm, _signature} = otp) do
+    :public_key.pkix_decode_cert(:public_key.pkix_encode(:OTPCertificate, otp, :otp), :plain)
+  end
 
   @spec sip_identity(term()) :: identity() | nil
   defp sip_identity(uri) do

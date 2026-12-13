@@ -265,7 +265,7 @@ defmodule Sipper.Endpoint do
   def handle_call(:transport, _from, state), do: {:reply, state.transport, state}
 
   def handle_call({:request, method, target, opts, pid}, _from, state) do
-    with {:ok, destination} <- destination(target, opts),
+    with {:ok, destination} <- destination(state, target, opts),
          {:ok, state} <- ensure_transport(state, destination, opts) do
       message = build_request(state, method, target, opts)
       {reply, state} = do_request_message(state, message, opts, pid, destination)
@@ -309,7 +309,7 @@ defmodule Sipper.Endpoint do
     routes = Dialog.routing(dialog)
     request = Dialog.request(dialog, "BYE", body: opts[:body])
 
-    case resolve_uri(routes.destination) do
+    case resolve_uri(state, routes.destination) do
       {:ok, destination} ->
         {reply, state} = send_bye(state, request, opts, pid, destination, dialog)
         {:reply, reply, state}
@@ -459,10 +459,12 @@ defmodule Sipper.Endpoint do
           tls_opts =
             state.tls ++
               [
+                :binary,
+                active: true,
                 verify: :verify_peer,
                 server_name_indication: String.to_charlist(reference),
                 customize_hostname_check: [match_fun: fn _reference, _presented -> true end],
-                verify_fun: {Sipper.TLS.Verify, reference}
+                verify_fun: {&Sipper.TLS.Verify.verify_fun/3, reference}
               ]
 
           case :ssl.connect(ip, port, tls_opts, 5_000) do
@@ -513,7 +515,7 @@ defmodule Sipper.Endpoint do
   defp message_destination(state, message, opts) do
     case URI.parse(message.request_uri) do
       %URI{scheme: "sips"} when state.transport != :tls -> {:error, :sips_not_supported}
-      _ -> destination_or_error(opts[:destination] || resolve_message_destination(message))
+      _ -> destination_or_error(opts[:destination] || resolve_message_destination(state, message))
     end
   end
 
@@ -632,7 +634,7 @@ defmodule Sipper.Endpoint do
     ack = Sipper.Ack.build(dialog, record.request, opts, identity)
     route_target = Dialog.routing(dialog).destination
 
-    case resolve_uri(route_target) do
+    case resolve_uri(state, route_target) do
       {:ok, destination} ->
         case ensure_transport(state, destination, opts) do
           {:ok, state} -> send_built_ack(state, destination, ack, dialog, key)
@@ -1683,16 +1685,16 @@ defmodule Sipper.Endpoint do
 
   # -- destinations and sockets --------------------------------------------
 
-  @spec destination(binary(), keyword()) ::
+  @spec destination(t(), binary(), keyword()) ::
           {:ok, {:inet.ip_address(), :inet.port_number()}} | {:error, atom()}
-  defp destination(target, opts) do
+  defp destination(state, target, opts) do
     uri = URI.parse(target)
 
     cond do
       uri == nil ->
         {:error, :invalid_target}
 
-      uri.scheme == "sips" ->
+      uri.scheme == "sips" and state.transport != :tls ->
         {:error, :sips_not_supported}
 
       opts[:destination] ->
@@ -1709,18 +1711,18 @@ defmodule Sipper.Endpoint do
     end
   end
 
-  @spec resolve_message_destination(Sipper.Message.t()) ::
+  @spec resolve_message_destination(t(), Sipper.Message.t()) ::
           {:inet.ip_address(), :inet.port_number()} | nil
-  defp resolve_message_destination(%Message{request_uri: target}) do
-    case resolve_uri(target) do
+  defp resolve_message_destination(state, %Message{request_uri: target}) do
+    case resolve_uri(state, target) do
       {:ok, destination} -> destination
       _ -> nil
     end
   end
 
-  @spec resolve_uri(binary() | nil) ::
+  @spec resolve_uri(t(), binary() | nil) ::
           {:ok, {:inet.ip_address(), :inet.port_number()}} | {:error, atom()}
-  defp resolve_uri(target), do: destination(target, [])
+  defp resolve_uri(state, target), do: destination(state, target, [])
 
   @spec send_datagram(t(), {:inet.ip_address(), :inet.port_number()}, Sipper.Message.t()) ::
           :ok | {:error, term()}

@@ -9,42 +9,57 @@ defmodule Sipper.Test.TLSPeer do
   @type handler :: (Message.t() -> Message.t() | nil)
   @type t :: %{pid: pid(), port: :inet.port_number(), certfile: binary(), keyfile: binary()}
 
-  @spec generate_cert(binary(), binary(), binary()) :: {binary(), binary()}
+  @spec generate_cert(binary(), binary(), binary()) :: {binary(), binary(), binary()}
   def generate_cert(dir, common_name, dns_name) do
     File.mkdir_p!(dir)
-    cert = Path.join(dir, "cert.pem")
+    ca_key = Path.join(dir, "ca.key")
+    ca_cert = Path.join(dir, "ca.pem")
     key = Path.join(dir, "key.pem")
+    csr = Path.join(dir, "server.csr")
+    cert = Path.join(dir, "cert.pem")
+    ext = Path.join(dir, "server.ext")
 
     {_output, 0} =
       System.cmd(
         "openssl",
         [
-          "req",
-          "-x509",
-          "-newkey",
-          "rsa:2048",
-          "-nodes",
-          "-keyout",
-          key,
-          "-out",
-          cert,
-          "-days",
-          "1",
-          "-subj",
-          "/CN=#{common_name}",
-          "-addext",
-          "basicConstraints=critical,CA:TRUE",
-          "-addext",
-          "keyUsage=critical,digitalSignature,keyEncipherment,keyCertSign",
-          "-addext",
-          "extendedKeyUsage=serverAuth",
-          "-addext",
-          "subjectAltName=URI:sip:#{dns_name},DNS:#{dns_name}"
+          "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", ca_key, "-out", ca_cert,
+          "-days", "1", "-subj", "/CN=Sipper Test CA",
+          "-addext", "basicConstraints=critical,CA:TRUE",
+          "-addext", "keyUsage=critical,keyCertSign,cRLSign"
         ],
         stderr_to_stdout: true
       )
 
-    {cert, key}
+    {_output, 0} =
+      System.cmd(
+        "openssl",
+        [
+          "req", "-newkey", "rsa:2048", "-nodes", "-keyout", key, "-out", csr,
+          "-subj", "/CN=#{common_name}"
+        ],
+        stderr_to_stdout: true
+      )
+
+    File.write!(
+      ext,
+      "subjectAltName=URI:sip:#{dns_name},DNS:#{dns_name}\n" <>
+        "basicConstraints=critical,CA:FALSE\n" <>
+        "keyUsage=critical,digitalSignature,keyEncipherment\n" <>
+        "extendedKeyUsage=serverAuth\n"
+    )
+
+    {_output, 0} =
+      System.cmd(
+        "openssl",
+        [
+          "x509", "-req", "-in", csr, "-CA", ca_cert, "-CAkey", ca_key, "-CAcreateserial",
+          "-out", cert, "-days", "1", "-extfile", ext
+        ],
+        stderr_to_stdout: true
+      )
+
+    {cert, key, ca_cert}
   end
 
   @spec start(handler(), binary(), binary()) :: t()

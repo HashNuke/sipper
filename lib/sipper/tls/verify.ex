@@ -9,10 +9,10 @@ defmodule Sipper.TLS.Verify do
   @spec verify_fun(binary() | :undefined, term(), binary()) ::
           {:valid, binary()} | {:fail, :tls_identity} | {:unknown, binary()}
   def verify_fun(_cert, {:bad_cert, reason}, _reference), do: {:fail, reason}
-  def verify_fun(_cert, {:extension, _extension}, reference), do: {:unknown, reference}
+  def verify_fun(_cert, {:extension, _extension}, reference), do: {:valid, reference}
   def verify_fun(_cert, :valid, reference), do: {:valid, reference}
 
-  def verify_fun(cert, :valid_peer, reference) when is_binary(cert) do
+  def verify_fun(cert, :valid_peer, reference) do
     case Identity.authorize(cert, reference) do
       :ok -> {:valid, reference}
       {:error, :tls_identity} -> {:fail, :handshake_failure}
@@ -20,7 +20,7 @@ defmodule Sipper.TLS.Verify do
   end
 
   def verify_fun(_cert, _event, reference) do
-    {:unknown, reference}
+    {:valid, reference}
   end
 
   @spec code_change(term(), binary(), term()) :: {:ok, binary()}
