@@ -68,6 +68,12 @@ defmodule Sipper.Endpoint do
     GenServer.call(endpoint, {:cancel, invite_ref}, 5_000)
   end
 
+  @doc false
+  @spec abort(GenServer.server(), reference()) :: :ok
+  def abort(endpoint, ref) do
+    GenServer.call(endpoint, {:abort, ref}, 5_000)
+  end
+
   @spec ack(GenServer.server(), reference(), Sipper.Message.t(), keyword()) ::
           {:ok, map()} | {:error, atom() | {:transport_error, term()}}
   def ack(endpoint, invite_ref, response, opts) do
@@ -159,7 +165,13 @@ defmodule Sipper.Endpoint do
             spawn_link(fn -> tls_accept_loop(listen_socket, parent) end)
 
             {:ok,
-             %{state | socket: listen_socket, listen_socket: listen_socket, listen_port: bound, port: bound}}
+             %{
+               state
+               | socket: listen_socket,
+                 listen_socket: listen_socket,
+                 listen_port: bound,
+                 port: bound
+             }}
 
           {:error, reason} ->
             {:stop, reason}
@@ -256,7 +268,8 @@ defmodule Sipper.Endpoint do
 
   @impl true
   @spec handle_call(term(), GenServer.from(), t()) :: {:reply, term(), t()} | {:noreply, t()}
-  def handle_call(:local_port, _from, %{transport: transport} = state) when transport in [:tcp, :tls] do
+  def handle_call(:local_port, _from, %{transport: transport} = state)
+      when transport in [:tcp, :tls] do
     {:reply, state.listen_port || state.port, state}
   end
 
@@ -283,6 +296,24 @@ defmodule Sipper.Endpoint do
   def handle_call({:cancel, invite_ref}, _from, state) do
     {reply, state} = cancel_transaction(state, invite_ref)
     {:reply, reply, state}
+  end
+
+  def handle_call({:abort, ref}, _from, state) do
+    case Map.fetch(state.by_ref, ref) do
+      {:ok, record} ->
+        Enum.each(record.timer_refs, fn {_name, {_ms, timer}} -> Process.cancel_timer(timer) end)
+        key = {Message.top_via_branch(record.request), record.request.method}
+
+        {:reply, :ok,
+         %{
+           state
+           | transactions: Map.delete(state.transactions, key),
+             by_ref: Map.delete(state.by_ref, ref)
+         }}
+
+      :error ->
+        {:reply, :ok, state}
+    end
   end
 
   def handle_call({:ack, invite_ref, response, opts, _pid}, _from, state) do
@@ -444,11 +475,62 @@ defmodule Sipper.Endpoint do
 
   def handle_info(_message, state), do: {:noreply, state}
 
+  @impl true
+  @spec format_status(term(), [term()]) :: [term()]
+  def format_status(_reason, [_pdict, state]) do
+    [%{state: :redacted}, redact_status(state)]
+  end
+
+  @spec redact_status(t()) :: t()
+  defp redact_status(state) do
+    %{
+      state
+      | transactions: redact_records(state.transactions),
+        by_ref: redact_records(state.by_ref),
+        servers: redact_records(state.servers),
+        acks: redact_acks(state.acks)
+    }
+  end
+
+  @spec redact_records(map()) :: map()
+  defp redact_records(records) do
+    Map.new(records, fn {key, record} -> {key, redact_record(record)} end)
+  end
+
+  @spec redact_record(term()) :: term()
+  defp redact_record(%{request: request} = record) do
+    %{record | request: redact_message(request)}
+  end
+
+  defp redact_record(record), do: record
+
+  @spec redact_acks(map()) :: map()
+  defp redact_acks(acks) do
+    Map.new(acks, fn {key, {message, destination}} ->
+      {key, {redact_message(message), destination}}
+    end)
+  end
+
+  @spec redact_message(Sipper.Message.t()) :: Sipper.Message.t()
+  defp redact_message(message) do
+    headers =
+      Enum.map(message.headers, fn {name, value} ->
+        if Message.normalize_name(name) in ["authorization", "proxy-authorization"] do
+          {name, "[redacted]"}
+        else
+          {name, value}
+        end
+      end)
+
+    %{message | headers: headers, body: ""}
+  end
+
   @spec message_destination(t(), Sipper.Message.t(), keyword()) ::
           {:ok, {:inet.ip_address(), :inet.port_number()}} | {:error, atom()}
   @spec ensure_transport(t(), {:inet.ip_address(), :inet.port_number()}, keyword()) ::
           {:ok, t()} | {:error, term()}
-  defp ensure_transport(%__MODULE__{transport: :udp} = state, _destination, _opts), do: {:ok, state}
+  defp ensure_transport(%__MODULE__{transport: :udp} = state, _destination, _opts),
+    do: {:ok, state}
 
   defp ensure_transport(%__MODULE__{transport: :tls} = state, {ip, port} = destination, opts) do
     case Map.get(state.conns, destination) do
@@ -854,10 +936,16 @@ defmodule Sipper.Endpoint do
   @spec default_contact_uri(t(), keyword()) :: binary()
   defp default_contact_uri(state, opts) do
     user = opts[:user] || "sipper"
+
     cond do
-      state.transport == :tls -> "sips:#{user}@#{format_host(state.ip)}:#{state.port}"
-      state.transport == :tcp -> "sip:#{user}@#{format_host(state.ip)}:#{state.port};transport=tcp"
-      true -> "sip:#{user}@#{format_host(state.ip)}:#{state.port}"
+      state.transport == :tls ->
+        "sips:#{user}@#{format_host(state.ip)}:#{state.port}"
+
+      state.transport == :tcp ->
+        "sip:#{user}@#{format_host(state.ip)}:#{state.port};transport=tcp"
+
+      true ->
+        "sip:#{user}@#{format_host(state.ip)}:#{state.port}"
     end
   end
 
@@ -865,7 +953,11 @@ defmodule Sipper.Endpoint do
   defp ensure_via(message, state, branch) do
     case Message.get(message, "Via") do
       nil ->
-        transport = if state.transport == :tcp, do: "TCP", else: if(state.transport == :tls, do: "TLS", else: "UDP")
+        transport =
+          if state.transport == :tcp,
+            do: "TCP",
+            else: if(state.transport == :tls, do: "TLS", else: "UDP")
+
         rport = if state.transport in [:tcp, :tls], do: "", else: ";rport"
 
         Message.add(
@@ -1730,7 +1822,11 @@ defmodule Sipper.Endpoint do
     :gen_udp.send(state.socket, ip, port, Message.encode(message))
   end
 
-  defp send_datagram(%__MODULE__{transport: transport} = state, {_ip, _port} = destination, message)
+  defp send_datagram(
+         %__MODULE__{transport: transport} = state,
+         {_ip, _port} = destination,
+         message
+       )
        when transport in [:tcp, :tls] do
     socket = Map.get(state.conns, destination) || Map.get(state.inbound, destination)
 

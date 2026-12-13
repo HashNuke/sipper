@@ -13,6 +13,30 @@ defmodule Sipper.Integration.AsteriskTest do
 
   @moduletag :asterisk
 
+  test "managed OPTIONS completes with leased account credentials" do
+    env = env()
+
+    credential =
+      Sipper.Credential.new!(
+        scope: :origin,
+        realm: "asterisk",
+        username: env.user,
+        source: {:env, "SIPPER_ASTERISK_PASSWORD"}
+      )
+
+    {:ok, ua} =
+      Sipper.start_link(
+        account: [
+          aor: "sip:#{env.user}@#{env.host}:#{env.port}",
+          credentials: [credential]
+        ]
+      )
+
+    assert {:ok, probe} = Sipper.options(ua, target(env, "600"))
+    assert_receive {:sipper_options, ^probe, {:ok, 200}}, 3_000
+    assert :ok = Sipper.close(ua)
+  end
+
   test "OPTIONS to the lab extension receives a Digest challenge" do
     env = env()
     {:ok, client} = Client.start_link(ip: {127, 0, 0, 1})
