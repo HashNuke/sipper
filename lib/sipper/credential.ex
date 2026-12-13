@@ -62,6 +62,17 @@ defmodule Sipper.Credential do
     end
   end
 
+  @doc "Validates a credential struct, including one built by hand."
+  @spec valid?(term()) :: boolean()
+  def valid?(%__MODULE__{} = credential) do
+    case new(Map.from_struct(credential)) do
+      {:ok, _credential} -> true
+      {:error, :invalid_credential} -> false
+    end
+  end
+
+  def valid?(_credential), do: false
+
   @spec new!(keyword() | map()) :: t()
   def new!(opts) do
     case new(opts) do

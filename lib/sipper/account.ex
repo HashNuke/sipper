@@ -325,7 +325,7 @@ defmodule Sipper.Account do
   defp validate_credentials(account) do
     credentials = Keyword.get(account, :credentials, [])
 
-    if is_list(credentials) and Enum.all?(credentials, &match?(%Credential{}, &1)) do
+    if is_list(credentials) and Enum.all?(credentials, &Credential.valid?/1) do
       {:ok, credentials}
     else
       {:error,
@@ -845,8 +845,6 @@ defmodule Sipper.Account do
         current -> current
       end
 
-    carry = if pending[:signed?], do: bump_cseq(carry), else: carry
-
     pending = %{pending | carry: carry}
     opts = Keyword.merge(pending.opts, pending.carry)
 
@@ -1019,14 +1017,6 @@ defmodule Sipper.Account do
 
       _other ->
         carry(opts)
-    end
-  end
-
-  @spec bump_cseq(keyword()) :: keyword()
-  defp bump_cseq(carry) do
-    case Keyword.fetch(carry, :cseq) do
-      {:ok, cseq} when is_integer(cseq) -> Keyword.put(carry, :cseq, cseq + 1)
-      _other -> carry
     end
   end
 

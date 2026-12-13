@@ -616,6 +616,19 @@ defmodule Sipper.Protocol.ManagedAccountTest do
     assert Peer.requests(peer) == []
   end
 
+  test "a hand-built malformed credential struct is rejected before binding" do
+    credential = %Sipper.Credential{
+      scope: :proxy,
+      realm: "lab",
+      username: "600",
+      service: "malformed",
+      source: {:env, "SIPPER_TEST_NONE"}
+    }
+
+    assert {:error, %Error{kind: :invalid_option, stage: :admit}} =
+             Sipper.start_link(account: [aor: "sip:600@127.0.0.1", credentials: [credential]])
+  end
+
   @spec direct_account(Peer.t(), keyword()) :: keyword()
   defp direct_account(peer, opts \\ []) do
     [
