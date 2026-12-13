@@ -3,6 +3,23 @@ defmodule Sipper.Protocol.RetryTest do
 
   alias Sipper.Retry
 
+  test "suppression keys separate transports and capacity evicts the earliest live expiry" do
+    now = -4_000
+    ip = {127, 0, 0, 1}
+
+    entries =
+      Enum.reduce(1..257, %{}, fn port, acc ->
+        Retry.suppress(acc, {:udp, ip, port}, now, port * 1_000)
+      end)
+
+    assert map_size(entries) == 256
+    refute Retry.active?(entries, {:udp, ip, 1}, now)
+    assert Retry.active?(entries, {:udp, ip, 2}, now)
+    tcp = %{transport: :tcp, address: ip, port: 2}
+    assert [^tcp] = Retry.filter([tcp, %{tcp | transport: :udp}], entries, now)
+    assert map_size(Retry.suppress(entries, {:tcp, ip, 2}, now + 257_000, 1_000)) == 1
+  end
+
   test "a suppressed destination expires after its TTL" do
     now = 1_000
     suppressed = Retry.suppress(%{}, {{127, 0, 0, 1}, 5060}, now, 30_000)
