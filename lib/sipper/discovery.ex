@@ -117,9 +117,14 @@ defmodule Sipper.Discovery do
   defp secure_filter(candidates, false), do: candidates
 
   @spec finish([candidate()], boolean()) :: {:ok, [candidate()]} | {:error, error()}
-  defp finish([], true), do: {:error, :dns_unavailable}
-  defp finish([], false), do: {:error, :no_route}
-  defp finish(candidates, _temporary?), do: {:ok, candidates}
+  defp finish(candidates, temporary?) do
+    candidates = Enum.uniq_by(candidates, &{&1.transport, &1.address, &1.port})
+
+    case candidates do
+      [] -> if temporary?, do: {:error, :dns_unavailable}, else: {:error, :no_route}
+      candidates -> {:ok, candidates}
+    end
+  end
 
   @spec config(URI.t(), keyword()) :: {:ok, map()} | {:error, error()}
   defp config(uri, opts) do
@@ -220,7 +225,7 @@ defmodule Sipper.Discovery do
         resolve_literal(uri, config)
 
       config.port != nil ->
-        addresses(uri, config, config.transport || default_transport(uri.scheme), config.port)
+        addresses(uri, config, config.transport || preferred_transport(uri, config), config.port)
 
       config.transport != nil ->
         resolve_explicit(uri, config)
@@ -232,7 +237,7 @@ defmodule Sipper.Discovery do
 
   @spec resolve_literal(URI.t(), map()) :: {:ok, [candidate()], boolean()}
   defp resolve_literal(%URI{} = uri, config) do
-    transport = config.transport || default_transport(uri.scheme)
+    transport = config.transport || preferred_transport(uri, config)
     port = config.port || default_port(transport)
     {:ok, [candidate(transport, uri.host, URI.ip(uri), port, 0)], false}
   end
@@ -331,7 +336,7 @@ defmodule Sipper.Discovery do
   defp resolve_transports(_uri, _config, [], [], _temporary?, true), do: {:error, :no_route}
 
   defp resolve_transports(uri, config, [], [], false, false) do
-    transport = default_transport(uri.scheme)
+    transport = preferred_transport(uri, config)
     addresses(uri, config, transport, default_port(transport))
   end
 
@@ -502,6 +507,18 @@ defmodule Sipper.Discovery do
   @spec default_transport(binary()) :: transport()
   defp default_transport("sips"), do: :tls
   defp default_transport(_scheme), do: :udp
+
+  @spec preferred_transport(URI.t(), map()) :: transport()
+  defp preferred_transport(%URI{scheme: "sips"}, _config), do: :tls
+
+  defp preferred_transport(%URI{} = uri, config) do
+    cond do
+      :udp in config.supported -> :udp
+      :tcp in config.supported -> :tcp
+      :tls in config.supported -> :tls
+      true -> default_transport(uri.scheme)
+    end
+  end
 
   @spec default_port(transport()) :: :inet.port_number()
   defp default_port(:tls), do: 5061

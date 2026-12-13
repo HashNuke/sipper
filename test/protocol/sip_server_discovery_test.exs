@@ -257,6 +257,38 @@ defmodule Sipper.Protocol.SIPServerDiscoveryTest do
              )
   end
 
+  test "a TCP-only policy uses TCP when no SRV record exists" do
+    resolver =
+      resolver(%{
+        {"voice.example.test", :naptr} => {:error, :nodata},
+        {"_sip._tcp.voice.example.test", :srv} => {:error, :nodata},
+        {"voice.example.test", :a} => [a({192, 0, 2, 37})]
+      })
+
+    assert {:ok, [%{transport: :tcp, port: 5060, address: {192, 0, 2, 37}}]} =
+             Discovery.resolve("sip:600@voice.example.test",
+               resolver: resolver,
+               supported: [:tcp]
+             )
+  end
+
+  test "duplicate destinations are consumed once" do
+    resolver =
+      resolver(%{
+        {"voice.example.test", :naptr} => [
+          naptr(10, 10, "SIP+D2U", "_sip._udp.voice.example.test")
+        ],
+        {"_sip._udp.voice.example.test", :srv} => [
+          srv(0, 1, 5060, "edge.example.test"),
+          srv(0, 1, 5060, "edge.example.test")
+        ],
+        {"edge.example.test", :a} => [a({192, 0, 2, 38})]
+      })
+
+    assert {:ok, [%{port: 5060, address: {192, 0, 2, 38}}]} =
+             Discovery.resolve("sip:600@voice.example.test", resolver: resolver)
+  end
+
   test "a candidate keeps the minimum TTL across the chain" do
     resolver =
       resolver(%{
