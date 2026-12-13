@@ -529,6 +529,284 @@ defmodule Sipper.Protocol.SIPServerDiscoveryTest do
     assert Enum.map(candidates, & &1.transport) == [:udp, :tcp]
   end
 
+  test "NODATA NAPTR and SRV still honour a tcp-only or tls-only supported set" do
+    records = %{
+      {"voice.example.test", :naptr} => {:error, :nodata},
+      {"_sip._udp.voice.example.test", :srv} => {:error, :nodata},
+      {"_sip._tcp.voice.example.test", :srv} => {:error, :nodata},
+      {"_sips._tcp.voice.example.test", :srv} => {:error, :nodata},
+      {"voice.example.test", :a} => [a({192, 0, 2, 60})],
+      {"voice.example.test", :aaaa} => {:error, :nodata}
+    }
+
+    assert {:ok, [%{transport: :tcp}]} =
+             Discovery.resolve("sip:600@voice.example.test",
+               resolver: resolver(records),
+               supported: [:tcp]
+             )
+
+    assert {:ok, [%{transport: :tls}]} =
+             Discovery.resolve("sip:600@voice.example.test",
+               resolver: resolver(records),
+               supported: [:tls]
+             )
+  end
+
+  test "the NAPTR TTL bounds the whole SRV and address chain" do
+    resolver =
+      resolver(%{
+        {"voice.example.test", :naptr} => [
+          %{
+            type: :naptr,
+            order: 10,
+            preference: 10,
+            flags: "s",
+            services: "SIP+D2U",
+            regexp: "",
+            replacement: "_sip._udp.voice.example.test",
+            ttl: 1
+          }
+        ],
+        {"_sip._udp.voice.example.test", :srv} => [
+          %{type: :srv, priority: 0, weight: 0, port: 5060, target: "edge.example.test", ttl: 15}
+        ],
+        {"edge.example.test", :a} => [%{type: :a, address: {192, 0, 2, 61}, ttl: 30}],
+        {"edge.example.test", :aaaa} => {:error, :nodata}
+      })
+
+    assert {:ok, [%{ttl: 1}]} =
+             Discovery.resolve("sip:600@voice.example.test", resolver: resolver)
+  end
+
+  test "an invalid draw is a route error on explicit transport and NAPTR paths" do
+    srv =
+      resolver(%{
+        {"_sip._udp.voice.example.test", :srv} => [srv(0, 0, 5060, "edge.example.test")],
+        {"edge.example.test", :a} => [a({192, 0, 2, 62})],
+        {"edge.example.test", :aaaa} => {:error, :nodata}
+      })
+
+    assert {:error, :no_route} =
+             Discovery.resolve("sip:600@voice.example.test;transport=udp",
+               resolver: srv,
+               draw: fn _ -> 99 end
+             )
+
+    naptr =
+      resolver(%{
+        {"voice.example.test", :naptr} => [
+          naptr(10, 10, "SIP+D2U", "_sip._udp.voice.example.test")
+        ],
+        {"_sip._udp.voice.example.test", :srv} => [srv(0, 0, 5060, "edge.example.test")],
+        {"edge.example.test", :a} => [a({192, 0, 2, 63})],
+        {"edge.example.test", :aaaa} => {:error, :nodata}
+      })
+
+    assert {:error, :no_route} =
+             Discovery.resolve("sip:600@voice.example.test",
+               resolver: naptr,
+               draw: fn _ -> 99 end
+             )
+  end
+
+  test "NAPTR records with a regexp or bad replacement are skipped" do
+    resolver =
+      resolver(%{
+        {"voice.example.test", :naptr} => [
+          %{
+            type: :naptr,
+            order: 1,
+            preference: 1,
+            flags: "s",
+            services: "SIP+D2U",
+            regexp: "!^.*$!sip:edge.example.test!",
+            replacement: "",
+            ttl: 60
+          },
+          %{
+            type: :naptr,
+            order: 2,
+            preference: 1,
+            flags: "s",
+            services: "SIP+D2U",
+            regexp: "",
+            replacement: ".",
+            ttl: 60
+          },
+          naptr(10, 10, "SIP+D2U", "_sip._udp.voice.example.test")
+        ],
+        {"_sip._udp.voice.example.test", :srv} => [srv(0, 0, 5060, "edge.example.test")],
+        {"edge.example.test", :a} => [a({192, 0, 2, 64})],
+        {"edge.example.test", :aaaa} => {:error, :nodata}
+      })
+
+    assert {:ok, [%{port: 5060}]} =
+             Discovery.resolve("sip:600@voice.example.test", resolver: resolver)
+  end
+
+  test "an explicit port preserves NXDOMAIN instead of no_route" do
+    resolver =
+      resolver(%{
+        {"voice.example.test", :a} => {:error, :nxdomain},
+        {"voice.example.test", :aaaa} => {:error, :nxdomain}
+      })
+
+    assert {:error, :nxdomain} =
+             Discovery.resolve("sip:600@voice.example.test:5070", resolver: resolver)
+  end
+
+  test "numeric sips tcp defaults to the TLS port" do
+    assert {:ok, [%{transport: :tls, port: 5061, secure?: true}]} =
+             Discovery.resolve("sips:600@127.0.0.1;transport=tcp",
+               resolver: resolver(%{})
+             )
+  end
+
+  test "an unusable SRV target does not fall back to the original A record" do
+    parent = self()
+
+    resolver =
+      resolver(
+        %{
+          {"voice.example.test", :naptr} => {:error, :nodata},
+          {"_sip._udp.voice.example.test", :srv} => [
+            srv(0, 0, 5080, "missing.example.test")
+          ],
+          {"_sip._tcp.voice.example.test", :srv} => {:error, :nodata},
+          {"missing.example.test", :a} => {:error, :nodata},
+          {"missing.example.test", :aaaa} => {:error, :nodata},
+          {"voice.example.test", :a} => [a({192, 0, 2, 70})],
+          {"voice.example.test", :aaaa} => {:error, :nodata}
+        },
+        parent
+      )
+
+    assert {:error, :no_route} =
+             Discovery.resolve("sip:600@voice.example.test", resolver: resolver)
+
+    assert_received {:query, "_sip._udp.voice.example.test", :srv}
+    assert_received {:query, "missing.example.test", :a}
+    refute_received {:query, "voice.example.test", :a}
+  end
+
+  test "absent SRV records still allow the original A fallback" do
+    parent = self()
+
+    resolver =
+      resolver(
+        %{
+          {"voice.example.test", :naptr} => {:error, :nodata},
+          {"_sip._udp.voice.example.test", :srv} => {:error, :nodata},
+          {"_sip._tcp.voice.example.test", :srv} => {:error, :nodata},
+          {"voice.example.test", :a} => [a({192, 0, 2, 71})],
+          {"voice.example.test", :aaaa} => {:error, :nodata}
+        },
+        parent
+      )
+
+    assert {:ok, [%{transport: :udp, port: 5060}]} =
+             Discovery.resolve("sip:600@voice.example.test", resolver: resolver)
+
+    assert_received {:query, "voice.example.test", :a}
+  end
+
+  test "an invalid fallback draw does not fall back to the original A record" do
+    parent = self()
+
+    resolver =
+      resolver(
+        %{
+          {"voice.example.test", :naptr} => {:error, :nodata},
+          {"_sip._udp.voice.example.test", :srv} => [srv(0, 0, 5060, "edge.example.test")],
+          {"_sip._tcp.voice.example.test", :srv} => {:error, :nodata},
+          {"edge.example.test", :a} => [a({192, 0, 2, 72})],
+          {"edge.example.test", :aaaa} => {:error, :nodata},
+          {"voice.example.test", :a} => [a({192, 0, 2, 73})],
+          {"voice.example.test", :aaaa} => {:error, :nodata}
+        },
+        parent
+      )
+
+    assert {:error, :no_route} =
+             Discovery.resolve("sip:600@voice.example.test",
+               resolver: resolver,
+               draw: fn _sum -> 4 end
+             )
+
+    refute_received {:query, "voice.example.test", :a}
+  end
+
+  test "a missing NAPTR SRV replacement does not crash an equal-order sibling" do
+    resolver =
+      resolver(%{
+        {"voice.example.test", :naptr} => [
+          naptr(10, 10, "SIP+D2U", "_sip._udp.missing.example.test"),
+          naptr(10, 20, "SIP+D2T", "_sip._tcp.voice.example.test")
+        ],
+        {"_sip._udp.missing.example.test", :srv} => {:error, :nxdomain},
+        {"_sip._tcp.voice.example.test", :srv} => [srv(0, 0, 5060, "tcp.example.test")],
+        {"tcp.example.test", :a} => [a({192, 0, 2, 80})],
+        {"tcp.example.test", :aaaa} => {:error, :nodata}
+      })
+
+    assert {:ok, [%{transport: :tcp, port: 5060}]} =
+             Discovery.resolve("sip:600@voice.example.test", resolver: resolver)
+  end
+
+  test "a bad UDP SRV target keeps a good TCP sibling" do
+    parent = self()
+
+    resolver =
+      resolver(
+        %{
+          {"voice.example.test", :naptr} => {:error, :nodata},
+          {"_sip._udp.voice.example.test", :srv} => [srv(0, 0, 5080, "missing.example.test")],
+          {"_sip._tcp.voice.example.test", :srv} => [srv(0, 0, 5060, "tcp.example.test")],
+          {"missing.example.test", :a} => {:error, :nodata},
+          {"missing.example.test", :aaaa} => {:error, :nodata},
+          {"tcp.example.test", :a} => [a({192, 0, 2, 81})],
+          {"tcp.example.test", :aaaa} => {:error, :nodata},
+          {"voice.example.test", :a} => [a({192, 0, 2, 82})],
+          {"voice.example.test", :aaaa} => {:error, :nodata}
+        },
+        parent
+      )
+
+    assert {:ok, [%{transport: :tcp}]} =
+             Discovery.resolve("sip:600@voice.example.test", resolver: resolver)
+
+    assert_received {:query, "_sip._udp.voice.example.test", :srv}
+    assert_received {:query, "_sip._tcp.voice.example.test", :srv}
+    refute_received {:query, "voice.example.test", :a}
+  end
+
+  test "a good UDP SRV target survives a bad TCP sibling" do
+    parent = self()
+
+    resolver =
+      resolver(
+        %{
+          {"voice.example.test", :naptr} => {:error, :nodata},
+          {"_sip._udp.voice.example.test", :srv} => [srv(0, 0, 5060, "udp.example.test")],
+          {"_sip._tcp.voice.example.test", :srv} => [srv(0, 0, 5080, "missing.example.test")],
+          {"udp.example.test", :a} => [a({192, 0, 2, 83})],
+          {"udp.example.test", :aaaa} => {:error, :nodata},
+          {"missing.example.test", :a} => {:error, :nodata},
+          {"missing.example.test", :aaaa} => {:error, :nodata},
+          {"voice.example.test", :a} => [a({192, 0, 2, 84})],
+          {"voice.example.test", :aaaa} => {:error, :nodata}
+        },
+        parent
+      )
+
+    assert {:ok, [%{transport: :udp}]} =
+             Discovery.resolve("sip:600@voice.example.test", resolver: resolver)
+
+    assert_received {:query, "_sip._udp.voice.example.test", :srv}
+    assert_received {:query, "_sip._tcp.voice.example.test", :srv}
+    refute_received {:query, "voice.example.test", :a}
+  end
+
   @spec resolver(map(), pid() | nil) :: Discovery.resolver()
   defp resolver(records, parent \\ nil) do
     fn name, type ->
