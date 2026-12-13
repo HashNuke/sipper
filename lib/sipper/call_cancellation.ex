@@ -1,0 +1,18 @@
+defmodule Sipper.CallCancellation do
+  @moduledoc false
+
+  @type cause :: :setup_timeout | :ring_timeout | :local
+  @type phase :: :calling | :proceeding | :cancelling
+  @type event :: :stop | :success | :terminated | :refused
+  @type action :: :wait | :cancel | :ack_bye | :cancelled | :final_acked
+
+  # RFC 3261 §§9.1, 13.2.2.4. Only INVITE responses enter this reducer.
+  # A final response to CANCEL never resolves the INVITE transaction.
+  @spec step(phase(), event(), cause()) :: {action(), cause()}
+  def step(:calling, :stop, cause), do: {:wait, cause}
+  def step(:proceeding, :stop, cause), do: {:cancel, cause}
+  def step(:cancelling, :stop, cause), do: {:wait, cause}
+  def step(_phase, :success, cause), do: {:ack_bye, cause}
+  def step(:cancelling, :terminated, cause), do: {:cancelled, cause}
+  def step(_phase, _final, cause), do: {:final_acked, cause}
+end

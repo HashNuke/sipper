@@ -1,0 +1,176 @@
+defmodule Sipper.Protocol.CallCancellationTest do
+  use ExUnit.Case, async: false
+
+  alias Sipper.Message
+  alias Sipper.TestLoopbackPeer, as: Peer
+
+  test "setup expiry waits for a provisional then CANCELs once and awaits INVITE 487" do
+    {ua, call, peer, invite} = dial(setup_timeout: 150)
+    assert_receive {:sipper_call, ^call, {:ending, :setup_timeout}}, 1_000
+    refute_receive {:sipper_call, ^call, {:ended, _, _}}, 50
+    refute_receive {:request, %{method: "CANCEL"}}, 50
+
+    ringing = response(invite, 180, "Ringing")
+    :ok = Peer.send_message(peer, ringing)
+    assert_receive {:request, %{method: "CANCEL"} = cancel}, 1_000
+    assert Message.top_via_branch(cancel) == Message.top_via_branch(invite)
+    :ok = Peer.send_message(peer, response(cancel, 200, "OK"))
+    :ok = Peer.send_message(peer, ringing)
+    refute_receive {:sipper_call, ^call, _}, 100
+    refute_receive {:request, %{method: "CANCEL"}}, 50
+
+    :ok = Peer.send_message(peer, response(invite, 487, "Request Terminated"))
+    assert_receive {:request, %{method: "ACK"} = ack}, 1_000
+    assert Message.top_via_branch(ack) == Message.top_via_branch(invite)
+    assert_receive {:sipper_call, ^call, {:ended, :setup_timeout, :cancelled}}, 1_000
+    refute_receive {:sipper_call, ^call, _}, 100
+    assert :ok = Sipper.close(ua)
+  end
+
+  test "a 200 crossing the ring deadline is ACKed and ended with BYE without connecting" do
+    {ua, call, peer, invite} = dial(setup_timeout: 1_000, ring_timeout: 100)
+    :ok = Peer.send_message(peer, response(invite, 180, "Ringing"))
+    assert_receive {:sipper_call, ^call, {:progress, _, 180}}, 1_000
+    assert_receive {:sipper_call, ^call, {:ending, :ring_timeout}}, 1_000
+    assert_receive {:request, %{method: "CANCEL"} = cancel}, 1_000
+    :ok = Peer.send_message(peer, response(cancel, 200, "OK"))
+
+    accepted =
+      invite
+      |> response(200, "OK")
+      |> Message.add("Contact", "<sip:600@127.0.0.1:#{peer.port}>")
+      |> Message.set_body("answer", "application/sdp")
+
+    :ok = Peer.send_message(peer, accepted)
+    assert_receive {:request, %{method: "ACK"} = ack}, 1_000
+    assert_receive {:request, %{method: "BYE"} = bye}, 1_000
+    assert Message.top_via_branch(ack) != Message.top_via_branch(invite)
+    :ok = Peer.send_message(peer, response(bye, 200, "OK"))
+    assert_receive {:sipper_call, ^call, {:ended, :ring_timeout, {:bye, :confirmed, _}}}, 1_000
+
+    :ok = Peer.send_message(peer, accepted)
+    assert_receive {:request, ^ack}, 1_000
+    refute_receive {:request, %{method: "BYE"}}, 100
+    refute_receive {:sipper_call, ^call, _}, 100
+    assert :ok = Sipper.close(ua)
+  end
+
+  test "the setup timer survives 183 and two ringing legs without restarting either timer" do
+    {ua, call, peer, invite} = dial(setup_timeout: 750, ring_timeout: 2_000)
+    setup = :sys.get_state(call.flow).setup_timer
+    assert is_reference(setup)
+    :ok = Peer.send_message(peer, response(invite, 183, "Session Progress"))
+    assert_receive {:sipper_call, ^call, {:progress, _, 183}}, 1_000
+    assert is_nil(:sys.get_state(call.flow).ring_timer)
+
+    first = response(invite, 180, "Ringing")
+    :ok = Peer.send_message(peer, first)
+    assert_receive {:sipper_call, ^call, {:progress, _, 180}}, 1_000
+    ring = :sys.get_state(call.flow).ring_timer
+    assert is_reference(ring)
+
+    second = Message.put_first(first, "To", Message.get(invite, "To") <> ";tag=second")
+    :ok = Peer.send_message(peer, second)
+    assert_receive {:sipper_call, ^call, {:progress, _, 180}}, 1_000
+    assert :sys.get_state(call.flow).setup_timer == setup
+    assert :sys.get_state(call.flow).ring_timer == ring
+    assert_receive {:sipper_call, ^call, {:ending, :setup_timeout}}, 1_000
+    assert_receive {:request, %{method: "CANCEL"} = cancel}, 1_000
+    :ok = Peer.send_message(peer, response(cancel, 200, "OK"))
+    :ok = Peer.send_message(peer, response(invite, 487, "Request Terminated"))
+    assert_receive {:sipper_call, ^call, {:ended, :setup_timeout, :cancelled}}, 1_000
+    assert Process.read_timer(ring) == false
+    refute_receive {:sipper_call, ^call, _}, 100
+    assert :ok = Sipper.close(ua)
+  end
+
+  test "a hung up early call ACKs a final without a premature CANCEL" do
+    {ua, call, peer, invite} = dial(setup_timeout: 1_000)
+    assert :ok = Sipper.hangup(ua, call)
+    assert :ok = Sipper.hangup(ua, call)
+    assert_receive {:sipper_call, ^call, {:ending, :local}}, 1_000
+    :ok = Peer.send_message(peer, response(invite, 486, "Busy Here"))
+    assert_receive {:request, %{method: "ACK"}}, 1_000
+    assert_receive {:sipper_call, ^call, {:ended, :local, :final_acked}}, 1_000
+    refute_receive {:request, %{method: "CANCEL"}}, 50
+    refute_receive {:sipper_call, ^call, _}, 100
+    assert :ok = Sipper.close(ua)
+  end
+
+  test "a late 401 after expiry is ACKed without retrying the ended operation" do
+    variable = "SIPPER_TEST_CANCEL_#{System.unique_integer([:positive])}"
+    System.put_env(variable, "fixture")
+    on_exit(fn -> System.delete_env(variable) end)
+
+    credential =
+      Sipper.Credential.new!(
+        scope: :origin,
+        realm: "lab",
+        username: "600",
+        service: "sip:127.0.0.1",
+        source: {:env, variable}
+      )
+
+    {ua, call, peer, invite} = dial([setup_timeout: 150], [credential])
+    assert_receive {:sipper_call, ^call, {:ending, :setup_timeout}}, 1_000
+
+    challenge =
+      invite
+      |> response(401, "Unauthorized")
+      |> Message.add("WWW-Authenticate", ~s(Digest realm="lab", nonce="abc", qop="auth"))
+
+    :ok = Peer.send_message(peer, challenge)
+    assert_receive {:request, %{method: "ACK"}}, 1_000
+    assert_receive {:sipper_call, ^call, {:ended, :setup_timeout, :final_acked}}, 1_000
+    assert Enum.count(Peer.requests(peer), &(&1.method == "INVITE")) == 1
+    assert :ok = Sipper.close(ua)
+  end
+
+  test "CANCEL 200 without an INVITE final stays unconfirmed at the cancellation bound" do
+    {ua, call, peer, invite} = dial(ring_timeout: 100)
+    :ok = Peer.send_message(peer, response(invite, 180, "Ringing"))
+    assert_receive {:sipper_call, ^call, {:progress, _, 180}}, 1_000
+    assert_receive {:sipper_call, ^call, {:ending, :ring_timeout}}, 1_000
+    assert_receive {:request, %{method: "CANCEL"} = cancel}, 1_000
+    :ok = Peer.send_message(peer, response(cancel, 200, "OK"))
+    refute_receive {:sipper_call, ^call, {:ended, _, _}}, 100
+
+    %{cancel_timer: timer} = :sys.get_state(call.flow)
+    assert Process.read_timer(timer) in 29_000..32_000
+    send(call.flow, {:timeout, make_ref(), :cancel_bound})
+    refute_receive {:sipper_call, ^call, {:ended, _, _}}, 50
+    send(call.flow, {:timeout, timer, :cancel_bound})
+
+    assert_receive {:sipper_call, ^call,
+                    {:ended, :ring_timeout, {:unconfirmed, %Sipper.Error{stage: :cancel}}}},
+                   1_000
+
+    refute_receive {:sipper_call, ^call, _}, 100
+    assert :ok = Sipper.close(ua)
+  end
+
+  @spec dial(keyword(), [Sipper.Credential.t()]) ::
+          {pid(), Sipper.Call.t(), Peer.t(), Message.t()}
+  defp dial(opts, credentials \\ []) do
+    owner = self()
+
+    peer =
+      Peer.start(fn request ->
+        send(owner, {:request, request})
+        nil
+      end)
+
+    account = [aor: "sip:600@127.0.0.1", next_hop: {peer.ip, peer.port}, credentials: credentials]
+    {:ok, ua} = Sipper.start_link(account: account)
+    {:ok, call} = Sipper.call(ua, "sip:600@127.0.0.1", [offer: "offer"] ++ opts)
+    assert_receive {:request, %{method: "INVITE"} = invite}, 1_000
+    {ua, call, peer, invite}
+  end
+
+  @spec response(Message.t(), pos_integer(), binary()) :: Message.t()
+  defp response(request, status, reason) do
+    to = Message.get(request, "To")
+    tagged = if String.contains?(to, "tag="), do: to, else: to <> ";tag=remote"
+    request |> Message.response(status, reason) |> Message.put_first("To", tagged)
+  end
+end

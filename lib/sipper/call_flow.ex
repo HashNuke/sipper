@@ -5,7 +5,7 @@ defmodule Sipper.CallFlow do
 
   use GenServer
 
-  alias Sipper.{Dialog, Endpoint, Error, Message}
+  alias Sipper.{CallCancellation, Dialog, Endpoint, Error, Message}
 
   @type phase :: :calling | :confirmed | :ending | :ended
   @type reliable :: :disabled | :supported | :required
@@ -47,6 +47,8 @@ defmodule Sipper.CallFlow do
           ring_timeout: pos_integer() | :infinity,
           setup_timer: reference() | nil,
           ring_timer: reference() | nil,
+          cancel_timer: reference() | nil,
+          cancel_cause: CallCancellation.cause() | nil,
           ring_started?: boolean()
         }
 
@@ -78,6 +80,8 @@ defmodule Sipper.CallFlow do
             ring_timeout: :infinity,
             setup_timer: nil,
             ring_timer: nil,
+            cancel_timer: nil,
+            cancel_cause: nil,
             ring_started?: false
 
   @spec start(map()) :: GenServer.on_start()
@@ -99,7 +103,7 @@ defmodule Sipper.CallFlow do
   def refer(flow, target), do: GenServer.call(flow, {:refer, target})
 
   @impl true
-  @spec init(map()) :: {:ok, t()} | {:stop, Error.t()}
+  @spec init(map()) :: {:ok, t(), {:continue, :start}}
   def init(config) do
     state = struct(__MODULE__, config)
     state = schedule_setup(state)
@@ -130,8 +134,7 @@ defmodule Sipper.CallFlow do
   end
 
   def handle_call(:hangup, _from, %{phase: :calling} = state) do
-    _ = Endpoint.cancel(state.endpoint, state.invite_ref)
-    {:reply, :ok, finish(state, :local, :cancelled)}
+    {:reply, :ok, begin_cancel(state, :local)}
   end
 
   def handle_call(:hangup, _from, state), do: {:reply, :ok, state}
@@ -250,14 +253,22 @@ defmodule Sipper.CallFlow do
     {:noreply, finish(state, :remote, :remote_bye)}
   end
 
-  def handle_info({:call_deadline, _kind}, %{phase: phase} = state)
-      when phase in [:confirmed, :ended],
-      do: {:noreply, state}
-
-  def handle_info({:call_deadline, kind}, state) do
+  def handle_info({:call_deadline, kind}, %{phase: :calling} = state)
+      when kind in [:setup, :ring] do
     cause = if kind == :ring, do: :ring_timeout, else: :setup_timeout
-    state = if state.phase == :calling and state.invite_ref, do: abort_invite(state), else: state
-    {:noreply, finish(state, cause, :cancelled)}
+    {:noreply, begin_cancel(state, cause)}
+  end
+
+  def handle_info({:timeout, timer, :cancel_bound}, %{cancel_timer: timer} = state)
+      when is_reference(timer) do
+    case Endpoint.expire_cancel(state.endpoint, state.invite_ref) do
+      :expired ->
+        error = Error.new(:protocol, :cancel, summary: "INVITE final missing after CANCEL")
+        {:noreply, finish(state, state.cancel_cause, {:unconfirmed, error}, state.invite_ref)}
+
+      :final ->
+        {:noreply, state}
+    end
   end
 
   def handle_info(_message, state), do: {:noreply, state}
@@ -414,6 +425,37 @@ defmodule Sipper.CallFlow do
   end
 
   @spec handle_transaction(reference(), map(), term(), t()) :: {:noreply, t()}
+  defp handle_transaction(
+         ref,
+         %{kind: :invite},
+         {:response, response},
+         %{cancel_cause: cause} = state
+       )
+       when not is_nil(cause) do
+    {:noreply, cancelled_response(state, ref, response)}
+  end
+
+  defp handle_transaction(
+         ref,
+         %{kind: :invite},
+         {:timeout, reason},
+         %{cancel_cause: cause} = state
+       )
+       when not is_nil(cause) do
+    error = Error.new(timer_kind(reason), :invite)
+    {:noreply, finish(state, cause, {:unconfirmed, error}, ref)}
+  end
+
+  defp handle_transaction(
+         ref,
+         %{kind: :invite},
+         {:transport_error, _reason},
+         %{cancel_cause: cause} = state
+       )
+       when not is_nil(cause) do
+    {:noreply, finish(state, cause, {:unconfirmed, Error.new(:transport, :invite)}, ref)}
+  end
+
   defp handle_transaction(ref, %{kind: :invite} = pending, {:response, response}, state) do
     {:noreply, handle_invite_response(ref, pending, response, state)}
   end
@@ -938,11 +980,76 @@ defmodule Sipper.CallFlow do
   @spec emit_transfer(t(), term()) :: t()
   defp emit_transfer(state, event), do: emit(state, {:transfer, event})
 
-  @spec finish(t(), term(), term(), reference() | nil) :: t()
-  @spec abort_invite(t()) :: t()
-  defp abort_invite(state) do
-    _ = Sipper.Endpoint.abort(state.endpoint, state.invite_ref)
-    state
+  @spec begin_cancel(t(), CallCancellation.cause()) :: t()
+  defp begin_cancel(state, cause) do
+    state = state |> cancel_deadlines() |> emit_ending(cause)
+    continue_cancel(%{state | phase: :ending, cancel_cause: cause})
+  end
+
+  # RFC 3261 §9.1. Timer B still bounds Calling. Once CANCEL is sent,
+  # bound waiting for the INVITE final even if CANCEL itself gets a 200.
+  @spec continue_cancel(t()) :: t()
+  defp continue_cancel(state) do
+    case Endpoint.prepare_cancel(state.endpoint, state.invite_ref) do
+      :final ->
+        state
+
+      {:ok, phase, t1} ->
+        phase = if state.cancel_timer, do: :cancelling, else: phase
+
+        case CallCancellation.step(phase, :stop, state.cancel_cause) do
+          {:wait, _cause} ->
+            state
+
+          {:cancel, _cause} ->
+            send_cancel(state, t1)
+        end
+    end
+  end
+
+  @spec send_cancel(t(), pos_integer()) :: t()
+  defp send_cancel(state, t1) do
+    case Endpoint.cancel(state.endpoint, state.invite_ref) do
+      {:error, :final_response_received} -> state
+      _result -> %{state | cancel_timer: :erlang.start_timer(64 * t1, self(), :cancel_bound)}
+    end
+  end
+
+  @spec cancelled_response(t(), reference(), Message.t()) :: t()
+  defp cancelled_response(state, _ref, %{status: status}) when status < 200,
+    do: continue_cancel(state)
+
+  defp cancelled_response(state, ref, response) do
+    event =
+      cond do
+        response.status < 300 -> :success
+        response.status == 487 -> :terminated
+        true -> :refused
+      end
+
+    phase = if state.cancel_timer, do: :cancelling, else: :calling
+    state = retire_cancel_timer(state)
+
+    case CallCancellation.step(phase, event, state.cancel_cause) do
+      {:ack_bye, cause} ->
+        case Endpoint.ack(state.endpoint, ref, response, []) do
+          {:ok, %{dialog: dialog}} ->
+            {:noreply, state} = send_bye(%{drop_pending(state, ref) | dialog: dialog}, cause)
+            state
+
+          {:error, _reason} ->
+            finish(state, cause, {:unconfirmed, Error.new(:ack_failed, :ack)}, ref)
+        end
+
+      {cleanup, cause} ->
+        finish(state, cause, cleanup, ref)
+    end
+  end
+
+  @spec retire_cancel_timer(t()) :: t()
+  defp retire_cancel_timer(state) do
+    if state.cancel_timer, do: Process.cancel_timer(state.cancel_timer)
+    %{state | cancel_timer: nil}
   end
 
   @spec cancel_deadlines(t()) :: t()
@@ -952,8 +1059,14 @@ defmodule Sipper.CallFlow do
     %{state | setup_timer: nil, ring_timer: nil}
   end
 
-  defp finish(state, cause, cleanup, ref \\ nil) do
-    state = cancel_deadlines(state)
+  @spec finish(t(), term(), term(), reference() | nil) :: t()
+  defp finish(state, cause, cleanup, ref \\ nil)
+
+  defp finish(%{phase: :ended} = state, _cause, _cleanup, _ref), do: state
+
+  defp finish(state, cause, cleanup, ref) do
+    state = state |> cancel_deadlines() |> retire_cancel_timer()
+    cause = state.cancel_cause || cause
     state = emit_ending(state, cause)
     send(state.owner, {:sipper_call, state.call, {:ended, cause, cleanup}})
     state = %{state | phase: :ended}

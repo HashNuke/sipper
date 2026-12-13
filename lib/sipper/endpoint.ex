@@ -110,6 +110,15 @@ defmodule Sipper.Endpoint do
   end
 
   @doc false
+  @spec prepare_cancel(GenServer.server(), reference()) ::
+          {:ok, :calling | :proceeding, pos_integer()} | :final
+  def prepare_cancel(endpoint, ref), do: GenServer.call(endpoint, {:prepare_cancel, ref})
+
+  @doc false
+  @spec expire_cancel(GenServer.server(), reference()) :: :expired | :final
+  def expire_cancel(endpoint, ref), do: GenServer.call(endpoint, {:expire_cancel, ref})
+
+  @doc false
   @spec abort(GenServer.server(), reference()) :: :ok
   def abort(endpoint, ref) do
     GenServer.call(endpoint, {:abort, ref}, 5_000)
@@ -351,6 +360,37 @@ defmodule Sipper.Endpoint do
   def handle_call({:cancel, invite_ref}, _from, state) do
     {reply, state} = cancel_transaction(state, invite_ref)
     {:reply, reply, state}
+  end
+
+  # Freeze fresh authentication attempts while leaving this transaction
+  # alive for the first provisional, its final response and ACK processing.
+  def handle_call({:prepare_cancel, ref}, _from, state) do
+    case state.by_ref[ref] do
+      %{tx: %{kind: :client_invite, state: phase} = tx} = record
+      when phase in [:calling, :proceeding] ->
+        record = %{record | auth: nil}
+        {:reply, {:ok, phase, tx.t1}, store_invite(state, record)}
+
+      _other ->
+        {:reply, :final, state}
+    end
+  end
+
+  # Serialize expiry against the INVITE final. Do not remove a record
+  # after its 2xx has entered Accepted but before the flow receives it.
+  def handle_call({:expire_cancel, ref}, _from, state) do
+    case state.by_ref[ref] do
+      %{tx: %{kind: :client_invite, state: :proceeding, branch: branch}, auth: nil} ->
+        {:reply, :expired,
+         %{
+           state
+           | transactions: Map.delete(state.transactions, {branch, "INVITE"}),
+             by_ref: Map.delete(state.by_ref, ref)
+         }}
+
+      _other ->
+        {:reply, :final, state}
+    end
   end
 
   def handle_call({:abort, ref}, _from, state) do
@@ -1296,8 +1336,12 @@ defmodule Sipper.Endpoint do
 
   @spec mark_cancel_sent(t(), map(), reference()) :: t()
   defp mark_cancel_sent(state, record, cancel_ref) do
+    store_invite(state, %{record | cancel_ref: cancel_ref})
+  end
+
+  @spec store_invite(t(), map()) :: t()
+  defp store_invite(state, record) do
     key = {record.tx.branch, record.request.method}
-    record = %{record | cancel_ref: cancel_ref}
 
     %{
       state
