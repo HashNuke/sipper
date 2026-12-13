@@ -13,6 +13,33 @@ defmodule Sipper.Integration.AsteriskTest do
 
   @moduletag :asterisk
 
+  test "managed OPTIONS authenticates equivalent IPv6 service names over a fixed hop" do
+    env = env()
+    {:ok, ip} = :inet.parse_strict_address(String.to_charlist(env.host))
+
+    credential =
+      Sipper.Credential.new!(
+        scope: :origin,
+        realm: "asterisk",
+        username: env.user,
+        service: "sip:[0:0:0:0:0:0:0:1]",
+        source: {:env, "SIPPER_ASTERISK_PASSWORD"}
+      )
+
+    {:ok, ua} =
+      Sipper.start_link(
+        account: [
+          aor: "sip:#{env.user}@#{env.host}:#{env.port}",
+          next_hop: {ip, String.to_integer(env.port)},
+          credentials: [credential]
+        ]
+      )
+
+    assert {:ok, probe} = Sipper.options(ua, "sip:600@[::1]")
+    assert_receive {:sipper_options, ^probe, {:ok, 200}}, 3_000
+    assert :ok = Sipper.close(ua)
+  end
+
   test "OPTIONS to the lab extension receives a Digest challenge" do
     env = env()
     {:ok, client} = Client.start_link(ip: {127, 0, 0, 1})
