@@ -680,6 +680,20 @@ defmodule Sipper.CallFlow do
   end
 
   @spec handle_invite_success(reference(), Message.t(), t()) :: t()
+  defp handle_invite_success(ref, response, %{phase: phase} = state)
+       when phase in [:confirmed, :ending, :ended] do
+    _ = Endpoint.ack(state.endpoint, state.invite_ref, response, [])
+
+    state =
+      if phase == :confirmed and Message.to_tag(response) != state.dialog.remote_tag do
+        bye_loser(state, response)
+      else
+        state
+      end
+
+    drop_pending(state, ref)
+  end
+
   defp handle_invite_success(ref, response, state) do
     case Endpoint.ack(state.endpoint, state.invite_ref, response, []) do
       {:ok, %{dialog: dialog}} ->
@@ -709,6 +723,13 @@ defmodule Sipper.CallFlow do
           ref
         )
     end
+  end
+
+  @spec bye_loser(t(), Message.t()) :: t()
+  defp bye_loser(state, response) do
+    dialog = Dialog.from_response(state.invite, response)
+    _ = Endpoint.bye(state.endpoint, dialog, credentials: state.opts[:credentials] || [])
+    state
   end
 
   @spec handle_change_response(reference(), map(), Message.t(), t()) :: t()
