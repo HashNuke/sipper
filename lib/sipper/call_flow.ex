@@ -250,7 +250,9 @@ defmodule Sipper.CallFlow do
     {:noreply, finish(state, :remote, :remote_bye)}
   end
 
-  def handle_info({:call_deadline, _kind}, %{phase: :ended} = state), do: {:noreply, state}
+  def handle_info({:call_deadline, _kind}, %{phase: phase} = state)
+      when phase in [:confirmed, :ended],
+      do: {:noreply, state}
 
   def handle_info({:call_deadline, kind}, state) do
     cause = if kind == :ring, do: :ring_timeout, else: :setup_timeout
