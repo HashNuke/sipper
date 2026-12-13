@@ -97,7 +97,7 @@ defmodule Sipper.Discovery do
   def select_naptr_order(naptrs) do
     naptrs
     |> Enum.reduce([], &merge_naptr/2)
-    |> Enum.sort_by(& &1.preference)
+    |> Enum.sort_by(&naptr_preference_key/1)
   end
 
   @spec merge_naptr(naptr(), [naptr()]) :: [naptr()]
@@ -126,6 +126,19 @@ defmodule Sipper.Discovery do
   @doc false
   @spec socket_key(candidate()) :: {transport(), :inet.ip_address(), :inet.port_number()}
   def socket_key(candidate), do: {candidate.transport, candidate.address, candidate.port}
+
+  @doc false
+  @spec socket_step(boolean(), tuple(), candidate()) :: {:emit, tuple(), candidate()} | :skip
+  def socket_step(false, key, candidate), do: {:emit, key, candidate}
+  def socket_step(true, _key, _candidate), do: :skip
+
+  @doc false
+  @spec srv_priority_before?(srv(), srv()) :: boolean()
+  def srv_priority_before?(left, right), do: left.priority <= right.priority
+
+  @doc false
+  @spec naptr_preference_key(naptr()) :: non_neg_integer()
+  def naptr_preference_key(naptr), do: naptr.preference
 
   @doc false
   @spec first_socket_use?(boolean()) :: boolean()
@@ -352,10 +365,9 @@ defmodule Sipper.Discovery do
   defp first_socket(candidate, {acc, seen}) do
     key = socket_key(candidate)
 
-    if first_socket_use?(MapSet.member?(seen, key)) do
-      {[candidate | acc], MapSet.put(seen, key)}
-    else
-      {acc, seen}
+    case socket_step(MapSet.member?(seen, key), key, candidate) do
+      {:emit, key, candidate} -> {[candidate | acc], MapSet.put(seen, key)}
+      :skip -> {acc, seen}
     end
   end
 

@@ -122,6 +122,105 @@ defmodule Sipper.Laws.DiscoveryTest do
     )
   end
 
+  # API-001 selection decisions from the reviewed proof requirements.
+  laws "selection arithmetic" do
+    law(destination_identity(transport, addr, port, name, ttl, secure),
+      ensures:
+        Discovery.socket_key(%{
+          transport: transport,
+          address: addr,
+          port: port,
+          host: name,
+          ttl: ttl,
+          secure?: secure
+        }) == {transport, addr, port},
+      proof: ~LEAN"""
+      simp [«destination_identity:ensures/6», Elixir.Sipper.Discovery.«socket_key/1»,
+        Lynx.Term.getMapKeys_single, Lynx.Term.mapLookup, List.find?]
+      """
+    )
+
+    law(naptr_rank(order, best),
+      requires: is_integer(order) and is_integer(best),
+      ensures:
+        Discovery.naptr_order_decision(order, best) ==
+          if(order < best, do: :replace, else: if(order == best, do: :retain, else: :exclude)),
+      proof: ~LEAN"""
+      simp only [«naptr_rank:requires/2», Lynx.Term.true, Lynx.Except.andAlso_eq_true] at requires
+      cases order <;> simp [Erlang.erlang.«is_integer/1», Lynx.Term.true, Lynx.Term.false] at requires
+      cases best <;> simp at requires
+      simp [«naptr_rank:ensures/2», Elixir.Sipper.Discovery.«naptr_order_decision/2»,
+        Erlang.erlang.«</2», Erlang.erlang.«==/2»]
+      split <;> simp_all
+      split <;> simp_all
+      """
+    )
+
+    law(admitted_draw(d, total),
+      requires: is_integer(d) and is_integer(total),
+      ensures: Discovery.valid_draw?(d, total) == (d >= 0 and d <= total),
+      proof: ~LEAN"""
+      simp only [«admitted_draw:requires/2», Lynx.Term.true, Lynx.Except.andAlso_eq_true] at requires
+      cases d <;> simp [Erlang.erlang.«is_integer/1», Lynx.Term.true, Lynx.Term.false] at requires
+      cases total <;> simp at requires
+      simp [«admitted_draw:ensures/2», Elixir.Sipper.Discovery.«valid_draw?/2»,
+        Erlang.erlang.«==/2», Erlang.erlang.«=</2», Erlang.erlang.«>=/2»]
+      split <;> simp_all
+      """
+    )
+
+    law(weight_hit(r, w, d),
+      requires: is_integer(r) and is_integer(w) and is_integer(d),
+      ensures: Discovery.srv_weight_selected?(r, w, d) == r + w >= d,
+      proof: ~LEAN"""
+      simp only [«weight_hit:requires/3», Lynx.Term.true, Lynx.Except.andAlso_eq_true] at requires
+      cases r <;> simp [Erlang.erlang.«is_integer/1», Lynx.Term.true, Lynx.Term.false] at requires
+      cases w <;> simp at requires
+      cases d <;> simp at requires
+      simp [«weight_hit:ensures/3», Elixir.Sipper.Discovery.«srv_weight_selected?/3»,
+        Erlang.erlang.«==/2», Erlang.erlang.«>=/2»]
+      """
+    )
+
+    law(priority_is_ordering_key(a, b),
+      requires: is_integer(a) and is_integer(b),
+      ensures: Discovery.srv_priority_before?(%{priority: a}, %{priority: b}) == a <= b,
+      proof: ~LEAN"""
+      simp only [«priority_is_ordering_key:requires/2», Lynx.Term.true,
+        Lynx.Except.andAlso_eq_true] at requires
+      cases a <;> simp [Erlang.erlang.«is_integer/1», Lynx.Term.true, Lynx.Term.false] at requires
+      cases b <;> simp at requires
+      simp [«priority_is_ordering_key:ensures/2»,
+        Elixir.Sipper.Discovery.«srv_priority_before?/2», Erlang.erlang.«=</2»,
+        Lynx.Term.getMapKeys_single, Lynx.Term.mapLookup, List.find?, Erlang.erlang.«==/2»]
+      """
+    )
+
+    law(preference_is_ordering_key(preference),
+      ensures: Discovery.naptr_preference_key(%{preference: preference}) == preference,
+      proof: ~LEAN"""
+      simp [«preference_is_ordering_key:ensures/1»,
+        Elixir.Sipper.Discovery.«naptr_preference_key/1»,
+        Lynx.Term.getMapKeys_single, Lynx.Term.mapLookup, List.find?]
+      """
+    )
+
+    law(unseen_socket_emits_the_candidate(key, candidate),
+      ensures: Discovery.socket_step(false, key, candidate) == {:emit, key, candidate},
+      proof: ~LEAN"""
+      simp [«unseen_socket_emits_the_candidate:ensures/2»,
+        Elixir.Sipper.Discovery.«socket_step/3»]
+      """
+    )
+
+    law(seen_socket_is_skipped(key, candidate),
+      ensures: Discovery.socket_step(true, key, candidate) == :skip,
+      proof: ~LEAN"""
+      simp [«seen_socket_is_skipped:ensures/2», Elixir.Sipper.Discovery.«socket_step/3»]
+      """
+    )
+  end
+
   # Single-value boundaries verified as examples, as Lynx recommends for
   # zero-variable laws. The universal branches remain Lean laws above.
   describe "documented failure boundaries" do
