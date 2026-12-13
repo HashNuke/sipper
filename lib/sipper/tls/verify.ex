@@ -4,14 +4,11 @@ defmodule Sipper.TLS.Verify do
   # certificate after chain validation. The built-in hostname match is disabled
   # by the caller so RFC 5922 URI identities and the no-wildcard rule apply.
 
-  @behaviour :ssl_tls
-
   alias Sipper.TLS.Identity
 
-  @impl true
   @spec verify_fun(binary() | :undefined, term(), binary()) ::
           {:valid, binary()} | {:fail, :tls_identity} | {:unknown, binary()}
-  def verify_fun(cert, {:bad_cert, reason}, reference), do: {:fail, reason}
+  def verify_fun(_cert, {:bad_cert, reason}, _reference), do: {:fail, reason}
   def verify_fun(_cert, {:extension, _extension}, reference), do: {:unknown, reference}
   def verify_fun(_cert, :valid, reference), do: {:valid, reference}
 
@@ -22,11 +19,10 @@ defmodule Sipper.TLS.Verify do
     end
   end
 
-  def verify_fun(_cert, event, reference) do
+  def verify_fun(_cert, _event, reference) do
     {:unknown, reference}
   end
 
-  @impl true
   @spec code_change(term(), binary(), term()) :: {:ok, binary()}
   def code_change(_old_vsn, reference, _extra), do: {:ok, reference}
 end

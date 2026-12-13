@@ -4,7 +4,6 @@ defmodule Sipper.Endpoint do
 
   alias Sipper.{Dialog, Message, Transaction, URI}
   alias Sipper.Transport.UDP, as: UDPTransport
-  alias Sipper.TLS.Identity
 
   @opaque t :: %__MODULE__{}
 
@@ -445,7 +444,7 @@ defmodule Sipper.Endpoint do
 
   def handle_info(_message, state), do: {:noreply, state}
 
-  @spec message_destination(Sipper.Message.t(), keyword()) ::
+  @spec message_destination(t(), Sipper.Message.t(), keyword()) ::
           {:ok, {:inet.ip_address(), :inet.port_number()}} | {:error, atom()}
   @spec ensure_transport(t(), {:inet.ip_address(), :inet.port_number()}, keyword()) ::
           {:ok, t()} | {:error, term()}
@@ -593,7 +592,7 @@ defmodule Sipper.Endpoint do
         ) ::
           {:reply, {:ok, map()} | {:error, term()}, t()}
   defp cached_ack_reply(state, dialog, {ack, destination}) do
-    case ensure_transport(state, destination) do
+    case ensure_transport(state, destination, []) do
       {:ok, state} ->
         case send_datagram(state, destination, ack) do
           :ok -> {:reply, {:ok, %{dialog: dialog, ack: ack}}, state}
@@ -635,7 +634,7 @@ defmodule Sipper.Endpoint do
 
     case resolve_uri(route_target) do
       {:ok, destination} ->
-        case ensure_transport(state, destination) do
+        case ensure_transport(state, destination, opts) do
           {:ok, state} -> send_built_ack(state, destination, ack, dialog, key)
           {:error, reason} -> {{:error, reason}, state}
         end
@@ -1798,16 +1797,23 @@ defmodule Sipper.Endpoint do
 
   @spec tcp_peer(port()) :: {:inet.ip_address(), :inet.port_number()}
   defp tcp_peer(socket) do
-    case :ssl.peername(socket) do
+    case safe_peername(:inet, socket) do
       {:ok, peer} ->
         peer
 
       _other ->
-        case :inet.peername(socket) do
+        case safe_peername(:ssl, socket) do
           {:ok, peer} -> peer
           _ -> {{127, 0, 0, 1}, 0}
         end
     end
+  end
+
+  @spec safe_peername(:inet | :ssl, port() | :ssl.sslsocket()) :: {:ok, term()} | {:error, term()}
+  defp safe_peername(mod, socket) do
+    mod.peername(socket)
+  rescue
+    _error -> {:error, :unsupported_socket}
   end
 
   @spec format_host(:inet.ip_address() | binary()) :: binary()

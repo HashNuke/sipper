@@ -208,7 +208,7 @@ defmodule Sipper.Account do
         t2: config.t2,
         t4: config.t4
       ] ++
-        Keyword.take(config, [:tls, :tls_reference, :tls_listen])
+        (config |> Map.take([:tls, :tls_reference, :tls_listen]) |> Map.to_list())
 
     case Endpoint.start_link(endpoint_opts) do
       {:ok, endpoint} -> {:ok, endpoint}
