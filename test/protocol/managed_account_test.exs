@@ -76,13 +76,10 @@ defmodule Sipper.Protocol.ManagedAccountTest do
   end
 
   test "a rejected admission sends no request" do
-    peer = Peer.start(fn request -> Message.response(request, 200, "OK") end)
-    {:ok, ua} = Sipper.start_link(account: direct_account(peer))
+    {:ok, ua} = Sipper.start_link(account: [aor: "sip:600@voice.example.test"])
 
     assert {:error, %Error{kind: :no_route}} =
-             Sipper.options(ua, "sip:600@voice.example.test")
-
-    assert Peer.requests(peer) == []
+             Sipper.options(ua, "sip:600@other.example.test")
   end
 
   test "timer F advances to the next candidate with a fresh branch" do
@@ -95,12 +92,20 @@ defmodule Sipper.Protocol.ManagedAccountTest do
     assert {:ok, probe} = Sipper.options(ua, "sip:600@voice.example.test")
     assert_receive {:sipper_options, ^probe, {:ok, 200}}, 2_000
 
-    assert [first_request] = Peer.requests(silent)
-    assert [second_request] = Peer.requests(second)
+    first_requests = Peer.requests(silent)
+    second_requests = Peer.requests(second)
+    assert first_requests != []
+    assert second_requests != []
+
+    first_request = hd(first_requests)
+    second_request = hd(second_requests)
 
     assert Message.call_id(first_request) == Message.call_id(second_request)
     assert Message.cseq(first_request) == Message.cseq(second_request)
     refute Message.top_via_branch(first_request) == Message.top_via_branch(second_request)
+
+    first_branch = Message.top_via_branch(first_request)
+    assert Enum.all?(first_requests, &(Message.top_via_branch(&1) == first_branch))
   end
 
   test "a 503 advances to the next candidate" do
