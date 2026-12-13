@@ -159,12 +159,46 @@ defmodule Sipper.Discovery do
       timeout = min(@question_timeout_ms, remaining)
 
       case Task.yield(task, timeout) || Task.shutdown(task, :brutal_kill) do
-        {:ok, result} -> result
+        {:ok, result} -> validate_answer(result)
         {:exit, _reason} -> {:error, :temporary}
         nil -> {:error, :temporary}
       end
     end
   end
+
+  @spec validate_answer(term()) :: term()
+  defp validate_answer({:ok, records}) when is_list(records) do
+    if Enum.all?(records, &valid_record?/1), do: {:ok, records}, else: {:error, :temporary}
+  end
+
+  defp validate_answer(result), do: result
+
+  @spec valid_record?(term()) :: boolean()
+  defp valid_record?(%{type: :a, address: address, ttl: ttl}) do
+    valid_ttl?(ttl) and tuple_size(address) == 4 and
+      Enum.all?(Tuple.to_list(address), &(&1 in 0..255))
+  end
+
+  defp valid_record?(%{type: :aaaa, address: address, ttl: ttl}) do
+    valid_ttl?(ttl) and tuple_size(address) == 8 and
+      Enum.all?(Tuple.to_list(address), &(&1 in 0..65_535))
+  end
+
+  defp valid_record?(%{type: :srv, priority: p, weight: w, port: port, target: target, ttl: ttl}) do
+    valid_ttl?(ttl) and is_integer(p) and p >= 0 and is_integer(w) and w >= 0 and
+      is_integer(port) and port in 1..65_535 and is_binary(target) and target != ""
+  end
+
+  defp valid_record?(%{type: :naptr, ttl: ttl} = naptr) do
+    valid_ttl?(ttl) and is_integer(naptr.order) and naptr.order >= 0 and
+      is_integer(naptr.preference) and naptr.preference >= 0 and is_binary(naptr.services) and
+      is_binary(naptr.regexp) and is_binary(naptr.replacement)
+  end
+
+  defp valid_record?(_record), do: false
+
+  @spec valid_ttl?(term()) :: boolean()
+  defp valid_ttl?(ttl), do: is_integer(ttl) and ttl >= 0
 
   @spec resolution_deadline(keyword()) :: integer()
   defp resolution_deadline(opts) do

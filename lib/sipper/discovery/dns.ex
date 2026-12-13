@@ -37,8 +37,8 @@ defmodule Sipper.Discovery.DNS do
       |> Keyword.put_new(:usevc, usevc)
 
     case :inet_res.resolve(String.to_charlist(name), :in, type, query_opts) do
-      {:ok, {:dns_rec, _header, _questions, answers, _authority, _additional}} ->
-        answer_records(name, type, answers)
+      {:ok, {:dns_rec, _header, _questions, answers, _authority, additional}} ->
+        answer_records(name, type, answers ++ additional)
 
       {:error, :nxdomain} ->
         {:error, :nxdomain}

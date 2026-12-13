@@ -853,6 +853,34 @@ defmodule Sipper.Protocol.SIPServerDiscoveryTest do
     refute_received {:query, "voice.example.test", :a}
   end
 
+  test "invalid address octets or negative TTLs fail closed as dns_unavailable" do
+    invalid_a =
+      resolver(%{
+        {"voice.example.test", :naptr} => {:error, :nodata},
+        {"_sip._udp.voice.example.test", :srv} => [srv(0, 0, 5060, "edge.example.test")],
+        {"_sip._tcp.voice.example.test", :srv} => {:error, :nodata},
+        {"edge.example.test", :a} => [
+          %{type: :a, address: {999, 0, 0, 1}, ttl: 60}
+        ],
+        {"edge.example.test", :aaaa} => {:error, :nodata}
+      })
+
+    assert {:error, :dns_unavailable} =
+             Discovery.resolve("sip:600@voice.example.test", resolver: invalid_a)
+
+    invalid_ttl =
+      resolver(%{
+        {"voice.example.test", :naptr} => {:error, :nodata},
+        {"_sip._udp.voice.example.test", :srv} => [srv(0, 0, 5060, "edge.example.test")],
+        {"_sip._tcp.voice.example.test", :srv} => {:error, :nodata},
+        {"edge.example.test", :a} => [%{type: :a, address: {192, 0, 2, 1}, ttl: -1}],
+        {"edge.example.test", :aaaa} => {:error, :nodata}
+      })
+
+    assert {:error, :dns_unavailable} =
+             Discovery.resolve("sip:600@voice.example.test", resolver: invalid_ttl)
+  end
+
   @spec resolver(map(), pid() | nil) :: Discovery.resolver()
   defp resolver(records, parent \\ nil) do
     fn name, type ->

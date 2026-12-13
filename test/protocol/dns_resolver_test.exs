@@ -96,6 +96,26 @@ defmodule Sipper.Protocol.DNSResolverTest do
            ]
   end
 
+  test "an authorized alias answer uses the target address in one lookup" do
+    {:ok, server} =
+      Sipper.Test.DNS.start_link(
+        %{
+          {"voice.example.test", :cname} => [{:cname, "edge.example.test"}]
+        },
+        extra: [
+          {"voice.example.test", :cname, {:cname, "edge.example.test"}},
+          {"edge.example.test", :a, {:a, {127, 0, 0, 1}}}
+        ]
+      )
+
+    resolver = DNS.resolver(nameservers: [Sipper.Test.DNS.address(server)], timeout: 500)
+
+    assert {:ok, [%{address: {127, 0, 0, 1}, port: 5060}]} =
+             Discovery.resolve("sip:600@voice.example.test", resolver: resolver)
+
+    assert Enum.count(Sipper.Test.DNS.queries(server), fn {_name, type} -> type == :a end) == 1
+  end
+
   test "an unknown name is nxdomain" do
     {:ok, server} = Sipper.Test.DNS.start_link(%{})
 
