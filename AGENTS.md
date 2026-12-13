@@ -3,6 +3,20 @@
 The project folder in the shared notes repository is `sipper` (`~/notes/sipper/`).
 Follow `~/notes/AGENTS.md` for labnotes, milestones and internal documentation.
 
+## Protocol decisions
+
+- Start from `~/notes/sipper/milestones/index.md`. On every addition, fix or
+  change to SIP behavior, read the controlling RFC sections, applicable updates,
+  replacements and verified errata. Cite them in the change or milestone.
+  Keep one milestone per protocol document and reuse it across roles.
+- Follow `~/notes/sipper/docs/verification.md`. Check client behavior against
+  independent servers and server behavior against independent clients. Separate
+  permitted variation from a peer defect or a Sipper bug.
+- Reproduce peer quirks with a sanitized trace and versioned regression fixture.
+  Prefer negotiation. Keep necessary exceptions explicit and scoped to the peer,
+  role and direction. Test the default and an unaffected peer too. Preserve
+  framing, authentication, privacy and resource limits. Record a removal trigger.
+
 ## Development loop
 
 - Use the versions in `.tool-versions` and `lean-toolchain`. Install Elan and run
