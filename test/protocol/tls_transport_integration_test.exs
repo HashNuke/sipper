@@ -51,8 +51,7 @@ defmodule Sipper.Protocol.TLSTransportIntegrationTest do
     key: key,
     ca: ca
   } do
-    port = free_port()
-    python = start_python_peer(cert, key, port)
+    {python, port} = start_python_peer(cert, key)
     {:ok, ua} = Sipper.start_link(account: tls_account(%{port: port}, ca))
 
     assert {:ok, probe1} = Sipper.options(ua, "sips:600@voice.example.test")
@@ -76,8 +75,7 @@ defmodule Sipper.Protocol.TLSTransportIntegrationTest do
         "other.example.test"
       ])
 
-    port = free_port()
-    python = start_python_peer(cert, key, port, ["2", "1"])
+    {python, port} = start_python_peer(cert, key, ["2", "1"])
     {:ok, endpoint} = Sipper.Endpoint.start_link(transport: :tls, tls: [cacertfile: ca])
 
     {:ok, ref1} =
@@ -230,16 +228,8 @@ defmodule Sipper.Protocol.TLSTransportIntegrationTest do
              Sipper.options(ua, "sips:600@voice.example.test")
   end
 
-  @spec free_port() :: :inet.port_number()
-  defp free_port do
-    {:ok, socket} = :gen_tcp.listen(0, [])
-    {:ok, port} = :inet.port(socket)
-    :gen_tcp.close(socket)
-    port
-  end
-
-  @spec start_python_peer(binary(), binary(), :inet.port_number(), [binary()]) :: port()
-  defp start_python_peer(cert, key, port, extra \\ []) do
+  @spec start_python_peer(binary(), binary(), [binary()]) :: {port(), :inet.port_number()}
+  defp start_python_peer(cert, key, extra \\ []) do
     script = Path.expand("../support/tls_sip_peer.py", __DIR__)
     python = System.find_executable("python3")
 
@@ -247,11 +237,12 @@ defmodule Sipper.Protocol.TLSTransportIntegrationTest do
       Port.open({:spawn_executable, python}, [
         :binary,
         :exit_status,
-        args: [script, cert, key, Integer.to_string(port) | extra]
+        args: [script, cert, key, "0" | extra]
       ])
 
+    assert_receive {^peer, {:data, "PORT " <> port_line}}, 5_000
     assert_receive {^peer, {:data, "READY" <> _}}, 5_000
-    peer
+    {peer, String.to_integer(String.trim(port_line))}
   end
 
   @spec collect_peer_output(port(), binary()) :: binary()

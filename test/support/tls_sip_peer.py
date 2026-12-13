@@ -24,6 +24,7 @@ listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
 listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
 listener.bind(("127.0.0.1", port))
 listener.listen(connections)
+print("PORT", listener.getsockname()[1], flush=True)
 print("READY", flush=True)
 
 total_bytes = 0
