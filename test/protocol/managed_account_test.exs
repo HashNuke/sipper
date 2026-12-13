@@ -439,6 +439,11 @@ defmodule Sipper.Protocol.ManagedAccountTest do
     assert_receive {:sipper_options, ^probe,
                     {:error, %Error{kind: :auth_scope, stage: :authenticate, status: 407}}},
                    2_000
+
+    assert Enum.all?(Peer.requests(peer), fn request ->
+             Message.get(request, "Authorization") == nil and
+               Message.get(request, "Proxy-Authorization") == nil
+           end)
   end
 
   test "managed credential locators keep secrets out of state and fail closed" do
