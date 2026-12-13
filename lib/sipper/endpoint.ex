@@ -1,0 +1,906 @@
+defmodule Sipper.Endpoint do
+  @moduledoc false
+  use GenServer
+
+  alias Sipper.{Dialog, Message, Transaction, URI}
+  alias Sipper.Transport.UDP, as: UDPTransport
+
+  defstruct socket: nil,
+            ip: nil,
+            port: nil,
+            user_agent: "Sipper/0.1",
+            id_source: nil,
+            t1: 500,
+            t2: 4_000,
+            t4: 5_000,
+            transactions: %{},
+            by_ref: %{},
+            servers: %{},
+            acks: %{},
+            handler: nil
+
+  def start_link(opts \\ []) do
+    GenServer.start_link(__MODULE__, opts)
+  end
+
+  def child_spec(opts) do
+    %{id: Keyword.get(opts, :name, __MODULE__), start: {__MODULE__, :start_link, [opts]}}
+  end
+
+  def local_port(endpoint), do: GenServer.call(endpoint, :local_port)
+  def local_ip(endpoint), do: GenServer.call(endpoint, :local_ip)
+
+  def request(endpoint, method, target, opts) do
+    GenServer.call(endpoint, {:request, method, target, opts, self()}, 15_000)
+  end
+
+  def request_message(endpoint, message, opts) do
+    GenServer.call(endpoint, {:request_message, message, opts, self()}, 15_000)
+  end
+
+  def cancel(endpoint, invite_ref) do
+    GenServer.call(endpoint, {:cancel, invite_ref}, 5_000)
+  end
+
+  def ack(endpoint, invite_ref, response, opts) do
+    GenServer.call(endpoint, {:ack, invite_ref, response, opts, self()}, 5_000)
+  end
+
+  def bye(endpoint, dialog, opts) do
+    GenServer.call(endpoint, {:bye, dialog, opts, self()}, 5_000)
+  end
+
+  def dialog(endpoint, invite_ref, response) do
+    GenServer.call(endpoint, {:dialog, invite_ref, response}, 5_000)
+  end
+
+  def respond(endpoint, server_key, %Message{} = response) do
+    GenServer.call(endpoint, {:respond, server_key, response}, 5_000)
+  end
+
+  @impl true
+  def init(opts) do
+    ip = Keyword.get(opts, :ip, {127, 0, 0, 1})
+    port = Keyword.get(opts, :port, 0)
+
+    case :gen_udp.open(port, [:binary, active: true, ip: ip, reuseaddr: true]) do
+      {:ok, socket} ->
+        {:ok, bound_port} = :inet.port(socket)
+
+        state = %__MODULE__{
+          socket: socket,
+          ip: ip,
+          port: bound_port,
+          user_agent: Keyword.get(opts, :user_agent, "Sipper/0.1"),
+          id_source: Keyword.get(opts, :id_source, &default_id/0),
+          handler: Keyword.get(opts, :handler),
+          t1: Keyword.get(opts, :t1, 500),
+          t2: Keyword.get(opts, :t2, 4_000),
+          t4: Keyword.get(opts, :t4, 5_000)
+        }
+
+        {:ok, state}
+
+      {:error, reason} ->
+        {:stop, reason}
+    end
+  end
+
+  @impl true
+  def handle_call(:local_port, _from, state), do: {:reply, state.port, state}
+  def handle_call(:local_ip, _from, state), do: {:reply, state.ip, state}
+
+  def handle_call({:request, method, target, opts, pid}, _from, state) do
+    case destination(target, opts) do
+      {:ok, destination} ->
+        message = build_request(state, method, target, opts)
+        {reply, state} = do_request_message(state, message, opts, pid, destination)
+        {:reply, reply, state}
+
+      {:error, reason} ->
+        {:reply, {:error, reason}, state}
+    end
+  end
+
+  def handle_call({:request_message, message, opts, pid}, _from, state) do
+    destination = opts[:destination] || resolve_message_destination(message)
+
+    case destination do
+      nil ->
+        {:reply, {:error, :no_destination}, state}
+
+      destination ->
+        {reply, state} = do_request_message(state, message, opts, pid, destination)
+        {:reply, reply, state}
+    end
+  end
+
+  def handle_call({:cancel, invite_ref}, _from, state) do
+    with {:ok, record} <- Map.fetch(state.by_ref, invite_ref),
+         :ok <- cancellable(record.tx) do
+      cancel = Transaction.cancel_for(record.request)
+      {reply, state} = do_request_message(state, cancel, [], record.pid, record.destination)
+      {:reply, reply, state}
+    else
+      :error -> {:reply, {:error, :unknown_transaction}, state}
+      {:error, reason} -> {:reply, {:error, reason}, state}
+    end
+  end
+
+  def handle_call({:ack, invite_ref, response, opts, _pid}, _from, state) do
+    with {:ok, record} <- Map.fetch(state.by_ref, invite_ref),
+         :ok <- valid_ack(record, response) do
+      dialog = Dialog.from_response(record.request, response)
+      ack = ack_request(dialog, opts, record.request) |> ensure_via(state, new_branch(state))
+      destination = resolve_uri(Dialog.routing(dialog).destination) || record.destination
+      send_datagram(state, destination, ack)
+      key = ack_key(dialog)
+      {:reply, {:ok, %{dialog: dialog, ack: ack}}, put_in(state.acks[key], {ack, destination})}
+    else
+      :error -> {:reply, {:error, :unknown_transaction}, state}
+      {:error, reason} -> {:reply, {:error, reason}, state}
+    end
+  end
+
+  def handle_call({:bye, dialog, opts, pid}, _from, state) do
+    routes = Dialog.routing(dialog)
+    request = Dialog.request(dialog, "BYE", body: opts[:body])
+
+    case resolve_uri(routes.destination) do
+      nil ->
+        {:reply, {:error, :no_destination}, state}
+
+      destination ->
+        {reply, state} = do_request_message(state, request, opts, pid, destination)
+        {:reply, reply, state}
+    end
+  end
+
+  def handle_call({:dialog, invite_ref, response}, _from, state) do
+    case Map.fetch(state.by_ref, invite_ref) do
+      {:ok, record} -> {:reply, {:ok, Dialog.from_response(record.request, response)}, state}
+      :error -> {:reply, {:error, :unknown_transaction}, state}
+    end
+  end
+
+  def handle_call({:respond, server_key, response}, _from, state) do
+    case Map.fetch(state.servers, server_key) do
+      {:ok, record} ->
+        {reply, state} = respond_to_server(state, server_key, record, response)
+        {:reply, reply, state}
+
+      :error ->
+        {:reply, {:error, :unknown_transaction}, state}
+    end
+  end
+
+  @impl true
+  def handle_info({:udp, socket, ip, port, data}, %{socket: socket} = state) do
+    case Message.parse(data, framing: :datagram) do
+      {:ok, message, _rest} ->
+        state =
+          if Message.response?(message) do
+            handle_response(state, message)
+          else
+            handle_request(state, message, {ip, port})
+          end
+
+        {:noreply, state}
+
+      {:error, _reason} ->
+        {:noreply, state}
+
+      {:incomplete, _} ->
+        {:noreply, state}
+    end
+  end
+
+  def handle_info({:timer, key, name}, state) do
+    case Map.fetch(state.transactions, key) do
+      {:ok, record} ->
+        record = %{record | timer_refs: Map.delete(record.timer_refs, name)}
+        {tx, effects} = Transaction.timer(record.tx, name)
+        state = apply_client_effects(state, key, %{record | tx: tx}, effects)
+        {:noreply, state}
+
+      :error ->
+        {:noreply, state}
+    end
+  end
+
+  def handle_info({:server_timer, key, name}, state) do
+    case Map.fetch(state.servers, key) do
+      {:ok, record} ->
+        record = %{record | timer_refs: Map.delete(record.timer_refs, name)}
+        {tx, effects} = Transaction.timer(record.tx, name)
+        {:noreply, apply_server_effects(state, key, %{record | tx: tx}, effects)}
+
+      :error ->
+        {:noreply, state}
+    end
+  end
+
+  def handle_info({:server_trying, key}, state) do
+    case Map.fetch(state.servers, key) do
+      {:ok, %{tx: %{state: :trying, last_response: nil}} = record} ->
+        response = Message.response(record.request, 100, "Trying", [])
+        {_reply, state} = respond_to_server(state, key, record, response)
+        {:noreply, state}
+
+      _ ->
+        {:noreply, state}
+    end
+  end
+
+  def handle_info(_message, state), do: {:noreply, state}
+
+  # -- client requests ------------------------------------------------------
+
+  defp do_request_message(state, message, opts, pid, destination) do
+    branch = Message.top_via_branch(message) || new_branch(state)
+
+    message =
+      message
+      |> ensure_via(state, branch)
+      |> ensure_header("Max-Forwards", "70")
+      |> ensure_header("User-Agent", state.user_agent)
+      |> Message.encode()
+      |> IO.iodata_to_binary()
+      |> Message.parse!(framing: :datagram)
+
+    tx =
+      Transaction.client(message, Keyword.merge([t1: state.t1, t2: state.t2, t4: state.t4], opts))
+
+    ref = make_ref()
+    key = {Message.top_via_branch(message), message.method}
+
+    record = %{
+      tx: tx,
+      ref: ref,
+      pid: pid,
+      request: message,
+      destination: destination,
+      timer_refs: %{},
+      auth: auth_context(opts)
+    }
+
+    record = sync_timers(record)
+
+    case send_datagram(state, destination, message) do
+      :ok ->
+        state = %{
+          state
+          | transactions: Map.put(state.transactions, key, record),
+            by_ref: Map.put(state.by_ref, ref, record)
+        }
+
+        {{:ok, ref}, state}
+
+      {:error, _reason} ->
+        {tx, effects} = Transaction.transport_error(tx, :send_failed)
+        {{:ok, ref}, apply_client_effects(state, key, %{record | tx: tx}, effects)}
+    end
+  end
+
+  defp build_request(state, method, target, opts) do
+    from_uri = opts[:from_uri] || default_contact_uri(state, opts)
+    to_uri = opts[:to_uri] || target
+    tag = opts[:from_tag] || state.id_source.()
+    call_id = opts[:call_id] || "#{state.id_source.()}@#{format_host(state.ip)}"
+    cseq = opts[:cseq] || 1
+
+    Message.request(method, target)
+    |> Message.add("Max-Forwards", "70")
+    |> Message.add("From", "<#{from_uri}>;tag=#{tag}")
+    |> Message.add("To", "<#{to_uri}>")
+    |> Message.add("Call-ID", call_id)
+    |> Message.add("CSeq", "#{cseq} #{method}")
+    |> add_contact(state, method, opts)
+    |> add_body(opts)
+    |> add_extra_headers(opts)
+  end
+
+  defp add_contact(request, state, method, opts) do
+    if opts[:contact] || method in ["REGISTER", "INVITE"] do
+      Message.add(request, "Contact", "<#{opts[:contact] || default_contact_uri(state, opts)}>")
+    else
+      request
+    end
+  end
+
+  defp add_body(request, opts) do
+    case opts[:body] do
+      nil -> request
+      body -> Message.set_body(request, body, opts[:content_type] || "application/sdp")
+    end
+  end
+
+  defp add_extra_headers(request, opts) do
+    Enum.reduce(opts[:headers] || [], request, fn {name, value}, acc ->
+      Message.add(acc, name, value)
+    end)
+  end
+
+  defp default_contact_uri(state, opts) do
+    user = opts[:user] || "sipper"
+    "sip:#{user}@#{format_host(state.ip)}:#{state.port}"
+  end
+
+  defp ensure_via(message, state, branch) do
+    case Message.get(message, "Via") do
+      nil ->
+        Message.add(
+          message,
+          "Via",
+          "SIP/2.0/UDP #{format_host(state.ip)}:#{state.port};rport;branch=#{branch}"
+        )
+
+      _existing ->
+        message
+    end
+  end
+
+  defp ensure_header(message, name, value) do
+    if Message.get(message, name), do: message, else: Message.add(message, name, value)
+  end
+
+  defp ack_request(dialog, opts, invite) do
+    routes = Dialog.routing(dialog)
+
+    request =
+      Message.request("ACK", routes.request_uri)
+      |> Message.add("Max-Forwards", "70")
+      |> Message.add("From", Dialog.format_address(dialog.local_uri, dialog.local_tag))
+      |> Message.add("To", Dialog.format_address(dialog.remote_uri, dialog.remote_tag))
+      |> Message.add("Call-ID", dialog.call_id)
+      |> Message.add("CSeq", "#{dialog.invite_cseq} ACK")
+
+    request =
+      Enum.reduce(routes.route_set, request, fn route, acc -> Message.add(acc, "Route", route) end)
+
+    request =
+      Enum.reduce(["Authorization", "Proxy-Authorization"], request, fn name, acc ->
+        case Message.get(invite, name) do
+          nil -> acc
+          value -> Message.add(acc, name, value)
+        end
+      end)
+
+    body = opts[:body] || ""
+
+    Message.set_body(
+      request,
+      body,
+      opts[:content_type] || if(body == "", do: nil, else: "application/sdp")
+    )
+  end
+
+  defp valid_ack(record, response) do
+    dialog = Dialog.from_response(record.request, response)
+    {invite_cseq, _} = Message.cseq(record.request)
+
+    cond do
+      not Message.success_response?(response) ->
+        {:error, :not_a_success_response}
+
+      Message.cseq(response) != {invite_cseq, "INVITE"} ->
+        {:error, :wrong_cseq}
+
+      Message.call_id(response) != Message.call_id(record.request) ->
+        {:error, :wrong_call_id}
+
+      Message.from_tag(response) != Message.from_tag(record.request) ->
+        {:error, :wrong_from_tag}
+
+      Message.to_tag(response) == nil ->
+        {:error, :missing_to_tag}
+
+      dialog.remote_target == nil ->
+        {:error, :missing_contact}
+
+      true ->
+        :ok
+    end
+  end
+
+  defp ack_key(dialog) do
+    {dialog.call_id, dialog.local_tag, dialog.remote_tag, dialog.invite_cseq}
+  end
+
+  defp cancellable(%Transaction{kind: :client_invite, state: state})
+       when state in [:calling, :proceeding],
+       do: :ok
+
+  defp cancellable(%Transaction{}), do: {:error, :final_response_received}
+
+  # -- responses ------------------------------------------------------------
+
+  defp handle_response(state, response) do
+    if Message.valid_response?(response) do
+      handle_valid_response(state, response)
+    else
+      state
+    end
+  end
+
+  defp handle_valid_response(state, response) do
+    branch = Message.top_via_branch(response)
+    {_number, method} = Message.cseq(response) || {nil, nil}
+    key = {branch, method}
+
+    case Map.fetch(state.transactions, key) do
+      {:ok, record} ->
+        if Transaction.matches_client?(record.tx, response) do
+          {tx, effects} = Transaction.receive_response_at(record.tx, branch, method, response)
+          finish_response(state, key, %{record | tx: tx}, response, effects)
+        else
+          state
+        end
+
+      :error ->
+        # RFC 6026 section 6: a response with no matching transaction is dropped.
+        state
+    end
+  end
+
+  defp finish_response(state, key, record, response, effects) do
+    case authenticate_retry(state, key, record, response, effects) do
+      {:retried, state} ->
+        state
+
+      :no_retry ->
+        state = apply_client_effects(state, key, record, effects)
+        maybe_resend_ack(state, response, record.tx)
+    end
+  end
+
+  defp auth_context(opts) do
+    case opts[:credentials] do
+      nil -> nil
+      credentials -> %{credentials: credentials, attempts: 0, counts: %{}}
+    end
+  end
+
+  defp authenticate_retry(state, key, record, response, effects) do
+    with %{attempts: attempts} = auth when not is_nil(auth) <- record.auth,
+         true <- Message.final_response?(response),
+         true <- response.status in [401, 407],
+         true <- attempts < Sipper.Auth.max_retries(),
+         {:ok, request, counts, _meta} <-
+           Sipper.Auth.retry_request(record.request, response, auth.credentials,
+             branch: new_branch(state),
+             counts: auth.counts,
+             body: record.request.body
+           ) do
+      Enum.each(effects, fn
+        {:deliver, _response} -> :ok
+        effect -> run_client_effect(state, record, effect)
+      end)
+
+      Enum.each(record.timer_refs, fn {_name, {_ms, ref}} -> Process.cancel_timer(ref) end)
+
+      tx = Transaction.client(request, t1: state.t1, t2: state.t2, t4: state.t4)
+      new_ref = record.ref
+      new_key = {Message.top_via_branch(request), request.method}
+
+      new_record = %{
+        record
+        | tx: tx,
+          request: request,
+          timer_refs: %{},
+          auth: %{auth | attempts: attempts + 1, counts: counts}
+      }
+
+      new_record = sync_timers(new_record)
+      send_datagram(state, record.destination, request)
+
+      state = %{
+        state
+        | transactions: state.transactions |> Map.delete(key) |> Map.put(new_key, new_record),
+          by_ref: Map.put(state.by_ref, new_ref, new_record)
+      }
+
+      {:retried, state}
+    else
+      _ -> :no_retry
+    end
+  end
+
+  defp maybe_resend_ack(state, response, tx) do
+    if Message.success_response?(response) and tx.kind == :client_invite do
+      resend_ack(state, response)
+    else
+      state
+    end
+  end
+
+  defp resend_ack(state, response) do
+    key =
+      {Message.call_id(response), Message.from_tag(response), Message.to_tag(response),
+       elem(Message.cseq(response), 0)}
+
+    case Map.get(state.acks, key) do
+      {ack, destination} ->
+        send_datagram(state, destination, ack)
+        state
+
+      nil ->
+        state
+    end
+  end
+
+  defp apply_client_effects(state, key, record, effects) do
+    Enum.each(effects, fn effect -> run_client_effect(state, record, effect) end)
+
+    case record.tx.state do
+      :terminated ->
+        Enum.each(record.timer_refs, fn {_name, {_ms, ref}} -> Process.cancel_timer(ref) end)
+
+        %{
+          state
+          | transactions: Map.delete(state.transactions, key),
+            by_ref: Map.delete(state.by_ref, record.ref)
+        }
+
+      _ ->
+        record = sync_timers(record)
+        by_ref = Map.put(state.by_ref, record.ref, record)
+        %{state | transactions: Map.put(state.transactions, key, record), by_ref: by_ref}
+    end
+  end
+
+  defp run_client_effect(state, record, {:send_request, request}) do
+    send_datagram(state, record.destination, request)
+  end
+
+  defp run_client_effect(state, record, {:send_ack, ack}) do
+    send_datagram(state, record.destination, ack)
+  end
+
+  defp run_client_effect(_state, record, {:deliver, message}) do
+    event =
+      if Message.response?(message), do: {:response, message}, else: {:ack, message}
+
+    send(record.pid, {:sipper, record.ref, event})
+  end
+
+  defp run_client_effect(_state, record, {:timeout, reason}) do
+    send(record.pid, {:sipper, record.ref, {:timeout, reason}})
+  end
+
+  defp run_client_effect(_state, _record, _effect), do: :ok
+
+  defp sync_timers(record) do
+    desired = record.tx.timers
+
+    timer_refs =
+      Enum.reduce(desired, record.timer_refs, fn {name, milliseconds}, refs ->
+        case Map.get(refs, name) do
+          {^milliseconds, ref} ->
+            Map.put(refs, name, {milliseconds, ref})
+
+          {_old_ms, ref} ->
+            Process.cancel_timer(ref)
+            Map.put(refs, name, {milliseconds, schedule(record, name, milliseconds)})
+
+          nil ->
+            Map.put(refs, name, {milliseconds, schedule(record, name, milliseconds)})
+        end
+      end)
+
+    timer_refs =
+      Enum.reduce(timer_refs, %{}, fn {name, {milliseconds, ref}}, acc ->
+        if Map.has_key?(desired, name) do
+          Map.put(acc, name, {milliseconds, ref})
+        else
+          Process.cancel_timer(ref)
+          acc
+        end
+      end)
+
+    %{record | timer_refs: timer_refs}
+  end
+
+  defp schedule(record, name, milliseconds) do
+    key = {Message.top_via_branch(record.request), record.request.method}
+    Process.send_after(self(), {:timer, key, name}, milliseconds)
+  end
+
+  # -- server requests ------------------------------------------------------
+
+  defp handle_request(state, request, source) do
+    branch = Message.top_via_branch(request)
+
+    case find_server(state, request, branch) do
+      {:ok, key, record} ->
+        {tx, effects} = Transaction.receive_request(record.tx, request)
+        apply_server_effects(state, key, %{record | tx: tx}, effects)
+
+      :error ->
+        start_server(state, request, source, branch)
+    end
+  end
+
+  defp find_server(state, %Message{method: "ACK"} = request, _branch) do
+    Enum.find_value(state.servers, :error, fn {key, record} ->
+      if record.tx.kind == :server_invite and Transaction.matches_server?(record.tx, request) do
+        {:ok, key, record}
+      end
+    end)
+  end
+
+  defp find_server(state, request, branch) do
+    sent_by = Message.top_via_sent_by(request)
+
+    key = {branch, sent_by && sent_by.host, sent_by && sent_by.port, request.method}
+
+    case Map.fetch(state.servers, key) do
+      {:ok, record} -> {:ok, key, record}
+      :error -> :error
+    end
+  end
+
+  defp start_server(state, %Message{method: "ACK"} = request, _source, _branch) do
+    notify_handler(state, {:ack, request})
+    state
+  end
+
+  defp start_server(state, %Message{method: "CANCEL"} = cancel, source, _branch) do
+    case find_server(state, %{cancel | method: "INVITE"}, Message.top_via_branch(cancel)) do
+      {:ok, _key, record} ->
+        notify_handler(state, {:cancel, cancel, record.tx.request})
+        response = prepare_response(Message.response(cancel, 200, "OK", []), cancel, source)
+        send_response(state, source, response)
+        state
+
+      :error ->
+        response =
+          prepare_response(
+            Message.response(cancel, 481, "Call/Transaction Does Not Exist", []),
+            cancel,
+            source
+          )
+
+        send_response(state, source, response)
+        state
+    end
+  end
+
+  defp start_server(state, request, source, branch) do
+    tx = Transaction.server(request, t1: state.t1, t2: state.t2, t4: state.t4)
+    sent_by = Message.top_via_sent_by(request)
+    key = {branch, sent_by && sent_by.host, sent_by && sent_by.port, request.method}
+
+    record = %{
+      tx: tx,
+      request: request,
+      source: source,
+      ref: nil,
+      pid: nil,
+      timer_refs: %{},
+      trying_ref: nil,
+      started_at: System.monotonic_time(:millisecond)
+    }
+
+    state = %{state | servers: Map.put(state.servers, key, record)}
+
+    state =
+      if request.method == "INVITE" do
+        trying = prepare_response(Message.response(request, 100, "Trying", []), request, source)
+        {tx, effects} = Transaction.respond(tx, trying)
+        apply_server_effects(state, key, %{record | tx: tx}, effects)
+      else
+        schedule_trying(state, key, record)
+      end
+
+    notify_handler(state, {:request, request, key})
+  end
+
+  defp schedule_trying(state, key, record) do
+    deadline = Sipper.Responder.trying_deadline(record.tx.t1, record.tx.t2)
+    ref = Process.send_after(self(), {:server_trying, key}, deadline)
+    %{state | servers: Map.put(state.servers, key, %{record | trying_ref: ref})}
+  end
+
+  defp respond_to_server(state, key, record, response) do
+    cond do
+      response.status == 408 and record.tx.kind == :server_non_invite ->
+        {{:error, :status_408_not_allowed}, state}
+
+      response.status == 100 and record.tx.kind == :server_non_invite and
+          not trying_time_reached?(record) ->
+        {{:error, :trying_too_early}, state}
+
+      true ->
+        do_respond_to_server(state, key, record, response)
+    end
+  end
+
+  defp trying_time_reached?(record) do
+    elapsed = System.monotonic_time(:millisecond) - record.started_at
+    Sipper.Responder.trying_allowed?(elapsed, record.tx.reliable, record.tx.t1, record.tx.t2)
+  end
+
+  defp do_respond_to_server(state, key, record, response) do
+    response = prepare_response(response, record.request, record.source)
+
+    case Transaction.respond(record.tx, response) do
+      {:error, reason} ->
+        {{:error, reason}, state}
+
+      {tx, []} ->
+        {{:ok, response}, apply_server_effects(state, key, %{record | tx: tx}, [])}
+
+      {tx, effects} ->
+        record = cancel_trying(record)
+        {{:ok, response}, apply_server_effects(state, key, %{record | tx: tx}, effects)}
+    end
+  end
+
+  defp cancel_trying(%{trying_ref: nil} = record), do: record
+
+  defp cancel_trying(record) do
+    Process.cancel_timer(record.trying_ref)
+    %{record | trying_ref: nil}
+  end
+
+  defp prepare_response(response, request, {source_ip, source_port}) do
+    UDPTransport.add_received_rport(response, request, source_ip, source_port)
+  end
+
+  defp send_response(state, {source_ip, source_port}, response) do
+    case UDPTransport.response_destination(response, {source_ip, source_port}) do
+      {:ok, destination} -> send_datagram(state, destination, response)
+      {:error, _} -> :ok
+    end
+  end
+
+  defp apply_server_effects(state, key, record, effects) do
+    Enum.each(effects, &run_server_effect(state, record, &1))
+
+    case record.tx.state do
+      :terminated ->
+        Enum.each(record.timer_refs, fn {_name, {_ms, ref}} -> Process.cancel_timer(ref) end)
+        cancel_trying(record)
+        %{state | servers: Map.delete(state.servers, key)}
+
+      _ ->
+        record = sync_server_timers(record, key)
+        %{state | servers: Map.put(state.servers, key, record)}
+    end
+  end
+
+  defp run_server_effect(state, record, {:send_response, response}) do
+    send_response(state, record.source, response)
+
+    if is_pid(record.pid) do
+      send(record.pid, {:sipper_server, record.ref, {:response, response}})
+    end
+  end
+
+  defp run_server_effect(state, _record, {:deliver, message}) do
+    notify_handler(state, {:deliver, message})
+  end
+
+  defp run_server_effect(_state, _record, _effect), do: :ok
+
+  defp sync_server_timers(record, key) do
+    desired = record.tx.timers
+
+    timer_refs =
+      Enum.reduce(desired, record.timer_refs, fn {name, milliseconds}, refs ->
+        case Map.get(refs, name) do
+          {^milliseconds, ref} ->
+            Map.put(refs, name, {milliseconds, ref})
+
+          {_old_ms, ref} ->
+            Process.cancel_timer(ref)
+            Map.put(refs, name, {milliseconds, schedule_server_timer(key, name, milliseconds)})
+
+          nil ->
+            Map.put(refs, name, {milliseconds, schedule_server_timer(key, name, milliseconds)})
+        end
+      end)
+
+    Enum.reduce(timer_refs, %{}, fn {name, {milliseconds, ref}}, acc ->
+      if Map.has_key?(desired, name) do
+        Map.put(acc, name, {milliseconds, ref})
+      else
+        Process.cancel_timer(ref)
+        acc
+      end
+    end)
+    |> then(&%{record | timer_refs: &1})
+  end
+
+  defp schedule_server_timer(key, name, milliseconds) do
+    Process.send_after(self(), {:server_timer, key, name}, milliseconds)
+  end
+
+  defp notify_handler(state, event) do
+    case state.handler do
+      nil ->
+        default_handler(state, event)
+
+      pid when is_pid(pid) ->
+        send(pid, {:sipper_server, event})
+        state
+
+      fun when is_function(fun, 2) ->
+        fun.(event, state)
+        state
+    end
+  end
+
+  defp default_handler(state, {:request, %Message{method: "OPTIONS"} = request, key}) do
+    response = Message.response(request, 200, "OK", [{"Allow", "OPTIONS"}])
+    {_reply, state} = respond_to_server(state, key, Map.fetch!(state.servers, key), response)
+    state
+  end
+
+  defp default_handler(state, {:request, %Message{method: method} = request, key})
+       when method in ["BYE", "CANCEL"] do
+    response = Message.response(request, 200, "OK", [])
+    {_reply, state} = respond_to_server(state, key, Map.fetch!(state.servers, key), response)
+    state
+  end
+
+  defp default_handler(state, {:request, request, key}) do
+    response = Message.response(request, 405, "Method Not Allowed", [{"Allow", "OPTIONS, BYE"}])
+    {_reply, state} = respond_to_server(state, key, Map.fetch!(state.servers, key), response)
+    state
+  end
+
+  defp default_handler(state, _event), do: state
+
+  # -- destinations and sockets --------------------------------------------
+
+  defp destination(target, opts) do
+    uri = URI.parse(target)
+
+    cond do
+      opts[:destination] ->
+        {:ok, opts[:destination]}
+
+      uri == nil ->
+        {:error, :invalid_target}
+
+      uri.scheme == "sips" ->
+        {:error, :sips_not_supported}
+
+      ip = URI.ip(uri) ->
+        {:ok, {ip, URI.effective_port(uri)}}
+
+      true ->
+        case :inet.getaddr(String.to_charlist(uri.host), :inet) do
+          {:ok, ip} -> {:ok, {ip, URI.effective_port(uri)}}
+          {:error, _} -> {:error, :unresolvable_target}
+        end
+    end
+  end
+
+  defp resolve_message_destination(%Message{request_uri: target}), do: resolve_uri(target)
+
+  defp resolve_uri(nil), do: nil
+
+  defp resolve_uri(target) do
+    case destination(target, []) do
+      {:ok, destination} -> destination
+      _ -> nil
+    end
+  end
+
+  defp send_datagram(state, {ip, port}, message) do
+    :gen_udp.send(state.socket, ip, port, Message.encode(message))
+  end
+
+  defp format_host({a, b, c, d}), do: Enum.join([a, b, c, d], ".")
+  defp format_host(ip) when is_tuple(ip), do: ip |> :inet.ntoa() |> to_string()
+  defp format_host(host) when is_binary(host), do: host
+
+  defp new_branch(state), do: "z9hG4bK" <> state.id_source.()
+
+  defp default_id do
+    :crypto.strong_rand_bytes(8) |> Base.encode16(case: :lower)
+  end
+end

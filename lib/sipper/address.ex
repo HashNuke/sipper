@@ -1,0 +1,142 @@
+defmodule Sipper.Address do
+  @moduledoc """
+  Parses SIP name-addr and addr-spec header values while preserving the URI.
+
+  Header parameters (`tag`, `q`, `expires`) are separated from URI parameters
+  without re-encoding either. The display name is kept verbatim.
+  """
+
+  alias Sipper.{Message, URI}
+
+  defstruct display_name: nil, uri: nil, params: []
+
+  # Parameters that belong to the header field, not the URI, when they follow
+  # an addr-spec without angle brackets.
+  @header_params ~w(tag q expires retry-after methods received rport)
+
+  @doc "Parses an address value, returning nil when no URI is present."
+  def parse(value) when is_binary(value) do
+    value = String.trim(value)
+
+    case angle_brackets(value) do
+      {display, inside, suffix} ->
+        uri = URI.parse(inside)
+
+        if uri do
+          %__MODULE__{
+            display_name: nilify(String.trim(display)),
+            uri: uri,
+            params: after_params(suffix)
+          }
+        end
+
+      nil ->
+        addr_spec(value)
+    end
+  end
+
+  def parse(_), do: nil
+
+  defp angle_brackets(value) do
+    case find_unquoted(value, ?<) do
+      nil ->
+        nil
+
+      start ->
+        display = binary_part(value, 0, start)
+        rest = binary_part(value, start + 1, byte_size(value) - start - 1)
+
+        case find_unquoted(rest, ?>) do
+          nil ->
+            nil
+
+          finish ->
+            {display, binary_part(rest, 0, finish),
+             binary_part(rest, finish + 1, byte_size(rest) - finish - 1)}
+        end
+    end
+  end
+
+  defp find_unquoted(value, char) do
+    do_find(value, char, 0, false)
+  end
+
+  defp do_find(<<>>, _char, _index, _quoted), do: nil
+
+  defp do_find(<<?\\, _next, rest::binary>>, char, index, true) do
+    do_find(rest, char, index + 2, true)
+  end
+
+  defp do_find(<<?", rest::binary>>, char, index, quoted) do
+    do_find(rest, char, index + 1, not quoted)
+  end
+
+  defp do_find(<<byte, _rest::binary>>, char, index, false) when byte == char, do: index
+
+  defp do_find(<<_byte, rest::binary>>, char, index, quoted) do
+    do_find(rest, char, index + 1, quoted)
+  end
+
+  defp addr_spec(value) do
+    case String.split(value, ";") do
+      [uri_text | rest] ->
+        uri = URI.parse(String.trim(uri_text))
+
+        if uri do
+          {header, uri_params} = split_params(rest, [], [])
+
+          %__MODULE__{
+            display_name: nil,
+            uri: %{uri | params: uri.params ++ Enum.reverse(uri_params)},
+            params: header
+          }
+        end
+    end
+  end
+
+  # The bare addr-spec form cannot distinguish URI parameters from extension
+  # header parameters syntactically. Parameters defined for the SIP URI stay in
+  # the URI; everything else belongs to the header field.
+  @uri_params ~w(transport user method ttl maddr lr comp sigcomp-id gr ob)
+
+  defp split_params([], header, uri), do: {Enum.reverse(header), uri}
+
+  defp split_params([text | rest], header, uri) do
+    case Message.parse_parameter(text) do
+      {name, _value} = param ->
+        if String.downcase(name) in @header_params or String.downcase(name) not in @uri_params do
+          split_params(rest, [param | header], uri)
+        else
+          split_params(rest, header, [param | uri])
+        end
+    end
+  end
+
+  defp after_params(suffix) do
+    suffix
+    |> Message.parameters()
+    |> elem(1)
+  end
+
+  defp nilify(""), do: nil
+  defp nilify(value), do: value
+
+  @doc "Returns the value of a header parameter such as `tag`."
+  def param(%__MODULE__{params: params}, name) do
+    wanted = String.downcase(name)
+
+    Enum.find_value(params, fn {param, value} ->
+      if String.downcase(param) == wanted, do: value
+    end)
+  end
+
+  def param(nil, _name), do: nil
+
+  @doc "Returns the URI binary without surrounding header parameters."
+  def uri_string(%__MODULE__{uri: %URI{} = uri}), do: URI.to_string(uri)
+  def uri_string(nil), do: nil
+
+  @doc "Returns true when the address carries `;tag=`."
+  def tagged?(%__MODULE__{} = address), do: not is_nil(param(address, "tag"))
+  def tagged?(nil), do: false
+end

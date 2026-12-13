@@ -1,0 +1,153 @@
+defmodule Sipper.Protocol.DialogTest do
+  use ExUnit.Case, async: true
+
+  alias Sipper.{Client, Dialog, Message, TestLoopbackPeer}
+
+  test "UAC route set is the reversed list of individual Record-Route URIs" do
+    invite = invite_request()
+
+    response =
+      success_response(invite, [
+        {"Record-Route", "<sip:127.0.0.1:7001;lr>, <sip:127.0.0.1:7002;lr>"}
+      ])
+
+    dialog = Dialog.from_response(invite, response)
+
+    assert dialog.route_set == ["<sip:127.0.0.1:7002;lr>", "<sip:127.0.0.1:7001;lr>"]
+    assert Dialog.routing(dialog).request_uri == "sip:600@127.0.0.1:15060"
+    assert Dialog.routing(dialog).destination == "sip:127.0.0.1:7002;lr"
+
+    assert Dialog.routing(dialog).route_set == [
+             "sip:127.0.0.1:7002;lr",
+             "sip:127.0.0.1:7001;lr"
+           ]
+  end
+
+  test "a strict route changes the Request-URI and appends the remote target" do
+    invite = invite_request()
+    response = success_response(invite, [{"Record-Route", "<sip:127.0.0.1:7001>"}])
+    dialog = Dialog.from_response(invite, response)
+    routing = Dialog.routing(dialog)
+
+    assert routing.request_uri == "sip:127.0.0.1:7001"
+    assert routing.destination == "sip:127.0.0.1:7001"
+    assert routing.route_set == ["sip:600@127.0.0.1:15060"]
+  end
+
+  test "BYE uses the route set and advances the local CSeq" do
+    invite = invite_request()
+    response = success_response(invite, [{"Record-Route", "<sip:127.0.0.1:7001;lr>"}])
+    dialog = Dialog.from_response(invite, response)
+    bye = Dialog.request(dialog, "BYE")
+
+    assert bye.request_uri == "sip:600@127.0.0.1:15060"
+    assert Message.get(bye, "CSeq") == "2 BYE"
+    assert Message.get(bye, "Route") == "sip:127.0.0.1:7001;lr"
+  end
+
+  test "ACK guard rejects unrelated responses and copies INVITE credentials" do
+    {:ok, agent} = Agent.start_link(fn -> 0 end)
+
+    peer =
+      TestLoopbackPeer.start(fn request ->
+        if request.method == "INVITE" do
+          port = Agent.get(agent, & &1)
+
+          Message.response(request, 200, "OK", [
+            {"Contact", "<sip:600@127.0.0.1:#{port}>"}
+          ])
+          |> Message.put("To", "<sip:600@127.0.0.1>;tag=peer")
+        else
+          {:reply, nil, fn _ -> nil end}
+        end
+      end)
+
+    Agent.update(agent, fn _ -> peer.port end)
+
+    {:ok, client} = Client.start_link(ip: {127, 0, 0, 1})
+    authorization = "Digest username=\"sipper\", response=\"deadbeef\""
+
+    {:ok, ref} =
+      Client.invite(client, "sip:600@127.0.0.1:#{peer.port}",
+        from_uri: "sip:sipper@127.0.0.1",
+        headers: [{"Authorization", authorization}]
+      )
+
+    assert {:ok, response} = Client.await(ref, 2_000)
+    assert response.status == 200
+
+    assert {:error, :not_a_success_response} ==
+             Client.ack(client, ref, Message.response(response, 486, "Busy"))
+
+    assert {:error, :wrong_cseq} ==
+             Client.ack(client, ref, Message.put(response, "CSeq", "99 INVITE"))
+
+    assert {:error, :wrong_from_tag} ==
+             Client.ack(client, ref, Message.put(response, "From", "<sip:x@127.0.0.1>;tag=other"))
+
+    assert {:ok, %{ack: ack}} = Client.ack(client, ref, response)
+    assert Message.get(ack, "Authorization") == authorization
+    assert Message.get(ack, "CSeq") == "1 ACK"
+
+    Process.sleep(50)
+    assert Enum.any?(TestLoopbackPeer.requests(peer), &(&1.method == "ACK"))
+  end
+
+  test "2xx ACK uses a fresh z9hG4bK branch and replays the same bytes" do
+    {:ok, agent} = Agent.start_link(fn -> 0 end)
+
+    peer =
+      TestLoopbackPeer.start(fn request ->
+        if request.method == "INVITE" do
+          port = Agent.get(agent, & &1)
+
+          Message.response(request, 200, "OK", [{"Contact", "<sip:600@127.0.0.1:#{port}>"}])
+          |> Message.put("To", "<sip:600@127.0.0.1>;tag=peer")
+        else
+          nil
+        end
+      end)
+
+    Agent.update(agent, fn _ -> peer.port end)
+
+    {:ok, client} = Client.start_link(ip: {127, 0, 0, 1})
+
+    {:ok, ref} =
+      Client.invite(client, "sip:600@127.0.0.1:#{peer.port}", from_uri: "sip:a@127.0.0.1")
+
+    assert {:ok, response} = Client.await(ref, 2_000)
+    assert {:ok, %{ack: ack}} = Client.ack(client, ref, response)
+
+    branch = Message.top_via_branch(ack)
+    assert String.starts_with?(branch, "z9hG4bK")
+    assert branch != Message.top_via_branch(TestLoopbackPeer.requests(peer) |> hd())
+    assert length(Message.get_all(ack, "Via")) == 1
+
+    :ok = TestLoopbackPeer.send_message(peer, response)
+    Process.sleep(300)
+
+    acks =
+      TestLoopbackPeer.requests(peer)
+      |> Enum.filter(&(&1.method == "ACK"))
+
+    assert length(acks) == 2
+    assert Enum.all?(acks, &(Message.top_via_branch(&1) == branch))
+    assert Enum.all?(acks, &(Message.encode(&1) == Message.encode(ack)))
+  end
+
+  defp invite_request do
+    Message.request("INVITE", "sip:600@127.0.0.1:15060")
+    |> Message.add("Via", "SIP/2.0/UDP 127.0.0.1:5060;rport;branch=z9hG4bK-dialog")
+    |> Message.add("Max-Forwards", "70")
+    |> Message.add("From", "<sip:sipper@127.0.0.1>;tag=local")
+    |> Message.add("To", "<sip:600@127.0.0.1:15060>")
+    |> Message.add("Call-ID", "dialog-call")
+    |> Message.add("CSeq", "1 INVITE")
+    |> Message.set_body("")
+  end
+
+  defp success_response(invite, extra) do
+    Message.response(invite, 200, "OK", [{"Contact", "<sip:600@127.0.0.1:15060>"} | extra])
+    |> Message.put("To", "<sip:600@127.0.0.1:15060>;tag=remote")
+  end
+end

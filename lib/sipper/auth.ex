@@ -1,0 +1,185 @@
+defmodule Sipper.Auth do
+  @moduledoc """
+  SIP Digest challenge handling for the client role.
+
+  Origin and proxy credentials are separate. A challenge selects a credential
+  for its realm, a supported algorithm and a qop. Retries are bounded and keep
+  the Call-ID and dialog identity while advancing CSeq and using a new branch.
+  """
+
+  alias Sipper.{Digest, Message}
+
+  @max_retries 3
+  @preference ["SHA-512-256", "SHA-256", "MD5"]
+
+  @doc "Returns all challenges for a response status scope."
+  def challenges(%Message{} = response, scope) when scope in [:origin, :proxy] do
+    headers =
+      case scope do
+        :origin -> Message.get_all(response, "WWW-Authenticate")
+        :proxy -> Message.get_all(response, "Proxy-Authenticate")
+      end
+
+    Digest.parse_challenges(headers)
+  end
+
+  @doc "Returns the scope for a 401 or 407 response."
+  def scope(401), do: :origin
+  def scope(407), do: :proxy
+  def scope(_status), do: nil
+
+  @doc "Selects the strongest supported challenge with a matching credential."
+  def select(challenges, credentials, scope \\ nil) do
+    credentials = filter_scope(credentials, scope)
+
+    Enum.find_value(@preference, {:error, :no_supported_challenge}, fn algorithm ->
+      select_for_algorithm(challenges, credentials, algorithm)
+    end)
+  end
+
+  defp filter_scope(credentials, nil), do: credentials
+
+  defp filter_scope(credentials, scope) do
+    credentials
+    |> credential_list()
+    |> Enum.filter(fn credential -> Map.get(credential, :scope) in [nil, scope] end)
+  end
+
+  defp credential_list(credentials) when is_map(credentials), do: [credentials]
+
+  defp credential_list(credentials) when is_list(credentials) do
+    if Keyword.keyword?(credentials),
+      do: [Map.new(credentials)],
+      else: Enum.map(credentials, &Map.new/1)
+  end
+
+  defp credential_list(_credentials), do: []
+
+  defp select_for_algorithm(challenges, credentials, algorithm) do
+    Enum.find_value(challenges, fn challenge ->
+      if algorithm_matches?(challenge.algorithm, algorithm) and
+           supports?(challenge, credentials) do
+        {:ok, challenge}
+      end
+    end)
+  end
+
+  defp supports?(challenge, credentials) do
+    case Digest.authorization(challenge, credentials, "OPTIONS", "sip:placeholder") do
+      "Digest " <> _ -> true
+      {:error, _} -> false
+    end
+  end
+
+  defp algorithm_matches?(nil, "MD5"), do: true
+
+  defp algorithm_matches?(algorithm, expected) do
+    normalize(algorithm) == expected
+  end
+
+  defp normalize(algorithm) do
+    case String.downcase(algorithm) do
+      "md5" -> "MD5"
+      "md5-sess" -> "MD5"
+      "sha-256" -> "SHA-256"
+      "sha-256-sess" -> "SHA-256"
+      "sha-512-256" -> "SHA-512-256"
+      "sha-512-256-sess" -> "SHA-512-256"
+      other -> other
+    end
+  end
+
+  @doc """
+  Builds the authenticated retry for a 401 or 407 response.
+
+  Options: `:branch`, `:body`, `:counts` (nonce-count map), `:cnonce`.
+  Returns `{:ok, request, counts, meta}` or `{:error, reason}`.
+  """
+  def retry_request(
+        %Message{} = request,
+        %Message{status: status} = response,
+        credentials,
+        opts \\ []
+      ) do
+    with scope when not is_nil(scope) <- scope(status),
+         {:ok, challenge} <- select(challenges(response, scope), credentials, scope) do
+      counts = opts[:counts] || %{}
+      key = {scope, challenge.realm, challenge.nonce}
+      nc = if challenge.stale, do: 1, else: Map.get(counts, key, 0) + 1
+      cnonce = opts[:cnonce] || :crypto.strong_rand_bytes(16) |> Base.encode16(case: :lower)
+      body = opts[:body] || request.body
+
+      case Digest.authorization(challenge, credentials, request.method, request.request_uri,
+             cnonce: cnonce,
+             nc: nc,
+             body: body
+           ) do
+        "Digest " <> _ = value ->
+          new_request =
+            request
+            |> increment_cseq()
+            |> replace_via_branch(opts[:branch])
+            |> put_auth_header(scope, value)
+
+          meta = %{scope: scope, challenge: challenge, nc: nc, cnonce: cnonce, key: key}
+          {:ok, new_request, Map.put(counts, key, nc), meta}
+
+        {:error, reason} ->
+          {:error, reason}
+      end
+    else
+      {:error, reason} -> {:error, reason}
+      nil -> {:error, :no_challenge}
+    end
+  end
+
+  defp increment_cseq(%Message{} = request) do
+    case Message.cseq(request) do
+      {number, method} -> Message.put(request, "CSeq", "#{number + 1} #{method}")
+      nil -> request
+    end
+  end
+
+  defp replace_via_branch(request, nil), do: request
+
+  defp replace_via_branch(request, branch) do
+    case Message.get(request, "Via") do
+      nil ->
+        request
+
+      via ->
+        {main, params} = Message.parameters(via)
+
+        params = set_branch(params, branch)
+        Message.put(request, "Via", main <> format_params(params))
+    end
+  end
+
+  defp set_branch(params, branch) do
+    params =
+      Enum.map(params, fn {name, value} ->
+        if branch_name?(name), do: {"branch", branch}, else: {name, value}
+      end)
+
+    if Enum.any?(params, fn {name, _} -> branch_name?(name) end),
+      do: params,
+      else: params ++ [{"branch", branch}]
+  end
+
+  defp branch_name?(name), do: String.downcase(name) == "branch"
+
+  defp format_params(params) do
+    Enum.map_join(params, "", fn {name, value} -> ";#{name}=#{value}" end)
+  end
+
+  defp put_auth_header(request, :origin, value) do
+    Message.put(request, "Authorization", value)
+  end
+
+  defp put_auth_header(request, :proxy, value) do
+    Message.put(request, "Proxy-Authorization", value)
+  end
+
+  @doc "Maximum authenticated retries for one request chain."
+  def max_retries, do: @max_retries
+end
