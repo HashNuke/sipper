@@ -160,10 +160,11 @@ defmodule Sipper.Auth do
 
   @spec bound_counts(map(), {atom(), binary(), binary()}) :: map()
   defp bound_counts(counts, key) do
-    if map_size(counts) >= 64 and not Map.has_key?(counts, key) do
-      Map.drop(counts, [List.first(Map.keys(counts))])
-    else
+    if Map.has_key?(counts, key) do
       counts
+    else
+      excess = max(map_size(counts) - 63, 0)
+      Map.drop(counts, Enum.take(Map.keys(counts), excess))
     end
   end
 

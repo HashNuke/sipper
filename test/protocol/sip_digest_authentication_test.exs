@@ -257,6 +257,47 @@ defmodule Sipper.Protocol.SIPDigestAuthenticationTest do
              Client.dial(client, "sips:600@127.0.0.1:5061", from_uri: "sip:origin@127.0.0.1")
   end
 
+  test "nonce counts advance for every signed request and stale reuse" do
+    request =
+      Message.request("OPTIONS", "sip:600@127.0.0.1:15060")
+      |> Message.add("Via", "SIP/2.0/UDP 127.0.0.1:5060;rport;branch=z9hG4bK-count")
+      |> Message.add("Max-Forwards", "70")
+      |> Message.add("From", "<sip:proxy@127.0.0.1>;tag=local")
+      |> Message.add("To", "<sip:600@127.0.0.1>")
+      |> Message.add("Call-ID", "count-call")
+      |> Message.add("CSeq", "1 OPTIONS")
+      |> Message.set_body("")
+
+    response =
+      Message.response(request, 407, "Proxy Authentication Required", [])
+      |> Message.put(
+        "Proxy-Authenticate",
+        ~s(Digest realm="lab", nonce="nonce-count", algorithm=MD5, qop="auth")
+      )
+
+    assert {:ok, first, counts, %{nc: 1}} =
+             Sipper.Auth.retry_request(request, response, [@proxy])
+
+    assert Message.get(first, "Proxy-Authorization") =~ "nc=00000001"
+
+    assert {:ok, second, second_counts, %{nc: 2}} =
+             Sipper.Auth.retry_request(request, response, [@proxy], counts: counts)
+
+    assert Message.get(second, "Proxy-Authorization") =~ "nc=00000002"
+
+    stale_response =
+      Message.response(request, 407, "Proxy Authentication Required", [])
+      |> Message.put(
+        "Proxy-Authenticate",
+        ~s(Digest realm="lab", nonce="nonce-count", algorithm=MD5, qop="auth", stale=true)
+      )
+
+    assert {:ok, third, _counts, %{nc: 3}} =
+             Sipper.Auth.retry_request(request, stale_response, [@proxy], counts: second_counts)
+
+    assert Message.get(third, "Proxy-Authorization") =~ "nc=00000003"
+  end
+
   defp challenge(realm, nonce) do
     %Digest{realm: realm, nonce: nonce, algorithm: "MD5", qop: ["auth"]}
   end

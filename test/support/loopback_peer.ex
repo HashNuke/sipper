@@ -75,6 +75,8 @@ defmodule Sipper.TestLoopbackPeer do
     :ok
   end
 
+  @spec loop(:gen_udp.socket(), handler() | {module(), term()}, pid(), [Sipper.Message.t()]) ::
+          :ok
   defp loop(socket, handler, owner, requests) do
     receive do
       :stop ->
@@ -115,6 +117,8 @@ defmodule Sipper.TestLoopbackPeer do
     end
   end
 
+  @spec send_reply(:gen_udp.socket(), :inet.ip_address(), :inet.port_number(), term()) ::
+          :ok | {:error, term()}
   defp send_reply(_socket, _ip, _port, nil), do: :ok
 
   defp send_reply(socket, ip, port, {:raw, bytes}) when is_binary(bytes) do
@@ -129,6 +133,8 @@ defmodule Sipper.TestLoopbackPeer do
     :gen_udp.send(socket, ip, port, Message.encode(message))
   end
 
+  @spec dispatch(handler() | {module(), term()}, Sipper.Message.t()) ::
+          {term(), handler() | {module(), term()}}
   defp dispatch(fun, request) when is_function(fun, 1) do
     case fun.(request) do
       {:reply, reply, next} -> {reply, next}

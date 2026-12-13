@@ -426,6 +426,8 @@ defmodule Sipper.Client do
   @spec start_dial(t(), ref(), binary() | nil, binary(), keyword()) ::
           {:ok, map()} | {:needs_answer, map()} | {:error, error()}
   defp start_dial(client, ref, invitation, content_type, opts) do
+    deadline = System.monotonic_time(:millisecond) + (opts[:timeout] || 5_000)
+    opts = Keyword.put(opts, :deadline, deadline)
     state = Sipper.OfferAnswer.new(ref)
 
     state =
@@ -444,7 +446,8 @@ defmodule Sipper.Client do
   @spec wait_for_answer(t(), ref(), Sipper.OfferAnswer.t(), keyword()) ::
           {:ok, map()} | {:needs_answer, map()} | {:error, error()}
   defp wait_for_answer(client, ref, state, opts) do
-    timeout = opts[:timeout] || 5_000
+    deadline = opts[:deadline] || System.monotonic_time(:millisecond) + (opts[:timeout] || 5_000)
+    timeout = max(deadline - System.monotonic_time(:millisecond), 0)
 
     case await_event(ref, timeout) do
       {:ok, {:response, %{status: status} = response}} ->
@@ -481,16 +484,13 @@ defmodule Sipper.Client do
     body = Sipper.Message.body(response)
 
     state =
-      if body != "" and Sipper.OfferAnswer.pending?(state) and state.pending.direction == :local do
-        case Sipper.OfferAnswer.accept_answer(
-               state,
-               ref,
-               body,
-               Sipper.Message.get(response, "Content-Type")
-             ) do
-          {:ok, state, _answer, _status} -> state
-          _ -> state
-        end
+      if Sipper.OfferAnswer.pending?(state) and state.pending.direction == :local do
+        Sipper.OfferAnswer.note_early(
+          state,
+          Sipper.Message.to_tag(response),
+          body,
+          Sipper.Message.get(response, "Content-Type")
+        )
       else
         state
       end
@@ -534,13 +534,14 @@ defmodule Sipper.Client do
   end
 
   defp handle_success(client, ref, %{pending: %{direction: :local}} = state, response, opts) do
-    body = Sipper.Message.body(response)
+    body = Sipper.OfferAnswer.body(response)
     content_type = Sipper.Message.get(response, "Content-Type")
+    answer_body = Sipper.OfferAnswer.early_answer(state, Sipper.Message.to_tag(response)) || body
 
-    if body == "" do
-      {:error, :missing_answer}
+    if answer_body == "" do
+      reject_success(client, ref, state, response, opts, :missing_answer)
     else
-      case Sipper.OfferAnswer.accept_answer(state, ref, body, content_type) do
+      case Sipper.OfferAnswer.accept_answer(state, ref, answer_body, content_type) do
         {:ok, state, answer, _status} ->
           finish_call(client, ref, state, response, nil, answer, opts)
 
@@ -552,6 +553,17 @@ defmodule Sipper.Client do
 
   defp handle_success(_client, _ref, _state, _response, _opts),
     do: {:error, :offer_already_pending}
+
+  defp reject_success(client, ref, state, response, opts, reason) do
+    case ack(client, ref, response, body: opts[:answer] || "", content_type: "application/sdp") do
+      {:ok, %{dialog: dialog}} ->
+        _ = bye(client, dialog)
+        {:error, {reason, %{ref: ref, response: response, offer_answer: state}}}
+
+      {:error, error} ->
+        {:error, error}
+    end
+  end
 
   @spec delayed_answer(
           t(),

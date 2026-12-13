@@ -175,6 +175,7 @@ defmodule Sipper.Endpoint do
     case resolve_uri(routes.destination) do
       {:ok, destination} ->
         {reply, state} = do_request_message(state, request, opts, pid, destination)
+        state = if match?({:ok, _}, reply), do: remove_dialog(state, dialog), else: state
         {:reply, reply, state}
 
       {:error, reason} ->
@@ -311,6 +312,12 @@ defmodule Sipper.Endpoint do
       {:error, reason} -> {{:error, reason}, state}
       {:ok, destination} -> do_request_message(state, message, opts, pid, destination)
     end
+  end
+
+  @spec remove_dialog(t(), Sipper.Dialog.t()) :: t()
+  defp remove_dialog(state, dialog) do
+    key = {dialog.call_id, dialog.local_tag, dialog.remote_tag}
+    %{state | dialogs: Map.delete(state.dialogs, key)}
   end
 
   # -- client requests ------------------------------------------------------
@@ -906,7 +913,7 @@ defmodule Sipper.Endpoint do
 
   @spec do_respond_to_server(term(), term(), term(), term()) :: term()
   defp do_respond_to_server(state, key, record, response) do
-    response = prepare_response(response, record.request, record.source)
+    response = prepare_response(response, record.request, record.source, record.to_tag)
 
     case Transaction.respond(record.tx, response) do
       {:error, reason} ->
@@ -935,8 +942,6 @@ defmodule Sipper.Endpoint do
           {:inet.ip_address(), integer()},
           binary() | nil
         ) :: Sipper.Message.t()
-  defp prepare_response(response, request, source, to_tag \\ nil)
-
   defp prepare_response(response, request, {source_ip, source_port}, to_tag) do
     response
     |> ensure_to_tag(to_tag)

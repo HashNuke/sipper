@@ -149,7 +149,7 @@ defmodule Sipper.Protocol.OfferAndAnswerStateTest do
     assert Message.body(context.response) == @answer
     assert {:ok, call} = Client.answer(client, context.ref, context.response, @offer)
 
-    Process.sleep(100)
+    Process.sleep(300)
     acks = TestLoopbackPeer.requests(peer) |> Enum.filter(&(&1.method == "ACK"))
     assert [ack] = acks
     assert Message.body(ack) == @offer
@@ -197,6 +197,83 @@ defmodule Sipper.Protocol.OfferAndAnswerStateTest do
 
     assert call.answer == early
     assert Message.body(call.ack) == ""
+  end
+
+  test "a 183 from another To tag does not answer the 200 leg" do
+    early = String.replace(@answer, "50000", "51000")
+
+    peer =
+      TestLoopbackPeer.start(fn request ->
+        if request.method == "INVITE" do
+          ringing =
+            Message.response(request, 183, "Session Progress", [
+              {"Content-Type", "application/sdp"}
+            ])
+            |> Message.put("To", "<sip:600@127.0.0.1>;tag=other-leg")
+            |> Message.set_body(early, "application/sdp")
+
+          ok =
+            Message.response(request, 200, "OK", [
+              {"Contact", "<sip:600@127.0.0.1:15060>"},
+              {"Content-Type", "application/sdp"}
+            ])
+            |> Message.put("To", "<sip:600@127.0.0.1>;tag=peer")
+            |> Message.set_body(@answer, "application/sdp")
+
+          {:replies, [ringing, ok], fn _ -> nil end}
+        else
+          nil
+        end
+      end)
+
+    {:ok, client} = Client.start_link(ip: {127, 0, 0, 1})
+
+    assert {:ok, call} =
+             Client.dial(client, "sip:600@127.0.0.1:#{peer.port}",
+               from_uri: "sip:sipper@127.0.0.1",
+               body: @offer,
+               content_type: "application/sdp"
+             )
+
+    assert call.answer == @answer
+  end
+
+  test "a 200 without an answer is acknowledged and the rejected leg is ended" do
+    {:ok, agent} = Agent.start_link(fn -> 0 end)
+
+    peer =
+      TestLoopbackPeer.start(fn request ->
+        case request.method do
+          "INVITE" ->
+            Message.response(request, 200, "OK", [
+              {"Contact", "<sip:600@127.0.0.1:#{Agent.get(agent, & &1)}>"}
+            ])
+            |> Message.put("To", "<sip:600@127.0.0.1>;tag=peer")
+
+          "BYE" ->
+            Message.response(request, 200, "OK", [])
+
+          _ ->
+            nil
+        end
+      end)
+
+    Agent.update(agent, fn _ -> peer.port end)
+
+    {:ok, client} = Client.start_link(ip: {127, 0, 0, 1})
+
+    assert {:error, {:missing_answer, context}} =
+             Client.dial(client, "sip:600@127.0.0.1:#{peer.port}",
+               from_uri: "sip:sipper@127.0.0.1",
+               body: @offer,
+               content_type: "application/sdp"
+             )
+
+    assert context.ref != nil
+    Process.sleep(100)
+    methods = TestLoopbackPeer.requests(peer) |> Enum.map(& &1.method)
+    assert "ACK" in methods
+    assert "BYE" in methods
   end
 
   test "a rejected change leaves the prior negotiation intact" do

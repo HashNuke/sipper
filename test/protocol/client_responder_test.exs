@@ -16,10 +16,12 @@ defmodule Sipper.Protocol.ClientResponderTest do
     assert {:ok, second} = recv_response(socket, 1_000)
     assert second.status == 405
     assert Message.get(second, "Allow") == "OPTIONS, BYE"
+    assert Message.to_tag(second) != nil
 
     :ok = :gen_udp.send(socket, {127, 0, 0, 1}, port, Message.encode(invite))
     assert {:ok, replay} = recv_response(socket, 1_000)
     assert replay.status == 405
+    assert Message.to_tag(replay) == Message.to_tag(second)
     assert :timeout = recv_response(socket, 100)
   end
 

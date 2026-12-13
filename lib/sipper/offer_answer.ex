@@ -15,7 +15,8 @@ defmodule Sipper.OfferAnswer do
             agreed: nil,
             agreed_content_type: nil,
             pending: nil,
-            last: nil
+            last: nil,
+            early: %{}
 
   @type direction :: :local | :remote
 
@@ -24,7 +25,8 @@ defmodule Sipper.OfferAnswer do
           agreed: binary() | nil,
           agreed_content_type: binary() | nil,
           pending: map() | nil,
-          last: map() | nil
+          last: map() | nil,
+          early: %{binary() => {binary(), binary() | nil}}
         }
 
   @doc "Starts a negotiation, usually keyed by Call-ID and dialog tags."
@@ -170,6 +172,28 @@ defmodule Sipper.OfferAnswer do
   @doc "Returns true while an offer awaits an answer."
   @spec pending?(t()) :: boolean()
   def pending?(%__MODULE__{pending: pending}), do: not is_nil(pending)
+
+  @doc "Records a session description from a provisional response by To tag."
+  @spec note_early(t(), binary() | nil, binary(), binary() | nil) :: t()
+  def note_early(%__MODULE__{} = state, nil, _body, _content_type), do: state
+
+  def note_early(%__MODULE__{} = state, to_tag, body, content_type) do
+    if body != "" and session_body?(content_type, body) do
+      %{state | early: Map.put(state.early, to_tag, {body, content_type})}
+    else
+      state
+    end
+  end
+
+  @doc "Returns the provisional session description for a To tag."
+  @spec early_answer(t(), binary() | nil) :: binary() | nil
+  def early_answer(%__MODULE__{early: early}, to_tag),
+    do: early |> Map.get(to_tag) |> then(&(&1 && elem(&1, 0)))
+
+  defp session_body?(nil, body), do: String.starts_with?(body, "v=")
+
+  defp session_body?(content_type, _body),
+    do: String.starts_with?(String.downcase(content_type), "application/sdp")
 
   @doc "Compares an exchange identity against the pending one."
   @spec matching_exchange?(term(), term()) :: boolean()

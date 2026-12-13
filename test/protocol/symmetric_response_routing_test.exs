@@ -100,6 +100,7 @@ defmodule Sipper.Protocol.SymmetricResponseRoutingTest do
     assert {:ok, {_ip, _port, data}} = :gen_udp.recv(sent_by_socket, 0, 1_000)
     response = Message.parse!(data, framing: :datagram)
     assert response.status == 200
+    assert Message.to_tag(response) != nil
     refute Message.get(response, "Via") =~ "received="
 
     assert {:error, :timeout} = :gen_udp.recv(sender, 0, 100)
