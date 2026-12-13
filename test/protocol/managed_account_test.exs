@@ -1,8 +1,59 @@
 defmodule Sipper.Protocol.ManagedAccountTest do
   use ExUnit.Case, async: false
 
-  alias Sipper.{Error, Message}
+  alias Sipper.{Account, Discovery, Error, Message}
+  alias Sipper.Discovery.DNS
+  alias Sipper.Test.DNS, as: Zone
   alias Sipper.TestLoopbackPeer, as: Peer
+
+  test "discovery supplies the resolver and sends numeric OPTIONS via the logical proxy" do
+    origin = Peer.start(fn request -> Message.response(request, 404, "Unexpected") end)
+    proxy = Peer.start(fn request -> Message.response(request, 200, "OK") end)
+    target = "sip:600@127.0.0.1:#{origin.port}"
+
+    account = [
+      aor: "sip:600@voice.example.test",
+      routing: :rfc3263,
+      outbound_proxy: "sip:127.0.0.1:#{proxy.port}"
+    ]
+
+    assert {:ok, ua} = Sipper.start_link(account: account)
+    assert {:ok, probe} = Sipper.options(ua, target)
+    assert_receive {:sipper_options, ^probe, {:ok, 200}}, 2_000
+    assert [%Message{request_uri: ^target}] = Peer.requests(proxy)
+    assert Peer.requests(origin) == []
+    assert :ok = Sipper.close(ua)
+  end
+
+  test "a public account cannot replace the DNS policy or pin a discovery socket" do
+    for override <- [
+          [resolver: fn _, _ -> {:error, :nodata} end],
+          [draw: fn _ -> 0 end],
+          [supported: [:udp]],
+          [nameservers: [{{127, 0, 0, 1}, 53}]],
+          [next_hop: {{127, 0, 0, 1}, 5060}]
+        ] do
+      account = [aor: "sip:600@voice.example.test", routing: :rfc3263] ++ override
+
+      assert {:error, %Error{kind: :invalid_option, stage: :admit}} =
+               Sipper.start_link(account: account)
+    end
+  end
+
+  test "the OTP adapter resolves only the configured proxy through a private zone" do
+    proxy = Peer.start(fn request -> Message.response(request, 200, "OK") end)
+    target = "sip:600@origin.example.test"
+    host = "proxy.example.test"
+    {:ok, zone} = Zone.start_link(%{{host, :a} => [{:a, proxy.ip}]})
+    resolver = DNS.resolver(nameservers: [Zone.address(zone)], timeout: 500)
+
+    {:ok, ua} = start_discovery(resolver, outbound_proxy: "sip:#{host}:#{proxy.port}")
+    assert {:ok, probe} = Sipper.options(ua, target)
+    assert_receive {:sipper_options, ^probe, {:ok, 200}}, 2_000
+    assert Zone.queries(zone) == [{host, :a}, {host, :aaaa}]
+    assert [%Message{request_uri: ^target}] = Peer.requests(proxy)
+    assert :ok = Sipper.close(ua)
+  end
 
   test "OPTIONS 200 is delivered to the owner once" do
     peer =
@@ -96,7 +147,7 @@ defmodule Sipper.Protocol.ManagedAccountTest do
     second = Peer.start(fn request -> Message.response(request, 200, "OK") end)
 
     resolver = two_candidate_resolver([silent, second])
-    {:ok, ua} = Sipper.start_link(account: resolver_account(resolver, t1: 10))
+    {:ok, ua} = start_discovery(resolver, t1: 10)
 
     assert {:ok, probe} = Sipper.options(ua, "sip:600@voice.example.test")
     assert_receive {:sipper_options, ^probe, {:ok, 200}}, 2_000
@@ -122,7 +173,7 @@ defmodule Sipper.Protocol.ManagedAccountTest do
     accepting = Peer.start(fn request -> Message.response(request, 200, "OK") end)
 
     resolver = two_candidate_resolver([refusing, accepting])
-    {:ok, ua} = Sipper.start_link(account: resolver_account(resolver, t1: 10))
+    {:ok, ua} = start_discovery(resolver, t1: 10)
 
     assert {:ok, probe} = Sipper.options(ua, "sip:600@voice.example.test")
     assert_receive {:sipper_options, ^probe, {:ok, 200}}, 2_000
@@ -141,7 +192,7 @@ defmodule Sipper.Protocol.ManagedAccountTest do
     refusing = Peer.start(fn request -> Message.response(request, 503, "Service Unavailable") end)
     resolver = two_candidate_resolver([refusing])
 
-    {:ok, ua} = Sipper.start_link(account: resolver_account(resolver, t1: 10))
+    {:ok, ua} = start_discovery(resolver, t1: 10)
     assert {:ok, probe} = Sipper.options(ua, "sip:600@voice.example.test")
 
     assert_receive {:sipper_options, ^probe, {:error, %Error{kind: :sip_final, status: 503}}},
@@ -168,15 +219,7 @@ defmodule Sipper.Protocol.ManagedAccountTest do
       {:error, :nodata}
     end
 
-    {:ok, ua} =
-      Sipper.start_link(
-        account: [
-          aor: "sip:600@voice.example.test",
-          routing: :rfc3263,
-          resolver: resolver,
-          supported: [:udp]
-        ]
-      )
+    {:ok, ua} = start_discovery(resolver, [])
 
     started = System.monotonic_time(:millisecond)
     assert {:ok, probe} = Sipper.options(ua, "sip:600@voice.example.test")
@@ -758,14 +801,10 @@ defmodule Sipper.Protocol.ManagedAccountTest do
     ] ++ opts
   end
 
-  @spec resolver_account(function(), keyword()) :: keyword()
-  defp resolver_account(resolver, opts) do
-    [
-      aor: "sip:600@voice.example.test",
-      routing: :rfc3263,
-      resolver: resolver,
-      supported: [:udp]
-    ] ++ opts
+  @spec start_discovery(Discovery.resolver(), keyword()) :: GenServer.on_start()
+  defp start_discovery(resolver, opts) do
+    account = [aor: "sip:600@voice.example.test", routing: :rfc3263] ++ opts
+    Account.start_link([account: account], resolver)
   end
 
   @spec two_candidate_resolver([Peer.t()]) :: (binary(), atom() -> term())

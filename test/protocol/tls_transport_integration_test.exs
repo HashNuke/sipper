@@ -271,8 +271,7 @@ defmodule Sipper.Protocol.TLSTransportIntegrationTest do
       transport: :tls,
       tls: [trust: {:cacertfile, ca_file}],
       tls_reference: "voice.example.test",
-      next_hop: {{127, 0, 0, 1}, peer.port},
-      supported: [:tls]
+      next_hop: {{127, 0, 0, 1}, peer.port}
     ]
   end
 end

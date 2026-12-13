@@ -5,6 +5,8 @@ defmodule Sipper.Account do
 
   use GenServer
 
+  alias Sipper.Discovery.DNS
+
   alias Sipper.{
     Binding,
     BindingFlow,
@@ -73,12 +75,17 @@ defmodule Sipper.Account do
   @max_probes 128
 
   @spec start_link(keyword()) :: GenServer.on_start()
-  def start_link(opts) do
+  def start_link(opts), do: start_link(opts, DNS.resolver())
+
+  # Injection belongs to the internal account factory, outside Sipper.start_link/1.
+  @doc false
+  @spec start_link(keyword(), Discovery.resolver()) :: GenServer.on_start()
+  def start_link(opts, resolver) when is_function(resolver, 2) do
     {name, opts} = Keyword.pop(opts, :name)
     admin = Keyword.get(opts, :admin, self())
     server_opts = if name, do: [name: name], else: []
 
-    case validate(opts) do
+    case validate(opts, resolver) do
       {:ok, config} ->
         GenServer.start_link(
           __MODULE__,
@@ -238,8 +245,8 @@ defmodule Sipper.Account do
     end
   end
 
-  @spec validate(keyword()) :: {:ok, map()} | {:error, Error.t()}
-  defp validate(opts) do
+  @spec validate(keyword(), Discovery.resolver()) :: {:ok, map()} | {:error, Error.t()}
+  defp validate(opts, resolver) do
     account = Keyword.get(opts, :account, opts)
 
     with {:ok, aor, uri} <- validate_aor(account),
@@ -248,7 +255,7 @@ defmodule Sipper.Account do
          {:ok, next_hop} <- validate_next_hop(account),
          {:ok, outbound_proxy} <- validate_outbound_proxy(account),
          {:ok, credentials} <- validate_credentials(account),
-         {:ok, resolver} <- validate_resolver(account, routing) do
+         :ok <- validate_discovery(account, routing, next_hop) do
       {:ok,
        %{
          aor: aor,
@@ -259,8 +266,8 @@ defmodule Sipper.Account do
          outbound_proxy: outbound_proxy,
          registrar: Keyword.get(account, :registrar),
          outbound: Keyword.get(account, :outbound),
-         resolver: resolver,
-         supported: Keyword.get(account, :supported, [transport]),
+         resolver: if(routing == :rfc3263, do: resolver),
+         supported: [transport],
          transport: transport,
          tls: tls_options(account),
          tls_reference: Keyword.get(account, :tls_reference),
@@ -383,16 +390,23 @@ defmodule Sipper.Account do
     end
   end
 
-  @spec validate_resolver(keyword(), routing()) ::
-          {:ok, Discovery.resolver() | nil} | {:error, Error.t()}
-  defp validate_resolver(account, :rfc3263) do
-    case Keyword.get(account, :resolver) do
-      resolver when is_function(resolver, 2) -> {:ok, resolver}
-      _other -> {:error, Error.new(:invalid_option, :admit, summary: "routing needs resolver")}
+  @doc false
+  @spec route_compatible?(routing(), boolean()) :: boolean()
+  def route_compatible?(:rfc3263, true), do: false
+  def route_compatible?(_routing, _fixed?), do: true
+
+  @spec validate_discovery(keyword(), routing(), {:inet.ip_address(), :inet.port_number()} | nil) ::
+          :ok | {:error, Error.t()}
+  defp validate_discovery(account, routing, next_hop) do
+    private = [:resolver, :draw, :nameservers, :supported]
+
+    if route_compatible?(routing, next_hop != nil) and
+         not Enum.any?(private, &Keyword.has_key?(account, &1)) do
+      :ok
+    else
+      {:error, Error.new(:invalid_option, :admit)}
     end
   end
-
-  defp validate_resolver(_account, :direct), do: {:ok, nil}
 
   @spec start_endpoint(map()) :: {:ok, pid()} | {:error, Error.t()}
   defp start_endpoint(config) do
@@ -670,9 +684,15 @@ defmodule Sipper.Account do
     {:ok, probe, state}
   end
 
+  @doc false
+  @spec discovery_service(binary(), binary() | nil) :: binary()
+  def discovery_service(target, nil), do: target
+  def discovery_service(_target, proxy), do: proxy
+
   @spec resolve_for_options(binary(), t()) :: {:ok, [map()]} | {:error, Error.t()}
   defp resolve_for_options(uri, state) do
-    discovery_candidates(uri, state)
+    proxy = state.outbound_proxy && URI.to_string(state.outbound_proxy)
+    discovery_candidates(discovery_service(uri, proxy), state)
   end
 
   @spec install_pending(t(), term(), map()) :: t()
