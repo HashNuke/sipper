@@ -106,6 +106,34 @@ defmodule Sipper.Protocol.ManagedByeTest do
     assert_receive {:out, {:error, %{kind: :expired_exchange}}}
   end
 
+  for mode <- [:open, :waiting, :after_m] do
+    @mode mode
+    test "endpoint exit during #{@mode} ACK obligations prevents clean drain", %{peer: c} do
+      select_a(c, offer(c))
+      end_a(c)
+      if @mode != :open, do: second(c)
+      if @mode == :after_m, do: Sipper.TestInviteTimers.expire_accepted(c.ua)
+      ep = :sys.get_state(c.ua).endpoint
+
+      task =
+        Task.async(fn ->
+          Process.sleep(100)
+          GenServer.stop(ep)
+        end)
+
+      ref = c.call.ref
+      result = Sipper.close(c.ua, 1500)
+
+      assert_receive {:sipper_account, _,
+                      {:cleanup_failed, ^ref, %{stage: :ack, kind: :ack_failed}}},
+                     500
+
+      assert {:error, %{kind: :drain_incomplete, incomplete: [^ref]}} = result
+      Task.await(task)
+      refute_received {:sipper_call, _, {:ended, _, _}}
+    end
+  end
+
   test "a failed BYE write during drain leaves an unconfirmed cleanup", %{peer: c} do
     select_a(c, offer(c))
     :ok = Sipper.TestInviteTimers.expire_accepted(c.ua)

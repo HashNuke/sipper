@@ -823,8 +823,12 @@ defmodule Sipper.Message do
     for param <- params,
         [name | rest] = :binary.split(param, "="),
         String.downcase(String.trim(name)) == "tag" do
-      raw = String.trim(List.first(rest, ""))
-      if Regex.match?(~r/\A[a-zA-Z0-9.!%*_+\x60'~-]+\z/, raw), do: raw, else: {:invalid, raw}
+      # Recognize a malformed tag name too, so it cannot masquerade as
+      # a missing tag. Only SP and HTAB are separator whitespace after unfolding.
+      raw = trim_ows(List.first(rest, ""))
+
+      if String.downcase(trim_ows(name)) == "tag" and
+           Regex.match?(~r/\A[a-zA-Z0-9.!%*_+\x60'~-]+\z/, raw), do: raw, else: {:invalid, raw}
     end
   end
 

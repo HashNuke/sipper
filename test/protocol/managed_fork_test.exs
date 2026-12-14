@@ -167,7 +167,7 @@ defmodule Sipper.Protocol.ManagedForkTest do
     assert_receive {:sipper_call, _, {:connected, "a"}}
   end
 
-  for invalid <- [~s("a;tag=b"), ~s("a"bad), "a b", "a,b", "a/b"] do
+  for invalid <- ["\va", "a\u00a0", "\u2002a", ~s("a;tag=b"), ~s("a"bad), "a b", "a,b", "a/b"] do
     @invalid invalid
     @tag reliable: :supported
     test "reject non-token tag #{inspect(invalid)} before PRACK", ctx do
@@ -226,6 +226,25 @@ defmodule Sipper.Protocol.ManagedForkTest do
       :ok = Sipper.TestInviteTimers.expire_accepted(ctx.ua)
       assert_receive {:sipper_call, _, {:ended, _, {:bye, :confirmed, :retried}}}
     end
+  end
+
+  test "only SIP separator whitespace may surround a tag", ctx do
+    for bad <- ["tag\v=a", "tag=\va", "tag=a\u00a0"] do
+      final =
+        success(ctx.peer, ctx.invite, "a")
+        |> Message.put_first("To", Message.get(ctx.invite, "To") <> ";" <> bad)
+
+      send_packet(ctx.peer, final)
+      assert_quiet(ctx.peer)
+    end
+
+    send_packet(
+      ctx.peer,
+      success(ctx.peer, ctx.invite, "a")
+      |> Message.put_first("To", Message.get(ctx.invite, "To") <> ";TaG \t= \ta")
+    )
+
+    expect_packet(ctx.peer, "ACK", "a")
   end
 
   @spec reliable(map(), binary(), binary()) :: Message.t()

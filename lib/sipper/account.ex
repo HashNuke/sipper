@@ -1309,6 +1309,7 @@ defmodule Sipper.Account do
           {:ok, record} ->
             :ok = :atomics.put(record.stop_ref, 1, 1)
             send(record.flow, :owner_down)
+            state = relay_call_event(state, ref, {:ending, :owner_down})
             {:noreply, %{state | monitors: monitors}}
 
           :error ->

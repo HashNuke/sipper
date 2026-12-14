@@ -97,6 +97,45 @@ defmodule Sipper.Integration.AsteriskDeferredAckTest do
     assert :ok = Sipper.close(c.ua)
   end
 
+  @tag separate_owner: true
+  test "600 retains owner loss while the decline reservation waits", c do
+    ep = :sys.get_state(c.ua).endpoint
+    :sys.suspend(ep)
+
+    try do
+      send(c.fallback, {:reserve, c.call, c.exchange})
+      Process.sleep(60)
+      Process.unlink(c.owner)
+      Process.exit(c.owner, :kill)
+      Process.sleep(60)
+    after
+      :sys.resume(ep)
+    end
+
+    assert_receive {:reserved, {:ok, :reserved}}, 500
+    assert {:owner_down, {:bye, :confirmed, _}} = cleanup(c.ua, c.call.ref, 100)
+    :ok = Sipper.TestInviteTimers.expire_accepted(c.ua)
+    assert :ok = Sipper.close(c.ua)
+  end
+
+  test "600 endpoint loss during ACK replay retention prevents clean drain", c do
+    send(c.responder, {:answer, c.call, c.exchange})
+    assert_receive {:answer_result, {:ok, :connected}}, 1500
+    :ok = Sipper.hangup(c.call)
+    assert_receive {:sipper_call, _, {:ended, :local, {:bye, :confirmed, _}}}, 3000
+    ep = :sys.get_state(c.ua).endpoint
+
+    task =
+      Task.async(fn ->
+        Process.sleep(100)
+        GenServer.stop(ep)
+      end)
+
+    ref = c.call.ref
+    assert {:error, %{kind: :drain_incomplete, incomplete: [^ref]}} = Sipper.close(c.ua, 1500)
+    Task.await(task)
+  end
+
   test "600 cannot commit a queued primary after hangup while reserving", c do
     ep = :sys.get_state(c.ua).endpoint
     :ok = :sys.suspend(ep)

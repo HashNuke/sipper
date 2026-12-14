@@ -801,6 +801,10 @@ defmodule Sipper.CallFlow do
         %{endpoint: pid, monitors: %{endpoint: ref}} = state
       )
       when is_reference(ref) do
+    if ack_lost?(state.invite_window, map_size(state.answers) > 0) do
+      report_private_failure(state, Error.new(:ack_failed, :ack))
+    end
+
     if Enum.any?(state.pending, fn {_, op} -> op.kind == :fork_bye end) do
       report_private_failure(state, Error.new(:transport, :bye))
     end
@@ -2098,6 +2102,12 @@ defmodule Sipper.CallFlow do
     # Owner and account can disappear together during cleanup.
     :exit, _reason -> stop_without_endpoint(state)
   end
+
+  # RFC 6026 §8.4. The endpoint owns both replay and unsent answers.
+  @doc false
+  @spec ack_lost?(invite_window(), boolean()) :: boolean()
+  def ack_lost?(:open, _), do: true
+  def ack_lost?(_, pending), do: pending
 
   @spec stop_without_endpoint(t()) :: {:stop, :normal, t()}
   defp stop_without_endpoint(state) do
