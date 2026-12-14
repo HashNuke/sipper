@@ -1358,6 +1358,28 @@ defmodule Sipper.Protocol.TLSTransportIntegrationTest do
       end
     end
 
+    test "an initial SIPS INVITE with a SIP Contact is inconsistent on TLS", ctx do
+      {:ok, _call} =
+        Sipper.call(ctx.ua, "sips:601@voice.example.test", offer: "local", reliable: :supported)
+
+      assert_receive {:early, %{method: "PRACK"}}, 1500
+
+      incoming =
+        Message.request("INVITE", "sips:600@ua.example.test:5091")
+        |> Message.add("Via", "SIP/2.0/TLS voice.example.test;branch=z9hG4bKinconsistent")
+        |> Message.add("From", "<sips:caller@voice.example.test>;tag=foreign")
+        |> Message.add("To", "<sips:600@ua.example.test>")
+        |> Message.add("Call-ID", "other@voice.example.test")
+        |> Message.add("Contact", "<sip:caller@voice.example.test>")
+        |> Message.add("CSeq", "1 INVITE")
+        |> Message.add("Max-Forwards", "70")
+
+      TLSPeer.respond(ctx.origin, incoming)
+      assert_receive {:origin, %{status: 400}}, 1000
+      refute_received {:origin, %{status: 405}}
+      :ok = Sipper.close(ctx.ua)
+    end
+
     test "remote BYE is bound to the verified final dialog connection", ctx do
       {:ok, call} =
         Sipper.call(ctx.ua, "sips:601@voice.example.test", offer: "local", reliable: :supported)
@@ -1399,6 +1421,16 @@ defmodule Sipper.Protocol.TLSTransportIntegrationTest do
         |> Message.add("Call-ID", Message.call_id(inv))
         |> Message.add("CSeq", "1 BYE")
         |> Message.add("Max-Forwards", "70")
+
+      downgrade =
+        %{bye | request_uri: "sip:600@ua.example.test:5091"}
+        |> Message.put_first("Via", "SIP/2.0/TLS voice.example.test;branch=z9hG4bKscheme")
+        |> Message.put_first("CSeq", "200 BYE")
+
+      TLSPeer.respond(ctx.origin, downgrade)
+      assert_receive {:origin, %{status: 480} = blocked}, 1000
+      assert "381 " <> _ = Message.get(blocked, "Warning")
+      refute_received {:sipper_call, ^call, {:ending, _}}
 
       TLSPeer.respond(ctx.early, bye)
       assert_receive {:early, %{status: 481}}, 1000

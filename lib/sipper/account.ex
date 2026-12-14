@@ -631,7 +631,7 @@ defmodule Sipper.Account do
       ] ++
         (config |> Map.take([:tls, :tls_reference, :tls_listen]) |> Map.to_list()) ++
         [
-          handler: self(),
+          handler: {:managed, self()},
           advertised: config.bind.advertised,
           tls_pool_id: config.tls_pool_id
         ]

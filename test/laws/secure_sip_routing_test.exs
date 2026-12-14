@@ -4,6 +4,34 @@ defmodule Sipper.Laws.SecureSipRoutingTest do
 
   alias Sipper.SecureRoute
 
+  laws "managed request schemes" do
+    law(inconsistent_secure_request(policy),
+      ensures: SecureRoute.request_policy(policy, true, true) == 400,
+      proof: ~LEAN"""
+      simp [«inconsistent_secure_request:ensures/1», Elixir.Sipper.SecureRoute.«request_policy/3»]
+      """
+    )
+
+    law(secure_dialog_requires_sips(contact),
+      ensures: SecureRoute.request_policy(:sips, false, contact) == 381,
+      proof: ~LEAN"""
+      simp [«secure_dialog_requires_sips:ensures/1», Elixir.Sipper.SecureRoute.«request_policy/3»]
+      """
+    )
+
+    law(sip_only_rejects_sips(inconsistent),
+      requires: is_boolean(inconsistent),
+      ensures:
+        SecureRoute.request_policy(:sip, true, inconsistent) ==
+          if(inconsistent, do: 400, else: 380),
+      proof: ~LEAN"""
+      simp only [«sip_only_rejects_sips:requires/1», Erlang.erlang.«is_boolean/1»] at requires
+      split at requires <;> simp_all [«sip_only_rejects_sips:ensures/1»,
+        Elixir.Sipper.SecureRoute.«request_policy/3», Lynx.Term.true, Lynx.Term.false]
+      """
+    )
+  end
+
   laws "incoming verified dialog connection" do
     law(other_socket_cannot_deliver(matched),
       requires: is_boolean(matched),

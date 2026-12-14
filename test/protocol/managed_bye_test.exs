@@ -394,6 +394,16 @@ defmodule Sipper.Protocol.ManagedByeTest do
     respond(c, bye(c), 200)
   end
 
+  test "a SIP-only managed dialog refuses SIPS before consuming the sequence", %{peer: c} do
+    select_a(c, offer(c))
+    req = remote_bye(c, "a", "sips")
+    secure = %{req | request_uri: "sips:600@127.0.0.1:#{c.src}"}
+    raw = request_status(c, Message.put_first(secure, "CSeq", "200 BYE"), 480)
+    assert "380 " <> _ = Message.get(Message.parse!(raw, framing: :datagram), "Warning")
+    request_status(c, remote_bye(c, "a", "normal"), 200)
+    assert_receive {:sipper_call, _, {:ended, :remote, :remote_bye}}, 500
+  end
+
   test "a delayed winner without provisional progress accepts remote BYE once", %{peer: c} do
     select_a(c, offer(c))
     req = remote_bye(c, "a", "first")

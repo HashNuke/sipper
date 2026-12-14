@@ -35,6 +35,28 @@ defmodule Sipper.SecureRoute do
   def incoming(true, false), do: :ignore
   def incoming(false, false), do: :reject
 
+  # RFC 5630 §5.1.2. An inconsistent Contact takes precedence over
+  # local policy. 380 and 381 are Warning codes accompanying a 480.
+  @type incoming_policy :: :sip | :sips | :both
+  @spec request_policy(incoming_policy(), boolean(), boolean()) :: 400 | 380 | 381 | :allow
+  def request_policy(_, true, true), do: 400
+  def request_policy(:sips, false, _), do: 381
+  def request_policy(:sip, true, _), do: 380
+  def request_policy(_, _, _), do: :allow
+
+  @spec check_request(incoming_policy(), Message.t()) :: 400 | 380 | 381 | :allow
+  def check_request(policy, request) do
+    secure = match?(%URI{scheme: "sips"}, URI.parse(request.request_uri))
+
+    inconsistent =
+      request
+      |> Message.get_all("Contact")
+      |> Enum.flat_map(&Address.parse_list/1)
+      |> Enum.any?(&(not match?(%Address{uri: %URI{scheme: "sips"}}, &1)))
+
+    request_policy(policy, secure, inconsistent)
+  end
+
   @spec managed_error(Discovery.error()) ::
           :no_route | :dns_unavailable | :invalid_target | :secure_route_required
   def managed_error(:nxdomain), do: :no_route

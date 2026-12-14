@@ -2828,8 +2828,42 @@ defmodule Sipper.Endpoint do
         schedule_trying(state, key, record)
       end
 
-    notify_handler(state, {:request, request, key})
+    route_server_request(state, request, key)
   end
+
+  @spec route_server_request(t(), Message.t(), term()) :: t()
+  defp route_server_request(%{handler: {:managed, _}} = state, request, key) do
+    id = {Message.call_id(request), Message.to_tag(request), Message.from_tag(request)}
+
+    policy =
+      case {state.transport, state.dialogs[id]} do
+        {:tls, %{secure: true}} -> :sips
+        {:tls, _} -> :both
+        _ -> :sip
+      end
+
+    case SecureRoute.check_request(policy, request) do
+      :allow ->
+        notify_handler(state, {:request, request, key})
+
+      400 ->
+        dialog_response(state, key, request, 400)
+
+      warning ->
+        text = if warning == 380, do: "SIPS Not Allowed", else: "SIPS Required"
+
+        response =
+          Message.response(request, 480, "Temporarily Unavailable", [
+            {"Warning", ~s(#{warning} Sipper "#{text}")}
+          ])
+
+        {_, state} = respond_to_server(state, key, Map.fetch!(state.servers, key), response)
+        state
+    end
+  end
+
+  defp route_server_request(state, request, key),
+    do: notify_handler(state, {:request, request, key})
 
   @spec schedule_trying(t(), term(), map()) :: t()
   @spec respond_to_cancel(
@@ -3181,6 +3215,10 @@ defmodule Sipper.Endpoint do
   @spec dispatch_handler(t(), term()) :: t()
   defp dispatch_handler(state, event) do
     case state.handler do
+      {:managed, account} ->
+        send(account, {:sipper_server, event})
+        state
+
       nil ->
         default_handler(state, event)
 
