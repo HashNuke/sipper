@@ -2940,6 +2940,9 @@ defmodule Sipper.Endpoint do
         {state, put_in(record.deferred_acks[key], {:pending, count})}
 
       {:error, reason} ->
+        reason =
+          SecureRoute.ack_error(state.transport, match?({:ok, _}, state.routing.answer), reason)
+
         failure = SecureRoute.ack_failure(is_map(record.tls_route), reason)
 
         if not Map.has_key?(record.failed_offers, key) do

@@ -14,6 +14,10 @@ defmodule Sipper.SecureRoute do
   def retry_source(:secure_route_required, _), do: nil
   def retry_source(_, response), do: response
 
+  @spec ack_error(:udp | :tcp | :tls, boolean(), term()) :: term()
+  def ack_error(:tcp, true, {:transport_error, reason}), do: {:learned_transport, reason}
+  def ack_error(_, _, reason), do: reason
+
   @spec ack_failure(boolean(), term()) :: :error | {:blocked, Sipper.Error.kind()}
   def ack_failure(_, {:learned_transport, _}), do: {:blocked, :transport}
   def ack_failure(_, :dns_unavailable), do: {:blocked, :dns_unavailable}

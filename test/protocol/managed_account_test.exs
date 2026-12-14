@@ -274,51 +274,61 @@ defmodule Sipper.Protocol.ManagedAccountTest do
     refute_received {:wire, _}
   end
 
-  @tag :learned_service
-  test "a refused TCP ACK dial leaves a healthy sibling eligible" do
-    ip = {127, 0, 0, 1}
-    {:ok, listener} = :gen_tcp.listen(0, [:binary, active: false, ip: ip])
-    {:ok, port} = :inet.port(listener)
-    {:ok, closed} = :gen_tcp.listen(0, [:binary, active: false, ip: ip])
-    {:ok, bad} = :inet.port(closed)
-    :gen_tcp.close(closed)
+  for failure <- [:refusal, :closed_before_write] do
+    @tag learned_service: true, failure: failure
+    test "TCP ACK #{failure} leaves a healthy sibling eligible", %{failure: failure} do
+      ip = {127, 0, 0, 1}
+      {:ok, listener} = :gen_tcp.listen(0, [:binary, active: false, ip: ip])
+      {:ok, port} = :inet.port(listener)
+      {:ok, closed} = :gen_tcp.listen(0, [:binary, active: false, ip: ip])
+      {:ok, bad} = :inet.port(closed)
+      :gen_tcp.close(closed)
 
-    resolver = fn
-      "_sip._tcp.lost.example.test", :srv ->
-        {:ok,
-         [%{type: :srv, priority: 0, weight: 1, port: bad, target: "lost.example.test", ttl: 1}]}
+      resolver = fn
+        "_sip._tcp.lost.example.test", :srv ->
+          {:ok,
+           [%{type: :srv, priority: 0, weight: 1, port: bad, target: "lost.example.test", ttl: 1}]}
 
-      "lost.example.test", :a ->
-        {:ok, [%{type: :a, address: ip, ttl: 1}]}
+        "lost.example.test", :a ->
+          {:ok, [%{type: :a, address: ip, ttl: 1}]}
 
-      _, _ ->
-        {:error, :nodata}
+        _, _ ->
+          {:error, :nodata}
+      end
+
+      {:ok, ua} = start_discovery(resolver, transport: :tcp, t1: 20)
+      target = "sip:600@127.0.0.1:#{port};transport=tcp"
+      {:ok, call} = Sipper.call(ua, target, offer: "local")
+      {:ok, stream} = :gen_tcp.accept(listener, 1000)
+      {inv, ""} = read_frame(stream, "")
+
+      final = fn tag, contact ->
+        Message.response(inv, 200, "OK", [{"Contact", "<#{contact}>"}])
+        |> Message.put_first("To", Message.get(inv, "To") <> ";tag=" <> tag)
+        |> Message.set_body("answer", "application/sdp")
+        |> Message.encode()
+      end
+
+      if failure == :closed_before_write do
+        # Reproduce the mailbox interval before tcp_closed removes a pooled socket.
+        endpoint = :sys.get_state(ua).endpoint
+        :sys.replace_state(endpoint, fn state -> put_in(state.conns[{ip, bad}], closed) end)
+      end
+
+      :ok = :gen_tcp.send(stream, final.("lost", "sip:600@lost.example.test;transport=tcp"))
+      refute_receive {:sipper_call, ^call, {:ended, _, _}}, 200
+      :ok = :gen_tcp.send(stream, final.("winner", target))
+      assert {%Message{method: "ACK", request_uri: ^target}, ""} = read_frame(stream, "")
+      assert_receive {:sipper_call, ^call, {:connected, "winner"}}, 500
+      :ok = Sipper.hangup(call)
+      {bye, ""} = read_frame(stream, "")
+      :ok = :gen_tcp.send(stream, Message.encode(Message.response(bye, 200, "OK")))
+      assert_receive {:sipper_call, ^call, {:ended, :local, {:bye, :confirmed, _}}}, 500
+      ref = call.ref
+
+      assert {:error, %Error{kind: :drain_incomplete, incomplete: [^ref]}} =
+               Sipper.close(ua, 3000)
     end
-
-    {:ok, ua} = start_discovery(resolver, transport: :tcp, t1: 20)
-    target = "sip:600@127.0.0.1:#{port};transport=tcp"
-    {:ok, call} = Sipper.call(ua, target, offer: "local")
-    {:ok, stream} = :gen_tcp.accept(listener, 1000)
-    {inv, ""} = read_frame(stream, "")
-
-    final = fn tag, contact ->
-      Message.response(inv, 200, "OK", [{"Contact", "<#{contact}>"}])
-      |> Message.put_first("To", Message.get(inv, "To") <> ";tag=" <> tag)
-      |> Message.set_body("answer", "application/sdp")
-      |> Message.encode()
-    end
-
-    :ok = :gen_tcp.send(stream, final.("lost", "sip:600@lost.example.test;transport=tcp"))
-    refute_receive {:sipper_call, ^call, {:ended, _, _}}, 200
-    :ok = :gen_tcp.send(stream, final.("winner", target))
-    assert {%Message{method: "ACK", request_uri: ^target}, ""} = read_frame(stream, "")
-    assert_receive {:sipper_call, ^call, {:connected, "winner"}}, 500
-    :ok = Sipper.hangup(call)
-    {bye, ""} = read_frame(stream, "")
-    :ok = :gen_tcp.send(stream, Message.encode(Message.response(bye, 200, "OK")))
-    assert_receive {:sipper_call, ^call, {:ended, :local, {:bye, :confirmed, _}}}, 500
-    ref = call.ref
-    assert {:error, %Error{kind: :drain_incomplete, incomplete: [^ref]}} = Sipper.close(ua, 3000)
   end
 
   @tag :learned_service
