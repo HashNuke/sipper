@@ -6,6 +6,13 @@ defmodule Sipper.Protocol.OutboundRegistrationTest do
 
   @instance "urn:uuid:0b7c9f5e-1a2b-4c3d-8e9f-0123456789ab"
 
+  # A snapshot is returned before the peer drains its passive socket.
+  @spec assert_idle(Peer.t()) :: true
+  defp assert_idle(peer) do
+    _ = Peer.requests(peer)
+    assert Peer.requests(peer) == []
+  end
+
   @tag :edge_identity
   test "duplicate reg-ids cannot redirect one flow to the other edge" do
     first = Peer.start(fn _ -> nil end)
@@ -19,18 +26,36 @@ defmodule Sipper.Protocol.OutboundRegistrationTest do
                outbound: [instance: @instance, mode: :required, flows: flows]
              )
 
-    assert Peer.requests(first) == []
-    assert Peer.requests(second) == []
+    assert_idle(first)
+    assert_idle(second)
     :ok = Sipper.close(ua)
   end
 
-  for via <- [:proxy, :edge] do
+  @tag :edge_identity
+  test "obsolete registrar transport retains the invalid target result" do
+    peer = Peer.start(fn _ -> nil end)
+    config = Keyword.update!(account(peer), :registrar, &(&1 <> ";transport=tls"))
+    {:ok, ua} = Sipper.start_link(account: config)
+    assert {:error, %Error{kind: :invalid_target, stage: :admit}} = Sipper.register(ua, [])
+    assert_idle(peer)
+    :ok = Sipper.close(ua)
+  end
+
+  for via <- [:proxy, :edge], scheme <- ["sip", "sips"] do
     @tag :edge_identity
-    @tag via: via
-    test "a TCP registrar through a UDP #{via} fails before publication", %{via: via} do
+    @tag via: via, scheme: scheme
+    test "a TCP registrar through a #{scheme} #{via} fails before publication", %{
+      via: via,
+      scheme: scheme
+    } do
       peer = Peer.start(fn _ -> nil end)
-      uri = "sip:127.0.0.1:#{peer.port}"
-      config = [aor: "sip:600@127.0.0.1", registrar: uri <> ";transport=tcp", routing: :rfc3263]
+      uri = "#{scheme}:127.0.0.1:#{peer.port}"
+
+      config = [
+        aor: "sip:600@127.0.0.1",
+        registrar: "sip:127.0.0.1:#{peer.port};transport=tcp",
+        routing: :rfc3263
+      ]
 
       {config, opts} =
         case via do
@@ -43,8 +68,9 @@ defmodule Sipper.Protocol.OutboundRegistrationTest do
         end
 
       {:ok, ua} = Sipper.start_link(account: config)
-      assert {:error, %Error{kind: :invalid_option, stage: :admit}} = Sipper.register(ua, opts)
-      assert Peer.requests(peer) == []
+      expected = if scheme == "sips", do: :secure_route_required, else: :invalid_option
+      assert {:error, %Error{kind: ^expected, stage: :admit}} = Sipper.register(ua, opts)
+      assert_idle(peer)
       :ok = Sipper.close(ua)
     end
   end
@@ -84,7 +110,7 @@ defmodule Sipper.Protocol.OutboundRegistrationTest do
       assert {:error, %Error{kind: :unreachable_bind, stage: :admit}} =
                Sipper.register(ua, expires: 60)
 
-      assert Peer.requests(peer) == []
+      assert_idle(peer)
       :ok = Sipper.close(ua)
     end
   end
@@ -105,7 +131,7 @@ defmodule Sipper.Protocol.OutboundRegistrationTest do
                ]
              )
 
-    assert Peer.requests(peer) == []
+    assert_idle(peer)
     :ok = Sipper.close(ua)
   end
 
@@ -125,7 +151,7 @@ defmodule Sipper.Protocol.OutboundRegistrationTest do
                ]
              )
 
-    assert Peer.requests(edge) == []
+    assert_idle(edge)
     :ok = Sipper.close(ua)
   end
 

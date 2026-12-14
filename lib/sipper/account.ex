@@ -2644,25 +2644,41 @@ defmodule Sipper.Account do
   defp registration_hops(state, registrar, outbound) do
     with true <- is_binary(registrar),
          %URI{user: nil, password: nil, headers: []} = uri <- URI.parse(registrar),
-         :ok <- validate_route_service(uri, state),
-         false <- secure_refusal?(uri.scheme == "sips", state.transport == :tls),
-         :ok <- registration_transport(uri, state.transport) do
+         :ok <- registration_transport(uri, state, outbound) do
       case outbound && outbound[:flows] do
         [_ | _] = flows -> registration_edges(state, flows)
         _ -> registrar_destination(state, uri)
       end
     else
-      true -> {:error, Error.new(:secure_route_required, :admit)}
       {:error, _} = failure -> failure
       _ -> {:error, Error.new(:invalid_target, :admit)}
     end
   end
 
-  @spec registration_transport(URI.t(), :udp | :tcp | :tls) :: :ok | {:error, Error.t()}
-  defp registration_transport(uri, transport) do
-    if SecureRoute.supports_hop?(uri, transport),
-      do: :ok,
-      else: {:error, Error.new(:invalid_option, :admit)}
+  @doc false
+  @spec registration_policy(boolean(), boolean()) ::
+          :ok | :secure_route_required | :invalid_option
+  def registration_policy(true, _), do: :secure_route_required
+  def registration_policy(false, false), do: :invalid_option
+  def registration_policy(false, true), do: :ok
+
+  @spec registration_transport(URI.t(), t(), keyword() | nil) :: :ok | {:error, Error.t()}
+  defp registration_transport(uri, state, outbound) do
+    edges = for {_, hop} <- outbound[:flows] || [], do: URI.parse(hop)
+    secure = Enum.any?([uri, state.outbound_proxy | edges], &match?(%URI{scheme: "sips"}, &1))
+    refusal = secure_refusal?(secure, state.transport == :tls)
+
+    policy = registration_policy(refusal, SecureRoute.supports_hop?(uri, state.transport))
+
+    with false <- policy == :secure_route_required,
+         :ok <- validate_route_service(uri, state),
+         :ok <- policy do
+      :ok
+    else
+      true -> {:error, Error.new(:secure_route_required, :admit)}
+      :invalid_option -> {:error, Error.new(:invalid_option, :admit)}
+      {:error, _} = failure -> failure
+    end
   end
 
   @spec registrar_destination(t(), URI.t()) :: {:ok, registration_routes()} | {:error, Error.t()}
