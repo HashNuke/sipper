@@ -41,6 +41,21 @@ defmodule Sipper.Integration.AsteriskTest do
     assert :ok = Sipper.close(ua)
   end
 
+  test "the response helper preserves a challenge and authenticated OPTIONS success" do
+    env = env()
+    {:ok, client} = Client.start_link(ip: {127, 0, 0, 1})
+    base = [from_uri: "sip:#{env.user}@#{env.host}:#{env.port}", user: env.user]
+    {:ok, challenge} = Client.options(client, target(env, "600"), base)
+    assert {:ok, %Message{status: 401}} = Client.await(challenge)
+
+    options = Keyword.put(base, :credentials, username: env.user, password: env.password)
+    {:ok, success} = Client.options(client, target(env, "600"), options)
+    assert {:ok, %Message{status: 200}} = Client.await_response(success, 3000)
+
+    {:ok, retry} = Client.options(client, target(env, "600"), base)
+    assert {:ok, %Message{status: 401}} = Client.await_response(retry)
+  end
+
   test "OPTIONS to the lab extension receives a Digest challenge" do
     env = env()
     {:ok, client} = Client.start_link(ip: {127, 0, 0, 1})

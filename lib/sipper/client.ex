@@ -13,18 +13,62 @@ defmodule Sipper.Client do
   @type t :: pid()
   @type branch :: binary()
   @type ref :: reference()
-  @type error ::
+  @type wait_error :: :timeout | {:transport_error, term()}
+  @type await_result :: {:ok, Message.t() | {:timeout, atom()}} | {:error, wait_error()}
+  @type response_result ::
+          {:ok, Message.t()} | {:error, wait_error() | {:transaction_timeout, atom()}}
+
+  @typedoc "A peer offer in a successful INVITE response. Supply an answer in ACK with `answer/5`."
+  @type pending_answer :: %{ref: ref(), response: Message.t(), offer: binary()}
+
+  @typedoc """
+  A completed dial. `:answer` contains the peer's SDP bytes. In delayed
+  mode those bytes are its offer and the local answer is in `:ack`.
+  """
+  @type dial_success :: %{
+          dialog: Sipper.Dialog.t(),
+          response: Message.t(),
+          ack: Message.t(),
+          answer: binary(),
+          offer_answer: Sipper.OfferAnswer.t(),
+          invite_ref: ref()
+        }
+
+  @typedoc "A completed delayed answer. Here `:answer` contains the application's local bytes."
+  @type answer_success :: %{
+          dialog: Sipper.Dialog.t(),
+          response: Message.t(),
+          ack: Message.t(),
+          answer: binary(),
+          invite_ref: ref()
+        }
+
+  @type dial_timeout :: %{
+          reason: atom(),
+          ref: ref(),
+          cancel: {:ok, ref()} | {:error, atom()}
+        }
+  @type negotiation_failure :: %{
+          ref: ref(),
+          response: Message.t(),
+          offer_answer: Sipper.OfferAnswer.t()
+        }
+  @type dial_failure ::
           atom()
-          | {:response, Sipper.Message.t()}
-          | {:contact_not_registered, Sipper.Message.t()}
-          | {:authentication_challenge, Sipper.Message.t()}
+          | {:response, Message.t()}
+          | {:transport_error | :unexpected | :tls_handshake | :tls_identity | :learned_transport,
+             term()}
+          | {:timeout, dial_timeout()}
+          | {:missing_answer | :missing_offer | :invalid_offer | :no_pending_offer,
+             negotiation_failure()}
+  @type dial_result ::
+          {:ok, dial_success()} | {:needs_answer, pending_answer()} | {:error, dial_failure()}
+  @type error ::
+          dial_failure()
+          | {:contact_not_registered, Message.t()}
+          | {:authentication_challenge, Message.t()}
           | {:timeout, atom()}
-          | {:transport_error, term()}
-          | {:missing_answer, map()}
-          | {:missing_offer, map()}
-          | {:invalid_offer, map()}
           | {:answer_required, map()}
-          | {:timeout, map()}
 
   @doc "Starts a linked UDP endpoint for low-level transactions."
   @spec start_link(keyword()) :: GenServer.on_start()
@@ -73,8 +117,7 @@ defmodule Sipper.Client do
   Returns `{:ok, response}` for a SIP response and `{:ok, {:timeout, reason}}`
   when the client transaction expired locally.
   """
-  @spec await(reference(), timeout()) ::
-          {:ok, Sipper.Message.t() | {:timeout, atom()}} | {:error, term()}
+  @spec await(reference(), timeout()) :: await_result()
   def await(ref, timeout \\ 5_000) do
     receive do
       {:sipper, ^ref, {:response, response}} -> {:ok, response}
@@ -84,6 +127,22 @@ defmodule Sipper.Client do
       timeout -> {:error, :timeout}
     end
   end
+
+  @doc """
+  Waits up to five seconds by default for the next SIP response.
+
+  Provisional and non-2xx messages are both `{:ok, response}`. A mailbox
+  deadline returns `{:error, :timeout}` and leaves the transaction running.
+  Transaction expiry returns `{:error, {:transaction_timeout, timer}}`.
+  Transport errors retain their reason. See `t:response_result/0`.
+  """
+  @spec await_response(ref(), timeout()) :: response_result()
+  def await_response(ref, timeout \\ 5_000), do: ref |> await(timeout) |> normalize_response()
+
+  @doc false
+  @spec normalize_response(await_result()) :: response_result()
+  def normalize_response({:ok, {:timeout, timer}}), do: {:error, {:transaction_timeout, timer}}
+  def normalize_response(result), do: result
 
   @doc "Waits for any event of a transaction, including provisional responses."
   @spec await_event(reference(), timeout()) :: {:ok, term()} | {:error, term()}
@@ -408,7 +467,7 @@ defmodule Sipper.Client do
   defp format_ip(ip), do: ip
 
   @doc """
-  Establishes an outgoing call and returns the confirmed dialog.
+  Establishes an outgoing call. See `t:dial_result/0` for the three outcomes.
 
   The application supplies opaque SDP bytes. A local offer is answered by the
   2xx body. A delayed offer in the 2xx is answered with `opts[:answer]` in the
@@ -418,7 +477,7 @@ defmodule Sipper.Client do
   session description is ACKed and terminated with BYE before an error is
   returned.
   """
-  @spec dial(t(), binary(), keyword()) :: {:ok, map()} | {:needs_answer, map()} | {:error, term()}
+  @spec dial(t(), binary(), keyword()) :: dial_result()
   def dial(client, target, opts \\ []) do
     invitation = Keyword.get(opts, :body)
     content_type = opts[:content_type] || "application/sdp"
@@ -437,7 +496,7 @@ defmodule Sipper.Client do
   end
 
   @spec start_dial(t(), ref(), binary() | nil, binary(), keyword()) ::
-          {:ok, map()} | {:needs_answer, map()} | {:error, error()}
+          dial_result()
   defp start_dial(client, ref, invitation, content_type, opts) do
     deadline = System.monotonic_time(:millisecond) + (opts[:timeout] || 5_000)
     opts = Keyword.put(opts, :deadline, deadline)
@@ -457,7 +516,7 @@ defmodule Sipper.Client do
   end
 
   @spec wait_for_answer(t(), ref(), Sipper.OfferAnswer.t(), keyword()) ::
-          {:ok, map()} | {:needs_answer, map()} | {:error, error()}
+          dial_result()
   defp wait_for_answer(client, ref, state, opts) do
     deadline = opts[:deadline] || System.monotonic_time(:millisecond) + (opts[:timeout] || 5_000)
     timeout = max(deadline - System.monotonic_time(:millisecond), 0)
@@ -494,7 +553,7 @@ defmodule Sipper.Client do
           Sipper.Message.t(),
           integer(),
           keyword()
-        ) :: {:ok, map()} | {:needs_answer, map()} | {:error, error()}
+        ) :: dial_result()
   defp response_event(client, ref, state, response, status, opts) when status < 200 do
     if status == 180 and opts[:on_provisional], do: opts[:on_provisional].(response, ref)
     body = Sipper.Message.body(response)
@@ -529,7 +588,7 @@ defmodule Sipper.Client do
   end
 
   @spec handle_success(t(), ref(), Sipper.OfferAnswer.t(), Sipper.Message.t(), keyword()) ::
-          {:ok, map()} | {:needs_answer, map()} | {:error, error()}
+          dial_result()
   defp handle_success(client, ref, %{pending: nil} = state, response, opts) do
     body = Sipper.Message.body(response)
     content_type = Sipper.Message.get(response, "Content-Type")
@@ -600,7 +659,7 @@ defmodule Sipper.Client do
           binary() | nil,
           keyword()
         ) ::
-          {:ok, map()} | {:needs_answer, map()} | {:error, error()}
+          dial_result()
   defp pending_nil_body(client, ref, state, response, body, content_type, opts) do
     if Sipper.OfferAnswer.session_body?(content_type) do
       delayed_answer(client, ref, state, response, body, content_type, opts)
@@ -617,7 +676,7 @@ defmodule Sipper.Client do
           binary(),
           binary() | nil,
           keyword()
-        ) :: {:ok, map()} | {:needs_answer, map()} | {:error, error()}
+        ) :: dial_result()
   defp delayed_answer(client, ref, state, response, body, content_type, opts) do
     case Sipper.OfferAnswer.remote_offer(state, ref, body, content_type) do
       {:ok, state} ->
@@ -650,7 +709,7 @@ defmodule Sipper.Client do
           binary() | nil,
           binary() | nil,
           keyword()
-        ) :: {:ok, map()} | {:error, error()}
+        ) :: {:ok, dial_success()} | {:error, dial_failure()}
   defp finish_call(client, ref, state, response, ack_body, answer, opts) do
     case ack(client, ref, response,
            body: ack_body,
@@ -675,10 +734,10 @@ defmodule Sipper.Client do
   @doc """
   Supplies the application's answer for a delayed offer and sends the ACK.
 
-  The SDP bytes are placed in the ACK unchanged.
+  The SDP bytes are placed in the ACK unchanged. See `t:answer_success/0`.
   """
   @spec answer(t(), reference(), Sipper.Message.t(), binary(), keyword()) ::
-          {:ok, map()} | {:error, term()}
+          {:ok, answer_success()} | {:error, atom() | {:transport_error, term()}}
   def answer(client, ref, response, sdp, opts \\ []) do
     with {:ok, dialog} <- dialog(client, ref, response),
          {:ok, %{ack: ack}} <-

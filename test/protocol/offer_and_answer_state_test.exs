@@ -115,6 +115,8 @@ defmodule Sipper.Protocol.OfferAndAnswerStateTest do
                answer_content_type: "application/sdp"
              )
 
+    assert call.answer == @answer
+    assert call.offer_answer.agreed == @offer
     assert Message.body(call.ack) == @offer
     assert Message.get(call.ack, "Content-Type") == "application/sdp"
     [invite | _] = TestLoopbackPeer.requests(peer)
@@ -152,8 +154,12 @@ defmodule Sipper.Protocol.OfferAndAnswerStateTest do
                from_uri: "sip:sipper@127.0.0.1"
              )
 
+    assert context.offer == @answer
     assert Message.body(context.response) == @answer
     assert {:ok, call} = Client.answer(client, context.ref, context.response, @offer)
+    assert call.answer == @offer
+    assert call.invite_ref == context.ref
+    refute Map.has_key?(call, :offer_answer)
 
     Process.sleep(1000)
     acks = TestLoopbackPeer.requests(peer) |> Enum.filter(&(&1.method == "ACK"))
