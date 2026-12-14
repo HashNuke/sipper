@@ -57,6 +57,16 @@ defmodule Sipper.Endpoint do
   @spec local_ip(GenServer.server()) :: :inet.ip_address()
   def local_ip(endpoint), do: GenServer.call(endpoint, :local_ip)
 
+  # Allocate correlation before dispatch. The account owns cancellation
+  # even while a prior endpoint callback or transport operation is blocked.
+  @doc false
+  @spec submit_options(pid(), binary(), keyword()) :: {:ok, reference()}
+  def submit_options(endpoint, target, opts) do
+    ref = :atomics.new(1, [])
+    GenServer.cast(endpoint, {:submit_options, ref, target, opts, self()})
+    {:ok, ref}
+  end
+
   @spec request(GenServer.server(), binary(), binary(), keyword()) ::
           {:ok, reference()} | {:error, term()}
   def request(endpoint, method, target, opts) do
@@ -378,16 +388,7 @@ defmodule Sipper.Endpoint do
   def handle_call(:transport, _from, state), do: {:reply, state.transport, state}
 
   def handle_call({:request, method, target, opts, pid}, _from, state) do
-    with :ok <- check_write(opts[:options_deadline]),
-         {:ok, destination} <- destination(state, target, opts),
-         {:ok, state} <- ensure_transport(state, destination, opts) do
-      message = build_request(state, method, target, opts)
-      {reply, state} = do_request_message(state, message, opts, pid, destination)
-      {:reply, reply, state}
-    else
-      {:dial, destination} -> begin_tls_dial(state, destination, opts, pid)
-      {:error, reason} -> {:reply, {:error, reason}, state}
-    end
+    submit_request(state, method, target, opts, pid)
   end
 
   def handle_call({:request_message, message, opts, pid}, _from, state) do
@@ -523,8 +524,43 @@ defmodule Sipper.Endpoint do
     end
   end
 
+  @spec submit_request(t(), binary(), binary(), keyword(), pid()) ::
+          {:reply, {:ok, reference()} | {:error, term()}, t()}
+  defp submit_request(state, method, target, opts, pid) do
+    with :ok <- check_write(opts[:options_deadline]),
+         {:ok, destination} <- destination(state, target, opts),
+         {:ok, state} <- ensure_transport(state, destination, opts) do
+      message = build_request(state, method, target, opts)
+      {reply, state} = do_request_message(state, message, opts, pid, destination)
+      {:reply, reply, state}
+    else
+      {:dial, destination} -> begin_tls_dial(state, destination, opts, pid)
+      {:error, reason} -> {:reply, {:error, reason}, state}
+    end
+  end
+
   @impl true
-  @spec handle_cast({:abort, reference()}, t()) :: {:noreply, t()}
+  @spec handle_cast(
+          {:abort, reference()} | {:submit_options, reference(), binary(), keyword(), pid()},
+          t()
+        ) :: {:noreply, t()}
+  def handle_cast({:submit_options, ref, target, opts, account}, state) do
+    if Process.alive?(account) and probe_active?(ref) do
+      opts = Keyword.put(opts, :probe_ref, ref)
+
+      case submit_request(state, "OPTIONS", target, opts, account) do
+        {:reply, {:ok, ^ref}, state} ->
+          {:noreply, state}
+
+        {:reply, {:error, reason}, state} ->
+          send(account, {:sipper, ref, {:submission_error, reason}})
+          {:noreply, state}
+      end
+    else
+      {:noreply, state}
+    end
+  end
+
   def handle_cast({:abort, ref}, state), do: {:noreply, abort_request(state, ref)}
 
   @spec abort_request(t(), reference()) :: t()
@@ -779,7 +815,7 @@ defmodule Sipper.Endpoint do
           {:reply, {:ok, reference()}, t()}
   defp begin_tls_dial(state, destination, opts, account) do
     endpoint = self()
-    ref = make_ref()
+    ref = opts[:probe_ref] || make_ref()
     key = conn_key(state, destination, opts)
     config = {state.ip, state.tls, opts[:options_deadline]}
 
@@ -1061,6 +1097,8 @@ defmodule Sipper.Endpoint do
          not fits_transport?(state.transport, IO.iodata_length(Message.encode(ack))) do
       {{:error, :limit}, state}
     else
+      opts = Keyword.put(opts, :stop_ref, record[:stop_ref])
+
       case route_ack(state, ack, dialog, opts, key) do
         {{:ok, _} = result, state} when record.managed_dialog? ->
           id = {dialog.call_id, dialog.local_tag, dialog.remote_tag}
@@ -1107,7 +1145,10 @@ defmodule Sipper.Endpoint do
 
     with {:ok, destination} <- resolve_uri(state, route_target),
          {:ok, state} <- ensure_transport(state, destination, opts) do
-      if commit_allowed?(System.monotonic_time(:millisecond), opts[:commit_before]) do
+      action = if opts[:acceptance], do: :accept, else: :cleanup
+
+      if commit_allowed?(System.monotonic_time(:millisecond), opts[:commit_before]) and
+           Sipper.Call.may_send?(opts[:stop_ref], action) do
         send_built_ack(state, destination, ack, dialog, key)
       else
         {{:error, :expired_exchange}, state}
@@ -1209,7 +1250,7 @@ defmodule Sipper.Endpoint do
 
     tx = Transaction.client(message, client_opts)
 
-    ref = make_ref()
+    ref = opts[:probe_ref] || make_ref()
     key = {Message.top_via_branch(message), message.method}
 
     record = %{
@@ -1234,6 +1275,8 @@ defmodule Sipper.Endpoint do
       auth: auth_context(opts),
       options_deadline: opts[:options_deadline],
       options_owner: opts[:options_owner],
+      probe_ref: opts[:probe_ref],
+      stop_ref: opts[:stop_ref],
       managed_invite?: Keyword.get(opts, :managed_invite, false),
       managed_dialog?: Keyword.get(opts, :managed_dialog, false),
       notify_request?: Keyword.get(opts, :notify_request, false)
@@ -1244,6 +1287,7 @@ defmodule Sipper.Endpoint do
         record = sync_timers(record)
 
         notify_initial_invite(record, ref, message)
+        notify_probe_identity(record, message)
 
         state = %{
           state
@@ -1264,6 +1308,24 @@ defmodule Sipper.Endpoint do
 
   # Send the initial managed INVITE before any response or Digest
   # retry, without requiring the worker to query the endpoint again.
+  @spec notify_probe_identity(map(), Message.t()) :: :ok
+  defp notify_probe_identity(%{probe_ref: nil}, _), do: :ok
+
+  defp notify_probe_identity(%{probe_ref: ref, pid: pid}, request) do
+    {seq, _} = Message.cseq(request)
+
+    send(
+      pid,
+      {:sipper, ref, {:probe_identity, Message.call_id(request), Message.from_tag(request), seq}}
+    )
+
+    :ok
+  end
+
+  @spec probe_active?(reference() | nil) :: boolean()
+  defp probe_active?(nil), do: true
+  defp probe_active?(ref), do: :atomics.get(ref, 1) == 0
+
   @spec notify_initial_invite(map(), reference(), Message.t()) :: :ok
   defp notify_initial_invite(
          %{notify_request?: true, managed_dialog?: true, pid: pid},
@@ -1327,6 +1389,7 @@ defmodule Sipper.Endpoint do
   @spec write_request(t(), map(), Message.t(), port() | nil) :: :ok | {:error, term()}
   defp write_request(state, record, message, socket) do
     with :ok <- check_write(record.options_deadline),
+         true <- probe_active?(record[:probe_ref]),
          true <- is_nil(record[:options_owner]) or Process.alive?(record.options_owner) do
       if socket,
         do: transport_send(state, socket, Message.encode(message)),
@@ -1874,11 +1937,13 @@ defmodule Sipper.Endpoint do
     with %{attempts: attempts} = auth when not is_nil(auth) <- record.auth,
          :ok <- check_write(record.options_deadline),
          true <- active_request?(state, record),
+         true <- Sipper.Call.may_send?(record[:stop_ref], :retry),
          true <- Enum.any?(effects, &match?({:deliver, ^response}, &1)),
          true <- Message.final_response?(response),
          scope when not is_nil(scope) <- Sipper.Auth.scope(response.status),
          {:ok, request, counts, challenge} <- sign_retry(state, record, response, auth),
-         :ok <- check_signed_size(record, request) do
+         :ok <- check_signed_size(record, request),
+         true <- Sipper.Call.may_send?(record[:stop_ref], :retry) do
       challenge_key = {scope, challenge.realm}
 
       Enum.each(effects, fn

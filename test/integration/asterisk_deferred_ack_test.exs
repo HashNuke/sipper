@@ -74,6 +74,23 @@ defmodule Sipper.Integration.AsteriskDeferredAckTest do
     }
   end
 
+  test "600 cannot commit a queued primary after hangup while reserving", c do
+    ep = :sys.get_state(c.ua).endpoint
+    :ok = :sys.suspend(ep)
+    send(c.fallback, {:reserve, c.call, c.exchange})
+    Process.sleep(60)
+    send(c.responder, {:answer, c.call, c.exchange})
+    Process.sleep(60)
+    assert :ok = Sipper.hangup(c.call)
+    assert_receive {:sipper_call, _, {:ending, :local}}
+    :ok = :sys.resume(ep)
+    assert_receive {:reserved, {:ok, :reserved}}, 500
+    assert_receive {:answer_result, {:error, %{kind: :expired_exchange}}}, 500
+    assert_receive {:sipper_call, _, {:ended, :local, {:bye, :confirmed, _}}}, 2000
+    :ok = Sipper.TestInviteTimers.expire_accepted(c.ua)
+    assert :ok = Sipper.close(c.ua)
+  end
+
   test "600 admits repeated stops while a fallback reservation waits on the endpoint", c do
     ep = :sys.get_state(c.ua).endpoint
     :ok = :sys.suspend(ep)

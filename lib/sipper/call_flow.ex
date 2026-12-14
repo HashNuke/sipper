@@ -429,7 +429,11 @@ defmodule Sipper.CallFlow do
   # it and leaves the exchange closed for answers.
   @spec expired_primary(t(), answer_entry()) :: {:reply, result(), t()}
   defp expired_primary(state, answer) do
-    state = if Map.has_key?(answer, :fallback), do: timeout_answer(state, answer), else: state
+    state =
+      if Call.may_send?(state.stop_ref, :accept) and Map.has_key?(answer, :fallback),
+        do: timeout_answer(state, answer),
+        else: state
+
     {:reply, {:error, Error.new(:expired_exchange, :negotiate)}, state}
   end
 
@@ -440,6 +444,7 @@ defmodule Sipper.CallFlow do
       if answer.mode == :candidate, do: answer.deadline - state.opts[:t1], else: answer.deadline
 
     case Endpoint.managed_ack(state.endpoint, state.invite_ref, answer.response,
+           acceptance: not decline?,
            commit_before: deadline,
            body: bytes,
            content_type: content_type
@@ -805,6 +810,7 @@ defmodule Sipper.CallFlow do
         content_type: content_type,
         tls_reference: state.tls_reference,
         notify_request: true,
+        stop_ref: state.stop_ref,
         managed_invite: true,
         managed_dialog: true,
         headers: reliable_headers(state) ++ timer_headers(state)
@@ -1855,6 +1861,8 @@ defmodule Sipper.CallFlow do
         {:noreply,
          finish(state, cause, {:failed, Error.new(:protocol, :bye, summary: "BYE failed")})}
     end
+  catch
+    :exit, _ -> {:noreply, finish(state, cause, {:unconfirmed, Error.new(:ua_down, :bye)})}
   end
 
   @spec start_session(t(), Message.t()) :: t()
@@ -2243,7 +2251,9 @@ defmodule Sipper.CallFlow do
 
   @spec primary_open?(t(), answer_entry()) :: boolean()
   defp primary_open?(state, answer),
-    do: answer_eligible?(System.monotonic_time(:millisecond), answer.deadline, state.opts[:t1])
+    do:
+      Call.may_send?(state.stop_ref, :accept) and
+        answer_eligible?(System.monotonic_time(:millisecond), answer.deadline, state.opts[:t1])
 
   @doc false
   @spec earlier(integer(), integer()) :: integer()

@@ -1117,6 +1117,39 @@ defmodule Sipper.Protocol.ManagedByeTest do
     assert {:unconfirmed, %{kind: :answer_unavailable, stage: :ack}} = outcome
   end
 
+  test "termination fences a queued accepting ACK at the final write", %{peer: c} do
+    x = offer(c)
+    assert {:ok, :reserved} = reply(c, c.f, x, {:decline, "no"})
+    ep = :sys.get_state(c.ua).endpoint
+    :sys.suspend(ep)
+
+    try do
+      send(c.r, {:reply, c.ua, c.call, x, "yes"})
+      Process.sleep(60)
+      assert :ok = Sipper.hangup(c.call)
+      assert_receive {:sipper_call, _, {:ending, :local}}
+    after
+      :sys.resume(ep)
+    end
+
+    assert {"ACK", "no"} = wire(c, 500)
+    assert_receive {:out, {:error, %{kind: :expired_exchange}}}
+    respond(c, bye(c), 200)
+    assert_receive {:sipper_call, _, {:ended, :local, {:bye, :confirmed, _}}}
+  end
+
+  @tag capture_log: true
+  test "endpoint disappearance at BYE returns unconfirmed cleanup without crashing", %{peer: c} do
+    select_a(c, offer(c))
+    dead = spawn(fn -> :ok end)
+    ref = Process.monitor(dead)
+    assert_receive {:DOWN, ^ref, _, _, _}
+    :sys.replace_state(c.call.flow, &%{&1 | endpoint: dead})
+    assert :ok = Sipper.hangup(c.call)
+    assert_receive {:sipper_call, _, {:ended, :local, {:unconfirmed, %{stage: :bye}}}}, 500
+    assert Process.alive?(c.call.flow)
+  end
+
   test "hangup seals exchange before the BYE final", %{peer: c} do
     x = offer(c)
     assert :ok = Sipper.hangup(c.ua, c.call)

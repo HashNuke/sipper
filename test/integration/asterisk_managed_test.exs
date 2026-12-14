@@ -157,6 +157,33 @@ defmodule Sipper.Integration.AsteriskManagedTest do
     assert_receive {:sipper_options, ^probe, {:ok, 200}}, 3_000
   end
 
+  test "600 accepts media failure during a stalled OPTIONS dispatch" do
+    env = env()
+    {:ok, ua} = Sipper.start_link(account: account(env))
+    {:ok, call} = Sipper.call(ua, target(env, "600"), offer: pcmu_offer(1, 40_000))
+    assert_receive {:sipper_call, ^call, {:connected, _}}, 5000
+    ep = :sys.get_state(ua).endpoint
+    :sys.suspend(ep)
+    {:ok, probe} = Sipper.options(ua, target(env, "600"))
+
+    task =
+      Task.async(fn ->
+        Process.sleep(500)
+        :sys.resume(ep)
+      end)
+
+    Process.sleep(60)
+    start = System.monotonic_time(:millisecond)
+    assert :ok = Sipper.media_failed(call)
+    assert System.monotonic_time(:millisecond) - start < 200
+    assert_receive {:sipper_call, ^call, {:ending, :media_failed}}
+    :ok = Task.await(task)
+    assert_receive {:sipper_options, ^probe, {:ok, 200}}, 5000
+    assert_receive {:sipper_call, ^call, {:ended, :media_failed, {:bye, :confirmed, _}}}, 5000
+    :ok = Sipper.TestInviteTimers.expire_accepted(ua)
+    assert :ok = Sipper.close(ua)
+  end
+
   for {ext, cleanup} <- [{"600", :bye}, {"601", :cancelled}] do
     @ext ext
     @cleanup cleanup

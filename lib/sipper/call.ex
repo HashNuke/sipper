@@ -17,6 +17,21 @@ defmodule Sipper.Call do
             account_aor: binary() | nil
           }
 
+  # Only the account writes this one-way flag. The worker and endpoint
+  # read it before a signed retry or accepting delayed answer. Mandatory
+  # declines, retransmitted ACKs and private BYEs still have to be sent.
+  @type action :: :accept | :retry | :cleanup
+  @doc false
+  @spec allowed?(boolean(), action()) :: boolean()
+  def allowed?(_, :cleanup), do: true
+  def allowed?(true, _), do: false
+  def allowed?(false, _), do: true
+
+  @doc false
+  @spec may_send?(reference() | nil, action()) :: boolean()
+  def may_send?(nil, _), do: true
+  def may_send?(ref, action), do: allowed?(:atomics.get(ref, 1) == 1, action)
+
   @doc false
   @spec intent(term(), Sipper.CallCancellation.intent()) ::
           :keep | {:send, Sipper.CallCancellation.intent()}

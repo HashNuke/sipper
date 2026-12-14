@@ -705,7 +705,17 @@ defmodule Sipper.Account do
   def handle_call({:close, deadline}, from, state) do
     Process.send_after(self(), :check_drain, deadline, abs: true)
     state = %{state | closing: %{from: from, deadline: deadline, failed: []}}
-    Enum.each(state.calls, fn {_ref, record} -> send(record.flow, :account_close) end)
+
+    state =
+      Enum.reduce(state.calls, state, fn
+        {_, %{ending_delivered?: true}}, acc ->
+          acc
+
+        {ref, record}, acc ->
+          :ok = :atomics.put(record.stop_ref, 1, 1)
+          send(record.flow, :account_close)
+          relay_call_event(acc, ref, {:ending, :closing})
+      end)
 
     state =
       Enum.reduce(state.pending, state, fn {key, pending}, acc ->
@@ -1215,6 +1225,7 @@ defmodule Sipper.Account do
         {:reply, :ok, state}
 
       {:send, reason} ->
+        :ok = :atomics.put(record.stop_ref, 1, 1)
         send(record.flow, {:stop_call, record.stop_ref, reason})
         {:reply, :ok, relay_call_event(state, record.call.ref, {:ending, reason})}
     end
@@ -1387,6 +1398,25 @@ defmodule Sipper.Account do
   end
 
   @spec handle_event(reference(), map(), term(), t()) :: {:noreply, t()}
+  defp handle_event(ref, pending, {:probe_identity, id, tag, seq}, state) do
+    carry = [call_id: id, cseq: seq, from_tag: tag, from_uri: state.aor, to_uri: pending.uri]
+    {:noreply, update_pending(state, ref, %{pending | carry: carry})}
+  end
+
+  defp handle_event(ref, pending, {:submission_error, :limit}, state),
+    do: handle_event(ref, pending, :limit, state)
+
+  defp handle_event(ref, pending, {:submission_error, reason}, state) do
+    case send_error({:error, reason}) do
+      {:error, %Error{kind: :transport}} = result ->
+        retry_or_emit(ref, pending, :transport, result, state)
+
+      result ->
+        emit(pending, result)
+        {:noreply, drop_pending(state, ref)}
+    end
+  end
+
   defp handle_event(ref, pending, :tls_ready, state) do
     # Resume the same attempt, without a second route event or handshake.
     # Account serialization fences an owner DOWN, close or expired deadline.
@@ -1540,13 +1570,6 @@ defmodule Sipper.Account do
   defp retry_options(ref, pending, state) do
     [candidate | rest] = pending.candidates
 
-    carry =
-      case request_carry(state, pending.endpoint, ref, pending.uri, pending.opts) do
-        [] -> pending.carry
-        current -> current
-      end
-
-    pending = %{pending | carry: carry}
     opts = Keyword.merge(pending.opts, pending.carry)
 
     attempt = %{
@@ -1618,7 +1641,7 @@ defmodule Sipper.Account do
   end
 
   defp request_with_credentials(_state, endpoint, uri, opts, _credentials) do
-    Endpoint.request(endpoint, "OPTIONS", uri, opts)
+    Endpoint.submit_options(endpoint, uri, opts)
   end
 
   defp send_options(_uri, [], _owner, _opts, _state, _correlation, _attempt),
@@ -1767,7 +1790,7 @@ defmodule Sipper.Account do
     } = context
 
     probe = probe || Probe.new(self(), state.incarnation, correlation)
-    carry = request_carry(state, endpoint, ref, uri, opts)
+    carry = carry(opts)
 
     %{
       probe: probe,
@@ -1806,27 +1829,6 @@ defmodule Sipper.Account do
 
   defp send_error({:error, reason}) do
     {:error, Error.new(:transport, :options, summary: "request rejected: #{inspect(reason)}")}
-  end
-
-  @spec request_carry(t(), pid() | nil, reference(), binary(), keyword()) :: keyword()
-  defp request_carry(state, endpoint, ref, uri, opts) do
-    case Endpoint.request_info(endpoint || state.endpoint, ref) do
-      {:ok, %{request: request}} ->
-        {cseq, _method} = Sipper.Message.cseq(request)
-
-        [
-          call_id: Sipper.Message.call_id(request),
-          cseq: cseq,
-          from_tag: Sipper.Message.from_tag(request),
-          from_uri: state.aor,
-          to_uri: uri,
-          credentials: state.credentials,
-          tls_reference: opts[:tls_reference]
-        ]
-
-      _other ->
-        carry(opts)
-    end
   end
 
   @spec note_signed_response(map(), Message.t()) :: map()
@@ -2166,9 +2168,8 @@ defmodule Sipper.Account do
     end
 
     if pending[:tx_ref] do
-      if state.closing,
-        do: Endpoint.abort_async(endpoint, pending.tx_ref),
-        else: Endpoint.abort(endpoint, pending.tx_ref)
+      :atomics.put(pending.tx_ref, 1, 1)
+      Endpoint.abort_async(endpoint, pending.tx_ref)
     end
 
     :ok
@@ -2289,7 +2290,7 @@ defmodule Sipper.Account do
         |> Keyword.put_new(:contact, state.bind.local_contact)
 
       config = %{
-        stop_ref: make_ref(),
+        stop_ref: :atomics.new(1, []),
         endpoint: state.endpoint,
         call: call,
         owner: owner,

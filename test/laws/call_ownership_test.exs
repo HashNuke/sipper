@@ -8,6 +8,23 @@ defmodule Sipper.Laws.CallOwnershipTest do
   # The equality decisions hold over arbitrary terms. Process lookup,
   # OTP caller identity and wire effects are exercised separately.
   laws "managed call command ownership" do
+    law(no_new_commit_after_stop(action),
+      requires: action == :retry or action == :accept,
+      ensures: Call.allowed?(true, action) == false,
+      proof: ~LEAN"""
+      simp [«no_new_commit_after_stop:requires/1», Lynx.Term.true] at requires
+      simp [«no_new_commit_after_stop:ensures/1», Elixir.Sipper.Call.«allowed?/2»]
+      split <;> simp_all
+      """
+    )
+
+    law(cleanup_always_allowed(stopped),
+      ensures: Call.allowed?(stopped, :cleanup),
+      proof: ~LEAN"""
+      simp [«cleanup_always_allowed:ensures/1», Elixir.Sipper.Call.«allowed?/2»]
+      """
+    )
+
     law(first_stop(cause),
       ensures: Call.intent(nil, cause) == {:send, cause},
       proof: ~LEAN"""

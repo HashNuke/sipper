@@ -4,6 +4,98 @@ defmodule Sipper.Protocol.CallCancellationTest do
   alias Sipper.Message
   alias Sipper.TestLoopbackPeer, as: Peer
 
+  test "termination prevents a signed retry even while the worker is stalled" do
+    variable = "SIPPER_TEST_CANCEL_#{System.unique_integer([:positive])}"
+    System.put_env(variable, "fixture")
+    on_exit(fn -> System.delete_env(variable) end)
+
+    credential =
+      Sipper.Credential.new!(
+        scope: :origin,
+        realm: "lab",
+        username: "600",
+        service: "sip:127.0.0.1",
+        source: {:env, variable}
+      )
+
+    {ua, call, peer, invite} = dial([], [credential])
+    :sys.suspend(call.flow)
+    assert :ok = Sipper.media_failed(call)
+    assert_receive {:sipper_call, ^call, {:ending, :media_failed}}, 1_000
+
+    challenge =
+      invite
+      |> response(401, "Unauthorized")
+      |> Message.add("WWW-Authenticate", ~s(Digest realm="lab", nonce="abc", qop="auth"))
+
+    :ok = Peer.send_message(peer, challenge)
+    assert_receive {:request, %{method: "ACK"}}, 1_000
+    Process.sleep(100)
+    :sys.resume(call.flow)
+    assert Enum.count(Peer.requests(peer), &(&1.method == "INVITE")) == 1
+    assert_receive {:sipper_call, ^call, {:ended, :media_failed, :final_acked}}, 1_000
+    assert Enum.count(Peer.requests(peer), &(&1.method == "INVITE")) == 1
+    assert :ok = Sipper.close(ua)
+  end
+
+  test "an admitted stop does not queue behind an unrelated OPTIONS write" do
+    {ua, call, peer, invite} = dial([])
+    ep = :sys.get_state(ua).endpoint
+    :sys.suspend(ep)
+    {:ok, probe} = Sipper.options(ua, "sip:600@127.0.0.1")
+
+    task =
+      Task.async(fn ->
+        Process.sleep(500)
+        :sys.resume(ep)
+      end)
+
+    Process.sleep(60)
+    start = System.monotonic_time(:millisecond)
+    assert :ok = Sipper.media_failed(call)
+    assert System.monotonic_time(:millisecond) - start < 200
+    assert_receive {:sipper_call, ^call, {:ending, :media_failed}}
+    :ok = Task.await(task)
+    assert_receive {:request, %{method: "OPTIONS"} = options}
+    :ok = Peer.send_message(peer, response(options, 200, "OK"))
+    :ok = Peer.send_message(peer, response(invite, 486, "Busy Here"))
+    assert_receive {:sipper_options, ^probe, {:ok, 200}}
+    assert_receive {:sipper_call, ^call, {:ended, :media_failed, :final_acked}}
+    assert :ok = Sipper.close(ua)
+  end
+
+  test "an earlier administrative close owns the termination cause" do
+    {ua, call, peer, invite} = dial([])
+    :sys.suspend(call.flow)
+    parent = self()
+
+    task =
+      Task.async(fn ->
+        receive do
+          :resume -> :ok
+        end
+
+        Process.sleep(100)
+        :sys.resume(call.flow)
+        Peer.send_message(peer, response(invite, 486, "Busy Here"))
+        send(parent, :resumed)
+      end)
+
+    send(
+      ua,
+      {:"$gen_call", {self(), :close_result},
+       {:close, System.monotonic_time(:millisecond) + 2000}}
+    )
+
+    assert :sys.get_state(ua).closing
+    assert :ok = Sipper.media_failed(call)
+    send(task.pid, :resume)
+    assert_receive {:sipper_call, ^call, {:ending, :closing}}, 500
+    assert_receive {:sipper_call, ^call, {:ended, :closing, :final_acked}}, 500
+    assert_receive {:close_result, :ok}, 1000
+    Task.await(task)
+  end
+
   test "managed INVITE setup does not reenter the endpoint after the write" do
     peer = Peer.start(fn _ -> nil end)
 
