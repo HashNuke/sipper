@@ -97,7 +97,8 @@ defmodule Sipper.TargetPrefix do
 
   # Authority ends at the first literal slash or question mark.
   # Escaped delimiters remain part of userinfo.
-  @authority_user ~r/\A(?:[a-zA-Z0-9.!~*'();&=+$,_-]|%[0-9a-fA-F]{2})+(?::(?:#{@password})*)?@\z/
+  # Generic URI userinfo follows RFC 3986 §3.2.1.
+  @authority_user ~r/\A(?:[a-zA-Z0-9.!~*'();:&=+$,_-]|%[0-9a-fA-F]{2})*@\z/
   @spec absolute_ip?(binary(), boolean()) :: boolean()
   def absolute_ip?("//" <> authority, partial) do
     case :binary.split(authority, "[") do
