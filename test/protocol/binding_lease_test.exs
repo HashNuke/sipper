@@ -58,45 +58,58 @@ defmodule Sipper.Protocol.BindingLeaseTest do
     assert {:error, %Error{kind: :stale_handle}} = Sipper.refresh(ctx.b)
   end
 
-  test "validation crossing the grant deadline requires private removal", ctx do
-    grant(ctx, ctx.req, "1")
-    assert_receive {:sipper_registration, _, {:registered, info}}, 500
-    :ok = Sipper.refresh(ctx.b)
-    assert_receive {:request, req, _}, 500
-    flow = ctx.b.flow
-    session = :trace.session_create(:grant_validation, self(), [])
-
-    try do
-      :trace.function(session, {Sipper.BindingGrant, :resolve, 5}, true, [])
-      :trace.process(session, flow, true, [:call, :arity])
-      contacts = String.duplicate("<sip:other@127.0.0.1>;expires=60,", 150)
-
-      Peer.send_message(
-        ctx.peer,
-        Message.response(req, 200, "OK", [
-          {"Contact", contacts <> Message.get(req, "Contact") <> ";expires=60"}
-        ])
-      )
-
-      assert_receive {:trace, ^flow, :call, {Sipper.BindingGrant, :resolve, 5}}, 500
-      true = :erlang.suspend_process(flow)
+  for evidence <- [:valid, :malformed, :duplicate] do
+    @tag evidence: evidence
+    test "#{evidence} validation crossing the grant deadline requires private removal", ctx do
+      grant(ctx, ctx.req, "1")
+      assert_receive {:sipper_registration, _, {:registered, info}}, 500
+      :ok = Sipper.refresh(ctx.b)
+      assert_receive {:request, req, _}, 500
+      flow = ctx.b.flow
+      session = :trace.session_create(:grant_validation, self(), [])
 
       try do
-        Process.sleep(max(0, info.expires_at_ms - System.monotonic_time(:millisecond) + 60))
-      after
-        :erlang.resume_process(flow)
-      end
-    after
-      :trace.session_destroy(session)
-    end
+        :trace.function(session, {Sipper.BindingGrant, :resolve, 5}, true, [])
+        :trace.process(session, flow, true, [:call, :arity])
+        ours = Message.get(req, "Contact") <> ";expires=60"
 
-    assert_receive {:sipper_registration, _, {:lost, :expired}}, 500
-    assert_receive {:sipper_registration, _, {:ended, :expired}}, 500
-    zero = receive_zero("3 REGISTER")
-    assert Message.get(zero, "Expires") == "0"
-    grant(ctx, zero, "0")
-    assert :ok = Sipper.close(ctx.ua, 500)
-    refute_received {:sipper_registration, _, _}
+        suffix =
+          case ctx.evidence do
+            :valid -> ours
+            :malformed -> ours <> ", <bad>"
+            :duplicate -> ours <> ", " <> ours
+          end
+
+        contacts = String.duplicate("<sip:other@127.0.0.1>;expires=60,", 150)
+
+        Peer.send_message(
+          ctx.peer,
+          Message.response(req, 200, "OK", [
+            {"Contact", contacts <> suffix}
+          ])
+        )
+
+        assert_receive {:trace, ^flow, :call, {Sipper.BindingGrant, :resolve, 5}}, 500
+        true = :erlang.suspend_process(flow)
+
+        try do
+          Process.sleep(max(0, info.expires_at_ms - System.monotonic_time(:millisecond) + 60))
+        after
+          :erlang.resume_process(flow)
+        end
+      after
+        :trace.session_destroy(session)
+      end
+
+      assert_receive {:sipper_registration, _, {:lost, :expired}}, 500
+      assert_receive {:sipper_registration, _, {:ended, :expired}}, 500
+      assert {:error, %Error{kind: :busy}} = Sipper.register(ctx.ua)
+      zero = receive_zero("3 REGISTER")
+      assert Message.get(zero, "Expires") == "0"
+      grant(ctx, zero, "0")
+      assert :ok = Sipper.close(ctx.ua, 500)
+      refute_received {:sipper_registration, _, _}
+    end
   end
 
   test "an old expiry cannot end a newer grant", ctx do

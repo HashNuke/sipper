@@ -481,11 +481,28 @@ defmodule Sipper.BindingFlow do
         emit(state, {:lost, :binding_missing})
         emit(state, {:ended, {:failed, Error.new(:binding_missing, :register)}})
 
-      error when is_atom(error) ->
-        mark_failed(state, flow, Error.new(error, :register))
+      :binding_missing ->
+        mark_failed(state, flow, Error.new(:binding_missing, :register))
+
+      error when error in [:protocol, :invalid_expiry] ->
+        uncertain_grant(state, flow, error)
 
       {:grant, expires} ->
         commit_grant(state, flow, pending.sent_at + expires * 1000, expires)
+    end
+  end
+
+  @spec uncertain_grant(t(), flow(), :protocol | :invalid_expiry) :: t()
+  defp uncertain_grant(state, flow, error) do
+    state = %{state | possible: MapSet.put(state.possible, flow.id)}
+
+    expired =
+      is_nil(state.outbound) and is_integer(flow.expires_at) and
+        not RegistrationPolicy.live?(now(), flow.expires_at)
+
+    case RegistrationPolicy.uncertain(expired) do
+      :cleanup -> expire_grant(state, flow, true)
+      :reject -> mark_failed(state, flow, Error.new(error, :register))
     end
   end
 

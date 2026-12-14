@@ -4,6 +4,11 @@ defmodule Sipper.RegistrationPolicy do
   """
 
   @doc false
+  @spec uncertain(boolean()) :: :cleanup | :reject
+  def uncertain(true), do: :cleanup
+  def uncertain(false), do: :reject
+
+  @doc false
   @spec activation(:initial | :live | :expired, boolean()) ::
           :activate | :reject | :lose | :cleanup
   def activation(:expired, _), do: :cleanup

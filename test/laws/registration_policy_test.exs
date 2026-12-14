@@ -21,6 +21,15 @@ defmodule Sipper.Laws.RegistrationPolicyTest do
       """
     )
 
+    law(uncertain_evidence(expired),
+      requires: is_boolean(expired),
+      ensures: RegistrationPolicy.uncertain(expired) == if(expired, do: :cleanup, else: :reject),
+      proof: ~LEAN"""
+      simp only [«uncertain_evidence:requires/1», Erlang.erlang.«is_boolean/1»] at requires
+      split at requires <;> simp_all [«uncertain_evidence:ensures/1», Elixir.Sipper.RegistrationPolicy.«uncertain/1», Lynx.Term.true,Lynx.Term.false]
+      """
+    )
+
     law(expired_generation(replacement_live),
       requires: is_boolean(replacement_live),
       ensures: RegistrationPolicy.activation(:expired, replacement_live) == :cleanup,
