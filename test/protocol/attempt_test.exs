@@ -1,5 +1,6 @@
 defmodule Sipper.Protocol.AttemptTest do
-  use ExUnit.Case, async: true
+  # These wire deadlines need isolation from concurrent Lean runners.
+  use ExUnit.Case, async: false
   alias Sipper.{Attempt, Error, Message}
   @ip {127, 0, 0, 1}
   @opts [offer: "opaque"]
@@ -182,6 +183,9 @@ defmodule Sipper.Protocol.AttemptTest do
     assert {:error, %Error{kind: :stale_handle}} = Sipper.submit_call(a, c.uri, @opts, 1000)
     assert_receive {:sipper_call, call, {:ending, :local}}, 500
     assert Sipper.correlation(call) == ref
+    # RFC 3261 §§9.1 and 17.1.1.2. Until the first provisional, the
+    # transaction retransmits the original INVITE and CANCEL must wait.
+    assert {:ok, {@ip, ^client, ^raw}} = :gen_udp.recv(c.s, 0, 1000)
     reply(c, client, invite, 180)
     assert {:ok, {@ip, ^client, cancel}} = :gen_udp.recv(c.s, 0, 500)
     assert %Sipper.Message{method: "CANCEL"} = cancel = Sipper.Message.parse!(cancel)

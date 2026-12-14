@@ -1,5 +1,6 @@
 defmodule Sipper.Protocol.EarlySessionUpdatesTest do
-  use ExUnit.Case, async: true
+  # These wire deadlines need isolation from concurrent Lean runners.
+  use ExUnit.Case, async: false
   alias Sipper.{Error, Message}
   @ip {127, 0, 0, 1}
   @mime "application/sdp;profile=opaque"
