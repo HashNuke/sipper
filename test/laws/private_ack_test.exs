@@ -8,6 +8,13 @@ defmodule Sipper.Laws.PrivateAckTest do
   # role, a losing or cancelled leg can only take the fallback decline.
   # The receiving process, serialized ACK and BYE are exercised over UDP.
   laws "private mandatory ACK answer decisions" do
+    law(incomplete_fork_preserves_candidate(error),
+      ensures: CallFlow.missing_offer_mode(true, error) == :loser,
+      proof: ~LEAN"""
+      simp [«incomplete_fork_preserves_candidate:ensures/1», Elixir.Sipper.CallFlow.«missing_offer_mode/2»]
+      """
+    )
+
     law(retry_is_sealed(role, body),
       ensures: CallFlow.answer_decision(:retrying, role, body) == :expired,
       proof: ~LEAN"""

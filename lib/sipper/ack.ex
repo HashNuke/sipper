@@ -24,6 +24,12 @@ defmodule Sipper.Ack do
   def fresh_allowed?(true, nil), do: false
   def fresh_allowed?(_, _), do: true
 
+  # Only an unanswered exchange still needs application bytes after M.
+  @doc false
+  @spec outstanding(Sipper.AckFields.cached(), pending()) :: non_neg_integer()
+  def outstanding(nil, {:pending, count}), do: count
+  def outstanding(_, _), do: 0
+
   # RFC 3261 §13.2.2.4 and RFC 6026 §7.2. One application exchange per
   # offer, but one ACK per 2xx received, even while the answer is pending.
   @doc false

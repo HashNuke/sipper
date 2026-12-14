@@ -406,8 +406,8 @@ defmodule Sipper.CallFlow do
   defp finish_answer(state, answer, body, decline?, dialog) do
     if answer.timer, do: Process.cancel_timer(answer.timer)
 
-    state =
-      drop_pending(%{state | answers: Map.delete(state.answers, answer.exchange)}, answer.ref)
+    state = %{state | answers: Map.delete(state.answers, answer.exchange)}
+    state = if answer.mode == :loser, do: state, else: drop_pending(state, answer.ref)
 
     case answer.mode do
       :loser ->
@@ -1048,12 +1048,19 @@ defmodule Sipper.CallFlow do
     end
   end
 
+  @doc false
+  @spec missing_offer_mode(boolean(), Error.t()) :: :loser | {:cancelled, {:failed, Error.t()}}
+  def missing_offer_mode(true, _), do: :loser
+  def missing_offer_mode(false, error), do: {:cancelled, {:failed, error}}
+
   @spec deferred_offer(reference(), Message.t(), t()) :: t()
   defp deferred_offer(ref, response, state) do
     case body(response) do
       nil ->
-        cause = {:failed, Error.new(:missing_offer, :invite)}
-        missing_offer_ack(drop_pending(state, ref), response, {:cancelled, cause})
+        pending = Enum.any?(state.answers, fn {_, entry} -> entry.mode == :candidate end)
+        mode = missing_offer_mode(pending, Error.new(:missing_offer, :invite))
+        state = if mode == :loser, do: state, else: drop_pending(state, ref)
+        missing_offer_ack(state, response, mode)
 
       {_content_type, _bytes} = offer ->
         leg = Message.to_tag(response)

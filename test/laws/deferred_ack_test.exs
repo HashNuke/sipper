@@ -8,6 +8,21 @@ defmodule Sipper.Laws.DeferredAckTest do
   # A pending count is a positive integer. The endpoint owns the clock,
   # dialog lookup, actual writes and Timer M retirement.
   laws "managed delayed INVITE receipts" do
+    law(keep_received_count(count),
+      requires: is_integer(count) and count > 0,
+      ensures: Ack.outstanding(nil, {:pending, count}) == count,
+      proof: ~LEAN"""
+      simp [«keep_received_count:ensures/1», Elixir.Sipper.Ack.«outstanding/2»]
+      """
+    )
+
+    law(discard_completed(ack, destination, pending),
+      ensures: Ack.outstanding({ack, destination}, pending) == 0,
+      proof: ~LEAN"""
+      simp [«discard_completed:ensures/3», Elixir.Sipper.Ack.«outstanding/2»]
+      """
+    )
+
     law(manual_invite_never_defers(flag, body),
       ensures: Ack.defer?(false, flag, body) == false,
       proof: ~LEAN"""

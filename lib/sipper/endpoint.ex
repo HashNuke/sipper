@@ -30,6 +30,7 @@ defmodule Sipper.Endpoint do
             by_ref: %{},
             servers: %{},
             acks: %{},
+            owed_answers: %{},
             dialogs: %{},
             managed_dialogs: %{},
             nonce_counts: %{},
@@ -388,6 +389,8 @@ defmodule Sipper.Endpoint do
   def handle_call({:expire_cancel, ref}, _from, state) do
     case state.by_ref[ref] do
       %{tx: %{kind: :client_invite, state: :proceeding, branch: branch}, auth: nil} ->
+        state = retire_dialogs(state, branch, %{})
+
         {:reply, :expired,
          %{
            state
@@ -407,6 +410,7 @@ defmodule Sipper.Endpoint do
       {:ok, record} ->
         Enum.each(record.timer_refs, fn {_name, {_ms, timer}} -> Process.cancel_timer(timer) end)
         key = {Message.top_via_branch(record.request), record.request.method}
+        state = retire_dialogs(state, record.tx.branch, %{})
 
         {:reply, :ok,
          %{
@@ -420,9 +424,9 @@ defmodule Sipper.Endpoint do
     end
   end
 
-  def handle_call({:ack_fits, ref, response, opts}, _from, state) do
+  def handle_call({:ack_fits, ref, response, opts}, {caller, _}, state) do
     fits =
-      with {:ok, record} <- Map.fetch(state.by_ref, ref),
+      with {:ok, record} <- ack_context(state, ref, caller),
            :ok <- valid_ack(record, response) do
         dialog = Dialog.from_response(record.request, response)
         ack = build_ack(state, record, dialog, opts)
@@ -434,8 +438,8 @@ defmodule Sipper.Endpoint do
     {:reply, fits, state}
   end
 
-  def handle_call({:ack, invite_ref, response, opts, _pid}, _from, state) do
-    with {:ok, record} <- Map.fetch(state.by_ref, invite_ref),
+  def handle_call({:ack, invite_ref, response, opts, _pid}, {caller, _}, state) do
+    with {:ok, record} <- ack_context(state, invite_ref, caller),
          :ok <- valid_ack(record, response) do
       dialog = Dialog.from_response(record.request, response)
       key = Sipper.Ack.key(response)
@@ -620,10 +624,12 @@ defmodule Sipper.Endpoint do
     end
   end
 
+  def handle_info({:expire_answers, ref}, state), do: {:noreply, clear_answers(state, ref)}
+
   def handle_info({:DOWN, monitor, :process, _pid, _reason}, state) do
     case Enum.find(state.tls_dials, fn {_ref, dial} -> dial.monitor == monitor end) do
       nil ->
-        {:noreply, state}
+        {:noreply, clear_monitored_answers(state, monitor)}
 
       {ref, dial} ->
         send(dial.account, {:sipper, ref, {:tls_error, :tls_handshake}})
@@ -1009,7 +1015,14 @@ defmodule Sipper.Endpoint do
       case route_ack(state, ack, dialog, opts, key) do
         {{:ok, _} = result, state} when record.managed_dialog? ->
           id = {dialog.call_id, dialog.local_tag, dialog.remote_tag}
-          owner = Map.get(state.managed_dialogs, id, {record.pid, nil})
+
+          owner =
+            Map.get(
+              state.managed_dialogs,
+              id,
+              {record.pid, nil, Message.top_via_branch(record.request)}
+            )
+
           {result, put_in(state.managed_dialogs[id], owner)}
 
         other ->
@@ -1483,10 +1496,29 @@ defmodule Sipper.Endpoint do
        Message.to_tag(response)}
 
     if Message.to_tag(response) && !Sipper.Ack.cached(state.acks, response) do
-      %{state | managed_dialogs: Map.put_new(state.managed_dialogs, id, {record.pid, nil})}
+      %{
+        state
+        | managed_dialogs:
+            Map.put_new(
+              state.managed_dialogs,
+              id,
+              {record.pid, nil, Message.top_via_branch(record.request)}
+            )
+      }
     else
       state
     end
+  end
+
+  # RFC 3261 §13.2.2.3 ends early dialogs before an authenticated retry.
+  defp track_early_dialog(
+         state,
+         %{managed_dialog?: true, tx: %{kind: :client_invite, branch: branch}},
+         %{status: status},
+         effects
+       )
+       when status in 300..699 and effects != [] do
+    retire_dialogs(state, branch, %{})
   end
 
   defp track_early_dialog(state, _, _, _), do: state
@@ -1546,7 +1578,7 @@ defmodule Sipper.Endpoint do
     end
   end
 
-  # Pending counts live on the INVITE transaction and expire with Timer M.
+  # The transaction accepts new receipts only until Timer M.
   # Keep the application exchange private to the first receipt for each leg.
   @spec deferred_success(t(), map(), Message.t()) :: map()
   defp deferred_success(state, record, response) do
@@ -1573,7 +1605,18 @@ defmodule Sipper.Endpoint do
   defp flush_deferred(state, %{defer_ack: true} = record, key, {:ok, _}) do
     {:pending, count} = Map.fetch!(record.deferred_acks, key)
     record = replay_pending(state, record, key, Map.fetch!(state.acks, key), count - 1)
-    apply_client_effects(state, {record.tx.branch, "INVITE"}, record, [])
+
+    if Map.has_key?(record, :tx) do
+      apply_client_effects(state, {record.tx.branch, "INVITE"}, record, [])
+    else
+      state = %{state | acks: Map.delete(state.acks, key)}
+
+      if map_size(record.deferred_acks) == 0 do
+        clear_answers(state, record.ref)
+      else
+        put_in(state.owed_answers[record.ref], record)
+      end
+    end
   end
 
   defp flush_deferred(state, _, _, _), do: state
@@ -1913,8 +1956,73 @@ defmodule Sipper.Endpoint do
     Process.send_after(self(), {:timer, key, name}, milliseconds)
   end
 
+  # RFC 6026 §§7.2, 8.4. Retire the transaction and cache on M. The
+  # transaction user can still owe answers for 2xx already delivered.
+  @spec ack_context(t(), reference(), pid()) :: {:ok, map()} | :error
+  defp ack_context(state, ref, caller) do
+    case state.owed_answers[ref] do
+      %{pid: ^caller} = entry -> {:ok, entry}
+      nil -> Map.fetch(state.by_ref, ref)
+      _ -> :error
+    end
+  end
+
+  @spec preserve_answers(t(), map()) :: t()
+  defp preserve_answers(state, %{managed_dialog?: true, defer_ack: true} = record) do
+    pending =
+      Map.filter(record.deferred_acks, fn {key, receipt} ->
+        Sipper.Ack.outstanding(state.acks[key], receipt) > 0
+      end)
+
+    if map_size(pending) > 0 do
+      timer = Process.send_after(self(), {:expire_answers, record.ref}, 31_500)
+
+      context = %{
+        ref: record.ref,
+        pid: record.pid,
+        request: record.request,
+        managed_dialog?: true,
+        managed_invite?: true,
+        defer_ack: true,
+        deferred_acks: pending,
+        timer: timer,
+        monitor: Process.monitor(record.pid)
+      }
+
+      put_in(state.owed_answers[record.ref], context)
+    else
+      state
+    end
+  end
+
+  defp preserve_answers(state, _), do: state
+
+  @spec clear_monitored_answers(t(), reference()) :: t()
+  defp clear_monitored_answers(state, monitor) do
+    ref =
+      Enum.find_value(state.owed_answers, fn {ref, entry} ->
+        if entry.monitor == monitor, do: ref
+      end)
+
+    clear_answers(state, ref)
+  end
+
+  @spec clear_answers(t(), reference() | nil) :: t()
+  defp clear_answers(state, ref) do
+    case Map.pop(state.owed_answers, ref) do
+      {nil, _} ->
+        state
+
+      {entry, rest} ->
+        Process.cancel_timer(entry.timer)
+        Process.demonitor(entry.monitor, [:flush])
+        retire_dialogs(%{state | owed_answers: rest}, Message.top_via_branch(entry.request), %{})
+    end
+  end
+
   @spec purge_invite_acks(t(), map()) :: t()
   defp purge_invite_acks(state, %{tx: %Transaction{kind: :client_invite}} = record) do
+    state = preserve_answers(state, record)
     call_id = Message.call_id(record.request)
     cseq = elem(Message.cseq(record.request) || {nil, nil}, 0)
 
@@ -1925,15 +2033,30 @@ defmodule Sipper.Endpoint do
       end)
       |> Map.new()
 
-    managed =
-      Map.reject(state.managed_dialogs, fn {{id, _, _} = key, {pid, _}} ->
-        id == call_id and pid == record.pid and not Map.has_key?(state.dialogs, key)
-      end)
-
-    %{state | acks: acks, managed_dialogs: managed}
+    pending = get_in(state.owed_answers, [record.ref, :deferred_acks]) || %{}
+    retire_dialogs(%{state | acks: acks}, record.tx.branch, pending)
   end
 
   defp purge_invite_acks(state, _record), do: state
+
+  @spec retire_dialogs(t(), binary() | nil, %{optional(Sipper.Ack.key()) => Sipper.Ack.pending()}) ::
+          t()
+  defp retire_dialogs(state, branch, pending) do
+    protected = MapSet.new(Map.keys(pending), &Tuple.delete_at(&1, 3))
+
+    managed =
+      Map.reject(state.managed_dialogs, fn {key, {_, _, owner}} ->
+        live = Map.has_key?(state.dialogs, key) or MapSet.member?(protected, key)
+        retire_early?(branch, owner, live)
+      end)
+
+    %{state | managed_dialogs: managed}
+  end
+
+  @doc false
+  @spec retire_early?(binary() | nil, binary() | nil, boolean()) :: boolean()
+  def retire_early?(branch, branch, false), do: true
+  def retire_early?(_, _, _), do: false
 
   # -- server requests ------------------------------------------------------
 
@@ -2287,7 +2410,7 @@ defmodule Sipper.Endpoint do
     id = {Message.call_id(request), Message.to_tag(request), Message.from_tag(request)}
 
     case Map.fetch(state.managed_dialogs, id) do
-      {:ok, {flow, previous}} ->
+      {:ok, {flow, previous, _}} ->
         case unsupported_requirements(request) do
           [] -> managed_request(state, event, id, flow, previous)
           tags -> respond_unsupported(state, request, key, tags)
@@ -2320,7 +2443,7 @@ defmodule Sipper.Endpoint do
       else
         accepted = request.method in ["OPTIONS", "NOTIFY"]
         next = remote_cseq(accepted, previous, n)
-        state = put_in(state.managed_dialogs[id], {flow, next})
+        state = update_in(state.managed_dialogs[id], &put_elem(&1, 1, next))
         dispatch_handler(state, event)
       end
     else

@@ -29,7 +29,27 @@ defmodule Sipper.Protocol.ManagedByeTest do
 
     {:ok, s} = :gen_udp.open(0, [:binary, active: false, ip: @ip])
     {:ok, port} = :inet.port(s)
-    account = [aor: "sip:600@127.0.0.1", next_hop: {@ip, port}, t1: 400, t2: 800]
+    account = [aor: "sip:600@127.0.0.1", next_hop: {@ip, port}, t1: ctx[:t1] || 400, t2: 800]
+
+    account =
+      if ctx[:auth] do
+        variable = "SIPPER_TEST_EARLY_#{System.unique_integer([:positive])}"
+        System.put_env(variable, "test-secret")
+        on_exit(fn -> System.delete_env(variable) end)
+
+        credential =
+          Sipper.Credential.new!(
+            scope: :origin,
+            realm: "lab",
+            username: "600",
+            service: "sip:127.0.0.1",
+            source: {:env, variable}
+          )
+
+        Keyword.put(account, :credentials, [credential])
+      else
+        account
+      end
 
     {:ok, ua} =
       Sipper.Account.start_link([account: account, observer: parent], fn _, _ ->
@@ -352,6 +372,63 @@ defmodule Sipper.Protocol.ManagedByeTest do
     assert_receive {:sipper_call, _, {:ended, :remote, :remote_bye}}, 500
   end
 
+  @tag auth: true
+  test "old Timer D preserves the challenged retry's early sequence", %{peer: c} do
+    challenge =
+      Message.response(c.inv, 401, "Unauthorized", [
+        {"WWW-Authenticate", ~s(Digest realm="lab", nonce="abc", qop="auth")}
+      ])
+      |> Message.put_first("To", Message.get(c.inv, "To") <> ";tag=auth")
+
+    :ok = :gen_udp.send(c.s, @ip, c.src, Message.encode(challenge))
+    assert {"ACK", ""} = wire(c, 500)
+    assert {:ok, {_, _, bytes}} = :gen_udp.recv(c.s, 0, 500)
+    retry = Message.parse!(bytes, framing: :datagram)
+    assert retry.method == "INVITE"
+    assert Message.get(retry, "Authorization")
+    key = {Message.top_via_branch(c.inv), "INVITE"}
+    c = %{c | inv: retry}
+    early_options(c)
+    ep = :sys.get_state(c.ua).endpoint
+    send(ep, {:timer, key, :d})
+    refute :sys.get_state(ep).transactions[key]
+    select_a(c, offer(c))
+    request_status(c, remote_bye(c, "a", "stale"), 500)
+    end_a(c)
+  end
+
+  for cause <- [:refusal, :expiry] do
+    @cause cause
+    test "retire early sequence on #{@cause}", %{peer: c} do
+      early_options(c)
+
+      case @cause do
+        :refusal ->
+          final =
+            Message.response(c.inv, 486, "Busy Here")
+            |> Message.put_first("To", Message.get(c.inv, "To") <> ";tag=a")
+
+          :ok = :gen_udp.send(c.s, @ip, c.src, Message.encode(final))
+          assert {"ACK", ""} = wire(c, 500)
+
+        :expiry ->
+          :ok = Sipper.hangup(c.ua, c.call)
+          assert {"CANCEL", ""} = wire(c, 500)
+          send(c.call.flow, {:timeout, :sys.get_state(c.call.flow).cancel_timer, :cancel_bound})
+      end
+
+      assert_receive {:sipper_call, _, {:ended, _, _}}, 500
+      request_status(c, remote_bye(c, "a", "stale"), 481)
+    end
+  end
+
+  @spec early_options(peer()) :: binary()
+  defp early_options(c) do
+    respond_progress(c)
+    req = remote_bye(c, "a", "options")
+    request_status(c, Message.put_first(%{req | method: "OPTIONS"}, "CSeq", "20 OPTIONS"), 200)
+  end
+
   @spec respond_progress(peer()) :: :ok
   defp respond_progress(c) do
     progress =
@@ -547,6 +624,63 @@ defmodule Sipper.Protocol.ManagedByeTest do
     end
 
     :ok
+  end
+
+  for reserved <- [false, true] do
+    @reserved reserved
+    test "a bodyless fork preserves the candidate with reserve #{@reserved}", %{peer: c} do
+      x = offer(c)
+      if @reserved, do: assert({:ok, :reserved} = reply(c, c.f, x, {:decline, "reserve"}))
+      success(c, "b", "")
+      assert {"ACK", ""} = wire(c, 500)
+      req = bye(c)
+      assert Message.to_tag(req) == "b"
+      respond(c, req, 200)
+      refute_receive {:sipper_call, _, {:ending, _}}, 80
+      select_a(c, x)
+      end_a(c)
+    end
+  end
+
+  for expiry <- [:injected, :real] do
+    @expiry expiry
+    @tag t1: if(expiry == :real, do: 20, else: 400)
+    test "private receipts survive #{@expiry} Timer M without admitting new forks", %{peer: c} do
+      select_a(c, offer(c))
+      end_a(c)
+      watch = Process.monitor(c.call.flow)
+      y = second(c)
+      success(c, "b", "second")
+      ep = :sys.get_state(c.ua).endpoint
+      key = {Message.top_via_branch(c.inv), "INVITE"}
+      assert :timeout = wire(c, 60)
+
+      if @expiry == :injected do
+        send(ep, {:timer, key, :m})
+      else
+        Process.sleep(1350)
+      end
+
+      state = :sys.get_state(ep)
+      refute Map.has_key?(state.transactions, key)
+      refute Map.has_key?(state.by_ref, :sys.get_state(c.call.flow).invite_ref)
+      assert state.acks == %{}
+      success(c, "c", "late")
+      refute_receive {_, {:sipper_fallback, _, {:decline_needed, "c", _, _, _}}}, 80
+      assert {:ok, :declined} = reply(c, c.f, y, {:decline, "no-b"})
+      assert {:ok, {_, _, packet}} = :gen_udp.recv(c.s, 0, 500)
+      assert %Message{method: "ACK", body: "no-b"} = Message.parse!(packet, framing: :datagram)
+      assert {:ok, {_, _, ^packet}} = :gen_udp.recv(c.s, 0, 500)
+      req = bye(c)
+      assert Message.to_tag(req) == "b"
+      respond(c, req, 200)
+      assert_receive {:DOWN, ^watch, _, _, :normal}, 500
+      assert :sys.get_state(ep).acks == %{}
+      assert :sys.get_state(ep).transactions[key] == nil
+      assert :sys.get_state(ep).owed_answers == %{}
+      success(c, "b", "second")
+      assert :timeout = wire(c, 80)
+    end
   end
 
   @spec relay(pid()) :: no_return()

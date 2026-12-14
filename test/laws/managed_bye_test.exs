@@ -33,6 +33,20 @@ defmodule Sipper.Laws.ManagedByeTest do
       """
     )
 
+    law(retire_own_early(branch),
+      ensures: Sipper.Endpoint.retire_early?(branch, branch, false),
+      proof: ~LEAN"""
+      simp [«retire_own_early:ensures/1», Elixir.Sipper.Endpoint.«retire_early?/3»]
+      """
+    )
+
+    law(preserve_live_dialog(branch, owner),
+      ensures: Sipper.Endpoint.retire_early?(branch, owner, true) == false,
+      proof: ~LEAN"""
+      simp [«preserve_live_dialog:ensures/2», Elixir.Sipper.Endpoint.«retire_early?/3»]
+      """
+    )
+
     law(rejected_method_preserves_sequence(previous, incoming),
       ensures: Sipper.Endpoint.remote_cseq(false, previous, incoming) == previous,
       proof: ~LEAN"""
