@@ -294,6 +294,32 @@ defmodule Sipper.Protocol.ManagedByeTest do
     assert_receive {:sipper_call, _, {:ended, :local, {:bye, :confirmed, _}}}, 500
   end
 
+  test "a lower BYE CSeq than accepted OPTIONS cannot end a dialog", %{peer: c} do
+    select_a(c, offer(c))
+    req = remote_bye(c, "a", "options")
+    options = Message.put_first(%{req | method: "OPTIONS"}, "CSeq", "20 OPTIONS")
+    response = request_status(c, options, 200)
+    request_status(c, remote_bye(c, "a", "stale"), 500)
+    assert ^response = request_status(c, options, 200)
+    request_status(c, Message.put_first(remote_bye(c, "a", "later"), "CSeq", "21 BYE"), 200)
+    assert_receive {:sipper_call, _, {:ended, :remote, :remote_bye}}, 500
+  end
+
+  test "a required unknown extension on BYE is refused before dialog removal", %{peer: c} do
+    select_a(c, offer(c))
+    req = Message.add(remote_bye(c, "a", "required"), "Require", "unknown-extension")
+    response = Message.parse!(request_status(c, req, 420), framing: :datagram)
+    assert Message.get(response, "Unsupported") == "unknown-extension"
+    end_a(c)
+  end
+
+  test "signed and repeated sequence headers cannot consume the dialog", %{peer: c} do
+    select_a(c, offer(c))
+    request_status(c, Message.put_first(remote_bye(c, "a", "sign"), "CSeq", "+1 BYE"), 400)
+    request_status(c, Message.add(remote_bye(c, "a", "dup"), "CSeq", "5 NOTIFY"), 400)
+    end_a(c)
+  end
+
   @spec respond_progress(peer()) :: :ok
   defp respond_progress(c) do
     progress =

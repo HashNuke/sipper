@@ -14,6 +14,18 @@ defmodule Sipper.Laws.ManagedByeTest do
       """
     )
 
+    law(reject_stale_request(previous, incoming),
+      requires: is_integer(previous) and is_integer(incoming),
+      ensures: Sipper.Endpoint.stale_request?(previous, incoming) == incoming < previous,
+      proof: ~LEAN"""
+      simp only [«reject_stale_request:requires/2», Lynx.Term.true,
+        Lynx.Except.andAlso_eq_true] at requires
+      cases previous <;> simp [Erlang.erlang.«is_integer/1», Lynx.Term.true, Lynx.Term.false] at requires
+      simp [«reject_stale_request:ensures/2», Elixir.Sipper.Endpoint.«stale_request?/2»,
+        Erlang.erlang.«==/2», Erlang.erlang.«</2»]
+      """
+    )
+
     law(unknown_dialog(sequence),
       ensures: Sipper.Endpoint.bye_status(false, sequence) == 481,
       proof: ~LEAN"""

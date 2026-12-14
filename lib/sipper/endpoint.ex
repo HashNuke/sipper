@@ -1009,7 +1009,8 @@ defmodule Sipper.Endpoint do
       case route_ack(state, ack, dialog, opts, key) do
         {{:ok, _} = result, state} when record.managed_dialog? ->
           id = {dialog.call_id, dialog.local_tag, dialog.remote_tag}
-          {result, put_in(state.managed_dialogs[id], record.pid)}
+          owner = Map.get(state.managed_dialogs, id, {record.pid, nil})
+          {result, put_in(state.managed_dialogs[id], owner)}
 
         other ->
           other
@@ -2253,23 +2254,14 @@ defmodule Sipper.Endpoint do
   end
 
   @spec notify_handler(t(), term()) :: t()
-  defp notify_handler(state, {:request, %Message{method: "BYE"} = request, key} = event) do
+  defp notify_handler(state, {:request, request, key} = event) do
     id = {Message.call_id(request), Message.to_tag(request), Message.from_tag(request)}
 
     case Map.fetch(state.managed_dialogs, id) do
-      {:ok, flow} ->
-        status = bye_status(true, Message.cseq(request))
-
-        response =
-          Message.response(request, status, if(status == 200, do: "OK", else: "Bad Request"))
-
-        {_, state} = respond_to_server(state, key, Map.fetch!(state.servers, key), response)
-
-        if status == 200 do
-          send(flow, {:remote_bye, request})
-          remove_dialog(state, Map.fetch!(state.dialogs, id))
-        else
-          state
+      {:ok, {flow, previous}} ->
+        case unsupported_requirements(request) do
+          [] -> managed_request(state, event, id, flow, previous)
+          tags -> respond_unsupported(state, request, key, tags)
         end
 
       :error ->
@@ -2278,6 +2270,60 @@ defmodule Sipper.Endpoint do
   end
 
   defp notify_handler(state, event), do: dispatch_handler(state, event)
+
+  @typep dialog_id :: {binary() | nil, binary() | nil, binary() | nil}
+
+  @spec managed_request(
+          t(),
+          {:request, Message.t(), term()},
+          dialog_id(),
+          pid(),
+          non_neg_integer() | nil
+        ) :: t()
+  defp managed_request(state, {:request, request, key} = event, id, flow, previous) do
+    with {:ok, n} <- remote_sequence(request),
+         false <- stale_request?(previous, n) do
+      if request.method == "BYE" do
+        status = bye_status(true, {n, request.method})
+        state = dialog_response(state, key, request, status)
+        send(flow, {:remote_bye, request})
+        remove_dialog(state, Map.fetch!(state.dialogs, id))
+      else
+        state = put_in(state.managed_dialogs[id], {flow, n})
+        dispatch_handler(state, event)
+      end
+    else
+      :error -> dialog_response(state, key, request, 400)
+      true -> dialog_response(state, key, request, 500)
+    end
+  end
+
+  @spec dialog_response(t(), term(), Message.t(), 200 | 400 | 500) :: t()
+  defp dialog_response(state, key, request, status) do
+    reason = %{200 => "OK", 400 => "Bad Request", 500 => "Server Internal Error"}[status]
+    response = Message.response(request, status, reason)
+    {_, state} = respond_to_server(state, key, Map.fetch!(state.servers, key), response)
+    state
+  end
+
+  # RFC 3261 §§12.2.2, 20.16 and 25.1. Check the original spelling
+  # before conversion. Integer.parse alone would also accept a sign.
+  @spec remote_sequence(Message.t()) :: {:ok, non_neg_integer()} | :error
+  defp remote_sequence(%{method: method} = request) do
+    with [value] <- Message.get_all(request, "CSeq"),
+         [digits, ^method] <-
+           Regex.run(~r/\A0*([0-9]{1,10})[ \t]+([^ \t]+)\z/, value, capture: :all_but_first),
+         n when n < 2_147_483_648 <- String.to_integer(digits) do
+      {:ok, n}
+    else
+      _ -> :error
+    end
+  end
+
+  @doc false
+  @spec stale_request?(non_neg_integer() | nil, non_neg_integer()) :: boolean()
+  def stale_request?(nil, _), do: false
+  def stale_request?(previous, incoming), do: incoming < previous
 
   # RFC 3261 §§8.1.1.5, 12.2.2, 15.1.2. The first accepted BYE consumes
   # its dialog. Exact retransmissions are owned by the server transaction.
