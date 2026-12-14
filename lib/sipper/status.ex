@@ -42,13 +42,16 @@ defmodule Sipper.Status do
       @before_compile Sipper.Status
       @impl true
       @spec terminate(term(), term()) :: :ok
-      def terminate(_reason, _state), do: Sipper.Status.hide_mailbox()
+      def terminate(reason, _) when reason in [:normal, :shutdown], do: :ok
+      def terminate({:shutdown, _}, _), do: :ok
+      def terminate(_, _), do: Sipper.Status.hide_mailbox()
     end
   end
 
-  # OTP proc_lib reports include queued messages separately from the
-  # GenServer report. At finite error_logger depth OTP receives messages
-  # directly. Discard only the queue present when this server terminates.
+  # OTP 28 proc_lib reads the mailbox via process_info at unlimited
+  # depth. At finite depth it receives exactly that many messages (or
+  # fewer). Put redacted entries ahead of ordinary messages, including
+  # any that arrive while GenServer emits its own termination report.
   @spec hide_mailbox() :: :ok
   def hide_mailbox do
     :erlang.process_flag(:sensitive, true)
@@ -57,20 +60,11 @@ defmodule Sipper.Status do
       :unlimited ->
         :ok
 
-      _ ->
-        {:message_queue_len, n} = Process.info(self(), :message_queue_len)
-        discard(n)
-    end
-  end
-
-  @spec discard(non_neg_integer()) :: :ok
-  defp discard(0), do: :ok
-
-  defp discard(n) do
-    receive do
-      _ -> discard(n - 1)
-    after
-      0 -> :ok
+      depth ->
+        priority = :erlang.alias([:priority])
+        Enum.each(1..depth, fn _ -> :erlang.send(priority, :redacted, [:priority]) end)
+        # Keep the alias active until exit so queued signals are delivered.
+        :ok
     end
   end
 

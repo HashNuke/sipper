@@ -6,6 +6,20 @@ defmodule Sipper.Laws.AccountTest do
   alias Sipper.Credential
 
   laws "OPTIONS admission work" do
+    law(reject_multicast(method),
+      ensures: Account.probe_parameters?(true, method) == false,
+      proof: ~LEAN"""
+      simp [«reject_multicast:ensures/1», Elixir.Sipper.Account.«probe_parameters?/2»]
+      """
+    )
+
+    law(reject_uri_method(multicast),
+      ensures: Account.probe_parameters?(multicast, true) == false,
+      proof: ~LEAN"""
+      simp [«reject_uri_method:ensures/1», Elixir.Sipper.Account.«probe_parameters?/2»]
+      """
+    )
+
     law(unrelated_probe(valid),
       ensures: Sipper.Endpoint.probe_response(false, valid) == :ignore,
       proof: ~LEAN"""

@@ -115,7 +115,7 @@ defmodule Sipper.Credential do
         headers: []
       }
       when scheme in ["sip", "sips"] and host != "" ->
-        strict_host?(host)
+        Sipper.Address.raw_route?(service) and strict_host?(host)
 
       _other ->
         false

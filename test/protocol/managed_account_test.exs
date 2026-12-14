@@ -2514,7 +2514,92 @@ defmodule Sipper.Protocol.ManagedAccountTest do
     assert [] == Peer.requests(peer)
   end
 
-  for fault <- ["Call-ID", "CSeq", "signed sequence", "missing To"] do
+  @tag :probe_guard
+  test "an Outbound reg-id cannot retain a function in a managed restart" do
+    outbound = [
+      instance: "urn:uuid:0b7c9f5e-1a2b-4c3d-8e9f-0123456789ab",
+      mode: :required,
+      flows: [{fn -> :secret end, "sip:127.0.0.1"}]
+    ]
+
+    opts = [admin: self(), account: [aor: "sip:600@127.0.0.1", outbound: outbound]]
+
+    assert_raise ArgumentError, "invalid managed account configuration", fn ->
+      Sipper.child_spec(opts)
+    end
+
+    assert {:error, %Error{kind: :invalid_option}} = Sipper.start_link(opts)
+  end
+
+  @tag :probe_guard
+  test "a signed service port cannot authorize a credential" do
+    meta = [
+      scope: :origin,
+      realm: "lab",
+      username: "600",
+      service: "sip:127.0.0.1:+5060",
+      source: {:env, "SECRET"}
+    ]
+
+    assert {:error, :invalid_credential} = Sipper.Credential.new(meta)
+
+    opts = [
+      admin: self(),
+      account: [aor: "sip:600@127.0.0.1", credentials: [struct!(Sipper.Credential, meta)]]
+    ]
+
+    assert_raise ArgumentError, "invalid managed account configuration", fn ->
+      Sipper.child_spec(opts)
+    end
+
+    assert {:error, %Error{kind: :invalid_option}} = Sipper.start_link(opts)
+  end
+
+  for suffix <- [
+        "ttl=foo",
+        "ttl=1",
+        "method=INVITE",
+        "%6dethod=OPTIONS",
+        "%74TL=0",
+        "user",
+        "user=bad:token",
+        "%6daddr=127.0.0.1"
+      ] do
+    @tag :probe_guard
+    @tag suffix: suffix
+    test "OPTIONS refuses #{suffix} before sending", %{suffix: suffix} do
+      peer = Peer.start(fn _ -> nil end)
+      {:ok, ua} = Sipper.start_link(account: direct_account(peer))
+
+      assert {:error, %Error{kind: :invalid_target, stage: :admit}} =
+               Sipper.options(ua, "sip:test@127.0.0.1;" <> suffix)
+
+      :ok = Sipper.close(ua)
+      assert Peer.requests(peer) == []
+    end
+  end
+
+  @tag :probe_guard
+  test "OPTIONS preserves extension URI parameters" do
+    peer = Peer.start(fn req -> Message.response(req, 200, "OK") end)
+    {:ok, ua} = Sipper.start_link(account: direct_account(peer))
+    target = "sip:test@127.0.0.1;user=custom;vendor=ttl;lr"
+    {:ok, probe} = Sipper.options(ua, target)
+    assert_receive {:sipper_options, ^probe, {:ok, 200}}, 1000
+    assert [%{request_uri: ^target}] = Peer.requests(peer)
+    :ok = Sipper.close(ua)
+  end
+
+  for fault <- [
+        "Call-ID",
+        "CSeq",
+        "signed sequence",
+        "missing To",
+        "empty To",
+        "bad To",
+        "empty From"
+      ] do
+    @tag :probe_guard
     @tag :probe_fix
     @tag fault: fault
     test "a matched OPTIONS response rejects #{fault} ambiguity", %{fault: fault} do
@@ -2523,6 +2608,9 @@ defmodule Sipper.Protocol.ManagedAccountTest do
           response = Message.response(req, 200, "OK")
 
           case fault do
+            "empty To" -> Message.put(response, "To", "<>")
+            "bad To" -> Message.put(response, "To", "<not a URI>;tag=t")
+            "empty From" -> Message.put(response, "From", "<>;tag=" <> Message.from_tag(req))
             "missing To" -> Message.delete(response, "To")
             "signed sequence" -> Message.put(response, "CSeq", "+" <> Message.get(req, "CSeq"))
             field -> Message.add(response, field, Message.get(req, field))
@@ -2721,9 +2809,9 @@ defmodule Sipper.Protocol.ManagedAccountTest do
     :ok = Supervisor.stop(sup)
   end
 
-  for process <- [:endpoint, :account] do
-    @tag account_report: process
-    test "a signed probe stays private across #{process} termination and supervised restart",
+  for process <- [:endpoint, :account], depth <- [:unlimited, 30] do
+    @tag account_report: process, depth: depth
+    test "a signed probe stays private across #{process} termination at depth #{depth}",
          ctx do
       variable = "SIPPER_TEST_REPORT_#{System.unique_integer([:positive])}"
       System.put_env(variable, "synthetic-password-report")
@@ -2779,6 +2867,9 @@ defmodule Sipper.Protocol.ManagedAccountTest do
 
       log =
         ExUnit.CaptureLog.capture_log(fn ->
+          previous = Application.get_env(:kernel, :error_logger_format_depth, :unlimited)
+          :application.set_env(:kernel, :error_logger_format_depth, ctx.depth)
+          on_exit(fn -> :application.set_env(:kernel, :error_logger_format_depth, previous) end)
           :ok = :logger.add_primary_filter(:sipper_crash_test, {&capture_crash/2, self()})
           on_exit(fn -> :logger.remove_primary_filter(:sipper_crash_test) end)
           :ok = :sys.suspend(victim)
@@ -2795,6 +2886,7 @@ defmodule Sipper.Protocol.ManagedAccountTest do
           assert_receive {:otp_report, ^victim, report}, 2000
           refute inspect(report, limit: :infinity) =~ "privaterecipient"
           refute inspect(report, limit: :infinity) =~ "synthetic-private-body"
+          refute inspect(report, limit: :infinity) =~ "late-private-marker"
           assert_receive {:DOWN, ^monitor, :process, ^ua, _}, 2000
           assert [{^name, replacement, :worker, _}] = Supervisor.which_children(sup)
           assert is_pid(replacement) and replacement != ua
@@ -3699,6 +3791,11 @@ defmodule Sipper.Protocol.ManagedAccountTest do
   end
 
   @spec capture_crash(map(), pid()) :: :ignore
+  defp capture_crash(%{meta: %{pid: pid}, msg: {:report, %{label: {:gen_server, :terminate}}}}, _) do
+    send(pid, {:offer, "late-private-marker"})
+    :ignore
+  end
+
   defp capture_crash(
          %{meta: %{pid: pid}, msg: {:report, %{label: {:proc_lib, :crash}} = report}},
          owner

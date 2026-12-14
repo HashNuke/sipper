@@ -1101,11 +1101,34 @@ defmodule Sipper.Account do
   @spec validate_parsed_options(URI.t(), binary(), keyword(), t(), reference()) ::
           {:ok, {:direct, [map()]} | :resolve} | {:error, Error.t()}
   defp validate_parsed_options(parsed, uri, opts, state, correlation) do
-    with :ok <- validate_route_service(parsed, state),
+    policy = URI.policy_parameters(parsed)
+
+    with :ok <- validate_probe_parameters(policy),
+         :ok <- validate_route_service(policy, state),
          :ok <- validate_route_service(state.outbound_proxy, state) do
       validated_routing(parsed, uri, opts, state, correlation)
     else
       {:error, error} -> {:error, put_correlation(error, correlation)}
+    end
+  end
+
+  # RFC 3261 §19.1.1 and Table 1. This profile has no multicast
+  # route, and method is for external references only.
+  @doc false
+  @spec probe_parameters?(boolean(), boolean()) :: boolean()
+  def probe_parameters?(false, false), do: true
+  def probe_parameters?(_, _), do: false
+
+  @spec validate_probe_parameters(URI.t()) :: :ok | {:error, Error.t()}
+  defp validate_probe_parameters(uri) do
+    multicast = uri_param(uri, "ttl") != nil or uri_param(uri, "maddr") != nil
+    user = uri_param(uri, "user")
+
+    if probe_parameters?(multicast, uri_param(uri, "method") != nil) and
+         (user == nil or Regex.match?(~r/\A[a-z0-9.!%*_+`'~-]+\z/, user)) do
+      :ok
+    else
+      {:error, Error.new(:invalid_target, :admit)}
     end
   end
 
@@ -3766,8 +3789,10 @@ defmodule Sipper.Account do
   @spec proper_flows?(term()) :: boolean()
   defp proper_flows?([]), do: true
 
-  defp proper_flows?([{_, uri} | rest]) when is_binary(uri),
-    do: String.valid?(uri) and Address.raw_route?(uri) and proper_flows?(rest)
+  defp proper_flows?([{id, uri} | rest]) when is_binary(uri),
+    do:
+      Outbound.valid_reg_id?(id) and String.valid?(uri) and Address.raw_route?(uri) and
+        proper_flows?(rest)
 
   defp proper_flows?(_), do: false
 

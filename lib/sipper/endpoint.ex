@@ -3714,13 +3714,33 @@ defmodule Sipper.Endpoint do
         Message.from_tag(response) in [nil, Message.from_tag(req)] and
         Message.cseq(req) == Message.cseq(response)
 
-    probe_response(matched, same_request?(req, response) and response.status in 100..699)
+    valid =
+      same_request?(req, response) and response.status in 100..699 and
+        probe_address?(Message.get(response, "From")) and
+        probe_address?(Message.get(response, "To"))
+
+    probe_response(matched, valid)
   end
 
   defp response_action(record, response) do
     if Transaction.matches_client?(record.tx, response) and correlated?(record, response),
       do: :accept,
       else: :ignore
+  end
+
+  @spec probe_address?(binary() | nil) :: boolean()
+  defp probe_address?(field) do
+    with %Sipper.Address{uri: uri} <- Sipper.Address.parse(field),
+         true <- Sipper.Credential.strict_host?(uri.host) do
+      if String.contains?(field, "<") do
+        Sipper.Address.route_entry?(field)
+      else
+        Sipper.Address.raw_route?(uri.raw) and
+          Sipper.Address.parameters_valid?(["" | tl(Message.split_unquoted(field, ?;))])
+      end
+    else
+      _ -> false
+    end
   end
 
   @spec handle_matching_response(
