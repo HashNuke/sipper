@@ -7,6 +7,23 @@ defmodule Sipper.Laws.AuthTest do
   # A validated service and a scope/realm pair identify at most one account
   # credential. A selected address, endpoint or operation never changes it.
   laws "managed nonce identity" do
+    law(refused_after_signature(attempts),
+      requires: is_integer(attempts) and attempts >= 0,
+      ensures: Auth.retry_challenge(true, false, attempts) == :auth_rejected,
+      proof: ~LEAN"""
+      simp [«refused_after_signature:ensures/1», Elixir.Sipper.Auth.«retry_challenge/3»]
+      """
+    )
+
+    law(exhausted_stale(seen),
+      requires: is_boolean(seen),
+      ensures: Auth.retry_challenge(seen, true, 3) == :retry_exhausted,
+      proof: ~LEAN"""
+      simp [«exhausted_stale:ensures/1», Elixir.Sipper.Auth.«retry_challenge/3», Elixir.Sipper.Auth.«retry_allowed?/1»]
+      all_goals split <;> simp_all
+      """
+    )
+
     law(standard_digest(algorithm),
       ensures:
         Auth.algorithm_allowed?(:standard, algorithm) ==

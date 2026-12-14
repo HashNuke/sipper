@@ -30,3 +30,19 @@ defimpl Inspect, for: Sipper.Binding do
     "#Sipper.Binding<account=#{inspect(binding.account)} ref=#{inspect(binding.ref)}>"
   end
 end
+
+defmodule Sipper.Binding.Info do
+  @moduledoc "A registration snapshot with private address fields omitted from inspection."
+  @derive {Inspect, only: [:expires, :expires_at_ms, :generation, :refresh]}
+  @enforce_keys [:aor, :contact, :expires, :expires_at_ms, :generation, :refresh]
+  defstruct @enforce_keys
+
+  @type t :: %__MODULE__{
+          aor: binary(),
+          contact: binary(),
+          expires: non_neg_integer(),
+          expires_at_ms: integer(),
+          generation: non_neg_integer(),
+          refresh: :manual | :auto
+        }
+end

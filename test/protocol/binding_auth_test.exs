@@ -27,7 +27,13 @@ defmodule Sipper.Protocol.BindingAuthTest do
       )
 
     proxy = %{origin | scope: :proxy, username: "edge"}
-    config = [aor: "sip:600@127.0.0.1", registrar: service, credentials: [origin, proxy]]
+
+    config = [
+      aor: "sip:private-binding-marker@127.0.0.1",
+      registrar: service,
+      credentials: [origin, proxy]
+    ]
+
     config = if ctx[:proxy], do: Keyword.put(config, :outbound_proxy, service), else: config
     {:ok, ua} = Sipper.start_link(account: config)
     {:ok, b} = Sipper.register(ua, auth: ctx[:auth] || :account)
@@ -101,11 +107,102 @@ defmodule Sipper.Protocol.BindingAuthTest do
     end
   end
 
+  test "a 423 preserves the logical request challenge budget", ctx do
+    last =
+      Enum.reduce(1..3, ctx.req, fn n, req ->
+        challenge(ctx, req, 401, n > 1)
+        assert_receive {:request, signed}, 500
+        signed
+      end)
+
+    Peer.send_message(
+      ctx.peer,
+      Message.response(last, 423, "Interval Too Brief", [{"Min-Expires", "90"}])
+    )
+
+    assert_receive {:request, retry}, 500
+    assert Message.cseq(retry) == {5, "REGISTER"}
+    challenge(ctx, retry, 401, true)
+
+    assert_receive {:sipper_registration, _, {:ended, {:failed, %Error{kind: :auth_exhausted}}}},
+                   500
+
+    refute_receive {:request, _}, 80
+  end
+
+  test "an initial stale challenge followed by a fresh refusal ends the request", ctx do
+    challenge(ctx, ctx.req, 401, true)
+    assert_receive {:request, signed}, 500
+    challenge(ctx, signed, 401, false)
+
+    assert_receive {:sipper_registration, _, {:ended, {:failed, %Error{kind: :auth_rejected}}}},
+                   500
+
+    refute_receive {:request, _}, 80
+  end
+
+  for subject <- [:account, :endpoint, :snapshot] do
+    @tag subject: subject
+    test "#{subject} diagnostics hide the private identity and challenge", ctx do
+      challenge(ctx, ctx.req, 401, false)
+      assert_receive {:request, signed}, 500
+      grant(ctx, signed)
+      assert_receive {:sipper_registration, _, {:registered, info}}, 500
+      assert info.contact =~ "private-binding-marker"
+
+      output =
+        case ctx.subject do
+          :snapshot -> inspect(info, limit: :infinity)
+          :account -> :erlang.term_to_binary(:sys.get_status(ctx.ua))
+          :endpoint -> :erlang.term_to_binary(:sys.get_status(:sys.get_state(ctx.ua).endpoint))
+        end
+
+      for marker <- [
+            "private-binding-marker",
+            "private-nonce-marker",
+            Message.get(signed, "Authorization")
+          ] do
+        hidden = :binary.match(output, marker) == :nomatch
+        assert hidden
+      end
+    end
+  end
+
+  for mod <- [
+        Sipper.Account,
+        Sipper.Endpoint,
+        Sipper.CredentialHolder,
+        Sipper.BindingFlow,
+        Sipper.CallFlow
+      ] do
+    @tag mod: mod
+    test "#{inspect(mod)} suppresses OTP reason, state, message and log", ctx do
+      marker = "private-status-canary"
+
+      status = %{
+        state: ctx.req,
+        reason: {:error, marker},
+        message: {:reply, marker},
+        log: [{:in, marker}]
+      }
+
+      Code.ensure_loaded!(ctx.mod)
+      assert function_exported?(ctx.mod, :format_status, 1)
+      redacted = ctx.mod.format_status(status)
+      assert Map.keys(redacted) == Map.keys(status)
+      refute :erlang.term_to_binary(redacted) =~ marker
+      refute :erlang.term_to_binary(redacted) =~ "private-binding-marker"
+    end
+  end
+
   @spec challenge(map(), Message.t(), 401 | 407, boolean()) :: :ok
   defp challenge(ctx, req, status, stale) do
     name = if status == 401, do: "WWW-Authenticate", else: "Proxy-Authenticate"
     {seq, _} = Message.cseq(req)
-    field = ~s(Digest realm="lab", nonce="n#{seq}", algorithm=SHA-256, qop="auth", stale=#{stale})
+
+    field =
+      ~s(Digest realm="lab", nonce="private-nonce-marker-#{seq}", algorithm=SHA-256, qop="auth", stale=#{stale})
+
     Peer.send_message(ctx.peer, Message.response(req, status, "Challenge", [{name, field}]))
   end
 

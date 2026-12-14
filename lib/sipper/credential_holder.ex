@@ -180,10 +180,8 @@ defmodule Sipper.CredentialHolder do
   end
 
   @impl true
-  @spec format_status(term(), [term()]) :: [term()]
-  def format_status(_reason, [_pdict, _state]) do
-    [%{state: :redacted}, %{credentials: :redacted}]
-  end
+  @spec format_status(map()) :: map()
+  def format_status(status), do: Sipper.Status.redact(status)
 
   @spec resolve([Credential.t()]) :: {:ok, [map()]} | {:error, :auth_unavailable}
   defp resolve(credentials) do

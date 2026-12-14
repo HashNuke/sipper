@@ -84,8 +84,8 @@ defmodule Sipper.BindingFlow do
   def command(flow, channel, command), do: GenServer.cast(flow, {channel, command})
 
   @impl true
-  @spec format_status(:normal | :terminate, [list() | t()]) :: [%{state: :redacted}]
-  def format_status(_reason, [_pdict, _state]), do: [%{state: :redacted}]
+  @spec format_status(map()) :: map()
+  def format_status(status), do: Sipper.Status.redact(status)
 
   @impl true
   @spec init(map()) :: {:ok, t(), {:continue, :start}}
@@ -329,9 +329,9 @@ defmodule Sipper.BindingFlow do
     end
   end
 
-  @spec send_register(t(), flow(), non_neg_integer(), 0..2) ::
+  @spec send_register(t(), flow(), non_neg_integer(), {0..2, non_neg_integer()}) ::
           {:ok, t(), reference()} | {:error, Error.t(), t()}
-  defp send_register(state, flow, expires, retries \\ 0) do
+  defp send_register(state, flow, expires, {retries, attempts} \\ {0, 0}) do
     aor = BindingGrant.address(state.aor)
     contact = contact(state)
     gate = :atomics.new(1, [])
@@ -355,6 +355,7 @@ defmodule Sipper.BindingFlow do
         credentials: state.credentials,
         credential_holder: state.credential_holder,
         auth_profile: state.auth_profile,
+        auth_progress: {attempts, %{}},
         expires: expires,
         contact: contact,
         outbound_identity: identity,
@@ -371,6 +372,7 @@ defmodule Sipper.BindingFlow do
       identity: identity,
       gate: gate,
       sent_at: nil,
+      attempts: attempts,
       retries: retries
     }
 
@@ -390,6 +392,9 @@ defmodule Sipper.BindingFlow do
   end
 
   @spec handle_event(reference(), map(), term(), t()) :: t()
+  defp handle_event(ref, _pending, {:register_attempts, attempts}, state),
+    do: put_in(state.pending[ref].attempts, attempts)
+
   defp handle_event(ref, pending, {:register_sent, seq, sent}, state) do
     flow = Enum.find(state.flows, &(&1.id == pending.flow_id))
     state = put_in(state.pending[ref].sent_at, sent)
@@ -631,7 +636,7 @@ defmodule Sipper.BindingFlow do
 
     case RegistrationPolicy.retry(pending.expires, minimum, pending.retries) do
       {:retry, expires} ->
-        case send_register(state, flow, expires, pending.retries + 1) do
+        case send_register(state, flow, expires, {pending.retries + 1, pending.attempts}) do
           {:ok, state, _} -> state
           {:error, error, state} -> mark_failed(state, flow, error)
         end
@@ -681,9 +686,9 @@ defmodule Sipper.BindingFlow do
     end
   end
 
-  @spec info(t(), flow() | nil) :: map()
+  @spec info(t(), flow() | nil) :: Binding.Info.t()
   defp info(state, nil) do
-    %{
+    %Binding.Info{
       aor: state.aor,
       contact: state.aor,
       expires: 0,
@@ -694,7 +699,7 @@ defmodule Sipper.BindingFlow do
   end
 
   defp info(state, flow) do
-    %{
+    %Binding.Info{
       aor: state.aor,
       contact: contact(state),
       expires: flow.grant || 0,

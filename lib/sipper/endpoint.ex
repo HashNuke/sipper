@@ -941,56 +941,8 @@ defmodule Sipper.Endpoint do
   def handle_info(_message, state), do: {:noreply, state}
 
   @impl true
-  @spec format_status(term(), [term()]) :: [term()]
-  def format_status(_reason, [_pdict, state]) do
-    [%{state: :redacted}, redact_status(state)]
-  end
-
-  @spec redact_status(t()) :: t()
-  defp redact_status(state) do
-    %{
-      state
-      | tls: :redacted,
-        transactions: redact_records(state.transactions),
-        by_ref: redact_records(state.by_ref),
-        owed_answers: %{},
-        servers: redact_records(state.servers),
-        acks: redact_acks(state.acks)
-    }
-  end
-
-  @spec redact_records(map()) :: map()
-  defp redact_records(records) do
-    Map.new(records, fn {key, record} -> {key, redact_record(record)} end)
-  end
-
-  @spec redact_record(term()) :: term()
-  defp redact_record(%{request: request} = record) do
-    record |> Map.put(:request, redact_message(request)) |> Map.delete(:failed_offers)
-  end
-
-  defp redact_record(record), do: record
-
-  @spec redact_acks(map()) :: map()
-  defp redact_acks(acks) do
-    Map.new(acks, fn {key, {message, destination}} ->
-      {key, {redact_message(message), destination}}
-    end)
-  end
-
-  @spec redact_message(Sipper.Message.t()) :: Sipper.Message.t()
-  defp redact_message(message) do
-    headers =
-      Enum.map(message.headers, fn {name, value} ->
-        if Message.normalize_name(name) in ["authorization", "proxy-authorization"] do
-          {name, "[redacted]"}
-        else
-          {name, value}
-        end
-      end)
-
-    %{message | headers: headers, body: ""}
-  end
+  @spec format_status(map()) :: map()
+  def format_status(status), do: Sipper.Status.redact(status)
 
   @spec message_destination(t(), Sipper.Message.t(), keyword()) ::
           {:ok, {:inet.ip_address(), :inet.port_number()}} | {:error, atom()}
@@ -2895,12 +2847,7 @@ defmodule Sipper.Endpoint do
 
       if record.notify_request?, do: notify_retry(record.pid, new_ref, request)
 
-      rejected =
-        if challenge.stale do
-          auth.rejected
-        else
-          MapSet.put(auth.rejected, challenge_key)
-        end
+      rejected = MapSet.put(auth.rejected, challenge_key)
 
       new_record = %{
         record
@@ -3044,6 +2991,11 @@ defmodule Sipper.Endpoint do
       {:sipper, record.ref, {:invite_auth, record.auth.attempts, record.auth.counts}}
     )
 
+    :ok
+  end
+
+  defp notify_signed(%{registration_guard: guard} = record) when is_reference(guard) do
+    send(record.pid, {:sipper, record.ref, {:register_attempts, record.auth.attempts}})
     :ok
   end
 

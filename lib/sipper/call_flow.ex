@@ -853,11 +853,8 @@ defmodule Sipper.CallFlow do
   end
 
   @impl true
-  @spec format_status(:normal | :terminate, [list() | t()]) ::
-          [%{state: :redacted, phase: phase(), call_ref: reference(), owner: pid()}]
-  def format_status(_reason, [_pdict, state]) do
-    [%{state: :redacted, phase: state.phase, call_ref: state.call.ref, owner: state.owner}]
-  end
+  @spec format_status(map()) :: map()
+  def format_status(status), do: Sipper.Status.redact(status)
 
   @impl true
   @spec handle_info(term(), t()) :: {:noreply, t()} | {:stop, :normal, t()}

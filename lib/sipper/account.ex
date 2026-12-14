@@ -2666,19 +2666,8 @@ defmodule Sipper.Account do
   end
 
   @impl true
-  @spec format_status(term(), [term()]) :: [term()]
-  def format_status(_reason, [_pdict, state]) do
-    redacted = %{
-      state
-      | credentials: :redacted,
-        holder: :redacted,
-        pending: :redacted,
-        bindings: :redacted,
-        tls: :redacted
-    }
-
-    [%{state: :redacted}, redacted]
-  end
+  @spec format_status(map()) :: map()
+  def format_status(status), do: Sipper.Status.redact(status)
 
   @spec handle_server_request(Message.t(), term(), t()) :: t()
   defp handle_server_request(%Message{method: "ACK"}, _key, state), do: state

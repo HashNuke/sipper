@@ -33,8 +33,8 @@ defmodule Sipper.Auth do
 
     with {:ok, challenge} <-
            select(permitted(response, role, progress[:profile] || :raw), credentials, role),
-         true <- challenge.stale or not MapSet.member?(progress.rejected, {role, challenge.realm}),
-         true <- retry_allowed?(progress.attempts) || {:error, :retry_exhausted},
+         seen = MapSet.member?(progress.rejected, {role, challenge.realm}),
+         :retry <- retry_challenge(seen, challenge.stale, progress.attempts),
          {:ok, signed, updated, _meta} <-
            retry_request(request, response, credentials,
              branch: branch,
@@ -45,7 +45,7 @@ defmodule Sipper.Auth do
            ) do
       {:ok, signed, updated, challenge}
     else
-      false -> {:error, :auth_rejected}
+      kind when kind in [:auth_rejected, :retry_exhausted] -> {:error, kind}
       {:error, reason} -> {:error, reason}
     end
   end
@@ -381,6 +381,16 @@ defmodule Sipper.Auth do
   defp put_auth_header(request, :proxy, value) do
     Message.put(request, "Proxy-Authorization", value)
   end
+
+  # RFC 3261 §22.1. Only a stale challenge permits another attempt
+  # with the same credentials, still within the operation budget.
+  @doc false
+  @spec retry_challenge(boolean(), boolean(), non_neg_integer()) ::
+          :retry | :auth_rejected | :retry_exhausted
+  def retry_challenge(true, false, _), do: :auth_rejected
+
+  def retry_challenge(_, _, attempts),
+    do: if(retry_allowed?(attempts), do: :retry, else: :retry_exhausted)
 
   @doc "True while another authenticated retry is within the bounded budget."
   @spec retry_allowed?(non_neg_integer()) :: boolean()
