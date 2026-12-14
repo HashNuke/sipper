@@ -570,6 +570,7 @@ defmodule Sipper.SIPp.RaceTest do
       Sipper.call(ua, "sip:600@127.0.0.1:#{port}",
         offer: @cancel_offer,
         update: true,
+        session_timer: [interval: 180, min_se: 100],
         reliable: :supported
       )
 

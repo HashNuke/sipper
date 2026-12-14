@@ -287,6 +287,145 @@ defmodule Sipper.Protocol.EarlySessionUpdatesTest do
     end
   end
 
+  @tag early: true, early_timer: true, extra: [session_timer: [interval: 180, min_se: 100]]
+  test "early UPDATE learns its own grant and retries without changing the sibling", ctx do
+    ready_leg(ctx)
+    prack = progress(ctx, "b")
+    wire(ctx, Message.response(prack, 200, "OK"))
+    wait_pracks(ctx, 100)
+    {:ok, x} = Sipper.update(ctx.call, "a", offer: :none)
+    first = packet(ctx)
+    assert Message.get(first, "Session-Expires") == "180"
+    assert Message.get(first, "Min-SE") == "100"
+    wire(ctx, Message.response(first, 422, "Interval Too Small", [{"Min-SE", "210"}]))
+    retry = packet(ctx)
+    assert Message.get(retry, "Session-Expires") == "210"
+    assert Message.get(retry, "Min-SE") == "210"
+    assert Message.to_tag(retry) == "a"
+    assert Message.cseq(retry) == {elem(Message.cseq(first), 0) + 1, "UPDATE"}
+    wire(ctx, Message.response(retry, 200, "OK", [{"Session-Expires", "210;refresher=uas"}]))
+    assert_receive {:sipper_call, _, {:change, "a", ^x, :committed}}, 500
+    refute_received {:sipper_call, _, {:session, _, _, _}}
+
+    for {leg, value} <- [{"a", "210;refresher=uas"}, {"b", "180"}] do
+      {:ok, _} = Sipper.update(ctx.call, leg, offer: :none)
+      req = packet(ctx)
+      assert Message.get(req, "Session-Expires") == value
+      wire(ctx, Message.response(req, 488, "Refused"))
+    end
+  end
+
+  @tag early: true, early_timer: true, extra: [session_timer: [interval: 180]]
+  test "an unusable UPDATE grant retires only that early dialog", ctx do
+    ready_leg(ctx)
+    {:ok, x} = Sipper.update(ctx.call, "a", offer: :none)
+
+    wire(
+      ctx,
+      Message.response(packet(ctx), 200, "OK", [{"Session-Expires", "240;refresher=uac"}])
+    )
+
+    assert_receive {:sipper_call, _,
+                    {:change, "a", ^x, {:failed, %Error{kind: :interval_refused}}}},
+                   500
+
+    assert {:error, %Error{kind: :update_disallowed}} = Sipper.update(ctx.call, "a", offer: :none)
+    wire(ctx, Message.put_first(ctx.final, "To", Message.get(ctx.inv, "To") <> ";tag=b"))
+    assert %{method: "ACK"} = packet(ctx)
+    assert_receive {:sipper_call, _, {:connected, "b"}}, 500
+  end
+
+  for origin <- [:incoming, :outgoing], outcome <- [:expire, :renew, :refuse, :select] do
+    @tag early: true,
+         early_clock: true,
+         origin: origin,
+         outcome: outcome,
+         extra: [session_timer: [interval: 180, reuse_local_offer: true]]
+    test "early #{origin} grant can #{outcome} independently", ctx do
+      ready_leg(ctx)
+      local = ctx.outcome != :expire
+
+      if ctx.origin == :incoming do
+        role = if local, do: "uas", else: "uac"
+
+        req =
+          incoming(ctx, 1, :none)
+          |> Message.add("Supported", "timer")
+          |> Message.add("Session-Expires", "120;refresher=#{role}")
+
+        wire(ctx, req)
+        assert %{status: 200} = packet(ctx)
+        assert_receive {:sipper_call, _, {:target_changed, "a", _}}, 300
+      else
+        role = if local, do: "uac", else: "uas"
+        {:ok, x} = Sipper.update(ctx.call, "a", offer: :none)
+
+        wire(
+          ctx,
+          Message.response(packet(ctx), 200, "OK", [{"Session-Expires", "120;refresher=#{role}"}])
+        )
+
+        assert_receive {:sipper_call, _, {:change, "a", ^x, :committed}}, 500
+      end
+
+      refute_received {:sipper_call, _, {:session, _, _, _}}
+      session = :sys.get_state(ctx.call.flow).early["a"][:session]
+      assert %{interval: 120} = session
+
+      if ctx.outcome == :select do
+        wire(ctx, Message.add(ctx.final, "Session-Expires", "150;refresher=uas"))
+        assert %{method: "ACK"} = packet(ctx)
+        assert_receive {:sipper_call, _, {:session, :remote, 150, _}}, 500
+        send(ctx.call.flow, {:early_tick, "a", :session_expiry, session.generation})
+        assert Enum.all?(session.timers, fn {_, timer} -> Process.read_timer(timer) == false end)
+        assert {:error, :timeout} = :gen_udp.recv(ctx.s, 0, 60)
+      else
+        Sipper.TestSessionClock.advance_early(ctx.call, "a", if(local, do: 60_000, else: 88_000))
+
+        if local do
+          assert %{method: "UPDATE", body: ""} = req = packet(ctx)
+          assert Message.get(req, "Session-Expires") == "120;refresher=uac"
+
+          if ctx.outcome == :renew do
+            wire(
+              ctx,
+              Message.response(req, 200, "OK", [{"Session-Expires", "110;refresher=uas"}])
+            )
+
+            wait_early(ctx, :remote, 100)
+            Sipper.TestSessionClock.advance_early(ctx.call, "a", 78_000)
+          else
+            wire(ctx, Message.response(req, 405, "Unavailable"))
+          end
+        end
+
+        wait_early(ctx, :lost, 100)
+        refute_received {:sipper_call, _, {:session, _, _, _}}
+        wire(ctx, ctx.final)
+        assert %{method: "ACK"} = packet(ctx)
+        assert %{method: "BYE"} = bye = packet(ctx)
+        wire(ctx, Message.response(bye, 200, "OK"))
+        wire(ctx, Message.put_first(ctx.final, "To", Message.get(ctx.inv, "To") <> ";tag=b"))
+        assert %{method: "ACK"} = packet(ctx)
+        assert_receive {:sipper_call, _, {:connected, "b"}}, 500
+      end
+    end
+  end
+
+  @spec wait_early(map(), :lost | :remote, non_neg_integer()) :: :ok
+  defp wait_early(_, _, 0), do: flunk("early timer did not transition")
+
+  defp wait_early(ctx, target, left) do
+    entry = :sys.get_state(ctx.call.flow).early["a"]
+
+    if (target == :lost and entry[:lost] == true) or entry[:session][:role] == target do
+      :ok
+    else
+      Process.sleep(5)
+      wait_early(ctx, target, left - 1)
+    end
+  end
+
   @spec ready_leg(map()) :: :ok
   defp ready_leg(ctx) do
     prack = progress(ctx, "a")
