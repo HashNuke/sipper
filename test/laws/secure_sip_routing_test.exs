@@ -41,6 +41,14 @@ defmodule Sipper.Laws.SecureSipRoutingTest do
       """
     )
 
+    law(invalid_event_name(seq),
+      ensures: SecureRoute.refer_matches?(seq, :invalid) == false,
+      proof: ~LEAN"""
+      simp [«invalid_event_name:ensures/1», Elixir.Sipper.SecureRoute.«refer_matches?/2»]
+      all_goals split <;> simp_all
+      """
+    )
+
     law(no_foreign_refer(event),
       ensures: SecureRoute.refer_matches?(nil, event) == false,
       proof: ~LEAN"""

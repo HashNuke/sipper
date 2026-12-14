@@ -47,7 +47,7 @@ defmodule Sipper.SecureRoute do
 
   # RFC 3515 §§2.4.4 and 2.4.6. For a first REFER, the event id
   # is optional. When supplied it names the REFER CSeq.
-  @spec refer_matches?(binary() | nil, [binary() | nil]) :: boolean()
+  @spec refer_matches?(binary() | nil, [binary() | nil] | :invalid) :: boolean()
   def refer_matches?(nil, _), do: false
   def refer_matches?(_, []), do: true
   def refer_matches?(seq, [seq]), do: true

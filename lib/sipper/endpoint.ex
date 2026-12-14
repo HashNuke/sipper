@@ -3434,12 +3434,23 @@ defmodule Sipper.Endpoint do
 
   # RFC 6665 §8.2.1 requires a token. Preserve quotes so a quoted
   # value cannot match a decimal REFER CSeq.
-  @spec referral_ids([binary()]) :: [binary()]
+  @spec referral_ids([binary()]) :: [binary()] | :invalid
   defp referral_ids(params) do
-    for param <- params,
-        [name | rest] = :binary.split(param, "="),
-        Message.ascii_downcase(Message.trim_ows(name)) == "id",
-        do: Message.trim_ows(List.first(rest, ""))
+    Enum.reduce_while(params, [], fn param, ids ->
+      [name | rest] = :binary.split(param, "=")
+      token = Message.trim_ows(name)
+
+      cond do
+        not Regex.match?(~r/\A[a-zA-Z0-9.!%*_+\x60'~-]+\z/, token) ->
+          {:halt, :invalid}
+
+        Message.ascii_downcase(token) == "id" ->
+          {:cont, [Message.trim_ows(List.first(rest, "")) | ids]}
+
+        true ->
+          {:cont, ids}
+      end
+    end)
   end
 
   # The endpoint matched both tags, Call-ID and the TLS generation.

@@ -394,7 +394,7 @@ defmodule Sipper.Protocol.ManagedByeTest do
     respond(c, bye(c), 200)
   end
 
-  for variant <- [:quoted, :spaces, :terminal, :extension] do
+  for variant <- [:quoted, :spaces, :terminal, :extension, :invalid_name] do
     @tag :refer_identity
     @tag variant: variant
     test "only the selected REFER dialog can complete a transfer with #{variant}", %{
@@ -432,6 +432,17 @@ defmodule Sipper.Protocol.ManagedByeTest do
 
       selected =
         case variant do
+          :invalid_name ->
+            invalid =
+              Message.put_first(
+                notification.("a", "invalid", 12),
+                "Event",
+                "refer;id\u00a0=#{seq + 1}"
+              )
+
+            request_status(c, invalid, 481)
+            selected
+
           :quoted ->
             quoted =
               Message.put_first(notification.("a", "quoted", 12), "Event", ~s(refer;id="#{seq}"))
