@@ -1471,9 +1471,8 @@ defmodule Sipper.CallFlow do
         state = after_prack(state, answer, decision, body) |> resume_bye(answer)
         {:reply, {:ok, if(decline?, do: :declined, else: :answered)}, arm_retirement(state)}
 
-      {:error, %{kind: :expired_exchange}} ->
-        expired_primary(state, answer)
-
+      # The endpoint may already have queued a sibling success or a retry.
+      # Let that event or the existing cutoff own the fallback decision.
       {:error, error} ->
         {:reply, {:error, error}, state}
     end
@@ -1696,7 +1695,8 @@ defmodule Sipper.CallFlow do
           :live
       end
 
-    OfferAnswer.early_mode(Map.has_key?(state.pending, ref), state.cancel_cause, eligibility)
+    eligible = OfferAnswer.early_eligible?(state.phase, Map.has_key?(state.pending, ref))
+    OfferAnswer.early_mode(eligible, state.cancel_cause, eligibility)
   end
 
   @spec handle_invite_success(reference(), Message.t(), invite_ack(), t()) :: t()

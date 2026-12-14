@@ -1293,14 +1293,7 @@ defmodule Sipper.Protocol.ManagedByeTest do
     prack = receive_request(c, "PRACK")
     assert prack.body == "no-a"
     respond(c, prack, 200)
-    assert {:ok, :connected} = reply(c, c.r, b, "yes-b")
-    assert {"ACK", "yes-b"} = wire(c, 500)
-    assert_receive {:sipper_call, _, {:connected, "b"}}
-    :ok = Sipper.hangup(c.call)
-    respond(c, bye(c), 200)
-    assert_receive {:sipper_call, _, {:ended, :local, {:bye, :confirmed, _}}}
-    :ok = Sipper.TestInviteTimers.expire_accepted(c.ua)
-    assert :ok = Sipper.close(c.ua, 500)
+    connect_and_end_b(c, b)
   end
 
   @tag timers: [reliable: :supported]
@@ -1311,6 +1304,59 @@ defmodule Sipper.Protocol.ManagedByeTest do
     assert {"ACK", ""} = wire(c, 500)
     respond(c, bye(c), 200)
     assert_receive {:sipper_call, _, {:ended, _, {:unconfirmed, %{kind: :prack_failed}}}}, 500
+  end
+
+  @tag timers: [reliable: :supported]
+  test "an acceptance queued before the sibling final keeps the reserve private", %{peer: c} do
+    a = early_offer(c, "a")
+    assert {:ok, :reserved} = reply(c, c.f, a, {:decline, "no-a"})
+    ep = :sys.get_state(c.ua).endpoint
+    :sys.suspend(c.call.flow)
+
+    try do
+      send(c.r, {:reply, c.ua, c.call, a, "yes-a"})
+      Process.sleep(50)
+      success(c, "b", "second")
+      assert_receipt(ep, {Message.top_via_branch(c.inv), "INVITE"}, 100)
+    after
+      :sys.resume(c.call.flow)
+    end
+
+    assert_receive {:out, {:error, %{kind: :expired_exchange}}}, 500
+    assert_receive {_, {:sipper_fallback, _, {:decline_needed, "b", b, _, _}}}, 500
+    prack = receive_request(c, "PRACK")
+    assert prack.body == "no-a"
+    respond(c, prack, 200)
+    connect_and_end_b(c, b)
+  end
+
+  @tag timers: [reliable: :supported]
+  test "an early loser's final cannot displace the first confirmed offer", %{peer: c} do
+    a = early_offer(c, "a")
+    assert {:ok, :reserved} = reply(c, c.f, a, {:decline, "no-a"})
+    b = second(c)
+    assert {:ok, :reserved} = reply(c, c.f, b, {:decline, "no-b"})
+    respond(c, receive_request(c, "PRACK"), 200)
+    success(c, "a", "")
+    assert {"ACK", ""} = wire(c, 500)
+    req = bye(c)
+    assert Message.to_tag(req) == "a"
+    respond(c, req, 200)
+    connect_and_end_b(c, b)
+  end
+
+  @spec connect_and_end_b(peer(), reference()) :: :ok
+  defp connect_and_end_b(c, b) do
+    assert {:ok, :connected} = reply(c, c.r, b, "yes-b")
+    assert {"ACK", "yes-b"} = wire(c, 500)
+    assert_receive {:sipper_call, _, {:connected, "b"}}
+    :ok = Sipper.hangup(c.call)
+    req = bye(c)
+    assert Message.to_tag(req) == "b"
+    respond(c, req, 200)
+    assert_receive {:sipper_call, _, {:ended, :local, {:bye, :confirmed, _}}}
+    :ok = Sipper.TestInviteTimers.expire_accepted(c.ua)
+    assert :ok = Sipper.close(c.ua, 500)
   end
 
   @spec provisional(peer(), binary(), integer()) :: :ok

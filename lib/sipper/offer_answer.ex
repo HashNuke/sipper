@@ -46,6 +46,11 @@ defmodule Sipper.OfferAnswer do
 
   @typep cause :: Sipper.CallCancellation.cause()
   @doc false
+  @spec early_eligible?(Sipper.CallFlow.phase(), boolean()) :: boolean()
+  def early_eligible?(:answering, _), do: false
+  def early_eligible?(_, pending), do: pending
+
+  @doc false
   @spec early_mode(boolean(), cause() | nil, :live | {:expired, cause()}) ::
           :candidate | :loser | {:cancelled, cause()}
   def early_mode(false, _, _), do: :loser

@@ -5,6 +5,13 @@ defmodule Sipper.Laws.AnswerStageTest do
 
   # RFC 6337 §3.1.1. Phase and opaque body presence per dialog.
   laws "initial answer delivery" do
+    law(first_confirmed_offer_has_priority(pending),
+      ensures: OfferAnswer.early_eligible?(:answering, pending) == false,
+      proof: ~LEAN"""
+      simp [«first_confirmed_offer_has_priority:ensures/1», Elixir.Sipper.OfferAnswer.«early_eligible?/2»]
+      """
+    )
+
     law(confirmed_fork_preserved(prack),
       ensures: OfferAnswer.release_pending?(:early_only, prack) == prack,
       proof: ~LEAN"""
