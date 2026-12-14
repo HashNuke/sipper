@@ -785,7 +785,7 @@ defmodule Sipper.Message do
   def parse_via(value) do
     {main, params} = parameters(value)
 
-    case String.split(main, " ", parts: 2) do
+    case String.split(main, ~r/[ \t]+/, parts: 2) do
       ["SIP/2.0" <> "/" <> transport, sent_by] ->
         {host, port} = split_host_port(sent_by, 5060)
 

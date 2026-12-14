@@ -90,21 +90,67 @@ defmodule Sipper.Trunk do
   defp valid_delivery?(false, _, _, _, _), do: true
 
   defp valid_delivery?(true, req, source, match, state) do
-    safe_via?(req, source) and (match != :error or map_size(state.servers) < 512)
+    cancel = cancellation(state, req)
+
+    safe_via?(req, source) and cancel != :invalid and
+      capacity?(match != :error, cancel == :matched, map_size(state.servers) < 512)
+  end
+
+  # RFC 3261 §9.2. Each admitted INVITE can add at most one CANCEL
+  # transaction, keyed by its branch and sent-by, even at capacity.
+  @spec capacity?(boolean(), boolean(), boolean()) :: boolean()
+  def capacity?(true, _, _), do: true
+  def capacity?(_, true, _), do: true
+  def capacity?(_, _, room), do: room
+
+  @spec cancellation(Endpoint.t(), Message.t()) :: :matched | :invalid | :ordinary
+  defp cancellation(state, %{method: "CANCEL"} = req) do
+    with true <- Endpoint.valid_request_identity?(req),
+         {:ok, n} <- Endpoint.remote_sequence(req) do
+      match_cancel(original(state, req), req, n)
+    else
+      _ -> :invalid
+    end
+  end
+
+  defp cancellation(_, _), do: :ordinary
+
+  @spec match_cancel(map() | nil, Message.t(), non_neg_integer()) ::
+          :matched | :invalid | :ordinary
+  defp match_cancel(%{trunk_ref: _, request: invite}, req, n) do
+    if Endpoint.remote_sequence(invite) == {:ok, n} and req.request_uri == invite.request_uri and
+         Enum.all?(["From", "To", "Call-ID"], &(Message.get(req, &1) == Message.get(invite, &1))),
+       do: :matched,
+       else: :invalid
+  end
+
+  defp match_cancel(_, _, _), do: :ordinary
+
+  @spec original(Endpoint.t(), Message.t()) :: map() | nil
+  defp original(state, req) do
+    via = Message.top_via_sent_by(req)
+    state.servers[{Message.top_via_branch(req), via && via.host, via && via.port, "INVITE"}]
   end
 
   @spec trunk_cancel?(Endpoint.t(), Message.t()) :: boolean()
   defp trunk_cancel?(state, %{method: "CANCEL"} = req) do
-    via = Message.top_via_sent_by(req)
-    key = {Message.top_via_branch(req), via && via.host, via && via.port, "INVITE"}
-    is_nil(Message.to_tag(req)) or match?(%{trunk_ref: _}, state.servers[key])
+    is_nil(Message.to_tag(req)) or match?(%{trunk_ref: _}, original(state, req))
   end
 
   defp trunk_cancel?(_, _), do: false
 
   @spec safe_via?(Message.t(), Invitation.peer()) :: boolean()
   defp safe_via?(request, {ip, port} = peer) do
-    with "z9hG4bK" <> suffix when suffix != "" <- Message.top_via_branch(request),
+    with [value] <- Message.get_all(request, "Via"),
+         [_] <- Message.split_unquoted(value, ?,),
+         [_ | params] <- Message.split_unquoted(value, ?;),
+         [branch] <-
+           Enum.filter(params, &Regex.match?(~r/\A[ \t]*branch(?:[ \t]*=|[ \t]*\z)/i, &1)),
+         true <-
+           Regex.match?(
+             ~r/\A[ \t]*(?i:branch)[ \t]*=[ \t]*z9hG4bK[a-zA-Z0-9.!%*_+'~\x60-]+[ \t]*\z/,
+             branch
+           ),
          %{transport: "UDP"} <- Message.parse_via(Message.top_via_value(request)) do
       response =
         UDP.add_received_rport(Message.response(request, 100, "Trying"), request, ip, port)
@@ -139,13 +185,32 @@ defmodule Sipper.Trunk do
 
   @spec refusal(Message.t(), OfferAnswer.description() | nil, t()) :: integer() | nil
   defp refusal(req, offer, trunk) do
+    supported = offer != nil and Message.get(req, "Content-Encoding") == nil
+    body = body_status(req.body != "", supported, optional?(req))
+
     cond do
       Message.get(req, "Record-Route") != nil or Message.get(req, "Route") != nil -> 403
-      req.body == "" -> 488
-      is_nil(offer) or Message.get(req, "Content-Encoding") != nil -> 415
+      body != nil -> body
       not contact?(req, trunk.peer) -> 400
       not available?(trunk) -> 503
       true -> nil
+    end
+  end
+
+  # RFC 3261 §8.2.3 and RFC 5621 §9.3
+  @spec body_status(boolean(), boolean(), boolean()) :: 415 | 488 | nil
+  def body_status(_, false, true), do: 488
+  def body_status(false, _, _), do: 488
+  def body_status(_, false, _), do: 415
+  def body_status(_, _, _), do: nil
+
+  @spec optional?(Message.t()) :: boolean()
+  defp optional?(req) do
+    with [value] <- Message.get_all(req, "Content-Disposition"),
+         handling when is_binary(handling) <- Message.parameter(value, "handling") do
+      String.downcase(handling) == "optional"
+    else
+      _ -> false
     end
   end
 
@@ -184,7 +249,16 @@ defmodule Sipper.Trunk do
            headers: [],
            params: params
          } <- URI.parse(target) do
-      params in [[], [{"transport", "udp"}]]
+      case params do
+        [] ->
+          true
+
+        [{name, v}] when is_binary(v) ->
+          String.downcase(name) == "transport" and String.downcase(v) == "udp"
+
+        _ ->
+          false
+      end
     else
       _ -> false
     end

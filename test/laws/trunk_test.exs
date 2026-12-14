@@ -4,6 +4,22 @@ defmodule Sipper.Laws.TrunkTest do
   alias Sipper.Trunk
 
   laws "initial INVITE decisions" do
+    law(reserve_cancel(room),
+      requires: room in [true, false],
+      ensures: Trunk.capacity?(false, true, room) == true,
+      proof: ~LEAN"""
+      simp [«reserve_cancel:ensures/1», Elixir.Sipper.Trunk.«capacity?/3»]
+      """
+    )
+
+    law(unsupported_optional(present),
+      requires: present in [true, false],
+      ensures: Trunk.body_status(present, false, true) == 488,
+      proof: ~LEAN"""
+      simp [«unsupported_optional:ensures/1», Elixir.Sipper.Trunk.«body_status/3»]
+      """
+    )
+
     law(bound_source(same),
       requires: same in [true, false],
       ensures: Trunk.authorized?(true, same) == same,

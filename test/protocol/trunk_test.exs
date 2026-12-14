@@ -208,6 +208,86 @@ defmodule Sipper.Protocol.TrunkTest do
     end
   end
 
+  test "full table reserves CANCEL and replay for admitted invitations", c do
+    req = invite(c)
+    i = admission(c, req)
+
+    :sys.replace_state(c.ep, fn st ->
+      [record] = Map.values(st.servers)
+      %{st | servers: Enum.reduce(1..511, st.servers, &Map.put(&2, &1, record))}
+    end)
+
+    cancel = method(req, "CANCEL")
+    wire(c, cancel)
+    ok = packet(c, 200)
+    final = packet(c, 487)
+    assert_receive {:sipper_invitation, ^i, {:ended, :cancelled, :final_sent}}
+    wire(c, cancel)
+    assert ^ok = packet(c, 200)
+    wire(c, req)
+    assert ^final = packet(c, 487)
+  end
+
+  test "invalid CANCEL envelopes cannot consume the branch", c do
+    req = invite(c)
+    i = admission(c, req)
+    cancel = method(req, "CANCEL")
+
+    for bad <- [
+          Message.put(cancel, "CSeq", "1 INVITE"),
+          Message.add(cancel, "To", "<sip:other@example.test>"),
+          Message.put(cancel, "CSeq", "2 CANCEL"),
+          Message.put(cancel, "Call-ID", "elsewhere")
+        ] do
+      wire(c, bad)
+      assert {:error, :timeout} = :gen_udp.recv(c.s, 0, 45)
+    end
+
+    assert :ok = Sipper.ring(i)
+    packet(c, 180)
+    wire(c, cancel)
+    packet(c, 200)
+    packet(c, 487)
+  end
+
+  test "only one direct Via and one branch identify the invitation", c do
+    req = invite(c)
+    via = Message.get(req, "Via")
+
+    for bad <- [
+          Message.put(req, "Via", via <> ";Branch=z9hG4bKsecond"),
+          Message.add(req, "Via", via),
+          Message.put(req, "Via", via <> ", " <> via)
+        ] do
+      wire(c, bad)
+      assert {:error, :timeout} = :gen_udp.recv(c.s, 0, 45)
+    end
+
+    admission(c, Message.put(req, "Via", String.replace(via, " ", "\t")))
+  end
+
+  test "415 advertises supported encoding", c do
+    wire(c, Message.add(invite(c), "Content-Encoding", "gzip"))
+    packet(c, 100)
+    assert Message.get(packet(c, 415), "Accept-Encoding") == "identity"
+  end
+
+  test "unsupported optional content leaves an offerless request", c do
+    wire(c, Message.add(invite(c), "Content-Disposition", "render;handling=optional"))
+    packet(c, 100)
+    packet(c, 488)
+  end
+
+  test "Contact transport token is case insensitive", c do
+    admission(c, Message.put(invite(c), "Contact", "<sip:caller@127.0.0.1:#{c.p};TRANSPORT=UDP>"))
+  end
+
+  @tag :default
+  test "listen rejects non-local account identifiers", c do
+    remote = :erlang.binary_to_term(<<131, 88, 100, 0, 9, "a@testing", 1::32, 0::32, 0::32>>)
+    assert {:error, %Error{kind: :invalid_option}} = Sipper.listen(remote, self(), {@ip, c.p})
+  end
+
   @spec admission(map(), Message.t()) :: Sipper.Invitation.t()
   defp admission(c, req) do
     wire(c, req)

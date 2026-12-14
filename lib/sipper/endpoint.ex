@@ -5489,7 +5489,7 @@ defmodule Sipper.Endpoint do
   # RFC 3261 §§7.3.1, 8.2.2 and 25.1. Only a genuinely absent To tag
   # can introduce an initial request. Reject ambiguous singleton fields.
   @spec valid_request_identity?(Message.t()) :: boolean()
-  defp valid_request_identity?(request) do
+  def valid_request_identity?(request) do
     with [_] <- Message.get_all(request, "Call-ID"),
          [from] <- Message.get_all(request, "From"),
          [to] <- Message.get_all(request, "To") do
@@ -6515,7 +6515,7 @@ defmodule Sipper.Endpoint do
     headers =
       case status do
         180 -> [{"Contact", "<sip:127.0.0.1:#{state.port}>"}]
-        415 -> [{"Accept", "application/sdp"}]
+        415 -> [{"Accept", "application/sdp"}, {"Accept-Encoding", "identity"}]
         _ -> []
       end
 

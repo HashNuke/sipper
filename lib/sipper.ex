@@ -67,10 +67,10 @@ defmodule Sipper do
   """
   @spec listen(pid(), pid(), Invitation.peer(), keyword()) :: Sipper.Trunk.listen_result()
   def listen(ua, dispatcher, peer, opts \\ []) when is_pid(ua) do
-    if Process.alive?(ua) do
-      GenServer.call(ua, {:listen, dispatcher, peer, opts}, 1000)
-    else
-      {:error, Error.new(:ua_down, :admit)}
+    cond do
+      node(ua) != node() -> {:error, Error.new(:invalid_option, :admit)}
+      Process.alive?(ua) -> GenServer.call(ua, {:listen, dispatcher, peer, opts}, 1000)
+      true -> {:error, Error.new(:ua_down, :admit)}
     end
   catch
     :exit, _ -> {:error, Error.new(:admission_unknown, :admit)}
