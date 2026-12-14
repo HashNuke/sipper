@@ -3663,6 +3663,16 @@ defmodule Sipper.CallFlow do
           target_generation: generation
         })
 
+      # A fallback may be written after this INVITE has been replaced.
+      state =
+        case state.answers[entry.exchange] do
+          %{prack_dialog: _} ->
+            put_in(state.answers[entry.exchange].prack_dialog.remote_target, target)
+
+          _ ->
+            state
+        end
+
       emit(put_in(state.early[leg], entry), {:target_changed, leg, generation})
     end
   end

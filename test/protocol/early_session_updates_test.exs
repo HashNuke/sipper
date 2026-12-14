@@ -68,6 +68,30 @@ defmodule Sipper.Protocol.EarlySessionUpdatesTest do
     Map.put(ctx, :final, final)
   end
 
+  @tag early: true, retired_target: true
+  test "a successor above the initial RSeq ceiling refreshes PRACK and UPDATE", ctx do
+    wire(ctx, Message.put_first(reliable(ctx, "a", true), "RSeq", "2147483647"))
+    wire(ctx, Message.response(packet(ctx), 200, "OK"))
+    wait_pracks(ctx, 100)
+    uri = String.replace(ctx.target, "callee", "changed")
+
+    second =
+      Message.response(ctx.inv, 180, "Ringing", [
+        {"Require", "100rel"},
+        {"RSeq", "2147483648"},
+        {"Contact", "<#{uri}>"}
+      ])
+      |> Message.put_first("To", Message.get(ctx.inv, "To") <> ";tag=a")
+
+    wire(ctx, second)
+    assert %{method: "PRACK", request_uri: ^uri} = req = packet(ctx)
+    assert Message.get(req, "RAck") == "2147483648 1 INVITE"
+    wire(ctx, Message.response(req, 200, "OK"))
+    wait_pracks(ctx, 100)
+    assert {:ok, _} = Sipper.update(ctx.call, "a", offer: :none)
+    assert %{method: "UPDATE", request_uri: ^uri} = packet(ctx)
+  end
+
   @tag early: true, receipt: true
   test "an UPDATE success missing its answer retires the leg before worker delivery", ctx do
     ready_leg(ctx)

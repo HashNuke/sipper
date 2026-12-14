@@ -2922,12 +2922,12 @@ defmodule Sipper.Endpoint do
 
   defp mark_answer_due(binding, _, _), do: binding
 
-  @spec admissible_binding?(Message.t()) :: boolean()
-  defp admissible_binding?(%{status: status}) when status >= 200, do: true
+  @spec admissible_binding?(Message.t(), pos_integer() | nil) :: boolean()
+  defp admissible_binding?(%{status: status}, _) when status >= 200, do: true
 
-  defp admissible_binding?(response) do
+  defp admissible_binding?(response, previous) do
     not Sipper.OfferAnswer.rel_option?(response, "Require") or
-      Sipper.OfferAnswer.in_order?(nil, Sipper.OfferAnswer.rseq(response) || 0)
+      Sipper.OfferAnswer.in_order?(previous, Sipper.OfferAnswer.rseq(response) || 0)
   end
 
   # RFC 3261 §13.2.2.4 preserves sequence state across confirmation.
@@ -2946,7 +2946,7 @@ defmodule Sipper.Endpoint do
       {Message.call_id(record.request), Message.from_tag(record.request),
        Message.to_tag(response)}
 
-    if Message.to_tag(response) && admissible_binding?(response) &&
+    if Message.to_tag(response) && admissible_binding?(response, state.managed_dialogs[id][:rseq]) &&
          !Sipper.Ack.cached(state.acks, response) do
       binding =
         state.managed_dialogs[id] ||

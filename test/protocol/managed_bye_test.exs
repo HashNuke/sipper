@@ -2023,6 +2023,44 @@ defmodule Sipper.Protocol.ManagedByeTest do
     assert {"CANCEL", ""} = wire(c, 500)
   end
 
+  @tag timers: [reliable: :supported, update: true], auth: true, retired_target: true
+  test "each PRACK retains its accepted refresh across a tag-reusing retry", %{peer: c} do
+    refresh = fn ctx, user ->
+      uri = "sip:#{user}@127.0.0.1:#{ctx.port}"
+
+      req =
+        peer_update(ctx, 1)
+        |> Message.put_first(
+          "Via",
+          "SIP/2.0/UDP 127.0.0.1:#{ctx.port};branch=z9hG4bK#{user};rport"
+        )
+        |> Message.put_first("Contact", "<#{uri}>")
+        |> Message.set_body("", "application/sdp")
+
+      request_status(ctx, req, 200)
+      assert_receive {:sipper_call, _, {:target_changed, "a", 1}}, 500
+      uri
+    end
+
+    x = early_offer(c, "a")
+    first = refresh.(c, "old")
+
+    challenge =
+      Message.response(c.inv, 401, "Unauthorized")
+      |> Message.put_first("To", Message.get(c.inv, "To") <> ";tag=a")
+      |> Message.add("WWW-Authenticate", ~s(Digest realm="lab", nonce="abc", qop="auth"))
+
+    :ok = :gen_udp.send(c.s, @ip, c.src, Message.encode(challenge))
+    assert {"ACK", ""} = wire(c, 500)
+    replacement = %{c | inv: receive_request(c, "INVITE")}
+    y = early_offer(replacement, "a")
+    second = refresh.(replacement, "new")
+    assert {:ok, :declined} = reply(c, c.f, x, {:decline, "no-old"})
+    assert receive_request(c, "PRACK").request_uri == first
+    assert {:ok, :answered} = reply(c, c.r, y, "new")
+    assert receive_request(c, "PRACK").request_uri == second
+  end
+
   @tag timers: [reliable: :supported], auth: true
   test "a replacement INVITE cannot accept an old PRACK answer", %{peer: c} do
     x = early_offer(c, "a")
