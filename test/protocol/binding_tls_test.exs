@@ -122,9 +122,25 @@ defmodule Sipper.Protocol.BindingTLSTest do
       flows: [{1, "sips:[" <> <<255>> <> "]"}]
     ]
 
-    config = Keyword.merge(ctx.config, registrar: "sips:voice.example.test", outbound: policy)
+    config = Keyword.put(ctx.config, :registrar, "sips:voice.example.test")
+
+    opts = [
+      account: Keyword.put(config, :outbound, policy),
+      advertised: @advertised,
+      admin: self()
+    ]
+
+    assert {:error, %Error{stage: :admit, kind: :invalid_option}} = Sipper.start_link(opts)
+
+    assert_raise ArgumentError, "invalid managed account configuration", fn ->
+      Sipper.child_spec(opts)
+    end
+
     {:ok, ua} = Sipper.start_link(account: config, advertised: @advertised)
-    assert {:error, %Error{stage: :admit}} = Sipper.register(ua)
+
+    assert {:error, %Error{stage: :admit, kind: :invalid_option}} =
+             Sipper.register(ua, outbound: policy)
+
     assert Process.alive?(ua)
     assert TLSPeer.connections(ctx.peer) == 0
     :ok = Sipper.close(ua)

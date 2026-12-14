@@ -24,6 +24,26 @@ defmodule Sipper.Protocol.SipOutboundFlowsTest do
     }
   end
 
+  # Startup validates configured policies before the supervisor retains
+  # arguments. A command supplied later must also fail without losing the UA.
+  @spec refuse_policy(keyword(), keyword()) :: :ok
+  defp refuse_policy(account, policy) do
+    opts = [admin: self(), account: Keyword.put(account, :outbound, policy)]
+    assert {:error, %Error{stage: :admit, kind: :invalid_option}} = Sipper.start_link(opts)
+
+    assert_raise ArgumentError, "invalid managed account configuration", fn ->
+      Sipper.child_spec(opts)
+    end
+
+    {:ok, ua} = Sipper.start_link(account: account)
+
+    assert {:error, %Error{stage: :admit, kind: :invalid_option}} =
+             Sipper.register(ua, outbound: policy)
+
+    assert Process.alive?(ua)
+    :ok = Sipper.close(ua)
+  end
+
   for input <- [
         :first,
         :second,
@@ -55,11 +75,17 @@ defmodule Sipper.Protocol.SipOutboundFlowsTest do
         end
 
       account = put_in(ctx.account, [:outbound, :flows], flows)
-      {:ok, ua} = Sipper.start_link(account: account ++ opts)
-      assert {:error, %Error{stage: :admit}} = Sipper.register(ua)
-      assert Process.alive?(ua)
+
+      if ctx.input in [:first, :second] do
+        refuse_policy(ctx.account, account[:outbound])
+      else
+        {:ok, ua} = Sipper.start_link(account: account ++ opts)
+        assert {:error, %Error{stage: :admit}} = Sipper.register(ua)
+        assert Process.alive?(ua)
+        :ok = Sipper.close(ua)
+      end
+
       assert Peer.requests(ctx.peer) == []
-      :ok = Sipper.close(ua)
     end
   end
 
@@ -127,11 +153,16 @@ defmodule Sipper.Protocol.SipOutboundFlowsTest do
             {Keyword.put(ctx.account, :outbound, Keyword.put(policy, :mode, :other)), []}
         end
 
-      {:ok, ua} = Sipper.start_link(account: config)
-      assert {:error, %Error{kind: :invalid_option, stage: :admit}} = Sipper.register(ua, opts)
+      if ctx.change in [:empty, :duplicate, :unknown, :malformed] do
+        refuse_policy(ctx.account, config[:outbound])
+      else
+        {:ok, ua} = Sipper.start_link(account: config)
+        assert {:error, %Error{kind: :invalid_option, stage: :admit}} = Sipper.register(ua, opts)
+        :ok = Sipper.close(ua)
+      end
+
       _ = Peer.requests(ctx.peer)
       assert Peer.requests(ctx.peer) == []
-      :ok = Sipper.close(ua)
     end
   end
 
@@ -158,29 +189,16 @@ defmodule Sipper.Protocol.SipOutboundFlowsTest do
           value -> uri <> value
         end
 
-      account = put_in(ctx.account, [:outbound, :flows], [{1, bad}])
-      {:ok, ua} = Sipper.start_link(account: account)
-      assert {:error, %Error{stage: :admit, kind: :invalid_option}} = Sipper.register(ua)
+      refuse_policy(ctx.account, Keyword.put(ctx.policy, :flows, [{1, bad}]))
       assert Peer.requests(ctx.peer) == []
-      :ok = Sipper.close(ua)
     end
   end
 
-  for source <- [:account, :command] do
-    @tag edge_hold: true, source: source
-    test "improper #{source} edge list preserves account", ctx do
-      bad = Keyword.put(ctx.policy, :flows, [{1, ctx.account[:registrar]} | :tail])
-
-      {account, opts} =
-        if ctx.source == :account,
-          do: {Keyword.put(ctx.account, :outbound, bad), []},
-          else: {ctx.account, [outbound: bad]}
-
-      {:ok, ua} = Sipper.start_link(account: account)
-      assert {:error, %Error{stage: :admit, kind: :invalid_option}} = Sipper.register(ua, opts)
-      assert Process.alive?(ua)
-      :ok = Sipper.close(ua)
-    end
+  @tag :edge_hold
+  test "reject improper edge lists at startup and on a running account", ctx do
+    bad = Keyword.put(ctx.policy, :flows, [{1, ctx.account[:registrar]} | :tail])
+    refuse_policy(ctx.account, bad)
+    assert Peer.requests(ctx.peer) == []
   end
 
   @ip {127, 0, 0, 1}
