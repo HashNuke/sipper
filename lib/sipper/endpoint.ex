@@ -11,6 +11,7 @@ defmodule Sipper.Endpoint do
            allow: binary(),
            contact: binary() | nil,
            update?: boolean(),
+           timer: Sipper.SessionTimer.negotiation(),
            lost: boolean(),
            prack: nil | :due | :sent,
            final: boolean(),
@@ -720,6 +721,7 @@ defmodule Sipper.Endpoint do
            state.servers[key],
          true <- current_change?(state, record),
          true <- commit_allowed?(System.monotonic_time(:millisecond), deadline) do
+      response = timer_headers(record, response)
       prepared = prepare_response(response, record.request, record.source, record.to_tag)
       {tx, [{:send_response, ^prepared}]} = Transaction.respond(record.tx, prepared)
 
@@ -731,6 +733,7 @@ defmodule Sipper.Endpoint do
           {:reply, {:error, :expired_exchange}, state}
 
         send_response(state, record.source, prepared) == :ok ->
+          state = commit_timer(state, record)
           record = completed_change(%{record | tx: tx}, key, state.t1)
           {state, target} = commit_remote_target(state, record.request)
           {:reply, {:ok, target}, apply_server_effects(state, key, record, [])}
@@ -2151,6 +2154,7 @@ defmodule Sipper.Endpoint do
       registration_guard: opts[:registration_guard],
       stop_ref: opts[:stop_ref],
       managed_invite?: Keyword.get(opts, :managed_invite, false),
+      session_timer: opts[:session_timer] || :disabled,
       answer_timeout: opts[:answer_timeout],
       retry_window: opts[:retry_window],
       ring_timeout: opts[:ring_timeout],
@@ -2216,6 +2220,7 @@ defmodule Sipper.Endpoint do
       allow: Message.get(record.request, "Allow") || "OPTIONS",
       contact: Message.get(record.request, "Contact"),
       update?: Sipper.Update.supported?(record.request),
+      timer: Sipper.SessionTimer.negotiation(record.session_timer),
       lost: false,
       prack: nil,
       final: false,
@@ -2853,12 +2858,38 @@ defmodule Sipper.Endpoint do
   defp handle_matching_response(state, key, record, branch, method, response) do
     if Transaction.matches_client?(record.tx, response) and correlated?(record, response) do
       {tx, effects} = Transaction.receive_response_at(record.tx, branch, method, response)
+      state = track_timer(state, record, response, effects)
       state = track_early_dialog(state, record, response, effects)
       finish_response(state, key, mark_provisional(record, tx, response), response, effects)
     else
       state
     end
   end
+
+  # First final only. A replay must not roll back a later inbound refresh.
+  @spec track_timer(t(), map(), Message.t(), [Transaction.effect()]) :: t()
+  defp track_timer(
+         state,
+         %{timer_receipt?: true, request: request, pid: flow} = record,
+         response,
+         [{:deliver, response} | _]
+       )
+       when record.tx.state != :accepted and response.status >= 200 do
+    id = {Message.call_id(request), Message.from_tag(request), Message.to_tag(request)}
+
+    case state.managed_dialogs[id] do
+      %{flow: ^flow, timer: timer} ->
+        put_in(
+          state.managed_dialogs[id].timer,
+          Sipper.SessionTimer.outgoing(timer, request, response)
+        )
+
+      _ ->
+        state
+    end
+  end
+
+  defp track_timer(state, _, _, _), do: state
 
   @spec correlated?(map(), Message.t()) :: boolean()
   defp correlated?(%{reinvite: %Dialog{} = dialog, request: request}, response) do
@@ -2909,7 +2940,13 @@ defmodule Sipper.Endpoint do
   defp track_offer(%{final: true} = binding, _, _), do: binding
 
   defp track_offer(binding, request, %{status: status} = response) when status >= 200 do
-    next = %{binding | final: true, early_target: nil}
+    next = %{
+      binding
+      | final: true,
+        early_target: nil,
+        timer: Sipper.SessionTimer.outgoing(binding.timer, request, response)
+    }
+
     mark_answer_due(next, request, response)
   end
 
@@ -4619,9 +4656,9 @@ defmodule Sipper.Endpoint do
       {:ok, %{update?: false, allow: allow}} when request.method == "UPDATE" ->
         allowed_response(state, key, request, 405, allow)
 
-      {:ok, %{flow: flow, remote_cseq: previous}} ->
+      {:ok, %{flow: flow, remote_cseq: previous} = binding} ->
         with {:check, seq} <- sequence_state(request.method, previous),
-             [] <- unsupported_requirements(request) do
+             [] <- dialog_requirements(request, binding.timer.config) do
           managed_request(state, event, id, flow, seq)
         else
           :dispatch -> dispatch_handler(state, event)
@@ -4791,14 +4828,48 @@ defmodule Sipper.Endpoint do
 
   # Only refresh the target after a successful 2xx write. Timer J
   # retains the final for retransmissions without a second callback.
+  @spec timer_headers(map(), Message.t()) :: Message.t()
+  defp timer_headers(record, response) do
+    Enum.reduce(record.timer_headers, response, fn {name, value}, acc ->
+      Message.add(acc, name, value)
+    end)
+  end
+
+  @spec commit_timer(t(), map()) :: t()
+  defp commit_timer(state, %{timer_state: %{config: :disabled}}), do: state
+
+  defp commit_timer(state, record) do
+    sent = System.monotonic_time(:millisecond)
+    req = record.request
+    leg = Message.from_tag(req)
+    id = {Message.call_id(req), Message.to_tag(req), leg}
+
+    timer = %{
+      record.timer_state
+      | floor: max(record.timer_state.floor, state.managed_dialogs[id].timer.floor)
+    }
+
+    send(record.change_flow, {:timer_granted, leg, timer.active, timer.floor, sent})
+    put_in(state.managed_dialogs[id].timer, timer)
+  end
+
   @spec refresh_dialog(t(), term(), map(), binary()) :: t()
   defp refresh_dialog(state, key, record, contact) do
     response = Message.response(record.request, 200, "OK", [{"Contact", contact}])
-    final = prepare_response(response, record.request, record.source, record.to_tag)
+
+    final =
+      prepare_response(
+        timer_headers(record, response),
+        record.request,
+        record.source,
+        record.to_tag
+      )
+
     {tx, [{:send_response, ^final}]} = Transaction.respond(record.tx, final)
 
     case send_response(state, record.source, final) do
       :ok ->
+        state = commit_timer(state, record)
         {state, target} = commit_remote_target(state, record.request)
         send(record.change_flow, {:refresh_target, record.request, target})
         apply_server_effects(state, key, cancel_trying(%{record | tx: tx}), [])
@@ -4879,13 +4950,64 @@ defmodule Sipper.Endpoint do
     lock = change_lock(state, flow, Message.from_tag(request))
     lock = if lock == :idle and binding.prack == :due, do: :incoming_invite, else: lock
 
-    case classify_change(method, lock, offer != nil) do
+    decision = classify_change(method, lock, offer != nil)
+    negotiate_change(state, key, record, binding, offer, decision)
+  end
+
+  @spec negotiate_change(
+          t(),
+          term(),
+          map(),
+          managed_dialog(),
+          Sipper.OfferAnswer.description() | nil,
+          :refresh | :offer | integer()
+        ) :: t()
+  defp negotiate_change(state, key, record, binding, offer, decision) do
+    case Sipper.SessionTimer.incoming(binding.timer, record.request) do
+      {:ok, timer, headers} ->
+        state = remember_floor(state, record, binding, timer.floor)
+        record = Map.merge(record, %{timer_state: timer, timer_headers: headers})
+        dispatch_change(state, key, record, binding, offer, decision)
+
+      {:error, status, headers} ->
+        response =
+          Message.response(record.request, status, Message.reason_phrase(status), headers)
+
+        {_, next} = respond_to_server(state, key, record, response)
+        next
+    end
+  end
+
+  @spec remember_floor(t(), map(), managed_dialog(), non_neg_integer()) :: t()
+  defp remember_floor(state, record, binding, floor) when floor > binding.timer.floor do
+    req = record.request
+    leg = Message.from_tag(req)
+    id = {Message.call_id(req), Message.to_tag(req), leg}
+    send(binding.flow, {:timer_floor, leg, binding.generation, floor})
+    put_in(state.managed_dialogs[id].timer.floor, floor)
+  end
+
+  defp remember_floor(state, _, _, _), do: state
+
+  @spec dispatch_change(
+          t(),
+          term(),
+          map(),
+          managed_dialog(),
+          Sipper.OfferAnswer.description() | nil,
+          :refresh | :offer | integer()
+        ) :: t()
+  defp dispatch_change(state, key, record, binding, offer, decision) do
+    request = record.request
+    flow = record.change_flow
+
+    case decision do
       :refresh ->
-        refresh_dialog(state, key, record, state.managed_dialogs[id].contact)
+        refresh_dialog(state, key, record, binding.contact)
 
       :offer ->
         send(flow, {:incoming_change, key, request, offer, record.started_at})
-        timeout = min(state.managed_dialogs[id].answer_timeout, min(63 * state.t1, 31_500))
+        timeout = min(binding.answer_timeout, min(63 * state.t1, 31_500))
 
         deadline = decision_deadline(binding, record.started_at + timeout)
         timer = :erlang.start_timer(deadline, self(), {:decision, key}, abs: true)
@@ -5014,6 +5136,14 @@ defmodule Sipper.Endpoint do
   end
 
   defp default_handler(state, _event), do: state
+
+  @spec dialog_requirements(Message.t(), Sipper.SessionTimer.config()) :: [binary()]
+  defp dialog_requirements(%{method: method} = request, config)
+       when method in ["INVITE", "UPDATE"] and config != :disabled do
+    Enum.reject(unsupported_requirements(request), &(Message.ascii_downcase(&1) == "timer"))
+  end
+
+  defp dialog_requirements(request, _), do: unsupported_requirements(request)
 
   @spec unsupported_requirements(Sipper.Message.t()) :: [binary()]
   defp unsupported_requirements(request) do

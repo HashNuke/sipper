@@ -1243,6 +1243,32 @@ defmodule Sipper.CallFlow do
     {:noreply, emit(state, {:change, leg, Sipper.Exchange.new(), {:failed, error}})}
   end
 
+  def handle_info(
+        {:timer_floor, leg, {ref, n}, floor},
+        %{invite_ref: ref, invite_cseq: n} = state
+      ) do
+    entry = state.early[leg] || %{exchange: make_ref()}
+
+    {:noreply,
+     put_in(
+       state.early[leg],
+       Map.put(entry, :session_floor, max(entry[:session_floor] || 0, floor))
+     )}
+  end
+
+  def handle_info({:timer_floor, _, _, _}, state), do: {:noreply, state}
+
+  def handle_info(
+        {:timer_granted, leg, grant, floor, sent},
+        %{phase: :confirmed, dialog: %{remote_tag: leg}} = state
+      ) do
+    current = state.early[leg][:session_floor] || 0
+    state = put_in(state.early[leg][:session_floor], max(floor, current))
+    {:noreply, install_session(state, grant, sent)}
+  end
+
+  def handle_info({:timer_granted, _, _, _, _}, state), do: {:noreply, state}
+
   def handle_info({:refresh_target, request, _}, %{phase: phase} = state)
       when phase in [:calling, :answering] do
     leg = Message.from_tag(request)
@@ -1255,7 +1281,7 @@ defmodule Sipper.CallFlow do
 
   def handle_info({:refresh_target, request, target}, %{phase: :confirmed} = state) do
     if state.dialog.remote_tag == Message.from_tag(request) do
-      {:noreply, state |> apply_change(%{body: :none}, :missing, target) |> renew_session()}
+      {:noreply, apply_change(state, %{body: :none}, :missing, target)}
     else
       {:noreply, state}
     end
@@ -1430,6 +1456,7 @@ defmodule Sipper.CallFlow do
         secure_contact: state.opts[:secure_contact],
         tls_route: state.opts[:tls_route],
         managed_invite: true,
+        session_timer: state.session_timer,
         answer_timeout: Keyword.get(state.opts, :answer_timeout, @answer_timeout),
         route_service: state.opts[:route_service],
         retry_window: state.opts[:retry_window],
@@ -3710,7 +3737,7 @@ defmodule Sipper.CallFlow do
 
         next =
           if state.phase == :confirmed do
-            state |> apply_change(%{body: body}, :answered, target) |> renew_session()
+            apply_change(state, %{body: body}, :answered, target)
           else
             state = resolve_update(state, leg, {:answered, body})
             refresh_early(state, leg, pending.request)

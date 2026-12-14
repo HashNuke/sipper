@@ -28,6 +28,7 @@ defmodule Sipper.SIPp.RaceTest do
     {:ok, call} =
       Sipper.call(ua, "sip:600@127.0.0.1:#{port}",
         offer: @cancel_offer,
+        update: true,
         session_timer: [interval: 90]
       )
 
@@ -36,6 +37,7 @@ defmodule Sipper.SIPp.RaceTest do
     {:ok, x} = Sipper.reoffer(call, @accepted_offer)
     assert_receive {:sipper_call, ^call, {:change, "peer", ^x, :committed}}, 1500
     assert_receive {:sipper_call, ^call, {:session, :local, 150, _}}, 1000
+    assert_receive {:sipper_call, ^call, {:session, :remote, 180, _}}, 1500
     :ok = Sipper.hangup(call)
     assert_receive {:sipper_call, ^call, {:ended, :local, {:bye, :confirmed, _}}}, 2000
     assert {0, _} = wait_sipp(peer, 2000)

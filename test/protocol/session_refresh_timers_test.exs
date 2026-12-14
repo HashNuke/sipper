@@ -646,6 +646,213 @@ defmodule Sipper.Protocol.SessionRefreshTimersTest do
     :ok
   end
 
+  for {fields, expected} <- [
+        {[{"Require", "TiMeR"}, {"k", "timer"}, {"x", "120;refresher=UAC"}], {:remote, 120}},
+        {[{"Supported", "timer"}, {"Session-Expires", "130;refresher=uas"}], {:local, 130}},
+        {[{"Supported", "timer"}, {"Session-Expires", "140"}], {:remote, 140}},
+        {[{"Session-Expires", "130"}], {:local, 130}},
+        {[{"Supported", "timer"}, {"Session-Expires", "95"}], 422},
+        {[{"Session-Expires", "95"}], 488},
+        {[{"Min-SE", "150"}, {"Session-Expires", "130"}], 400},
+        {[{"Min-SE", "bad"}], 400},
+        {[{"Supported", "timer"}, {"Session-Expires", "100;refresher=x"}], 400},
+        {[{"Session-Expires", "130;refresher=uas"}], 400},
+        {[{"Supported", "timer"}, {"Session-Expires", "130"}, {"x", "150"}], 400},
+        {[{"Supported", "timer"}], :off}
+      ] do
+    @tag incoming_timer: true, fields: fields, expected: expected
+    test "incoming UPDATE #{inspect(fields)} negotiates #{inspect(expected)}", ctx do
+      {call, inv, src} = established(ctx, [])
+      update = incoming(ctx, inv, src, 1, ctx.fields)
+      wire(ctx, src, update)
+      {response, _} = packet(ctx)
+
+      case ctx.expected do
+        {role, n} ->
+          assert response.status == 200
+          token = if role == :remote, do: "uac", else: "uas"
+          assert Message.get(response, "Session-Expires") == "#{n};refresher=#{token}"
+
+          if Sipper.SessionTimer.tagged?(update, "Supported"),
+            do: assert(Message.get(response, "Require") == "timer")
+
+          assert_receive {:sipper_call, ^call, {:session, ^role, ^n, _}}, 500
+
+        :off ->
+          assert response.status == 200
+          assert Message.get(response, "Session-Expires") == nil
+
+        status ->
+          assert response.status == status
+          if status == 422, do: assert(Message.get(response, "Min-SE") == "100")
+      end
+
+      wire(ctx, src, update)
+      assert {^response, _} = packet(ctx)
+      refute_receive {:sipper_call, ^call, {:session, _, _, _}}, 40
+    end
+  end
+
+  @tag :incoming_timer
+  test "incoming UPDATE retains the active role and learns the floor while the flow is stalled",
+       ctx do
+    {call, inv, src} = established(ctx, [{"Session-Expires", "110;refresher=uas"}])
+    assert_receive {:sipper_call, ^call, {:session, :remote, 110, _}}, 500
+    req = incoming(ctx, inv, src, 1, [{"Supported", "timer"}, {"Min-SE", "150"}])
+    :sys.suspend(call.flow)
+
+    sent =
+      try do
+        wire(ctx, src, req)
+        {response, _} = packet(ctx)
+        assert Message.get(response, "Session-Expires") == "150;refresher=uac"
+        System.monotonic_time(:millisecond)
+      after
+        Process.sleep(100)
+        :sys.resume(call.flow)
+      end
+
+    assert_receive {:sipper_call, ^call, {:session, :remote, 150, expires}}, 500
+    assert expires <= sent + 150_000
+    {:ok, _} = Sipper.update(call, "a", offer: :none)
+    {next, _} = packet(ctx)
+    assert Message.get(next, "Min-SE") == "150"
+  end
+
+  for method <- ["UPDATE", "INVITE"] do
+    @tag incoming_timer: true, method: method
+    test "offered incoming #{method} activates only on acceptance", ctx do
+      {call, inv, src} = established(ctx, [])
+
+      req =
+        incoming(ctx, inv, src, 1, [
+          {"Supported", "timer"},
+          {"Session-Expires", "140;refresher=uac"}
+        ])
+
+      req =
+        %{req | method: ctx.method}
+        |> Message.put_first("CSeq", "1 #{ctx.method}")
+        |> Message.set_body("offer", "application/sdp")
+
+      wire(ctx, src, req)
+      if ctx.method == "INVITE", do: assert({%{status: 100}, _} = packet(ctx))
+      assert_receive {:sipper_call, ^call, {:offer, "a", x, _, _, _}}, 500
+      refute_received {:sipper_call, ^call, {:session, _, _, _}}
+      assert {:ok, :answered} = Sipper.answer(call, x, "accepted")
+      {response, _} = packet(ctx)
+      assert response.status == 200
+      assert response.body == "accepted"
+      assert Message.get(response, "Session-Expires") == "140;refresher=uac"
+      assert Message.get(response, "Require") == "timer"
+      assert_receive {:sipper_call, ^call, {:session, :remote, 140, _}}, 500
+    end
+  end
+
+  for method <- [:update, :reinvite, :refused] do
+    @tag incoming_history: true, method: method
+    test "subsequent incoming timer honors prior #{method} history", ctx do
+      {call, inv, src} = established(ctx, [{"Session-Expires", "170;refresher=uas"}])
+      assert_receive {:sipper_call, ^call, {:session, :remote, 170, _}}, 500
+
+      if ctx.method == :refused do
+        offer =
+          incoming(ctx, inv, src, 1, [{"Supported", "timer"}, {"Min-SE", "190"}])
+          |> Message.set_body("offer", "application/sdp")
+
+        wire(ctx, src, offer)
+        assert_receive {:sipper_call, ^call, {:offer, "a", x, _, _, _}}, 500
+        :ok = Sipper.reject(call, x, :unacceptable)
+        assert {%{status: 488}, _} = packet(ctx)
+        refute_received {:sipper_call, ^call, {:session, _, _, _}}
+      else
+        {:ok, _} =
+          if ctx.method == :update,
+            do: Sipper.update(call, "a", offer: :none),
+            else: Sipper.reoffer(call, "next")
+
+        {request, _} = packet(ctx)
+
+        final =
+          Message.response(request, 200, "OK", [
+            {"Contact", "<#{ctx.uri}>"},
+            {"Session-Expires", "130;refresher=uac"}
+          ])
+
+        final =
+          if ctx.method == :reinvite,
+            do: Message.set_body(final, "answer", "application/sdp"),
+            else: final
+
+        wire(ctx, src, final)
+        if ctx.method == :reinvite, do: assert({%{method: "ACK"}, _} = packet(ctx))
+        assert_receive {:sipper_call, ^call, {:session, :local, 130, _}}, 500
+      end
+
+      wire(ctx, src, incoming(ctx, inv, src, 2, [{"Supported", "timer"}]))
+      {resp, _} = packet(ctx)
+
+      assert Message.get(resp, "Session-Expires") ==
+               if(ctx.method == :refused, do: "190;refresher=uac", else: "130;refresher=uas")
+    end
+  end
+
+  @tag :incoming_timer
+  test "disabled timer rejects required extension without invoking application", ctx do
+    {:ok, call} = Sipper.call(ctx.ua, ctx.uri, offer: "opaque", update: true)
+    {inv, src} = packet(ctx)
+    wire(ctx, src, success(ctx, inv, [{"Allow", "UPDATE, INVITE"}]))
+    assert {%{method: "ACK"}, _} = packet(ctx)
+    assert_receive {:sipper_call, ^call, {:connected, "a"}}, 500
+
+    req =
+      incoming(ctx, inv, src, 1, [
+        {"Require", "timer"},
+        {"Supported", "timer"},
+        {"Session-Expires", "120"}
+      ])
+
+    wire(ctx, src, Message.set_body(req, "request", "application/sdp"))
+    assert {%{status: 420} = response, _} = packet(ctx)
+    assert Message.get(response, "Unsupported") == "timer"
+    refute_receive {:sipper_call, ^call, {:offer, _, _, _, _, _}}, 50
+  end
+
+  @spec established(map(), [{binary(), binary()}]) ::
+          {Sipper.Call.t(), Message.t(), :inet.port_number()}
+  defp established(ctx, fields) do
+    {:ok, call} =
+      Sipper.call(ctx.ua, ctx.uri,
+        offer: "opaque",
+        update: true,
+        session_timer: [interval: 180, min_se: 100]
+      )
+
+    {inv, src} = packet(ctx)
+    wire(ctx, src, success(ctx, inv, [{"Allow", "UPDATE, INVITE"} | fields]))
+    assert {%{method: "ACK"}, _} = packet(ctx)
+    assert_receive {:sipper_call, ^call, {:connected, "a"}}, 500
+    {call, inv, src}
+  end
+
+  @spec incoming(map(), Message.t(), :inet.port_number(), pos_integer(), [{binary(), binary()}]) ::
+          Message.t()
+  defp incoming(ctx, inv, src, n, fields) do
+    {:ok, port} = :inet.port(ctx.s)
+
+    request =
+      Message.request("UPDATE", "sip:caller@127.0.0.1:#{src}")
+      |> Message.add("Via", "SIP/2.0/UDP 127.0.0.1:#{port};branch=z9hG4bKtim#{n};rport")
+      |> Message.add("To", Message.get(inv, "From"))
+      |> Message.add("From", Message.get(inv, "To") <> ";tag=a")
+      |> Message.add("Call-ID", Message.call_id(inv))
+      |> Message.add("CSeq", "#{n} UPDATE")
+      |> Message.add("Contact", "<#{ctx.uri}>")
+      |> Message.add("Max-Forwards", "70")
+
+    Enum.reduce(fields, request, fn {name, value}, req -> Message.add(req, name, value) end)
+  end
+
   @spec packet(map()) :: {Message.t(), :inet.port_number()}
   defp packet(ctx) do
     assert {:ok, {@ip, src, raw}} = :gen_udp.recv(ctx.s, 0, 1000)

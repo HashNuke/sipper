@@ -161,6 +161,103 @@ defmodule Sipper.SessionTimer do
     end
   end
 
+  @type active :: :off | {pos_integer(), role()}
+  @type negotiation :: %{config: config(), active: active(), floor: non_neg_integer()}
+  @typep choice :: :none | {:explicit, role()}
+  @type headers :: [{binary(), binary()}]
+
+  @spec negotiation(config()) :: negotiation()
+  def negotiation(config), do: %{config: config, active: :off, floor: 0}
+
+  # RFC 4028 §9 Table 2, from this endpoint's perspective.
+  @spec responder(boolean(), choice(), active()) :: role() | :invalid
+  def responder(false, :none, _), do: :local
+  def responder(false, _, _), do: :invalid
+  def responder(true, {:explicit, choice}, _), do: choice
+  def responder(true, :none, {_, current}), do: current
+  def responder(true, :none, :off), do: :remote
+
+  @spec outgoing(negotiation(), Message.t(), Message.t()) :: negotiation()
+  def outgoing(%{config: :disabled} = timer, _, _), do: timer
+
+  def outgoing(timer, request, %{status: status} = response) when status in 200..299 do
+    case grant(timer.config, request, response) do
+      :invalid -> timer
+      active -> %{timer | active: active}
+    end
+  end
+
+  def outgoing(timer, _, %{status: 422} = response),
+    do: %{timer | floor: dialog_floor(timer.floor, response)}
+
+  def outgoing(timer, _, _), do: timer
+
+  @spec incoming(negotiation(), Message.t()) ::
+          {:ok, negotiation(), headers()} | {:error, 400 | 422 | 488, headers()}
+  def incoming(%{config: :disabled} = timer, _), do: {:ok, timer, []}
+
+  def incoming(timer, request) do
+    supported = tagged?(request, "Supported")
+
+    with minimum when is_integer(minimum) <- incoming_minimum(Message.get_all(request, "Min-SE")),
+         {proposed, choice} <- proposal(Message.get_all(request, "Session-Expires")),
+         true <- is_nil(proposed) or proposed >= minimum,
+         role when role != :invalid <- responder(supported, choice, timer.active) do
+      floor = max(timer.floor, minimum)
+      local = max(Keyword.get(timer.config, :min_se, 90), floor)
+      negotiate(%{timer | floor: floor}, proposed, role, supported, local)
+    else
+      _ -> {:error, 400, []}
+    end
+  end
+
+  @spec incoming_minimum([binary()]) :: non_neg_integer() | nil
+  defp incoming_minimum([]), do: 0
+  defp incoming_minimum(fields), do: seconds(fields)
+
+  @spec proposal([binary()]) :: {non_neg_integer() | nil, choice()} | :invalid
+  defp proposal([]), do: {nil, :none}
+
+  defp proposal(fields) do
+    case parse(fields) do
+      {interval, %{"refresher" => name}} when is_binary(name) ->
+        case Message.ascii_downcase(name) do
+          "uac" -> {interval, {:explicit, :remote}}
+          "uas" -> {interval, {:explicit, :local}}
+          _ -> :invalid
+        end
+
+      {_, %{"refresher" => _}} ->
+        :invalid
+
+      {interval, _} ->
+        {interval, :none}
+
+      _ ->
+        :invalid
+    end
+  end
+
+  @spec negotiate(negotiation(), non_neg_integer() | nil, role(), boolean(), pos_integer()) ::
+          {:ok, negotiation(), headers()} | {:error, 422 | 488, headers()}
+  defp negotiate(%{active: :off} = timer, nil, _, _, _), do: {:ok, timer, []}
+
+  defp negotiate(%{active: {interval, _}} = timer, nil, role, supported, minimum),
+    do: negotiate(timer, request_interval(interval, minimum), role, supported, minimum)
+
+  defp negotiate(_, interval, _, true, minimum) when interval < minimum,
+    do: {:error, 422, [{"Min-SE", Integer.to_string(minimum)}]}
+
+  defp negotiate(_, interval, _, false, minimum) when interval < minimum, do: {:error, 488, []}
+
+  defp negotiate(timer, interval, role, supported, _) do
+    name = if role == :local, do: "uas", else: "uac"
+    required = if supported, do: [{"Require", "timer"}], else: []
+
+    {:ok, %{timer | active: {interval, role}},
+     [{"Session-Expires", "#{interval};refresher=#{name}"} | required]}
+  end
+
   @spec parse_grant(Message.t(), [binary()]) :: grant()
   defp parse_grant(request, fields) do
     with {seconds, %{"refresher" => value}} when is_binary(value) <- parse(fields),

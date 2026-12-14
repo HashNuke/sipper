@@ -881,6 +881,7 @@ defmodule Sipper.Message do
   def reason_phrase(416), do: "Unsupported URI Scheme"
   def reason_phrase(420), do: "Bad Extension"
   def reason_phrase(421), do: "Extension Required"
+  def reason_phrase(422), do: "Session Interval Too Small"
   def reason_phrase(423), do: "Interval Too Brief"
   def reason_phrase(480), do: "Temporarily Unavailable"
   def reason_phrase(481), do: "Call/Transaction Does Not Exist"
