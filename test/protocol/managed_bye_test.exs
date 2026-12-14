@@ -1306,20 +1306,25 @@ defmodule Sipper.Protocol.ManagedByeTest do
     assert_receive {:sipper_call, _, {:ended, _, {:unconfirmed, %{kind: :prack_failed}}}}, 500
   end
 
-  for timing <- [:before_cutoff, :after_cutoff] do
-    @tag timers: [reliable: :supported, answer_timeout: 750], timing: timing
-    test "an acceptance queued before the sibling final keeps the reserve private #{timing}", %{
+  for timing <- [:before_cutoff, :after_cutoff], source <- [:primary, :fallback] do
+    @tag timers: [reliable: :supported, answer_timeout: 750], timing: timing, source: source
+    test "a #{source} reply queued before a sibling final keeps the reserve private #{timing}", %{
       peer: c,
+      source: source,
       timing: timing
     } do
       a = early_offer(c, "a")
-      assert {:ok, :reserved} = reply(c, c.f, a, {:decline, "no-a"})
+      if source == :primary, do: assert({:ok, :reserved} = reply(c, c.f, a, {:decline, "no-a"}))
       ep = :sys.get_state(c.ua).endpoint
       cutoff = :sys.get_state(c.call.flow).answers[a].deadline - 400
       :sys.suspend(c.call.flow)
 
       try do
-        send(c.r, {:reply, c.ua, c.call, a, "yes-a"})
+        case source do
+          :primary -> send(c.r, {:reply, c.ua, c.call, a, "yes-a"})
+          :fallback -> send(c.f, {:reply, c.ua, c.call, a, {:decline, "no-a"}})
+        end
+
         Process.sleep(180)
         success(c, "b", "second")
         assert_receipt(ep, {Message.top_via_branch(c.inv), "INVITE"}, 100)
@@ -1331,13 +1336,26 @@ defmodule Sipper.Protocol.ManagedByeTest do
         :sys.resume(c.call.flow)
       end
 
-      assert_receive {:out, {:error, %{kind: :expired_exchange}}}, 500
+      case source do
+        :primary -> assert_receive {:out, {:error, %{kind: :expired_exchange}}}, 500
+        :fallback -> assert_receive {:out, {:ok, :reserved}}, 500
+      end
+
       assert_receive {_, {:sipper_fallback, _, {:decline_needed, "b", b, _, _}}}, 500
       prack = receive_request(c, "PRACK")
       assert prack.body == "no-a"
       respond(c, prack, 200)
       connect_and_end_b(c, b)
     end
+  end
+
+  @tag timers: [reliable: :supported, answer_timeout: 750]
+  test "a PRACK reserve arriving after cutoff is consumed promptly", %{peer: c} do
+    a = early_offer(c, "a")
+    Process.sleep(380)
+    assert {:ok, :reserved} = reply(c, c.f, a, {:decline, "no-a"})
+    assert {"PRACK", "no-a"} = wire(c, 150)
+    assert {"CANCEL", ""} = wire(c, 150)
   end
 
   @tag timers: [reliable: :supported]

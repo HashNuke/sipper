@@ -444,7 +444,19 @@ defmodule Sipper.CallFlow do
         state = %{state | answers: answers}
 
         state =
-          if primary_open?(state, reserved), do: state, else: timeout_answer(state, reserved)
+          cond do
+            primary_open?(state, reserved) ->
+              state
+
+            OfferAnswer.inline_reserve?(Map.has_key?(reserved, :prack), true) ->
+              timeout_answer(state, reserved)
+
+            true ->
+              # A queued final owns its place ahead of this reserve. Recheck
+              # even when the original cutoff ran before the fallback replied.
+              send(self(), {:primary_cutoff, answer.exchange})
+              state
+          end
 
         {:reply, {:ok, :reserved}, state}
 
