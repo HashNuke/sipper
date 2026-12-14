@@ -80,6 +80,39 @@ defmodule Sipper.Integration.AsteriskDeferredAckTest do
     assert :ok = Sipper.close(c.ua)
   end
 
+  test "600 rejects an oversized reserve and accepts a corrected decline", c do
+    send(c.fallback, {:oversized_reserve, c.call, c.exchange})
+    assert_receive {:reserved, {:error, %{kind: :ack_failed}}}, 1000
+    send(c.fallback, {:reserve, c.call, c.exchange})
+    assert_receive {:reserved, {:ok, :reserved}}, 1000
+    assert :ok = Sipper.hangup(c.ua, c.call)
+    assert_receive {:sipper_call, _, {:ended, :local, {:bye, :confirmed, _}}}, 2000
+    :ok = Sipper.TestInviteTimers.expire_accepted(c.ua)
+    assert :ok = Sipper.close(c.ua)
+  end
+
+  @tag separate_owner: true
+  test "600 cannot connect while the account has yet to relay owner death", c do
+    send(c.fallback, {:reserve, c.call, c.exchange})
+    assert_receive {:reserved, {:ok, :reserved}}, 1000
+    :ok = :sys.suspend(c.ua)
+
+    try do
+      Process.unlink(c.owner)
+      ref = Process.monitor(c.owner)
+      Process.exit(c.owner, :kill)
+      assert_receive {:DOWN, ^ref, :process, _, :killed}
+      send(c.responder, {:answer, c.call, c.exchange})
+      assert_receive {:answer_result, {:error, %{kind: :expired_exchange}}}, 1000
+    after
+      :sys.resume(c.ua)
+    end
+
+    assert {:owner_down, {:bye, :confirmed, _}} = cleanup(c.ua, c.call.ref, 100)
+    :ok = Sipper.TestInviteTimers.expire_accepted(c.ua)
+    assert :ok = Sipper.close(c.ua)
+  end
+
   @spec cleanup(pid(), reference(), non_neg_integer()) :: {atom(), term()} | :missing
   defp cleanup(ua, ref, attempts) do
     case :sys.get_state(ua).calls[ref] do
@@ -149,6 +182,11 @@ defmodule Sipper.Integration.AsteriskDeferredAckTest do
         send(parent, {:answer_needed, exchange})
         respond(parent, ua)
 
+      {:oversized_reserve, call, exchange} ->
+        body = :binary.copy("x", 66_000)
+        send(parent, {:reserved, Sipper.answer(ua, call, exchange, {:decline, body})})
+        respond(parent, ua)
+
       {:reserve, call, exchange} ->
         decline =
           "v=0\r\no=sipper 1 1 IN IP4 127.0.0.1\r\ns=Test\r\nc=IN IP4 127.0.0.1\r\n" <>
@@ -167,7 +205,7 @@ defmodule Sipper.Integration.AsteriskDeferredAckTest do
           "v=0\r\no=sipper 1 1 IN IP4 127.0.0.1\r\ns=Test\r\nc=IN IP4 127.0.0.1\r\n" <>
             "t=0 0\r\nm=audio 40000 RTP/AVP 0\r\na=rtpmap:0 PCMU/8000\r\n"
 
-        Sipper.answer(ua, call, exchange, answer)
+        send(parent, {:answer_result, Sipper.answer(ua, call, exchange, answer)})
         respond(parent, ua)
     end
   end

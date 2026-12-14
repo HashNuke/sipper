@@ -28,6 +28,7 @@ defmodule Sipper.CallFlow do
   @typep answer_mode :: :candidate | :loser | {:cancelled, bye_cause()}
   @typep answer_entry :: %{
            required(:mode) => answer_mode(),
+           required(:arrival) => integer(),
            required(:exchange) => reference(),
            required(:response) => Message.t(),
            required(:ref) => reference(),
@@ -293,6 +294,12 @@ defmodule Sipper.CallFlow do
   def answer_decision(_, :primary, _), do: :expired
   def answer_decision(_, :fallback, body), do: {:decline, body}
 
+  @doc false
+  @spec primary_decision(boolean(), {binary(), binary()}) ::
+          :owner_down | {:answer, {binary(), binary()}}
+  def primary_decision(false, _body), do: :owner_down
+  def primary_decision(true, body), do: {:answer, body}
+
   @spec route_answer(t(), answer_entry(), {binary(), binary()}, boolean()) ::
           {:reply, result(), t()}
   defp route_answer(state, answer, prepared, decline?) do
@@ -315,18 +322,42 @@ defmodule Sipper.CallFlow do
         prepared_answer(state, answer, body, true)
 
       :primary ->
+        route_primary(state, answer, prepared, decline?)
+    end
+  end
+
+  @spec route_primary(t(), answer_entry(), {binary(), binary()}, boolean()) ::
+          {:reply, result(), t()}
+  defp route_primary(state, answer, prepared, decline?) do
+    case primary_decision(Process.alive?(state.owner), prepared) do
+      :owner_down ->
+        state = abandon_answers(state, :owner_down)
+        {:reply, {:error, Error.new(:expired_exchange, :negotiate)}, state}
+
+      {:answer, body} ->
         if not answer_eligible?(System.monotonic_time(:millisecond), answer.deadline) and
              Map.has_key?(answer, :fallback) do
           expired_primary(state, answer)
         else
-          prepared_answer(state, answer, prepared, decline?)
+          prepared_answer(state, answer, body, decline?)
         end
     end
   end
 
   @spec reserve_answer(t(), answer_entry(), {binary(), binary()}) :: {:reply, result(), t()}
   defp reserve_answer(state, answer, prepared) do
-    case reserve_action(Map.has_key?(answer, :fallback)) do
+    {mime, bytes} = prepared
+
+    fits =
+      Endpoint.ack_fits?(state.endpoint, state.invite_ref, answer.response,
+        content_type: mime,
+        body: bytes
+      )
+
+    case reserve_action(Map.has_key?(answer, :fallback), fits) do
+      :too_large ->
+        {:reply, {:error, Error.new(:ack_failed, :ack)}, state}
+
       :reserve ->
         reserved = Map.put(answer, :fallback, {prepared, true})
         answers = Map.put(state.answers, answer.exchange, reserved)
@@ -1020,6 +1051,7 @@ defmodule Sipper.CallFlow do
             )
 
           entry = %{
+            arrival: System.unique_integer([:monotonic]),
             mode: :candidate,
             exchange: exchange,
             response: response,
@@ -1136,6 +1168,7 @@ defmodule Sipper.CallFlow do
         Process.send_after(self(), {:answer_timeout, exchange}, @answer_timeout - @answer_guard)
 
       entry = %{
+        arrival: System.unique_integer([:monotonic]),
         mode: mode,
         exchange: exchange,
         response: response,
@@ -1345,18 +1378,45 @@ defmodule Sipper.CallFlow do
   defp timeout_answer(state, answer) do
     case decline_body(answer[:fallback]) do
       {mime, bytes} ->
-        {:reply, _result, state} = prepared_answer(state, answer, {mime, bytes}, true)
-        state
+        case prepared_answer(state, answer, {mime, bytes}, true) do
+          {:reply, {:ok, _}, state} -> state
+          {:reply, {:error, error}, state} -> failed_decline(state, answer, error)
+        end
 
       nil when answer.mode == :loser ->
-        empty_ack_and_bye_losing(state, answer.response)
+        state
+        |> report_private_failure(:answer_unavailable)
+        |> empty_ack_and_bye_losing(answer.response)
 
       nil ->
         error = Error.new(:answer_unavailable, :ack)
-        cause = {:failed, error}
+        cause = failure_cause(answer.mode, error)
         state = emit_ending(state, cause, {:error, error})
+        state = release_losers(drop_pending(state, answer.ref))
         ack_then_bye(state, answer.response, cause, [])
     end
+  end
+
+  @doc false
+  @spec failure_cause(:candidate | {:cancelled, bye_cause()}, Error.t()) :: bye_cause()
+  def failure_cause({:cancelled, cause}, _error), do: cause
+  def failure_cause(:candidate, error), do: {:failed, error}
+
+  @spec failed_decline(t(), answer_entry(), Error.t()) :: t()
+  defp failed_decline(state, %{mode: :loser}, error) do
+    state |> report_private_failure(error.kind) |> arm_retirement()
+  end
+
+  defp failed_decline(state, answer, error) do
+    state = %{state | answers: Map.delete(state.answers, answer.exchange)}
+    state = state |> drop_pending(answer.ref) |> release_losers()
+    finish(state, failure_cause(answer.mode, error), {:unconfirmed, error})
+  end
+
+  @spec report_private_failure(t(), Error.kind()) :: t()
+  defp report_private_failure(state, kind) do
+    send(state.account, {:private_failure, state.call.ref, self(), :ack, kind})
+    state
   end
 
   # A losing leg ends only itself; the selected dialog keeps running.
@@ -1543,7 +1603,7 @@ defmodule Sipper.CallFlow do
   # keep every other dialog private, including replies still in flight.
   @spec abandon_answers(t(), bye_cause()) :: t()
   defp abandon_answers(state, cause) do
-    [{key, answer} | _] = Map.to_list(state.answers)
+    {key, answer} = Enum.min_by(state.answers, fn {_, entry} -> entry.arrival end)
     state = state |> cancel_deadlines() |> emit_ending(cause) |> drop_pending(answer.ref)
 
     state = %{
@@ -1741,9 +1801,10 @@ defmodule Sipper.CallFlow do
   end
 
   @doc false
-  @spec reserve_action(boolean()) :: :reserve | :reject
-  def reserve_action(true), do: :reject
-  def reserve_action(false), do: :reserve
+  @spec reserve_action(boolean(), boolean()) :: :reserve | :reject | :too_large
+  def reserve_action(true, _), do: :reject
+  def reserve_action(false, false), do: :too_large
+  def reserve_action(false, true), do: :reserve
 
   @doc false
   @spec answer_eligible?(integer(), integer()) :: boolean()

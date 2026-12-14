@@ -46,16 +46,16 @@ defmodule Sipper.Laws.DelayedAnswerTest do
     )
 
     law(first_reserve_is_kept(),
-      ensures: CallFlow.reserve_action(false) == :reserve,
+      ensures: CallFlow.reserve_action(false, true) == :reserve,
       proof: ~LEAN"""
-      simp [«first_reserve_is_kept:ensures/0», Elixir.Sipper.CallFlow.«reserve_action/1»]
+      simp [«first_reserve_is_kept:ensures/0», Elixir.Sipper.CallFlow.«reserve_action/2»]
       """
     )
 
     law(second_reserve_is_rejected(),
-      ensures: CallFlow.reserve_action(true) == :reject,
+      ensures: CallFlow.reserve_action(true, true) == :reject,
       proof: ~LEAN"""
-      simp [«second_reserve_is_rejected:ensures/0», Elixir.Sipper.CallFlow.«reserve_action/1»]
+      simp [«second_reserve_is_rejected:ensures/0», Elixir.Sipper.CallFlow.«reserve_action/2»]
       """
     )
 

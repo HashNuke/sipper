@@ -30,7 +30,11 @@ defmodule Sipper.Protocol.ManagedByeTest do
     {:ok, s} = :gen_udp.open(0, [:binary, active: false, ip: @ip])
     {:ok, port} = :inet.port(s)
     account = [aor: "sip:600@127.0.0.1", next_hop: {@ip, port}, t1: 400, t2: 800]
-    {:ok, ua} = Sipper.Account.start_link([account: account], fn _, _ -> {:error, :nodata} end)
+
+    {:ok, ua} =
+      Sipper.Account.start_link([account: account, observer: parent], fn _, _ ->
+        {:error, :nodata}
+      end)
 
     start_call = fn ->
       Sipper.call(ua, "sip:600@127.0.0.1", offer: :delayed, responder: r, fallback: f)
@@ -86,6 +90,84 @@ defmodule Sipper.Protocol.ManagedByeTest do
     assert_receive {:sipper_call, _,
                     {:ended, :local, {:unconfirmed, %{kind: :answer_unavailable}}}},
                    500
+  end
+
+  test "a reserve must fit with the complete ACK headers and can be corrected", %{peer: c} do
+    x = offer(c)
+
+    for size <- [1200, 66_000] do
+      body = :binary.copy("x", size)
+      assert {:error, %{kind: :ack_failed}} = reply(c, c.f, x, {:decline, body})
+    end
+
+    assert :timeout = wire(c, 80)
+    assert {:ok, :reserved} = reply(c, c.f, x, {:decline, "fits"})
+    assert :ok = Sipper.hangup(c.ua, c.call)
+    assert {"ACK", "fits"} = wire(c, 500)
+    respond(c, bye(c), 200)
+  end
+
+  @tag separate_owner: true
+  test "an answer cannot overtake the dead owner's queued DOWN", %{peer: c, owner: owner} do
+    x = offer(c)
+    assert {:ok, :reserved} = reply(c, c.f, x, {:decline, "reserve"})
+    :ok = :sys.suspend(c.ua)
+
+    try do
+      Process.unlink(owner)
+      ref = Process.monitor(owner)
+      Process.exit(owner, :kill)
+      assert_receive {:DOWN, ^ref, :process, ^owner, :killed}
+      assert {:error, %{kind: :expired_exchange}} = reply(c, c.r, x, "yes")
+      assert {"ACK", "reserve"} = wire(c, 500)
+      respond(c, bye(c), 200)
+    after
+      :sys.resume(c.ua)
+    end
+  end
+
+  @tag separate_owner: true
+  test "an unsendable reserved ACK cannot strand the worker after owner loss", %{
+    peer: c,
+    owner: owner
+  } do
+    m =
+      Message.response(c.inv, 200, "OK", [{"Contact", "<sips:a@127.0.0.1:#{c.port}>"}])
+      |> Message.put_first("To", Message.get(c.inv, "To") <> ";tag=a")
+      |> Message.set_body("offer", "application/sdp")
+
+    :ok = :gen_udp.send(c.s, @ip, c.src, Message.encode(m))
+    assert_receive {_, {:sipper_call, _, {:offer, "a", x, :ack, _, _}}}, 500
+    assert {:ok, :reserved} = reply(c, c.f, x, {:decline, "reserve"})
+    send(c.call.flow, {:answer_timeout, x})
+    assert :ended = :sys.get_state(c.call.flow).phase
+    Process.unlink(owner)
+    Process.exit(owner, :kill)
+    assert :timeout = wire(c, 100)
+
+    assert %{cleanup: {:unconfirmed, %{kind: :ack_failed}}} =
+             :sys.get_state(c.ua).calls[c.call.ref]
+
+    assert Process.alive?(c.call.flow)
+  end
+
+  @tag separate_owner: true
+  test "owner loss reports a missing private decline even after a confirmed BYE", %{
+    peer: c,
+    owner: owner
+  } do
+    x = offer(c)
+    y = second(c)
+    assert {:ok, :reserved} = reply(c, c.f, x, {:decline, "reserve"})
+    Process.unlink(owner)
+    Process.exit(owner, :kill)
+    assert {"ACK", "reserve"} = wire(c, 500)
+    respond(c, bye(c), 200)
+    send(c.call.flow, {:answer_timeout, y})
+    assert {"ACK", ""} = wire(c, 500)
+    respond(c, bye(c), 200)
+    ref = c.call.ref
+    assert_receive {:cleanup_failed, ^ref, :ack, :answer_unavailable}, 500
   end
 
   @spec relay(pid()) :: no_return()

@@ -124,6 +124,12 @@ defmodule Sipper.Endpoint do
     GenServer.call(endpoint, {:abort, ref}, 5_000)
   end
 
+  @doc false
+  @spec ack_fits?(GenServer.server(), reference(), Message.t(), keyword()) :: boolean()
+  def ack_fits?(endpoint, ref, response, opts) do
+    GenServer.call(endpoint, {:ack_fits, ref, response, opts})
+  end
+
   @spec ack(GenServer.server(), reference(), Sipper.Message.t(), keyword()) ::
           {:ok, map()} | {:error, atom() | {:transport_error, term()}}
   def ack(endpoint, invite_ref, response, opts) do
@@ -411,6 +417,20 @@ defmodule Sipper.Endpoint do
       :error ->
         {:reply, :ok, state}
     end
+  end
+
+  def handle_call({:ack_fits, ref, response, opts}, _from, state) do
+    fits =
+      with {:ok, record} <- Map.fetch(state.by_ref, ref),
+           :ok <- valid_ack(record, response) do
+        dialog = Dialog.from_response(record.request, response)
+        ack = build_ack(state, record, dialog, opts)
+        fits_transport?(state.transport, IO.iodata_length(Message.encode(ack)))
+      else
+        _ -> false
+      end
+
+    {:reply, fits, state}
   end
 
   def handle_call({:ack, invite_ref, response, opts, _pid}, _from, state) do
@@ -974,6 +994,18 @@ defmodule Sipper.Endpoint do
         ) ::
           {{:ok, map()} | {:error, term()}, t()}
   defp build_and_send_ack(state, record, dialog, _response, opts, key) do
+    ack = build_ack(state, record, dialog, opts)
+
+    if record.defer_ack and
+         not fits_transport?(state.transport, IO.iodata_length(Message.encode(ack))) do
+      {{:error, :limit}, state}
+    else
+      route_ack(state, ack, dialog, opts, key)
+    end
+  end
+
+  @spec build_ack(t(), map(), Dialog.t(), keyword()) :: Message.t()
+  defp build_ack(state, record, dialog, opts) do
     invite_branch = Message.top_via_branch(record.request) || ""
 
     dialog_suffix = Base.url_encode64(dialog.remote_tag || "", padding: false)
@@ -989,7 +1021,12 @@ defmodule Sipper.Endpoint do
         state.transport
       )
 
-    ack = Sipper.Ack.build(dialog, record.request, opts, identity)
+    Sipper.Ack.build(dialog, record.request, opts, identity)
+  end
+
+  @spec route_ack(t(), Message.t(), Dialog.t(), keyword(), Sipper.Ack.key()) ::
+          {{:ok, map()} | {:error, term()}, t()}
+  defp route_ack(state, ack, dialog, opts, key) do
     route_target = Dialog.routing(dialog).destination
 
     case resolve_uri(state, route_target) do

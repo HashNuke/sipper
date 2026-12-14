@@ -1047,6 +1047,18 @@ defmodule Sipper.Account do
     end
   end
 
+  def handle_info({:private_failure, ref, flow, :ack, kind}, state)
+      when kind in [:ack_failed, :answer_unavailable] do
+    case state.calls[ref] do
+      %{flow: ^flow} ->
+        if state.bind.observer, do: send(state.bind.observer, {:cleanup_failed, ref, :ack, kind})
+        {:noreply, put_in(state.calls[ref].private_failure, kind)}
+
+      _ ->
+        {:noreply, state}
+    end
+  end
+
   def handle_info({:sipper_call, call, event}, state) do
     {:noreply, relay_call_event(state, call.ref, event)}
   end
@@ -2205,6 +2217,7 @@ defmodule Sipper.Account do
             first_cause: nil,
             ending_delivered?: false,
             ended_delivered?: false,
+            private_failure: nil,
             cleanup: nil
           }
 
