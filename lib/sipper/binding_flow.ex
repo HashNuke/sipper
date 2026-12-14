@@ -24,6 +24,7 @@ defmodule Sipper.BindingFlow do
           binding: Binding.t(),
           channel: reference(),
           account_monitor: reference(),
+          endpoint_monitor: reference(),
           aor: binary(),
           registrar: binary(),
           destinations: %{pos_integer() => {:inet.ip_address(), :inet.port_number()}},
@@ -43,6 +44,7 @@ defmodule Sipper.BindingFlow do
             binding: nil,
             channel: nil,
             account_monitor: nil,
+            endpoint_monitor: nil,
             aor: nil,
             registrar: nil,
             destinations: %{},
@@ -73,7 +75,9 @@ defmodule Sipper.BindingFlow do
     state =
       struct(
         __MODULE__,
-        Map.put(config, :account_monitor, Process.monitor(config.binding.account))
+        config
+        |> Map.put(:account_monitor, Process.monitor(config.binding.account))
+        |> Map.put(:endpoint_monitor, Process.monitor(config.endpoint))
       )
 
     {:ok, state, {:continue, :start}}
@@ -124,6 +128,11 @@ defmodule Sipper.BindingFlow do
   @spec handle_info(term(), t()) :: {:noreply, t()} | {:stop, :normal, t()}
   def handle_info({:DOWN, ref, :process, _, _}, %{account_monitor: ref} = state),
     do: {:stop, :normal, state}
+
+  def handle_info({:DOWN, ref, :process, _, _}, %{endpoint_monitor: ref} = state) do
+    emit(state, {:ended, {:failed, Error.new(:transport, :register)}})
+    {:stop, :normal, state}
+  end
 
   def handle_info({:sipper, ref, event}, state) do
     case Map.fetch(state.pending, ref) do
@@ -231,22 +240,18 @@ defmodule Sipper.BindingFlow do
         tls_reference: state.tls_reference
       ]
 
-    case Endpoint.request(state.endpoint, "REGISTER", state.registrar, opts) do
-      {:ok, ref} ->
-        pending = %{
-          flow_id: flow.id,
-          expires: expires,
-          contact: contact,
-          identity: identity,
-          sent_at: nil,
-          retries: retries
-        }
+    {:ok, ref} = Endpoint.submit_register(state.endpoint, state.registrar, opts)
 
-        {:ok, %{state | pending: Map.put(state.pending, ref, pending)}, ref}
+    pending = %{
+      flow_id: flow.id,
+      expires: expires,
+      contact: contact,
+      identity: identity,
+      sent_at: nil,
+      retries: retries
+    }
 
-      {:error, _reason} ->
-        {:error, Error.new(:transport, :register, summary: "REGISTER rejected"), state}
-    end
+    {:ok, %{state | pending: Map.put(state.pending, ref, pending)}, ref}
   catch
     :exit, _ -> {:error, Error.new(:transport, :register), state}
   end

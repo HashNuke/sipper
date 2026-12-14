@@ -92,6 +92,47 @@ defmodule Sipper.Protocol.BindingSequenceTest do
     assert Enum.map(all, &Message.cseq/1) == for(n <- 1..4, do: {n, "REGISTER"})
   end
 
+  test "a refresh queued longer than the old submission timeout retains its wire CSeq", ctx do
+    grant(ctx, ctx.req)
+    assert_receive {:sipper_registration, _, {:registered, _}}, 500
+    ep = :sys.get_state(ctx.ua).endpoint
+    parent = self()
+    shim = spawn_link(fn -> forward(ep, parent) end)
+    :sys.replace_state(ctx.b.flow, &%{&1 | endpoint: shim})
+    :ok = Sipper.refresh(ctx.b)
+    assert_receive :held, 500
+    Process.sleep(15_100)
+    send(shim, :release)
+    assert_receive {:request, refresh}, 1000
+    grant(ctx, refresh)
+    assert_receive {:sipper_registration, _, event}, 1000
+    :sys.replace_state(ctx.b.flow, &%{&1 | endpoint: ep})
+    Process.unlink(shim)
+    Process.exit(shim, :kill)
+    :ok = Sipper.unregister(ctx.b)
+    assert_receive {:request, zero}, 1000
+    assert Message.cseq(zero) == {3, "REGISTER"}
+    assert {:refreshed, _} = event
+  end
+
+  @spec forward(pid(), pid()) :: :ok
+  defp forward(ep, parent) do
+    receive do
+      {:"$gen_call", from, query} when query in [:local_ip, :local_port] ->
+        GenServer.reply(from, GenServer.call(ep, query))
+        forward(ep, parent)
+
+      message ->
+        send(parent, :held)
+
+        receive do
+          :release -> send(ep, message)
+        end
+
+        forward(ep, parent)
+    end
+  end
+
   @spec refuse(map(), Message.t(), [binary()]) :: :ok
   defp refuse(ctx, req, values) do
     Peer.send_message(

@@ -116,6 +116,14 @@ defmodule Sipper.Endpoint do
   # Allocate correlation before dispatch. The account owns cancellation
   # even while a prior endpoint callback or transport operation is blocked.
   @doc false
+  @spec submit_register(pid(), binary(), keyword()) :: {:ok, reference()}
+  def submit_register(endpoint, target, opts) do
+    ref = make_ref()
+    GenServer.cast(endpoint, {:submit_register, ref, target, opts, self()})
+    {:ok, ref}
+  end
+
+  @doc false
   @spec submit_options(pid(), binary(), keyword()) :: {:ok, reference()}
   def submit_options(endpoint, target, opts) do
     ref = :atomics.new(1, [])
@@ -664,6 +672,7 @@ defmodule Sipper.Endpoint do
           {:prepare_invite, reference(), binary(), keyword(), pid()}
           | {:queue_invite, reference(), binary(), keyword(), pid()}
           | {:abort, reference()}
+          | {:submit_register, reference(), binary(), keyword(), pid()}
           | {:submit_options, reference(), binary(), keyword(), pid()},
           t()
         ) :: {:noreply, t()}
@@ -698,6 +707,23 @@ defmodule Sipper.Endpoint do
       {:error, reason} ->
         send(flow, {:sipper, ref, {:transport_error, reason}})
         {:noreply, state}
+    end
+  end
+
+  def handle_cast({:submit_register, ref, target, opts, flow}, state) do
+    if Process.alive?(flow) do
+      opts = Keyword.put(opts, :register_ref, ref)
+
+      case submit_request(state, "REGISTER", target, opts, flow) do
+        {:reply, {:ok, ^ref}, next} ->
+          {:noreply, next}
+
+        {:reply, {:error, reason}, next} ->
+          send(flow, {:sipper, ref, {:transport_error, reason}})
+          {:noreply, next}
+      end
+    else
+      {:noreply, state}
     end
   end
 
@@ -1721,7 +1747,7 @@ defmodule Sipper.Endpoint do
 
     tx = Transaction.client(message, client_opts)
 
-    ref = opts[:probe_ref] || make_ref()
+    ref = opts[:probe_ref] || opts[:register_ref] || make_ref()
     key = {Message.top_via_branch(message), message.method}
     connection_key = conn_key(state, destination, opts)
 
