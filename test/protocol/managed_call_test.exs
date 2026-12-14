@@ -219,6 +219,10 @@ defmodule Sipper.Protocol.ManagedCallTest do
         send(parent, {:offer, self(), call, event})
         answer_responder(parent)
 
+      {:sipper_fallback, call, {:decline_needed, _leg, exchange, _offer, _deadline}} ->
+        send(parent, {:fallback_offer, self(), call, exchange})
+        answer_responder(parent)
+
       {:answer, ua, call, exchange, body} ->
         result =
           try do
@@ -256,13 +260,15 @@ defmodule Sipper.Protocol.ManagedCallTest do
                fallback: fallback
              )
 
-    assert_receive {:offer, ^fallback, ^call, {:offer, _leg, exchange, :ack, _o, _d}}, 2_000
+    assert_receive {:fallback_offer, ^fallback, ^call, exchange}, 2_000
     send(fallback, {:answer, ua, call, exchange, {:decline, "decline-body"}})
-    assert_receive {:answer_result, {:ok, :declined}}, 2_000
+    assert_receive {:answer_result, {:ok, :reserved}}, 1_000
     refute_receive {:sipper_call, ^call, {:connected, _}}, 100
-    assert_receive {:sipper_call, ^call, {:ending, :media_failed}}, 2_000
 
-    Process.sleep(50)
+    assert_receive {:sipper_call, ^call, {:ending, :media_failed}}, 6_000
+    assert_receive {:sipper_call, ^call, {:ended, :media_failed, _}}, 2_000
+
+    Process.sleep(200)
     requests = Peer.requests(peer)
     ack = Enum.find(requests, &(&1.method == "ACK"))
     assert ack.body == "decline-body"
@@ -299,8 +305,8 @@ defmodule Sipper.Protocol.ManagedCallTest do
     assert_receive {:answer_result, {:ok, :connected}}, 2_000
     assert_receive {:sipper_call, ^call, {:connected, _}}, 2_000
 
-    assert {:error, %Sipper.Error{kind: :expired_exchange}} =
-             Sipper.answer(ua, call, exchange, "answer-two")
+    send(responder, {:answer, ua, call, exchange, "answer-two"})
+    assert_receive {:answer_result, {:error, %Sipper.Error{kind: :expired_exchange}}}, 1_000
 
     assert :ok = Sipper.close(ua)
   end
@@ -331,8 +337,8 @@ defmodule Sipper.Protocol.ManagedCallTest do
 
     assert_receive {:offer, ^responder, ^call, {:offer, _l, exchange, :ack, _o, _d}}, 2_000
 
-    assert {:error, %Sipper.Error{kind: :invalid_option}} =
-             Sipper.answer(ua, call, exchange, "")
+    send(responder, {:answer, ua, call, exchange, ""})
+    assert_receive {:answer_result, {:error, %Sipper.Error{kind: :invalid_option}}}, 1_000
 
     refute_receive {:sipper_call, ^call, {:connected, _}}, 100
 
