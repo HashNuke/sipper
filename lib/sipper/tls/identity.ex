@@ -51,7 +51,7 @@ defmodule Sipper.TLS.Identity do
   end
 
   @doc "Authorizes a DER certificate against the original service domain."
-  @spec authorize(binary(), binary()) :: :ok | error()
+  @spec authorize(binary() | tuple(), binary()) :: :ok | error()
   def authorize(der, reference) when is_binary(reference) do
     authorize_identities(identities(der), reference)
   end
@@ -64,27 +64,26 @@ defmodule Sipper.TLS.Identity do
   """
   @spec authorize_identities([identity()], binary()) :: :ok | error()
   def authorize_identities(identities, reference) when is_list(identities) do
-    sip = Enum.filter(identities, &match?({:sip, _host}, &1))
-    candidates = if sip == [], do: Enum.filter(identities, &match?({:dns, _host}, &1)), else: sip
-
-    reference = normalize(reference)
-
-    if reference != "" and
-         Enum.any?(candidates, fn {_kind, presented} ->
-           match_host?(reference, presented)
-         end) do
-      :ok
-    else
-      {:error, :tls_identity}
-    end
+    {sip, dns} = Enum.split_with(identities, &match?({:sip, _}, &1))
+    matches = fn {_, name} -> match_host?(reference, name) end
+    authorization(sip != [], Enum.any?(sip, matches), Enum.any?(dns, matches))
   end
+
+  @doc false
+  @spec authorization(boolean(), boolean(), boolean()) :: :ok | error()
+  def authorization(true, true, _), do: :ok
+  def authorization(false, _, true), do: :ok
+  def authorization(_, _, _), do: {:error, :tls_identity}
 
   @doc "True when a presented DNS name exactly matches the reference."
   @spec match_host?(binary(), binary()) :: boolean()
   def match_host?(reference, presented) when is_binary(reference) and is_binary(presented) do
-    presented = normalize(presented)
-    reference = normalize(reference)
-    identity_equal?(reference, presented) and valid_name?(presented)
+    with {:ok, host} when is_binary(host) <- Sipper.Credential.normalize_host(reference),
+         {:ok, name} when is_binary(name) <- Sipper.Credential.normalize_host(presented) do
+      identity_equal?(host, name)
+    else
+      _ -> false
+    end
   end
 
   def match_host?(_reference, _presented), do: false
@@ -110,41 +109,25 @@ defmodule Sipper.TLS.Identity do
     :public_key.pkix_decode_cert(:public_key.pkix_encode(:OTPCertificate, otp, :otp), :plain)
   end
 
+  # RFC 3261 §25.1. Only a userless SIP URI can supply a domain.
+  # Check the parameter and header syntax before discarding them.
+  @parameter ~S"(?:[a-zA-Z0-9_!~*'.()\[\]/:&+$-]|%[0-9A-Fa-f]{2})+"
+  @field ~S"(?:[a-zA-Z0-9_!~*'.()\[\]/?:+$-]|%[0-9A-Fa-f]{2})"
+  @header "#{@field}+=#{@field}*"
+  @service ~r"\Asip:[a-z0-9.-]+(?::[0-9]+)?(?:;#{@parameter}(?:=#{@parameter})?)*(?:\?#{@header}(?:&#{@header})*)?\z"i
+
   @spec sip_identity(term()) :: identity() | nil
   defp sip_identity(uri) do
-    uri = to_binary(uri)
+    value = to_binary(uri)
 
-    with true <- String.contains?(uri, ":"),
-         [scheme, rest] <- :binary.split(uri, ":"),
-         true <- String.downcase(to_binary(scheme)) == "sip",
-         false <- String.contains?(rest, "@"),
-         host when host != "" <- host_part(rest) do
+    with true <- Regex.match?(@service, value),
+         %Sipper.URI{scheme: "sip", user: nil, host: host} <- Sipper.URI.parse(value),
+         {:ok, name} when is_binary(name) <- Sipper.Credential.normalize_host(host) do
       {:sip, host}
     else
-      _other -> nil
+      _ -> nil
     end
   end
-
-  @spec host_part(binary()) :: binary()
-  defp host_part(rest) do
-    rest
-    |> String.split([";", "?", "#"], parts: 2)
-    |> hd()
-    |> String.split(":", parts: 2)
-    |> hd()
-  end
-
-  @spec valid_name?(binary()) :: boolean()
-  defp valid_name?(name) do
-    name != "" and not String.contains?(name, "*") and not String.starts_with?(name, ".") and
-      not String.ends_with?(name, ".")
-  end
-
-  @spec normalize(binary()) :: binary()
-  defp normalize(name) when is_binary(name),
-    do: name |> String.trim_trailing(".") |> String.downcase()
-
-  defp normalize(name), do: name |> to_string() |> String.trim_trailing(".") |> String.downcase()
 
   @spec to_binary(term()) :: binary()
   defp to_binary(value) when is_binary(value), do: value

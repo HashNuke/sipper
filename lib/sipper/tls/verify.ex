@@ -6,22 +6,33 @@ defmodule Sipper.TLS.Verify do
 
   alias Sipper.TLS.Identity
 
-  @spec verify_fun(binary() | :undefined, term(), binary()) ::
-          {:valid, binary()} | {:fail, :tls_identity} | {:unknown, binary()}
-  def verify_fun(_cert, {:bad_cert, reason}, _reference), do: {:fail, reason}
-  def verify_fun(_cert, {:extension, _extension}, reference), do: {:valid, reference}
-  def verify_fun(_cert, :valid, reference), do: {:valid, reference}
+  @type result :: {:valid, binary()} | {:fail, term()} | {:unknown, binary()}
 
-  def verify_fun(cert, :valid_peer, reference) do
+  @spec verify_fun(binary() | tuple() | :undefined, term(), binary()) :: result()
+  def verify_fun(cert, event, reference) do
+    case event(event, reference) do
+      :authorize -> authorize(cert, reference)
+      result -> result
+    end
+  end
+
+  # RFC 5280 §4.2. OTP handles criticality for unrecognized extensions.
+  @doc false
+  @spec event(term(), binary()) :: :authorize | result()
+  def event({:bad_cert, reason}, _reference), do: {:fail, reason}
+  def event(:valid, reference), do: {:valid, reference}
+  def event(:valid_peer, _reference), do: :authorize
+  def event(_, reference), do: {:unknown, reference}
+
+  @spec authorize(binary() | tuple() | :undefined, binary()) :: result()
+  defp authorize(cert, reference) when is_tuple(cert) or is_binary(cert) do
     case Identity.authorize(cert, reference) do
       :ok -> {:valid, reference}
       {:error, :tls_identity} -> {:fail, :tls_identity}
     end
   end
 
-  def verify_fun(_cert, _event, reference) do
-    {:valid, reference}
-  end
+  defp authorize(:undefined, _reference), do: {:fail, :tls_identity}
 
   @spec code_change(term(), binary(), term()) :: {:ok, binary()}
   def code_change(_old_vsn, reference, _extra), do: {:ok, reference}

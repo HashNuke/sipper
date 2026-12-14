@@ -29,6 +29,7 @@ def remember_name(tls, name, _context):
     if not name or getattr(tls, "requested_name", name) != name:
         return ssl.ALERT_DESCRIPTION_ILLEGAL_PARAMETER
     tls.requested_name = name
+    observed.add(name)
 
 
 context.set_servername_callback(remember_name)
@@ -63,7 +64,15 @@ sessions = []
 for _ in range(connections):
     connection, _address = listener.accept()
     connection.settimeout(8)
-    tls = context.wrap_socket(connection, server_side=True)
+    observed = set()
+    try:
+        tls = context.wrap_socket(connection, server_side=True)
+    except ssl.SSLError:
+        if len(observed) != 1:
+            raise
+        print("SNI", observed.pop(), flush=True)
+        print("REJECTED", flush=True)
+        continue
     sessions.append(tls)
     print("SNI", tls.requested_name, flush=True)
     print("PROTOCOL", tls.version(), flush=True)

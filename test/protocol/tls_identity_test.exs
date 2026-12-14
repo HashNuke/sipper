@@ -1,7 +1,7 @@
 defmodule Sipper.Protocol.TLSIdentityTest do
   use ExUnit.Case, async: true
 
-  alias Sipper.TLS.Identity
+  alias Sipper.TLS.{Identity, Verify}
 
   test "a sip URI identity authorizes its exact host" do
     assert :ok =
@@ -36,6 +36,28 @@ defmodule Sipper.Protocol.TLSIdentityTest do
       assert {:error, :tls_identity} =
                Identity.authorize_identities([{:dns, presented}], "voice.example.test")
     end
+  end
+
+  test "reject malformed DNS labels before removing a single root dot" do
+    for name <- [
+          "voice.example.test..",
+          "bad..example.test",
+          "a_.example.test",
+          "-bad.test",
+          "127.0.0.1"
+        ] do
+      refute Identity.match_host?(name, name)
+    end
+
+    refute Identity.match_host?("voice.example.test", "voice.example.test..")
+  end
+
+  test "delegate unrecognized certificate events to OTP" do
+    assert {:unknown, "voice.test"} =
+             Verify.verify_fun(:undefined, {:extension, :unknown}, "voice.test")
+
+    assert {:unknown, "voice.test"} =
+             Verify.verify_fun(:undefined, :unknown, "voice.test")
   end
 
   test "an SRV target alone does not authorize the original domain" do

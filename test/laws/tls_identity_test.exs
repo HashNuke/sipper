@@ -2,7 +2,34 @@ defmodule Sipper.Laws.TLSIdentityTest do
   use ExUnit.Case, async: true
   use Lynx.Case
 
-  alias Sipper.TLS.Identity
+  alias Sipper.TLS.{Identity, Verify}
+
+  # RFC 5922 §§7.1–7.3. Booleans denote eligible SIP names and exact
+  # matches after DER parsing, DNS validation and ASCII case normalization.
+  laws "SIP service authorization" do
+    law(conflicting_uri_prevents_fallback(dns_match),
+      ensures: Identity.authorization(true, false, dns_match) == {:error, :tls_identity},
+      proof: ~LEAN"""
+      simp [«conflicting_uri_prevents_fallback:ensures/1», Elixir.Sipper.TLS.Identity.«authorization/3»]
+      """
+    )
+
+    law(no_dns_match_without_uri(sip_match),
+      ensures: Identity.authorization(false, sip_match, false) == {:error, :tls_identity},
+      proof: ~LEAN"""
+      simp [«no_dns_match_without_uri:ensures/1», Elixir.Sipper.TLS.Identity.«authorization/3»]
+      """
+    )
+
+    law(extension_delegated(extension, reference),
+      ensures:
+        Verify.event({:extension, extension}, reference) ==
+          {:unknown, reference},
+      proof: ~LEAN"""
+      simp [«extension_delegated:ensures/2», Elixir.Sipper.TLS.Verify.«event/2»]
+      """
+    )
+  end
 
   # RFC 5630 §§3.1.4 and 5.1.1. For a SIPS URI, transport=tcp
   # selects TLS over TCP. An explicit UDP parameter always conflicts.

@@ -840,6 +840,67 @@ defmodule Sipper.Protocol.TLSTransportIntegrationTest do
     assert :ok = Sipper.close(ua)
   end
 
+  # The resolver's SRV target is deliberately distinct from the service.
+  for {profile, options, expected} <- [
+        {:service, [], :ok},
+        {:service_port_and_params,
+         [uri_names: ["VOICE.example.test:5061;transport=tcp?x=test"], dns_names: []], :ok},
+        {:user, [uri_names: ["alice@voice.example.test"], dns_names: []], :tls_identity},
+        {:user_dns_fallback, [uri_names: ["alice@other.example.test"]], :ok},
+        {:other_uri, [uri_names: ["other.example.test"]], :tls_identity},
+        {:dns_only, [uri_names: []], :ok},
+        {:cn_only, [uri_names: [], dns_names: []], :tls_identity},
+        {:wildcard, [uri_names: [], dns_names: ["*.example.test"]], :tls_identity},
+        {:srv_only, [uri_names: ["edge.example.test"], dns_names: ["edge.example.test"]],
+         :tls_identity},
+        {:bad_port, [uri_names: ["voice.example.test:invalid"], dns_names: []], :tls_identity},
+        {:extra_dot, [uri_names: [], dns_names: ["voice.example.test.."]], :tls_identity},
+        {:critical, [extra_extension: "1.3.6.1.4.1.32473.1=critical,DER:05:00"], :tls_handshake},
+        {:noncritical, [extra_extension: "1.3.6.1.4.1.32473.1=DER:05:00"], :ok}
+      ] do
+    @tag cert_options: options, outcome: expected
+    test "independent TLS service verification through SRV for #{profile}", ctx do
+      dir = Path.join(System.tmp_dir!(), "sipper_identity_#{System.unique_integer([:positive])}")
+      on_exit(fn -> File.rm_rf!(dir) end)
+
+      {cert, key, ca} =
+        TLSPeer.generate_cert(dir, "voice.example.test", "voice.example.test", ctx.cert_options)
+
+      {python, port} = start_python_peer(cert, key, ["1", "1"])
+
+      resolver =
+        sips_resolver(%{
+          {"_sips._tcp.voice.example.test", :srv} => [srv(0, port, "edge.example.test")],
+          {"edge.example.test", :a} => [a_record()]
+        })
+
+      {:ok, ua} =
+        Account.start_link([account: discovery_tls_account(ca), observer: self()], resolver)
+
+      assert {:ok, probe} = Sipper.options(ua, "sips:600@voice.example.test")
+      correlation = Sipper.Probe.correlation(probe)
+      assert_receive {:route, ^correlation, :tls, 1}, 3000
+      assert_receive {:sipper_options, ^probe, result}, 3000
+      output = collect_peer_output(python, "")
+      assert output =~ "SNI voice.example.test\n"
+
+      case ctx.outcome do
+        :ok ->
+          assert result == {:ok, 200}
+          assert output =~ "REQUESTS 1\n"
+
+        kind ->
+          assert {:error, %Error{kind: ^kind, stage: :route}} = result
+          assert output =~ "REJECTED\n"
+          assert output =~ "BYTES 0\n"
+          assert output =~ "REQUESTS 0\n"
+      end
+
+      refute_received {:route, ^correlation, _, _}
+      assert :ok = Sipper.close(ua)
+    end
+  end
+
   test "an expired certificate fails the handshake with zero SIP bytes" do
     dir = Path.join(System.tmp_dir!(), "sipper_tls_expired_#{System.unique_integer([:positive])}")
     on_exit(fn -> File.rm_rf!(dir) end)

@@ -82,10 +82,10 @@ defmodule Sipper.Test.TLSPeer do
 
     File.write!(
       ext,
-      "subjectAltName=#{san}\n" <>
+      if(san == "", do: "", else: "subjectAltName=#{san}\n") <>
         "basicConstraints=critical,CA:FALSE\n" <>
         "keyUsage=critical,digitalSignature,keyEncipherment\n" <>
-        "extendedKeyUsage=#{eku}\n"
+        "extendedKeyUsage=#{eku}\n" <> Keyword.get(opts, :extra_extension, "") <> "\n"
     )
 
     {_output, 0} =
