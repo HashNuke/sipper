@@ -1066,7 +1066,8 @@ defmodule Sipper.Protocol.SessionRefreshTimersTest do
                ctx.s,
                src,
                rejection,
-               System.monotonic_time(:millisecond) + 120
+               System.monotonic_time(:millisecond) + 120,
+               :pre_ack
              )
 
     wire(ctx, src, %{req | method: "ACK"} |> Message.put_first("CSeq", "1 ACK"))
@@ -1076,7 +1077,8 @@ defmodule Sipper.Protocol.SessionRefreshTimersTest do
                ctx.s,
                src,
                rejection,
-               System.monotonic_time(:millisecond) + 1000
+               System.monotonic_time(:millisecond) + 1000,
+               :post_ack
              )
 
     assert %{method: "UPDATE"} = Message.parse!(update, framing: :datagram)
@@ -1086,16 +1088,42 @@ defmodule Sipper.Protocol.SessionRefreshTimersTest do
            end)
   end
 
-  # RFC 3261 §17.2.1. Timer G can repeat the rejection before the ACK reaches the endpoint.
-  @spec next_after_rejection(:gen_udp.socket(), :inet.port_number(), binary(), integer()) ::
-          {:ok, binary()} | {:error, :timeout}
-  defp next_after_rejection(socket, src, rejection, deadline) do
-    remaining = max(deadline - System.monotonic_time(:millisecond), 0)
+  test "only the pre-ACK check drains repeats at expiry to expose a queued UPDATE", ctx do
+    {:ok, other} = :gen_udp.open(0, [:binary, ip: @ip, active: false])
+    {:ok, dst} = :inet.port(ctx.s)
+    {:ok, src} = :inet.port(other)
+    :ok = :gen_udp.send(other, @ip, dst, "488")
+    :ok = :gen_udp.send(other, @ip, dst, "UPDATE")
+    expired = System.monotonic_time(:millisecond) - 1
+    assert {:error, :timeout} = next_after_rejection(ctx.s, src, "488", expired, :post_ack)
+    assert {:ok, "UPDATE"} = next_after_rejection(ctx.s, src, "488", expired, :pre_ack)
+  end
 
-    case :gen_udp.recv(socket, 0, remaining) do
-      {:ok, {@ip, ^src, ^rejection}} -> next_after_rejection(socket, src, rejection, deadline)
-      {:ok, {@ip, ^src, raw}} -> {:ok, raw}
-      {:error, :timeout} -> {:error, :timeout}
+  # RFC 3261 §17.2.1. Timer G can repeat the rejection before the ACK reaches the endpoint.
+  @spec next_after_rejection(
+          :gen_udp.socket(),
+          :inet.port_number(),
+          binary(),
+          integer(),
+          :pre_ack | :post_ack
+        ) ::
+          {:ok, binary()} | {:error, :timeout}
+  defp next_after_rejection(socket, src, rejection, deadline, phase) do
+    remaining = deadline - System.monotonic_time(:millisecond)
+
+    if remaining <= 0 and phase == :post_ack do
+      {:error, :timeout}
+    else
+      case :gen_udp.recv(socket, 0, max(remaining, 0)) do
+        {:ok, {@ip, ^src, ^rejection}} ->
+          next_after_rejection(socket, src, rejection, deadline, phase)
+
+        {:ok, {@ip, ^src, raw}} ->
+          {:ok, raw}
+
+        {:error, :timeout} ->
+          {:error, :timeout}
+      end
     end
   end
 
