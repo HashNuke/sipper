@@ -524,42 +524,103 @@ defmodule Sipper.Protocol.OutboundStreamTest do
     end
   end
 
-  @tag :queued_close
-  test "a close queued before OPTIONS reselects before dialing" do
-    {ua, b, l, {:gen_tcp, s} = stream} = tcp()
-    grant(stream, "1")
-    assert_receive {:sipper_registration, ^b, {:registered, _}}, 500
+  for method <- ["OPTIONS", "INVITE"] do
+    @tag queued_close: true, method: method
+    test "a close queued before #{method} reselects before dialing", %{method: method} do
+      {ua, b, l, {:gen_tcp, s} = stream} = tcp()
+      grant(stream, "1")
+      assert_receive {:sipper_registration, ^b, {:registered, _}}, 500
+      {:ok, port} = :inet.port(l)
+      [f] = :sys.get_state(b.flow).flows
+      [socket] = Map.values(:sys.get_state(f.endpoint).conns)
+      :sys.suspend(f.endpoint)
+
+      try do
+        send(f.endpoint, {:tcp_closed, socket})
+        :ok = :gen_tcp.close(s)
+        target = "sip:peer@127.0.0.1:#{port}"
+
+        if method == "INVITE" do
+          assert {:ok, _} = Sipper.call(ua, target, offer: "local")
+          await_submission(f.endpoint, :prepare_invite, 100)
+        else
+          assert {:ok, _} = Sipper.options(ua, target)
+          await_submission(f.endpoint, :submit_options, 100)
+        end
+      after
+        :sys.resume(f.endpoint)
+      end
+
+      assert {:ok, fresh} = :gen_tcp.accept(l, 700)
+      assert {:ok, data} = :gen_tcp.recv(fresh, 0, 700)
+      assert String.starts_with?(data, method <> " ")
+      assert {:error, :timeout} = :gen_tcp.accept(l, 60)
+    end
+  end
+
+  @spec await_submission(pid(), atom(), non_neg_integer()) :: :ok
+  defp await_submission(_, _, 0), do: flunk("missing pending submission")
+
+  defp await_submission(ep, event, n) do
+    {:messages, messages} = Process.info(ep, :messages)
+
+    if Enum.any?(messages, &match?({:"$gen_cast", {^event, _, _, _, _}}, &1)) do
+      :ok
+    else
+      Process.sleep(2)
+      await_submission(ep, event, n - 1)
+    end
+  end
+
+  @tag :secondary
+  test "a retired secondary edge cannot dial before INVITE reselection" do
+    {:ok, l} = :gen_tcp.listen(0, [:binary, active: false, ip: @ip])
     {:ok, port} = :inet.port(l)
-    [f] = :sys.get_state(b.flow).flows
+    service = "sip:127.0.0.1:#{port}"
+    policy = [instance: @instance, flows: [{1, service}, {2, service}], mode: :required]
+
+    {:ok, ua} =
+      Sipper.start_link(
+        account: [aor: "sip:600@127.0.0.1", registrar: service, transport: :tcp, outbound: policy]
+      )
+
+    {:ok, b} = Sipper.register(ua)
+    {:ok, s1} = :gen_tcp.accept(l, 1000)
+    {:ok, s2} = :gen_tcp.accept(l, 1000)
+
+    for s <- [s1, s2] do
+      {:ok, raw} = :gen_tcp.recv(s, 0, 1000)
+      [_, id] = Regex.run(~r/reg-id=(\d+)/, raw)
+      fields = copy_fields(String.split(raw, "\r\n"))
+      status = if id == "1", do: "439 Refused", else: "200 OK"
+
+      :ok =
+        :gen_tcp.send(s, [
+          "SIP/2.0 ",
+          status,
+          "\r\n",
+          Enum.join(fields, "\r\n"),
+          "\r\nRequire: outbound\r\nContent-Length: 0\r\n\r\n"
+        ])
+    end
+
+    assert_receive {:sipper_registration, ^b, {:flow, 2, _, :up}}, 500
+    [_, f] = :sys.get_state(b.flow).flows
     [socket] = Map.values(:sys.get_state(f.endpoint).conns)
     :sys.suspend(f.endpoint)
 
     try do
       send(f.endpoint, {:tcp_closed, socket})
-      :ok = :gen_tcp.close(s)
-      assert {:ok, _} = Sipper.options(ua, "sip:peer@127.0.0.1:#{port}")
-      await_submission(f.endpoint, 100)
+      assert {:ok, _} = Sipper.call(ua, "sip:peer@127.0.0.1:#{port}", offer: "local")
+      await_submission(f.endpoint, :prepare_invite, 100)
     after
       :sys.resume(f.endpoint)
     end
 
-    assert {:ok, fresh} = :gen_tcp.accept(l, 700)
-    assert {:ok, <<"OPTIONS ", _::binary>>} = :gen_tcp.recv(fresh, 0, 700)
-    assert {:error, :timeout} = :gen_tcp.accept(l, 60)
-    :ok
-  end
+    assert {:error, :timeout} = :gen_tcp.accept(l, 400)
 
-  @spec await_submission(pid(), non_neg_integer()) :: :ok
-  defp await_submission(_, 0), do: flunk("missing pending submission")
-
-  defp await_submission(ep, n) do
-    {:messages, messages} = Process.info(ep, :messages)
-
-    if Enum.any?(messages, &match?({:"$gen_cast", {:submit_options, _, _, _, _}}, &1)) do
-      :ok
-    else
-      Process.sleep(2)
-      await_submission(ep, n - 1)
-    end
+    assert Enum.any?([s1, s2], fn s ->
+             match?({:ok, <<"INVITE ", _::binary>>}, :gen_tcp.recv(s, 0, 200))
+           end)
   end
 end

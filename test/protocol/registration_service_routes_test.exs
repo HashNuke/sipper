@@ -382,9 +382,10 @@ defmodule Sipper.Protocol.RegistrationServiceRoutesTest do
     assert_receive {:sipper_call, ^call, {:ended, _, _}}, 500
   end
 
-  for routes <- [[], ["<sip:initial.example.test;lr>"], ["<sip:replacement.example.test;lr>"]] do
-    @tag queued_renewal: true, routes: routes
-    test "an unsent OPTIONS observes the latest grant #{inspect(routes)}", ctx do
+  for method <- ["OPTIONS", "INVITE"],
+      routes <- [[], ["<sip:initial.example.test;lr>"], ["<sip:replacement.example.test;lr>"]] do
+    @tag queued_renewal: true, routes: routes, method: method
+    test "an unsent #{method} observes the latest grant #{inspect(routes)}", ctx do
       port = grant(ctx, ["<sip:initial.example.test;lr>"])
       renew(ctx)
       {^port, req} = receive_request(ctx, "REGISTER")
@@ -407,10 +408,11 @@ defmodule Sipper.Protocol.RegistrationServiceRoutesTest do
               Message.encode(Message.response(req, 200, "OK", headers))
             )
 
-          await_response(b.flow, 100)
+          await_queued(b.flow, :response, 100)
           :sys.suspend(f.endpoint)
 
-          assert {:ok, probe} = Sipper.options(ctx.ua, ctx.target)
+          {probe, command} = queue_initial(ctx)
+          await_queued(f.endpoint, command, 100)
           :sys.resume(b.flow)
           assert_receive {:sipper_registration, ^b, {:refreshed, _}}, 500
           probe
@@ -419,24 +421,48 @@ defmodule Sipper.Protocol.RegistrationServiceRoutesTest do
           :sys.resume(f.endpoint)
         end
 
-      {^port, options} = receive_request(ctx, "OPTIONS")
-      assert Message.get_all(options, "Route") == ctx.routes
-      :ok = :gen_udp.send(ctx.s, @ip, port, Message.encode(Message.response(options, 200, "OK")))
-      assert_receive {:sipper_options, ^probe, {:ok, 200}}, 500
+      {^port, request} = receive_request(ctx, ctx.method)
+      assert Message.get_all(request, "Route") == ctx.routes
+
+      if ctx.method == "OPTIONS" do
+        :ok =
+          :gen_udp.send(ctx.s, @ip, port, Message.encode(Message.response(request, 200, "OK")))
+
+        assert_receive {:sipper_options, ^probe, {:ok, 200}}, 500
+      else
+        :ok = final(ctx, port, request, 486)
+        {^port, _} = receive_request(ctx, "ACK")
+        assert_receive {:sipper_call, ^probe, {:ended, _, _}}, 500
+      end
     end
   end
 
-  @spec await_response(pid(), non_neg_integer()) :: :ok
-  defp await_response(_, 0), do: flunk("renewal not delivered")
+  @spec queue_initial(map()) :: {Sipper.Call.t() | Sipper.Probe.t(), atom()}
+  defp queue_initial(%{method: "INVITE"} = ctx) do
+    {:ok, call} = Sipper.call(ctx.ua, ctx.target, offer: "local")
+    {call, :queue_invite}
+  end
 
-  defp await_response(flow, n) do
+  defp queue_initial(ctx) do
+    {:ok, probe} = Sipper.options(ctx.ua, ctx.target)
+    {probe, :submit_options}
+  end
+
+  @spec await_queued(pid(), atom(), non_neg_integer()) :: :ok
+  defp await_queued(_, _, 0), do: flunk("operation not queued")
+
+  defp await_queued(flow, event, n) do
     {:messages, messages} = Process.info(flow, :messages)
 
-    if Enum.any?(messages, &match?({:sipper, _, {:response, _}}, &1)) do
+    if Enum.any?(messages, fn
+         {:sipper, _, {^event, _}} -> true
+         {:"$gen_cast", {^event, _, _, _, _}} -> true
+         _ -> false
+       end) do
       :ok
     else
       Process.sleep(2)
-      await_response(flow, n - 1)
+      await_queued(flow, event, n - 1)
     end
   end
 end

@@ -195,7 +195,16 @@ defmodule Sipper.Endpoint do
   @spec prepare_invite(GenServer.server(), binary(), keyword()) :: reference()
   def prepare_invite(endpoint, target, opts) do
     ref = make_ref()
-    route = Keyword.take(opts, [:destination, :tls_reference, :commit_before, :stop_ref])
+
+    route =
+      Keyword.take(opts, [
+        :destination,
+        :tls_reference,
+        :commit_before,
+        :stop_ref,
+        :registered_route
+      ])
+
     GenServer.cast(endpoint, {:prepare_invite, ref, target, route, self()})
     ref
   end
@@ -799,10 +808,12 @@ defmodule Sipper.Endpoint do
 
   @spec check_flow_before_dial(binary(), Sipper.RegistrationRoute.t() | nil) ::
           :ok | {:error, :flow_lost | :transport}
-  defp check_flow_before_dial("OPTIONS", %{stop: stop} = route) do
+  defp check_flow_before_dial(method, %{stop: stop} = route)
+       when method in ["INVITE", "OPTIONS"] do
     cond do
       :atomics.get(stop, 1) != 0 -> {:error, :transport}
       Sipper.RegistrationRoute.live?(route) -> :ok
+      route[:retry] -> {:error, :transport}
       true -> {:error, :flow_lost}
     end
   end
@@ -852,6 +863,7 @@ defmodule Sipper.Endpoint do
   def handle_cast({:prepare_invite, ref, target, opts, flow}, state) do
     with true <- Process.alive?(flow) and Sipper.Call.may_send?(opts[:stop_ref], :accept),
          :ok <- check_write(opts[:commit_before]),
+         :ok <- check_flow_before_dial("INVITE", opts[:registered_route]),
          {:ok, destination} <- destination(state, target, opts),
          :ok <- check_destination(state, destination) do
       if Map.has_key?(state.conns, conn_key(state, destination, opts)) do
@@ -2901,8 +2913,8 @@ defmodule Sipper.Endpoint do
       record.original_socket == state.socket and
         route[:socket] == (socket || state.conns[record[:conn_key]])
 
-    if kind == :new and is_reference(record.probe_ref) and same_socket do
-      check_flow_before_dial("OPTIONS", route)
+    if kind == :new and same_socket and (is_reference(record.probe_ref) or record.managed_invite?) do
+      check_flow_before_dial(record.request.method, route)
     else
       Sipper.RegistrationRoute.writable(route, kind, same_socket)
     end
