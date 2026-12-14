@@ -1104,11 +1104,16 @@ defmodule Sipper.Protocol.SipOutboundFlowsTest do
     send(b.flow, {:timeout, hd(:sys.get_state(b.flow).flows).recovery, {:recover, 1, g}})
     reply(request(a), 439, [])
     reply(request(a), 200, [{"Contact", original}, {"Expires", "60"}])
+    {_, _, target} = exact = request(a)
+    assert Message.get(target, "Contact") == original
+    assert Message.get(target, "Expires") == "0"
+    assert Message.cseq(target) == {4, "REGISTER"}
+    reply(exact, 200, [{"Contact", original}, {"Expires", "60"}])
     assert_receive {:sipper_registration, ^b, {:ended, {:removal_unconfirmed, _}}}, 500
     assert {:error, %Error{kind: :drain_incomplete}} = Sipper.close(ua)
   end
 
-  for status <- [430, 439, 503] do
+  for status <- [:ambiguous, :missing, 200, 403, 430, 439, 503] do
     @tag udp_again: true, status: status
     test "withdrawal waits for committed #{status} before permitting retry", ctx do
       a = edge()
@@ -1121,7 +1126,13 @@ defmodule Sipper.Protocol.SipOutboundFlowsTest do
       :sys.suspend(f.endpoint)
 
       try do
-        reply(r, ctx.status, [{"Retry-After", "250"}])
+        case ctx.status do
+          :ambiguous -> grant(r, 60, [{"Contact", Message.get(elem(r, 2), "Contact")}])
+          :missing -> reply(r, 200, [])
+          200 -> grant(r, 60, [])
+          status -> reply(r, status, [{"Retry-After", "250"}])
+        end
+
         Process.sleep(30)
         send(b.flow, {:probe, f.endpoint, 1, g, :failed})
         assert_receive {:sipper_registration, ^b, {:lost, _}}, 500
@@ -1138,7 +1149,13 @@ defmodule Sipper.Protocol.SipOutboundFlowsTest do
         {_, _, zero} = removal = request(a)
         assert Message.get(zero, "Expires") == "0"
         reply(removal, 200, [])
-        assert_receive {:sipper_registration, ^b, {:ended, {:failed, _}}}, 500
+        assert_receive {:sipper_registration, ^b, {:ended, {:failed, error}}}, 500
+
+        case ctx.status do
+          :ambiguous -> assert error.kind == :protocol
+          :missing -> assert error.kind == :binding_missing
+          status -> assert error.status == status
+        end
       end
     end
   end

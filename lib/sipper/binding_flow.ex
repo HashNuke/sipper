@@ -564,8 +564,20 @@ defmodule Sipper.BindingFlow do
   @spec send_register(t(), flow(), non_neg_integer(), {0..2, non_neg_integer()}) ::
           {:ok, t(), reference()} | {:error, Error.t(), t()}
   defp send_register(state, flow, expires, {retries, attempts} \\ {0, 0}) do
+    submit_register(state, flow, expires, retries, attempts, flow.contact, false)
+  end
+
+  @spec submit_register(
+          t(),
+          flow(),
+          non_neg_integer(),
+          0..2,
+          non_neg_integer(),
+          binary(),
+          boolean()
+        ) :: {:ok, t(), reference()} | {:error, Error.t(), t()}
+  defp submit_register(state, flow, expires, retries, attempts, contact, bare) do
     aor = BindingGrant.address(state.aor)
-    contact = flow.contact
     gate = :atomics.new(1, [])
     stop = if expires > 0, do: state.stop_ref
     identity = if state.outbound, do: {state.outbound[:instance], flow.id}
@@ -591,7 +603,7 @@ defmodule Sipper.BindingFlow do
         auth_progress: {attempts, %{}},
         expires: expires,
         contact: contact,
-        outbound_identity: identity,
+        outbound_identity: unless(bare, do: identity),
         headers: headers,
         tls_reference: registration_reference(state, flow)
       ]
@@ -676,11 +688,9 @@ defmodule Sipper.BindingFlow do
       stopped?(state) ->
         state
 
-      pending[:rejected] == 439 ->
-        unsupported_edge(state, flow, 439, true)
-
-      pending[:rejected] == 430 ->
-        cleanup_edge(state, flow, :failed, Error.new(:sip_final, :register, status: 430))
+      pending[:terminal] != nil ->
+        {phase, error} = pending.terminal
+        cleanup_edge(state, flow, phase, error)
 
       flow.retry_due? ->
         recover(state, flow)
@@ -689,10 +699,6 @@ defmodule Sipper.BindingFlow do
         state
     end
   end
-
-  defp handle_event(ref, %{withdrawn: true}, {:response, %{status: status}}, state)
-       when status in [430, 439],
-       do: put_in(state.pending[ref][:rejected], status)
 
   defp handle_event(
          _,
@@ -712,6 +718,28 @@ defmodule Sipper.BindingFlow do
     end
   end
 
+  defp handle_event(
+         ref,
+         %{withdrawn: true} = pending,
+         {:response, %{status: status} = response},
+         state
+       )
+       when status >= 200 do
+    case Outbound.withdrawn(status, Outbound.negotiated?(response)) do
+      :recover ->
+        state
+
+      :reject ->
+        put_in(
+          state.pending[ref][:terminal],
+          {:failed, Error.new(:sip_final, :register, status: status)}
+        )
+
+      :unsupported ->
+        put_in(state.pending[ref][:terminal], withdrawn_grant(state, pending, response))
+    end
+  end
+
   defp handle_event(_, %{withdrawn: true}, _, state), do: state
 
   defp handle_event(ref, %{cleanup: true} = pending, event, state) do
@@ -722,10 +750,7 @@ defmodule Sipper.BindingFlow do
         state
 
       {:response, %{status: status} = response} when status < 300 ->
-        removed = cleanup_confirmed?(state, pending, response)
-
-        error = unless removed, do: Error.new(:protocol, :remove)
-        finish_cleanup(drop_pending(state, ref), flow, error)
+        settle_removal(drop_pending(state, ref), flow, pending, response)
 
       _ ->
         finish_cleanup(drop_pending(state, ref), flow, Error.new(:flow_failed, :remove))
@@ -773,6 +798,34 @@ defmodule Sipper.BindingFlow do
 
   defp handle_event(ref, pending, _, state),
     do: failed_request(drop_pending(state, ref), pending, :protocol)
+
+  @spec withdrawn_grant(t(), map(), Message.t()) :: {:failed | :unsupported, Error.t()}
+  defp withdrawn_grant(_, _, %{status: 439}),
+    do: {:unsupported, Error.new(:outbound_required, :register, status: 439)}
+
+  defp withdrawn_grant(state, pending, response) do
+    identified =
+      BindingGrant.resolve(
+        response,
+        state.aor,
+        pending.contact,
+        pending.expires,
+        pending.identity
+      )
+
+    ordinary = BindingGrant.resolve(response, state.aor, pending.contact, pending.expires, nil)
+
+    case Outbound.unnegotiated(identified, ordinary) do
+      :protocol ->
+        {:failed, Error.new(:protocol, :register)}
+
+      :missing ->
+        {:failed, Error.new(:binding_missing, :register)}
+
+      :unsupported ->
+        {:unsupported, Error.new(:outbound_required, :register, status: response.status)}
+    end
+  end
 
   @spec failed_request(t(), map(), Error.kind()) :: t()
   defp failed_request(state, %{expires: 0}, kind),
@@ -856,6 +909,48 @@ defmodule Sipper.BindingFlow do
     end
   end
 
+  # RFC 3261 §10.2.2. An older UDP association can leave a bare
+  # binding behind. Attempt each evidenced URI once on the same edge.
+  @spec settle_removal(t(), flow(), map(), Message.t()) :: t()
+  defp settle_removal(state, flow, pending, response) do
+    tried = MapSet.put(Map.get(pending, :tried, MapSet.new()), pending.contact)
+
+    remaining =
+      Enum.find(flow.contacts, fn uri ->
+        not MapSet.member?(tried, uri) and
+          match?({:grant, _}, BindingGrant.resolve(response, state.aor, uri, 1, nil))
+      end)
+
+    if remaining do
+      remove_previous(state, flow, pending, remaining, tried)
+    else
+      removed = cleanup_confirmed?(state, pending, response)
+
+      result = if removed, do: :removed, else: :unconfirmed
+      error = unless removed, do: Error.new(:protocol, :remove)
+
+      if pending[:cleanup],
+        do: finish_cleanup(state, flow, error),
+        else: apply_grant(state, flow, response, pending, result)
+    end
+  end
+
+  @spec remove_previous(t(), flow(), map(), binary(), MapSet.t(binary())) :: t()
+  defp remove_previous(state, flow, pending, remaining, tried) do
+    case submit_register(state, flow, 0, 0, 0, remaining, true) do
+      {:ok, next, ref} ->
+        update_in(
+          next.pending[ref],
+          &Map.merge(&1, %{tried: tried, cleanup: pending[:cleanup] == true})
+        )
+
+      {:error, error, next} ->
+        if pending[:cleanup],
+          do: finish_cleanup(next, flow, error),
+          else: finish_removal(next, error)
+    end
+  end
+
   @spec cleanup_confirmed?(t(), map(), Message.t()) :: boolean()
   defp cleanup_confirmed?(state, pending, response) do
     identified = BindingGrant.resolve(response, state.aor, pending.contact, 0, pending.identity)
@@ -872,8 +967,7 @@ defmodule Sipper.BindingFlow do
 
   defp handle_success(state, flow, response, %{expires: 0, identity: identity} = pending)
        when identity != nil do
-    result = if cleanup_confirmed?(state, pending, response), do: :removed, else: :unconfirmed
-    apply_grant(state, flow, response, pending, result)
+    settle_removal(state, flow, pending, response)
   end
 
   defp handle_success(state, flow, response, pending) do

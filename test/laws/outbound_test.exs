@@ -56,6 +56,20 @@ defmodule Sipper.Laws.OutboundTest do
       """
     )
 
+    law(withdrawn_denial(status),
+      requires:
+        is_integer(status) and status >= 400 and status < 500 and status != 423 and status != 439,
+      ensures: Outbound.withdrawn(status, false) == :reject,
+      proof: ~LEAN"""
+      simp only [«withdrawn_denial:requires/1», Lynx.Term.true, Lynx.Except.andAlso_eq_true] at requires
+      cases status <;> simp [Erlang.erlang.«is_integer/1», Lynx.Term.true, Lynx.Term.false] at requires
+      rename_i n
+      have bound : 300 ≤ n := by omega
+      simp [«withdrawn_denial:ensures/1», Elixir.Sipper.Outbound.«withdrawn/2»]
+      split <;> first | omega | simp_all
+      """
+    )
+
     law(withdrawal_before_retry(stopped),
       ensures: Outbound.recovery_action(stopped, true) == :wait,
       proof: ~LEAN"""
