@@ -1401,6 +1401,7 @@ defmodule Sipper.Protocol.TLSTransportIntegrationTest do
           :replacement,
           :old_prack,
           :address_list,
+          :two_rows,
           :untagged_notify,
           :duplicate_tag,
           :invalid_tag
@@ -1460,6 +1461,16 @@ defmodule Sipper.Protocol.TLSTransportIntegrationTest do
 
             TLSPeer.respond(ctx.origin, notify)
             assert_receive {:origin, %{status: 481}}, 1000
+
+          :two_rows ->
+            rows =
+              req
+              |> Message.put_first("To", "<sips:600@ua.example.test>")
+              |> Message.add("t", Message.get(req, "To"))
+
+            TLSPeer.respond(ctx.origin, rows)
+            assert_receive {:origin, %{status: 400} = rejected}, 1000
+            assert Message.get_all(rejected, "To") == Message.get_all(rows, "To")
 
           :address_list ->
             for header <- ["To", "From"] do

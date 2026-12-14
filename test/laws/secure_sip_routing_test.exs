@@ -33,6 +33,13 @@ defmodule Sipper.Laws.SecureSipRoutingTest do
   end
 
   laws "incoming verified dialog connection" do
+    law(no_foreign_refer(event),
+      ensures: SecureRoute.refer_matches?(nil, event) == false,
+      proof: ~LEAN"""
+      simp [«no_foreign_refer:ensures/1», Elixir.Sipper.SecureRoute.«refer_matches?/2»]
+      """
+    )
+
     law(no_unmatched_notification(tag),
       ensures: SecureRoute.unmatched("NOTIFY", tag) == :reject,
       proof: ~LEAN"""

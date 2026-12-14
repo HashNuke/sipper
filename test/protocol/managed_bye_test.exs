@@ -394,6 +394,43 @@ defmodule Sipper.Protocol.ManagedByeTest do
     respond(c, bye(c), 200)
   end
 
+  @tag :refer_identity
+  test "only the selected REFER dialog can complete a transfer", %{peer: c} do
+    progress =
+      Message.response(c.inv, 180, "Ringing", [{"Contact", "<sip:b@127.0.0.1:#{c.port}>"}])
+      |> Message.put_first("To", Message.get(c.inv, "To") <> ";tag=b")
+
+    :ok = :gen_udp.send(c.s, @ip, c.src, Message.encode(progress))
+    assert_receive {:sipper_call, _, {:progress, "b", 180}}, 500
+    select_a(c, offer(c))
+
+    notification = fn tag, branch, n ->
+      req = remote_bye(c, tag, branch)
+
+      %{req | method: "NOTIFY"}
+      |> Message.put_first("CSeq", "#{n} NOTIFY")
+      |> Message.add("Event", "refer")
+      |> Message.add("Subscription-State", "terminated;reason=noresource")
+      |> Message.set_body("SIP/2.0 200 OK", "message/sipfrag")
+    end
+
+    {:ok, _} = Sipper.refer(c.ua, c.call, "sip:601@127.0.0.1")
+    req = receive_request(c, "REFER")
+    respond(c, req, 200)
+    assert_receive {:sipper_call, _, {:transfer, :accepted}}, 500
+    request_status(c, notification.("b", "sibling", 10), 481)
+    refute_received {:sipper_call, _, {:transfer, {:ended, _}}}
+    {seq, "REFER"} = Message.cseq(req)
+    wrong = Message.put_first(notification.("a", "wrong", 11), "Event", "refer;id=#{seq + 1}")
+    request_status(c, wrong, 481)
+    selected = Message.put_first(notification.("a", "selected", 1), "Event", "refer;id=#{seq}")
+    request_status(c, selected, 200)
+    assert_receive {:sipper_call, _, {:transfer, {:ended, :succeeded}}}, 500
+    request_status(c, notification.("a", "after", 2), 481)
+    refute_received {:sipper_call, _, {:transfer, {:ended, _}}}
+    end_a(c)
+  end
+
   test "a SIP-only managed dialog refuses SIPS before consuming the sequence", %{peer: c} do
     select_a(c, offer(c))
     req = remote_bye(c, "a", "sips")

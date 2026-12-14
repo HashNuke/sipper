@@ -6,7 +6,15 @@ defmodule Sipper.Endpoint do
   alias Sipper.TLS.Verify
   alias Sipper.Transport.UDP, as: UDPTransport
 
-  @opaque t :: %__MODULE__{}
+  @typep managed_dialog :: %{
+           flow: pid(),
+           remote_cseq: non_neg_integer() | nil,
+           branch: binary() | nil,
+           socket: :ssl.sslsocket() | :gen_tcp.socket() | nil,
+           secure: boolean(),
+           refer_cseq: binary() | nil
+         }
+  @opaque t :: %__MODULE__{managed_dialogs: %{optional(dialog_id()) => managed_dialog()}}
 
   defstruct transport: :udp,
             tcp_switch: false,
@@ -1429,11 +1437,11 @@ defmodule Sipper.Endpoint do
             Map.get(
               state.managed_dialogs,
               id,
-              {record.pid, nil, Message.top_via_branch(record.request), nil, dialog.secure}
+              new_binding(record, dialog.secure)
             )
 
           {_ack, destination} = Map.fetch!(state.acks, key)
-          bound = put_elem(owner, 3, state.conns[destination])
+          bound = %{owner | socket: state.conns[destination]}
           {result, put_in(state.managed_dialogs[id], bound)}
 
         other ->
@@ -1635,6 +1643,7 @@ defmodule Sipper.Endpoint do
         record = sync_timers(record)
 
         state = bind_early_request(state, record, opts[:invite_generation])
+        state = remember_referral(state, record)
         notify_initial_invite(record, ref, message)
         notify_probe_identity(record, message)
 
@@ -1655,6 +1664,62 @@ defmodule Sipper.Endpoint do
     end
   end
 
+  @spec new_binding(map(), boolean()) :: managed_dialog()
+  defp new_binding(record, secure) do
+    %{
+      flow: record.pid,
+      remote_cseq: nil,
+      branch: Message.top_via_branch(record.request),
+      socket: record[:connection],
+      secure: secure,
+      refer_cseq: nil
+    }
+  end
+
+  @spec clear_referral(t(), dialog_id()) :: t()
+  defp clear_referral(state, id) do
+    if Map.has_key?(state.managed_dialogs, id),
+      do: put_in(state.managed_dialogs[id].refer_cseq, nil),
+      else: state
+  end
+
+  # Install before the first NOTIFY, which can precede the REFER final.
+  @spec remember_referral(t(), map()) :: t()
+  defp remember_referral(state, %{
+         request: %{method: "REFER"} = request,
+         notify_request?: true,
+         pid: flow
+       }) do
+    id = {Message.call_id(request), Message.from_tag(request), Message.to_tag(request)}
+
+    with %{flow: ^flow} <- state.managed_dialogs[id],
+         true <- Map.has_key?(state.dialogs, id),
+         {seq, "REFER"} <- Message.cseq(request) do
+      put_in(state.managed_dialogs[id].refer_cseq, Integer.to_string(seq))
+    else
+      _ -> state
+    end
+  end
+
+  defp remember_referral(state, _), do: state
+
+  @spec retire_referral(t(), map(), [Transaction.effect()]) :: t()
+  defp retire_referral(state, %{request: %{method: "REFER"} = req}, effects) do
+    if Enum.any?(effects, fn
+         {:deliver, %{status: status}} -> status >= 300
+         {:transport_error, _} -> true
+         {:timeout, _} -> true
+         _ -> false
+       end) do
+      id = {Message.call_id(req), Message.from_tag(req), Message.to_tag(req)}
+      clear_referral(state, id)
+    else
+      state
+    end
+  end
+
+  defp retire_referral(state, _, _), do: state
+
   # RFC 3262 §4. A successful PRACK uses the early route. A late
   # PRACK must never replace the confirmed dialog's selected connection.
   @spec bind_early_request(t(), map(), non_neg_integer() | nil) :: t()
@@ -1667,7 +1732,7 @@ defmodule Sipper.Endpoint do
     id = {Message.call_id(request), Message.from_tag(request), Message.to_tag(request)}
 
     with false <- Map.has_key?(state.dialogs, id),
-         {_, _, branch, _, _} <- state.managed_dialogs[id],
+         %{branch: branch} <- state.managed_dialogs[id],
          %{request: invite} <- state.transactions[{branch, "INVITE"}],
          {current, "INVITE"} <- Message.cseq(invite),
          true <- Sipper.OfferAnswer.current_invite?(current, generation) do
@@ -1682,7 +1747,7 @@ defmodule Sipper.Endpoint do
   @spec bind_existing(t(), dialog_id(), :ssl.sslsocket() | nil) :: t()
   defp bind_existing(%{transport: :tls} = state, id, socket) when not is_nil(socket) do
     case Map.fetch(state.managed_dialogs, id) do
-      {:ok, binding} -> put_in(state.managed_dialogs[id], put_elem(binding, 3, socket))
+      {:ok, binding} -> put_in(state.managed_dialogs[id], %{binding | socket: socket})
       :error -> state
     end
   end
@@ -2139,8 +2204,10 @@ defmodule Sipper.Endpoint do
             Map.put_new(
               state.managed_dialogs,
               id,
-              {record.pid, nil, Message.top_via_branch(record.request), record.connection,
-               match?(%URI{scheme: "sips"}, URI.parse(record.request.request_uri))}
+              new_binding(
+                record,
+                match?(%URI{scheme: "sips"}, URI.parse(record.request.request_uri))
+              )
             )
       }
     else
@@ -2589,6 +2656,7 @@ defmodule Sipper.Endpoint do
 
   @spec apply_client_effects(t(), term(), map(), [Sipper.Transaction.effect()]) :: t()
   defp apply_client_effects(state, key, record, effects) do
+    state = retire_referral(state, record, effects)
     {state, record} = finish_offers(state, record)
     {state, record} = finish_replays(state, record)
     Enum.each(effects, fn effect -> run_client_effect(state, record, effect) end)
@@ -2805,7 +2873,7 @@ defmodule Sipper.Endpoint do
     protected = MapSet.new(Map.keys(pending), &Tuple.delete_at(&1, 3))
 
     managed =
-      Map.reject(state.managed_dialogs, fn {key, {_, _, owner, _, _}} ->
+      Map.reject(state.managed_dialogs, fn {key, %{branch: owner}} ->
         live = Map.has_key?(state.dialogs, key) or MapSet.member?(protected, key)
         retire_early?(branch, owner, live)
       end)
@@ -2859,7 +2927,7 @@ defmodule Sipper.Endpoint do
     id = {Message.call_id(request), Message.to_tag(request), Message.from_tag(request)}
 
     case state.managed_dialogs[id] do
-      {_, _, _, bound, _} -> SecureRoute.dialog_delivery(true, true, bound == socket)
+      %{socket: bound} -> SecureRoute.dialog_delivery(true, true, bound == socket)
       nil -> :deliver
     end
   end
@@ -3009,7 +3077,7 @@ defmodule Sipper.Endpoint do
 
     policy =
       case {state.transport, state.managed_dialogs[id]} do
-        {:tls, {_, _, _, _, true}} -> :sips
+        {:tls, %{secure: true}} -> :sips
         {:tls, _} -> :both
         _ -> :sip
       end
@@ -3178,17 +3246,17 @@ defmodule Sipper.Endpoint do
   defp ensure_to_tag(response, nil), do: response
 
   defp ensure_to_tag(response, to_tag) do
-    case Message.get(response, "To") do
-      nil ->
-        response
-
-      to ->
+    case Message.get_all(response, "To") do
+      [to] ->
         # RFC 3261 §8.2.6.2. Only add a tag when one is genuinely absent.
         if Message.address_tags(to) == [] and match?([_], Sipper.Address.split_list(to)) do
           Message.put(response, "To", to <> ";tag=" <> to_tag)
         else
           response
         end
+
+      _ ->
+        response
     end
   end
 
@@ -3286,7 +3354,7 @@ defmodule Sipper.Endpoint do
     id = {Message.call_id(request), Message.to_tag(request), Message.from_tag(request)}
 
     case Map.fetch(state.managed_dialogs, id) do
-      {:ok, {flow, previous, _, _, _}} ->
+      {:ok, %{flow: flow, remote_cseq: previous}} ->
         with {:check, seq} <- sequence_state(request.method, previous),
              [] <- unsupported_requirements(request) do
           managed_request(state, event, id, flow, seq)
@@ -3328,7 +3396,8 @@ defmodule Sipper.Endpoint do
           non_neg_integer() | nil
         ) :: t()
   defp managed_request(state, {:request, request, key} = event, id, flow, previous) do
-    with {:ok, n} <- remote_sequence(request),
+    with :ok <- check_referral(state, id, request),
+         {:ok, n} <- remote_sequence(request),
          false <- stale_request?(previous, n) do
       if request.method == "BYE" and Map.has_key?(state.dialogs, id) do
         status = bye_status(true, {n, request.method})
@@ -3338,19 +3407,42 @@ defmodule Sipper.Endpoint do
       else
         accepted = request.method in ["OPTIONS", "NOTIFY"]
         next = remote_cseq(accepted, previous, n)
-        state = update_in(state.managed_dialogs[id], &put_elem(&1, 1, next))
+        state = put_in(state.managed_dialogs[id].remote_cseq, next)
         deliver_dialog_request(state, flow, event)
       end
     else
+      :unmatched -> dialog_response(state, key, request, 481)
       :error -> dialog_response(state, key, request, 400)
       true -> dialog_response(state, key, request, 500)
     end
   end
 
+  @spec check_referral(t(), dialog_id(), Message.t()) :: :ok | :unmatched
+  defp check_referral(state, id, %{method: "NOTIFY"} = request) do
+    with [value] <- Message.get_all(request, "Event"),
+         {"refer", params} <- Message.parameters(value),
+         ids = for({k, v} <- params, Message.ascii_downcase(k) == "id", do: v),
+         true <- SecureRoute.refer_matches?(state.managed_dialogs[id].refer_cseq, ids) do
+      :ok
+    else
+      _ -> :unmatched
+    end
+  end
+
+  defp check_referral(_, _, _), do: :ok
+
   # The endpoint matched both tags, Call-ID and the TLS generation.
   # Dispatch directly to that owner rather than searching by Call-ID.
   @spec deliver_dialog_request(t(), pid(), {:request, Message.t(), term()}) :: t()
   defp deliver_dialog_request(state, flow, {:request, %{method: "NOTIFY"} = request, key}) do
+    id = {Message.call_id(request), Message.to_tag(request), Message.from_tag(request)}
+    {status, _} = Message.parameters(Message.get(request, "Subscription-State") || "")
+
+    state =
+      if status == "terminated",
+        do: clear_referral(state, id),
+        else: state
+
     send(flow, {:notify, request})
     dialog_response(state, key, request, 200)
   end

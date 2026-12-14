@@ -2442,8 +2442,8 @@ defmodule Sipper.CallFlow do
 
   @spec handle_notify(t(), Message.t()) :: t()
   defp handle_notify(state, request) do
-    case Message.get(request, "Event") do
-      "refer" -> handle_refer_notify(state, request)
+    case Message.parameters(Message.get(request, "Event") || "") do
+      {"refer", _} -> handle_refer_notify(state, request)
       _other -> state
     end
   end
