@@ -22,6 +22,27 @@ defmodule Sipper.Laws.BindingGrantTest do
       """
     )
 
+    law(no_address_transport(value),
+      ensures: BindingGrant.aor_parameter?({"transport", value}) == false,
+      proof: ~LEAN"""
+      simp [«no_address_transport:ensures/1», Elixir.Sipper.BindingGrant.«aor_parameter?/1»]
+      """
+    )
+
+    law(ordinary_excludes_outbound(instance, reg_id),
+      ensures: BindingGrant.identity?(nil, {instance, reg_id}) == false,
+      proof: ~LEAN"""
+      simp [«ordinary_excludes_outbound:ensures/2», Elixir.Sipper.BindingGrant.«identity?/2»]
+      """
+    )
+
+    law(outbound_key(instance, reg_id),
+      ensures: BindingGrant.same_binding?({instance, reg_id}, {instance, reg_id}, false),
+      proof: ~LEAN"""
+      simp [«outbound_key:ensures/2», Elixir.Sipper.BindingGrant.«same_binding?/3», Elixir.Sipper.BindingGrant.«identity?/2», Erlang.erlang.«and/2», Lynx.Term.true]
+      """
+    )
+
     law(wrong_flow(instance),
       ensures: BindingGrant.identity?({instance, 1}, {instance, 2}) == false,
       proof: ~LEAN"""

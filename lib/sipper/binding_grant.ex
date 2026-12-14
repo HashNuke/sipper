@@ -15,8 +15,36 @@ defmodule Sipper.BindingGrant do
   # RFC 3261 §§10.2.3, 10.3. Only a complete current list can
   # establish absence. The request interval never proves a grant.
   @type identity :: {binary(), pos_integer()} | nil
-  @spec resolve(Message.t(), binary(), expiry(), identity()) :: decision()
-  def resolve(response, ours, requested, identity) do
+  @spec resolve(Message.t(), binary(), binary(), expiry(), identity()) :: decision()
+  def resolve(response, aor, ours, requested, identity) do
+    with [field] <- Message.get_all(response, "To"),
+         [%Address{uri: %URI{raw: raw}}] <- Address.parse_list(field),
+         true <- matches?(address(raw), address(aor)) do
+      resolve_list(response, ours, requested, canonical(identity))
+    else
+      _ -> outcome(requested, :protocol)
+    end
+  end
+
+  # RFC 3261 §19.1.1 Table 1 limits To and From independently
+  # of the registrar target and the Contact URI.
+  @spec address(binary()) :: binary()
+  def address(value) do
+    uri = URI.parse(value)
+    params = Enum.filter(uri.params, fn {name, v} -> aor_parameter?({fold(name), v}) end)
+    URI.to_string(%{uri | port: nil, params: params, headers: []})
+  end
+
+  @spec aor_parameter?({binary(), binary() | nil}) :: boolean()
+  def aor_parameter?({"transport", _}), do: false
+  def aor_parameter?({"method", _}), do: false
+  def aor_parameter?({"ttl", _}), do: false
+  def aor_parameter?({"maddr", _}), do: false
+  def aor_parameter?({"lr", _}), do: false
+  def aor_parameter?(_), do: true
+
+  @spec resolve_list(Message.t(), binary(), expiry(), identity()) :: decision()
+  defp resolve_list(response, ours, requested, identity) do
     fields = Message.get_all(response, "Contact")
     entries = Enum.flat_map(fields, &Address.split_list/1)
     global = seconds(Message.get_all(response, "Expires"))
@@ -56,18 +84,17 @@ defmodule Sipper.BindingGrant do
           :foreign | :protocol | {:match, expiry() | :invalid_expiry | nil}
   defp parse_entry(entry, ours, identity) do
     with {raw, suffix} <- parts(entry),
-         %URI{} = uri <- URI.parse(raw),
-         true <- Credential.strict_host?(uri.host),
-         true <- valid_uri?(raw, uri),
+         true <- contact_uri?(raw),
          [start | params] <- Message.split_unquoted(suffix, ?;),
          "" <- Message.trim_ows(start),
          {expiry, other} <- Enum.split_with(params, &expiry?/1),
          true <- Address.parameters_valid?(["" | other]),
-         true <- Enum.all?(other, &valid_quality?/1) do
+         true <- Enum.all?(other, &valid_quality?/1),
+         actual when actual != :invalid <- flow_identity(other) do
       value = seconds(Enum.map(expiry, &expiry_value/1))
 
       cond do
-        matches?(raw, ours) and identity?(identity, flow_identity(suffix)) -> {:match, value}
+        same_binding?(identity, actual, matches?(raw, ours)) -> {:match, value}
         value == :invalid_expiry -> :protocol
         true -> :foreign
       end
@@ -90,20 +117,74 @@ defmodule Sipper.BindingGrant do
     end
   end
 
+  # RFC 3261 §§10.2.1, 25.1 also allow absolute URIs in the list.
+  @absolute ~r/\A([a-zA-Z][a-zA-Z0-9+.-]*):(?:[a-zA-Z0-9_.!~*'();\/?:@&=+$,-]|%[\da-fA-F]{2})+\z/
+  @spec contact_uri?(binary()) :: boolean()
+  defp contact_uri?(raw) do
+    case URI.parse(raw) do
+      %URI{} = uri ->
+        Credential.strict_host?(uri.host) and valid_uri?(raw, uri)
+
+      nil ->
+        case Regex.run(@absolute, raw) do
+          [_, scheme] -> String.downcase(scheme, :ascii) not in ["sip", "sips"]
+          _ -> false
+        end
+    end
+  end
+
+  # RFC 5626 §§4.1, 6, 10. Our configured instances are UUID URNs,
+  # whose scheme, namespace and hexadecimal digits ignore ASCII case.
+  @spec canonical(identity()) :: identity()
+  defp canonical(nil), do: nil
+  defp canonical({instance, id}), do: {String.downcase(instance, :ascii), id}
+
+  @spec same_binding?(identity(), identity(), boolean()) :: boolean()
+  def same_binding?(nil, actual, same_uri), do: same_uri and identity?(nil, actual)
+  def same_binding?(expected, actual, _), do: identity?(expected, actual)
+
   @spec identity?(identity(), identity()) :: boolean()
-  def identity?(nil, _), do: true
+  def identity?(nil, nil), do: true
   def identity?({instance, id}, {instance, id}), do: true
   def identity?(_, _), do: false
 
-  @spec flow_identity(binary()) :: identity()
-  defp flow_identity(suffix) do
-    with "<" <> value <- Message.parameter(suffix, "+sip.instance"),
-         true <- String.ends_with?(value, ">"),
-         id when is_binary(id) <- Message.parameter(suffix, "reg-id"),
-         number when is_integer(number) and number > 0 <- seconds([id]) do
-      {String.replace_suffix(value, ">", ""), number}
+  @spec flow_identity([binary()]) :: identity() | :invalid
+  defp flow_identity(fields) do
+    params =
+      Map.new(fields, fn field ->
+        [name | values] = :binary.split(field, "=")
+        {String.downcase(Message.trim_ows(name), :ascii), Enum.map(values, &Message.trim_ows/1)}
+      end)
+
+    case {params["+sip.instance"], params["reg-id"]} do
+      {nil, nil} -> nil
+      {[instance], nil} -> if instance_value(instance), do: nil, else: :invalid
+      {[instance], [id]} -> parse_identity(instance, id)
+      _ -> :invalid
+    end
+  end
+
+  @spec instance_value(binary()) :: binary() | nil
+  defp instance_value(value) do
+    with "\"" <> rest <- value,
+         "<" <> urn <- rest,
+         true <- String.ends_with?(urn, ">\""),
+         raw = String.replace_suffix(urn, ">\"", ""),
+         true <- Regex.match?(@absolute, raw) do
+      raw
     else
       _ -> nil
+    end
+  end
+
+  @spec parse_identity(binary(), binary()) :: identity() | :invalid
+  defp parse_identity(instance, id) do
+    with raw when is_binary(raw) <- instance_value(instance),
+         number = seconds([id]),
+         true <- Sipper.Outbound.valid_reg_id?(number) do
+      canonical({raw, number})
+    else
+      _ -> :invalid
     end
   end
 

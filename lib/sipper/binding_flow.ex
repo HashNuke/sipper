@@ -208,6 +208,7 @@ defmodule Sipper.BindingFlow do
   @spec send_register(t(), flow(), non_neg_integer(), 0..2) ::
           {:ok, t(), reference()} | {:error, Error.t(), t()}
   defp send_register(state, flow, expires, retries \\ 0) do
+    aor = BindingGrant.address(state.aor)
     contact = contact(state)
     identity = if state.outbound, do: {state.outbound[:instance], flow.id}
     headers = supported_headers(state) ++ [{"Expires", Integer.to_string(expires)}]
@@ -215,8 +216,8 @@ defmodule Sipper.BindingFlow do
     opts =
       [
         destination: flow.destination,
-        from_uri: state.aor,
-        to_uri: state.aor,
+        from_uri: aor,
+        to_uri: aor,
         call_id: flow.call_id,
         cseq: flow.cseq + 1,
         notify_request: true,
@@ -322,7 +323,13 @@ defmodule Sipper.BindingFlow do
   defp handle_success(state, nil, _response, _pending), do: state
 
   defp handle_success(state, flow, response, pending) do
-    case BindingGrant.resolve(response, pending.contact, pending.expires, pending.identity) do
+    case BindingGrant.resolve(
+           response,
+           state.aor,
+           pending.contact,
+           pending.expires,
+           pending.identity
+         ) do
       :removed ->
         emit(state, {:ended, :removed})
 
