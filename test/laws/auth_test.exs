@@ -17,6 +17,16 @@ defmodule Sipper.Laws.AuthTest do
       """
     )
 
+    law(changed_cleanup_hop(service, initial, current),
+      requires: initial !== current,
+      ensures: Sipper.Endpoint.cleanup_hop?({service, initial}, {service, current}) == false,
+      proof: ~LEAN"""
+      simp [«changed_cleanup_hop:requires/3», «changed_cleanup_hop:ensures/3»,
+        Elixir.Sipper.Endpoint.«cleanup_hop?/2», Erlang.erlang.«=/=/2», Erlang.erlang.«=:=/2», Lynx.Term.true] at *
+      split <;> simp_all
+      """
+    )
+
     law(source_match(expected, actual),
       ensures: Sipper.Endpoint.challenge_source?(expected, actual) == (expected === actual),
       proof: ~LEAN"""

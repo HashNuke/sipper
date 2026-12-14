@@ -2457,6 +2457,12 @@ defmodule Sipper.Account do
         |> Keyword.put(:t1, state.t1)
         |> Keyword.put(:auth_profile, state.bind.profile)
         |> Keyword.put(:proxy_configured, state.outbound_proxy != nil)
+        |> Keyword.put(
+          :route_service,
+          service_key(
+            if(state.outbound_proxy, do: URI.to_string(state.outbound_proxy), else: uri)
+          )
+        )
         |> Keyword.put(:credentials, call_credentials(uri, opts, state))
         |> Keyword.put(:credential_holder, unless(opts[:auth] == :none, do: state.holder))
         |> Keyword.put_new(:from_uri, state.aor)

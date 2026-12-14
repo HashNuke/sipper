@@ -23,7 +23,7 @@ defmodule Sipper.Protocol.ManagedForkTest do
 
         credential =
           Sipper.Credential.new!(
-            scope: :origin,
+            scope: if(ctx[:via_proxy], do: :proxy, else: :origin),
             realm: "lab",
             username: "600",
             service: "sip:#{service}",
@@ -34,6 +34,11 @@ defmodule Sipper.Protocol.ManagedForkTest do
       else
         account
       end
+
+    account =
+      if ctx[:via_proxy],
+        do: Keyword.put(account, :outbound_proxy, "sip:#{service}"),
+        else: account
 
     {:ok, ua} = Sipper.Account.start_link([account: account], fn _, _ -> {:error, :nodata} end)
 
@@ -48,6 +53,58 @@ defmodule Sipper.Protocol.ManagedForkTest do
     invite = Message.parse!(raw, framing: :datagram)
     assert invite.method == "INVITE"
     %{peer: {socket, port, source}, ua: ua, call: call, invite: invite}
+  end
+
+  for leg <- ["selected", "private"] do
+    @tag :cleanup_scope
+    @tag authenticate: true, via_proxy: true, cleanup_leg: leg
+    test "#{leg} BYE cannot use a proxy account on a different Route", ctx do
+      {:ok, edge} = :gen_udp.open(0, [:binary, active: false, ip: @ip])
+      {:ok, port} = :inet.port(edge)
+      {_, _, source} = ctx.peer
+      peer = {edge, port, source}
+      leg = ctx.cleanup_leg
+
+      if leg == "private" do
+        send_packet(ctx.peer, success(ctx.peer, ctx.invite, "winner"))
+        expect_packet(ctx.peer, "ACK", "winner")
+        assert_receive {:sipper_call, _, {:connected, "winner"}}
+      end
+
+      response =
+        success(ctx.peer, ctx.invite, leg)
+        |> Message.add("Record-Route", "<sip:127.0.0.1:#{port};lr>")
+
+      send_packet(ctx.peer, response)
+      expect_packet(peer, "ACK", leg)
+
+      if leg == "selected" do
+        assert_receive {:sipper_call, _, {:connected, ^leg}}
+        :ok = Sipper.hangup(ctx.call)
+      end
+
+      {bye, _} = expect_packet(peer, "BYE", leg)
+
+      send_packet(
+        peer,
+        Message.response(bye, 407, "Proxy Authentication Required", [
+          {"Proxy-Authenticate",
+           ~s(Digest realm="lab", nonce="abc", algorithm=SHA-256, qop="auth")}
+        ])
+      )
+
+      assert_quiet(peer)
+
+      if leg == "selected" do
+        assert_receive {:sipper_call, _,
+                        {:ended, :local, {:failed, %{kind: :auth_scope, status: 407}}}},
+                       500
+      else
+        refute_received {:sipper_call, _, {:ended, _, _}}
+      end
+
+      :gen_udp.close(edge)
+    end
   end
 
   @tag :retry_commit

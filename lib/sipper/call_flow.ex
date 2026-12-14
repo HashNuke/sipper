@@ -2325,14 +2325,22 @@ defmodule Sipper.CallFlow do
   def transport_cleanup(:bye, error), do: {:unconfirmed, error}
   def transport_cleanup(_, _), do: :no_request
 
+  @spec cleanup_options(t()) :: keyword()
+  defp cleanup_options(state) do
+    destination = state.candidates |> List.first() |> candidate_destination()
+
+    [
+      authorized_hop: {state.opts[:route_service], destination},
+      tls_route: state.opts[:tls_route],
+      credential_holder: state.opts[:credential_holder],
+      auth_profile: state.opts[:auth_profile],
+      credentials: state.opts[:credentials]
+    ]
+  end
+
   @spec private_bye(t(), Dialog.t()) :: t()
   defp private_bye(state, dialog) do
-    case Endpoint.managed_bye(state.endpoint, dialog,
-           tls_route: state.opts[:tls_route],
-           credential_holder: state.opts[:credential_holder],
-           auth_profile: state.opts[:auth_profile],
-           credentials: state.opts[:credentials]
-         ) do
+    case Endpoint.managed_bye(state.endpoint, dialog, cleanup_options(state)) do
       {:ok, ref} ->
         put_in(state.pending[ref], %{kind: :fork_bye, leg: dialog.remote_tag, auth: :unchallenged})
 
@@ -2773,12 +2781,7 @@ defmodule Sipper.CallFlow do
   defp send_bye(state, cause) do
     state = emit_ending(state, cause)
 
-    case Endpoint.managed_bye(state.endpoint, state.dialog,
-           tls_route: state.opts[:tls_route],
-           credential_holder: state.opts[:credential_holder],
-           auth_profile: state.opts[:auth_profile],
-           credentials: state.opts[:credentials]
-         ) do
+    case Endpoint.managed_bye(state.endpoint, state.dialog, cleanup_options(state)) do
       {:ok, ref} ->
         state = %{state | phase: :ending, cancel_cause: cause}
 

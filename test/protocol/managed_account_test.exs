@@ -1312,6 +1312,17 @@ defmodule Sipper.Protocol.ManagedAccountTest do
                    2_000
   end
 
+  @tag :cleanup_scope
+  test "a managed endpoint checks the bind before sending REGISTER to a different address family" do
+    {:ok, ua} = Sipper.start_link(account: [aor: "sip:600@127.0.0.1", profile: :loopback_lab])
+    endpoint = :sys.get_state(ua).endpoint
+
+    assert {:error, :unreachable_bind} =
+             Sipper.Endpoint.request(endpoint, "REGISTER", "sip:[::1]:5099", [])
+
+    :ok = Sipper.close(ua)
+  end
+
   @tag :peer_policy
   test "the lab profile requires a loopback bind and a recognized profile name" do
     for {profile, bind} <- [{:loopback_lab, {0, 0, 0, 0}}, {:unknown, {127, 0, 0, 1}}] do

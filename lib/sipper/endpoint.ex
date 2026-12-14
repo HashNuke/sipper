@@ -593,15 +593,12 @@ defmodule Sipper.Endpoint do
   end
 
   def handle_call({:bye, dialog, opts, pid}, _from, state) do
-    scoped = match?({:ok, _, _}, SecureRoute.plan(dialog, opts[:tls_route], true))
-
-    opts =
-      Keyword.put(opts, :credentials, SecureRoute.cleanup_credentials(scoped, opts[:credentials]))
-
     with {:ok, dialog, route} <-
            SecureRoute.resolve(dialog, opts[:tls_route], false, opts[:commit_before]),
          opts = Keyword.merge(opts, route),
-         {:ok, destination} <- destination(state, Dialog.routing(dialog).destination, opts) do
+         next = Dialog.routing(dialog).destination,
+         {:ok, destination} <- destination(state, next, opts) do
+      opts = cleanup_options(opts, dialog, next, destination)
       request = Dialog.request(dialog, "BYE", body: opts[:body])
       {reply, state} = send_bye(state, request, opts, pid, destination, dialog)
       {:reply, reply, state}
@@ -677,7 +674,8 @@ defmodule Sipper.Endpoint do
   def handle_cast({:prepare_invite, ref, target, opts, flow}, state) do
     with true <- Process.alive?(flow) and Sipper.Call.may_send?(opts[:stop_ref], :accept),
          :ok <- check_write(opts[:commit_before]),
-         {:ok, destination} <- destination(state, target, opts) do
+         {:ok, destination} <- destination(state, target, opts),
+         :ok <- check_destination(state, destination) do
       if Map.has_key?(state.conns, conn_key(state, destination, opts)) do
         send(flow, {:sipper, ref, :stream_ready})
         {:noreply, state}
@@ -931,12 +929,27 @@ defmodule Sipper.Endpoint do
 
   @spec message_destination(t(), Sipper.Message.t(), keyword()) ::
           {:ok, {:inet.ip_address(), :inet.port_number()}} | {:error, atom()}
+  @spec check_destination(t(), {:inet.ip_address(), :inet.port_number()}) ::
+          :ok | {:error, :unreachable_bind}
+  defp check_destination(%{handler: {:managed, _}, ip: bind}, {ip, _}) do
+    if Sipper.Account.bind_allows?(bind, ip), do: :ok, else: {:error, :unreachable_bind}
+  end
+
+  defp check_destination(_, _), do: :ok
+
   @spec ensure_transport(t(), {:inet.ip_address(), :inet.port_number()}, keyword()) ::
           {:ok, t()} | {:error, term()} | {:dial, {:inet.ip_address(), :inet.port_number()}}
-  defp ensure_transport(%__MODULE__{transport: :udp} = state, _destination, _opts),
+  defp ensure_transport(state, destination, opts) do
+    with :ok <- check_destination(state, destination),
+         do: open_transport(state, destination, opts)
+  end
+
+  @spec open_transport(t(), {:inet.ip_address(), :inet.port_number()}, keyword()) ::
+          {:ok, t()} | {:error, term()} | {:dial, {:inet.ip_address(), :inet.port_number()}}
+  defp open_transport(%__MODULE__{transport: :udp} = state, _destination, _opts),
     do: {:ok, state}
 
-  defp ensure_transport(%__MODULE__{transport: :tls} = state, destination, opts) do
+  defp open_transport(%__MODULE__{transport: :tls} = state, destination, opts) do
     case Map.get(state.conns, conn_key(state, destination, opts)) do
       nil ->
         cond do
@@ -951,7 +964,7 @@ defmodule Sipper.Endpoint do
     end
   end
 
-  defp ensure_transport(%__MODULE__{transport: :tcp} = state, {ip, port} = destination, opts) do
+  defp open_transport(%__MODULE__{transport: :tcp} = state, {ip, port} = destination, opts) do
     case Map.get(state.conns, destination) do
       nil ->
         connect_unprepared(state, ip, port, opts)
@@ -1332,6 +1345,38 @@ defmodule Sipper.Endpoint do
     else
       {:error, reason} -> {{:error, reason}, state}
     end
+  end
+
+  @typep hop ::
+           {Sipper.Credential.service_key() | nil,
+            {:inet.ip_address(), :inet.port_number()} | nil}
+
+  @doc false
+  @spec cleanup_hop?(hop(), hop()) :: boolean()
+  def cleanup_hop?({service, initial}, {service, current}), do: initial === current
+  def cleanup_hop?(_, _), do: false
+
+  @spec cleanup_options(
+          keyword(),
+          Dialog.t(),
+          binary(),
+          {:inet.ip_address(), :inet.port_number()}
+        ) ::
+          keyword()
+  defp cleanup_options(opts, dialog, next, destination) do
+    scoped =
+      cond do
+        opts[:tls_route] ->
+          match?({:ok, _, _}, SecureRoute.plan(dialog, opts[:tls_route], true))
+
+        opts[:authorized_hop] ->
+          cleanup_hop?(opts[:authorized_hop], {Sipper.Account.service_key(next), destination})
+
+        true ->
+          true
+      end
+
+    Keyword.put(opts, :credentials, SecureRoute.cleanup_credentials(scoped, opts[:credentials]))
   end
 
   @spec send_bye(
