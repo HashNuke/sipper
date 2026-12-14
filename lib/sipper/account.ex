@@ -1495,7 +1495,9 @@ defmodule Sipper.Account do
             do: {:removal_unconfirmed, Error.new(:ua_down, :remove)},
             else: {:failed, Error.new(:ua_down, :register)}
 
-        send(record.owner, {:sipper_registration, record.binding, {:ended, cause}})
+        unless record.expired,
+          do: send(record.owner, {:sipper_registration, record.binding, {:ended, cause}})
+
         release_binding(state, record, true)
     end
   end
@@ -2747,10 +2749,12 @@ defmodule Sipper.Account do
     Process.exit(record.flow, :kill)
     error = Error.new(:timer_f, :remove)
 
-    send(
-      record.owner,
-      {:sipper_registration, record.binding, {:ended, {:removal_unconfirmed, error}}}
-    )
+    unless record.expired,
+      do:
+        send(
+          record.owner,
+          {:sipper_registration, record.binding, {:ended, {:removal_unconfirmed, error}}}
+        )
 
     :ok
   end
@@ -2778,12 +2782,24 @@ defmodule Sipper.Account do
 
   @spec relay_binding(t(), map(), term()) :: t()
   defp relay_binding(state, record, {:ended, cause} = event) do
-    send(record.owner, {:sipper_registration, record.binding, event})
+    unless record.expired, do: send(record.owner, {:sipper_registration, record.binding, event})
     BindingFlow.command(record.flow, record.channel, :retire)
     release_binding(state, record, match?({:removal_unconfirmed, _}, cause))
   end
 
   defp relay_binding(state, %{phase: :removing}, _), do: state
+
+  defp relay_binding(state, record, {:expired, pending}) do
+    send(record.owner, {:sipper_registration, record.binding, {:lost, :expired}})
+    send(record.owner, {:sipper_registration, record.binding, {:ended, :expired}})
+
+    if pending do
+      begin_removal(state, %{record | expired: true})
+    else
+      BindingFlow.command(record.flow, record.channel, :retire)
+      release_binding(state, record, false)
+    end
+  end
 
   defp relay_binding(state, record, event) do
     send(record.owner, {:sipper_registration, record.binding, event})
@@ -2801,13 +2817,19 @@ defmodule Sipper.Account do
     :atomics.put(record.stop_ref, 1, 1)
     ref = record.binding.ref
     timer = :erlang.start_timer(65_000, self(), {:binding_cutoff, ref})
-    send(record.owner, {:sipper_registration, record.binding, {:ending, :remove}})
+
+    unless record.expired,
+      do: send(record.owner, {:sipper_registration, record.binding, {:ending, :remove}})
+
     BindingFlow.command(record.flow, record.channel, :unregister)
     put_in(state.bindings[ref], %{record | phase: :removing, timer: timer})
   end
 
   @spec binding_intent(t(), map(), :remove | :register) ::
           {:reply, :ok | {:error, Error.t()}, t()}
+  defp binding_intent(state, %{expired: true}, stage),
+    do: {:reply, {:error, Error.new(:stale_handle, stage)}, state}
+
   defp binding_intent(state, record, :remove), do: {:reply, :ok, begin_removal(state, record)}
 
   defp binding_intent(
@@ -2905,6 +2927,7 @@ defmodule Sipper.Account do
           monitor: monitor,
           channel: config.channel,
           owner_monitor: Process.monitor(owner),
+          expired: false,
           stop_ref: config.stop_ref,
           timer: nil,
           phase: :registering,

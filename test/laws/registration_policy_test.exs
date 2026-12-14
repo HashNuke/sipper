@@ -42,6 +42,32 @@ defmodule Sipper.Laws.RegistrationPolicyTest do
   # Input domain: any non-negative Min-Expires value. Expected result: a
   # removal request (expiry 0) is never retried as a positive registration.
   laws "registration retry policy" do
+    law(stale_generation(live, pending),
+      ensures: RegistrationPolicy.renew?(false, live, pending) == false,
+      proof: ~LEAN"""
+      simp [«stale_generation:ensures/2», Elixir.Sipper.RegistrationPolicy.«renew?/3»]
+      """
+    )
+
+    law(expired_grant(now),
+      requires: is_integer(now),
+      ensures: RegistrationPolicy.live?(now, now) == false,
+      proof: ~LEAN"""
+      cases now <;> simp [«expired_grant:requires/1», Erlang.erlang.«is_integer/1», Lynx.Term.true,Lynx.Term.false] at requires
+      simp [«expired_grant:ensures/1», Elixir.Sipper.RegistrationPolicy.«live?/2»]
+      """
+    )
+
+    law(capped_backoff(count),
+      requires: is_integer(count) and count >= 5,
+      ensures: RegistrationPolicy.backoff(count) == 16,
+      proof: ~LEAN"""
+      cases count <;> simp [«capped_backoff:requires/1», Erlang.erlang.«is_integer/1», Lynx.Term.true,Lynx.Term.false,Lynx.Except.andAlso] at requires
+      simp [«capped_backoff:ensures/1», Elixir.Sipper.RegistrationPolicy.«backoff/1»]
+      all_goals split <;> simp_all <;> omega
+      """
+    )
+
     law(wait_before_removal(possible),
       ensures: RegistrationPolicy.retirement(true, possible) == :wait,
       proof: ~LEAN"""

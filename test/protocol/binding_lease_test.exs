@@ -1,0 +1,133 @@
+defmodule Sipper.Protocol.BindingLeaseTest do
+  use ExUnit.Case, async: false
+  alias Sipper.{Error, Message}
+  alias Sipper.TestLoopbackPeer, as: Peer
+
+  setup ctx do
+    owner = self()
+
+    peer =
+      Peer.start(fn req ->
+        send(owner, {:request, req, System.monotonic_time(:millisecond)})
+        nil
+      end)
+
+    {:ok, ua} =
+      Sipper.start_link(
+        account: [aor: "sip:600@127.0.0.1", registrar: "sip:127.0.0.1:#{peer.port}"]
+      )
+
+    {:ok, b} = Sipper.register(ua, refresh: ctx[:refresh] || :manual)
+    assert_receive {:request, req, start}, 500
+    %{peer: peer, ua: ua, b: b, req: req, start: start}
+  end
+
+  @tag refresh: :auto
+  test "automatic renewal uses half the grant from transmission", ctx do
+    Process.sleep(350)
+    grant(ctx, ctx.req, "2")
+    assert_receive {:sipper_registration, _, {:registered, _}}, 500
+    assert_receive {:request, _, sent}, 1200
+    assert_in_delta sent - ctx.start, 1000, 190
+  end
+
+  @tag refresh: :auto
+  test "a maximum grant can be scheduled", ctx do
+    grant(ctx, ctx.req, "4294967295")
+    assert_receive {:sipper_registration, _, {:registered, _}}, 500
+    refute_receive {:sipper_registration, _, {:ended, _}}, 150
+    assert Process.alive?(ctx.b.flow)
+  end
+
+  test "registration cannot activate an already expired grant", ctx do
+    Process.sleep(1050)
+    grant(ctx, ctx.req, "1")
+    assert_receive {:sipper_registration, _, event}, 500
+    assert {:ended, {:failed, %Error{kind: :invalid_expiry}}} = event
+  end
+
+  test "an old expiry cannot end a newer grant", ctx do
+    grant(ctx, ctx.req, "1")
+    assert_receive {:sipper_registration, _, {:registered, _}}, 500
+    :ok = Sipper.refresh(ctx.b)
+    assert_receive {:request, req, _}, 500
+    grant(ctx, req, "3")
+    assert_receive {:sipper_registration, _, {:refreshed, _}}, 500
+    refute_receive {:sipper_registration, _, {:lost, _}}, 1200
+  end
+
+  test "pending refresh holds the expired key and removes a late grant privately", ctx do
+    grant(ctx, ctx.req, "1")
+    assert_receive {:sipper_registration, _, {:registered, _}}, 500
+    :ok = Sipper.refresh(ctx.b)
+    assert_receive {:request, req, _}, 500
+    assert_receive {:sipper_registration, _, {:lost, :expired}}, 1500
+    assert_receive {:sipper_registration, _, {:ended, :expired}}, 500
+    assert {:error, %Error{kind: :busy}} = Sipper.register(ctx.ua)
+    grant(ctx, req, "60")
+    expected = "3 REGISTER"
+    zero = receive_zero(expected)
+    assert Message.get(zero, "Expires") == "0"
+    assert Message.cseq(zero) == {3, "REGISTER"}
+    grant(ctx, zero, "0")
+    assert :ok = Sipper.close(ctx.ua, 500)
+    refute_received {:sipper_registration, _, _}
+  end
+
+  test "refresh absence immediately loses the binding", ctx do
+    grant(ctx, ctx.req, "60")
+    assert_receive {:sipper_registration, _, {:registered, _}}, 500
+    :ok = Sipper.refresh(ctx.b)
+    assert_receive {:request, req, _}, 500
+    grant(ctx, req, "0")
+    assert_receive {:sipper_registration, _, {:lost, :binding_missing}}, 500
+
+    assert_receive {:sipper_registration, _, {:ended, {:failed, %Error{kind: :binding_missing}}}},
+                   500
+  end
+
+  for status <- [403, 503] do
+    @tag status: status
+    test "refresh failure #{status} preserves only the previous deadline", ctx do
+      grant(ctx, ctx.req, "1")
+      assert_receive {:sipper_registration, _, {:registered, info}}, 500
+      :ok = Sipper.refresh(ctx.b)
+      assert_receive {:request, req, _}, 500
+      Peer.send_message(ctx.peer, Message.response(req, ctx.status, "Failure"))
+      assert_receive {:sipper_registration, _, {:refresh_failed, _, snapshot}}, 500
+      assert snapshot.expires_at_ms == info.expires_at_ms
+      assert_receive {:sipper_registration, _, {:lost, :expired}}, 1500
+      assert_receive {:sipper_registration, _, {:ended, :expired}}, 500
+    end
+  end
+
+  @tag refresh: :auto
+  test "automatic retry honors Retry-After within the old grant", ctx do
+    grant(ctx, ctx.req, "6")
+    assert_receive {:sipper_registration, _, {:registered, _}}, 500
+    assert_receive {:request, req, _}, 3500
+    Peer.send_message(ctx.peer, Message.response(req, 503, "Busy", [{"Retry-After", "2"}]))
+    assert_receive {:sipper_registration, _, {:refresh_failed, %{retry_after: 2}, _}}, 500
+    refute_receive {:request, _, _}, 1700
+    assert_receive {:request, retry, _}, 700
+    grant(ctx, retry, "6")
+    assert_receive {:sipper_registration, _, {:refreshed, _}}, 500
+  end
+
+  @spec receive_zero(binary()) :: Message.t()
+  defp receive_zero(expected) do
+    assert_receive {:request, req, _}, 500
+    if Message.get(req, "CSeq") == expected, do: req, else: receive_zero(expected)
+  end
+
+  @spec grant(map(), Message.t(), binary()) :: :ok
+  defp grant(ctx, req, expires) do
+    Peer.send_message(
+      ctx.peer,
+      Message.response(req, 200, "OK", [
+        {"Contact", Message.get(req, "Contact")},
+        {"Expires", expires}
+      ])
+    )
+  end
+end

@@ -16,6 +16,8 @@ defmodule Sipper.BindingFlow do
           expires_at: integer() | nil,
           grant: non_neg_integer() | nil,
           generation: reference(),
+          expiry_timer: reference() | nil,
+          renew_timer: reference() | nil,
           failures: non_neg_integer()
         }
 
@@ -132,20 +134,48 @@ defmodule Sipper.BindingFlow do
   end
 
   def handle_info({:sipper, ref, event}, state) do
+    state = expire_due(state)
+
     case Map.fetch(state.pending, ref) do
       :error -> {:noreply, state}
       {:ok, pending} -> {:noreply, handle_event(ref, pending, event, state)}
     end
   end
 
-  def handle_info({:refresh, flow_id, generation}, state) do
-    case Enum.find(state.flows, &(&1.id == flow_id and &1.generation == generation)) do
-      nil -> {:noreply, state}
-      flow -> {:noreply, refresh_flow(state, flow)}
-    end
+  def handle_info({:timeout, timer, {:lease, kind, id, generation}}, state) do
+    state = expire_due(state)
+    flow = Enum.find(state.flows, &(&1.id == id))
+    {:noreply, lease_timer(state, flow, kind, generation, timer)}
   end
 
   def handle_info(_message, state), do: {:noreply, state}
+
+  @spec lease_timer(t(), flow() | nil, atom(), reference(), reference()) :: t()
+  defp lease_timer(state, %{renew_timer: timer} = flow, :renew, generation, timer) do
+    current = flow.generation == generation and not stopped?(state)
+    busy = Enum.any?(state.pending, fn {_, p} -> p.flow_id == flow.id end)
+    live = is_integer(flow.expires_at) and RegistrationPolicy.live?(now(), flow.expires_at)
+    if RegistrationPolicy.renew?(current, live, busy), do: refresh_flow(state, flow), else: state
+  end
+
+  defp lease_timer(state, _, _, _, _), do: state
+
+  @spec expire_due(t()) :: t()
+  defp expire_due(%{outbound: nil, flows: [%{expires_at: deadline} = flow]} = state)
+       when is_integer(deadline) do
+    if stopped?(state) or RegistrationPolicy.live?(now(), deadline) do
+      state
+    else
+      :atomics.put(state.stop_ref, 1, 1)
+      flow = %{flow | grant: nil, expires_at: nil, generation: make_ref()}
+      emit(%{state | flows: [flow]}, {:expired, map_size(state.pending) > 0})
+    end
+  end
+
+  defp expire_due(state), do: state
+
+  @spec now() :: integer()
+  defp now, do: System.monotonic_time(:millisecond)
 
   @spec stopped?(t()) :: boolean()
   defp stopped?(state), do: :atomics.get(state.stop_ref, 1) == 1
@@ -212,6 +242,8 @@ defmodule Sipper.BindingFlow do
         uri: uri,
         destination: Map.fetch!(state.destinations, id),
         call_id: "#{unique_id()}@#{host(state.aor)}",
+        expiry_timer: nil,
+        renew_timer: nil,
         cseq: 0,
         state: :new,
         expires_at: nil,
@@ -228,6 +260,8 @@ defmodule Sipper.BindingFlow do
             uri: state.registrar,
             destination: Map.fetch!(state.destinations, 1),
             call_id: "#{unique_id()}@#{host(state.aor)}",
+            expiry_timer: nil,
+            renew_timer: nil,
             cseq: 0,
             state: :new,
             expires_at: nil,
@@ -259,9 +293,15 @@ defmodule Sipper.BindingFlow do
 
   @spec refresh_flow(t(), flow()) :: t()
   defp refresh_flow(state, flow) do
-    case send_register(state, flow, state.expires) do
-      {:ok, state, _ref} -> state
-      {:error, error, state} -> mark_failed(state, flow, error)
+    state = expire_due(state)
+
+    if stopped?(state) do
+      state
+    else
+      case send_register(state, flow, state.expires) do
+        {:ok, state, _ref} -> state
+        {:error, error, state} -> mark_failed(state, flow, error)
+      end
     end
   end
 
@@ -387,9 +427,15 @@ defmodule Sipper.BindingFlow do
         state
 
       true ->
-        error = Error.new(:sip_final, :register, status: response.status)
-        emit(state, {:ended, {:failed, error}})
-        state
+        delay =
+          if response.status == 503,
+            do: Sipper.Retry.delay_seconds(Message.get_all(response, "Retry-After"))
+
+        mark_failed(
+          state,
+          flow,
+          Error.new(:sip_final, :register, status: response.status, retry_after: delay)
+        )
     end
   end
 
@@ -410,21 +456,45 @@ defmodule Sipper.BindingFlow do
       :unconfirmed ->
         finish_removal(state, Error.new(:protocol, :remove))
 
+      :binding_missing when flow.grant != nil ->
+        emit(state, {:lost, :binding_missing})
+        emit(state, {:ended, {:failed, Error.new(:binding_missing, :register)}})
+
       error when is_atom(error) ->
-        emit(state, {:ended, {:failed, Error.new(error, :register)}})
+        mark_failed(state, flow, Error.new(error, :register))
 
       {:grant, expires} ->
-        flow = %{
-          flow
-          | state: :registered,
-            expires_at: pending.sent_at + expires * 1_000,
-            grant: expires,
-            failures: 0,
-            generation: make_ref()
-        }
+        deadline = pending.sent_at + expires * 1000
 
-        success(state, flow)
+        if RegistrationPolicy.live?(now(), deadline) do
+          activate(state, flow, deadline, expires)
+        else
+          mark_failed(state, flow, Error.new(:invalid_expiry, :register))
+        end
     end
+  end
+
+  @spec activate(t(), flow(), integer(), pos_integer()) :: t()
+  defp activate(state, flow, deadline, expires) do
+    if flow.expiry_timer, do: Process.cancel_timer(flow.expiry_timer)
+    if flow.renew_timer, do: Process.cancel_timer(flow.renew_timer)
+    generation = make_ref()
+
+    timer =
+      :erlang.start_timer(deadline, self(), {:lease, :expire, flow.id, generation}, abs: true)
+
+    flow = %{
+      flow
+      | state: :registered,
+        expires_at: deadline,
+        grant: expires,
+        failures: 0,
+        generation: generation,
+        expiry_timer: timer,
+        renew_timer: nil
+    }
+
+    success(state, flow)
   end
 
   @spec success(t(), flow()) :: t()
@@ -434,8 +504,10 @@ defmodule Sipper.BindingFlow do
 
     event = if state.generation == 1, do: {:registered, info}, else: {:refreshed, info}
     state = emit(state, event)
-    if state.refresh == :auto and flow.grant > 0, do: schedule_refresh(state, flow, flow.grant)
-    state
+
+    if state.refresh == :auto,
+      do: schedule_refresh(state, flow, flow.expires_at - flow.grant * 500),
+      else: state
   end
 
   @spec retry_min_expires(t(), flow(), Message.t(), map()) :: t()
@@ -456,7 +528,7 @@ defmodule Sipper.BindingFlow do
 
   @spec mark_failed(t(), flow(), Error.t()) :: t()
   defp mark_failed(state, flow, error) do
-    flow = %{flow | state: :failed, failures: flow.failures + 1, generation: make_ref()}
+    flow = %{flow | state: :failed, failures: flow.failures + 1}
     state = %{state | flows: replace_flow(state.flows, flow)}
 
     case RegistrationPolicy.failure(
@@ -465,15 +537,33 @@ defmodule Sipper.BindingFlow do
          ) do
       :end -> emit(state, {:ended, {:failed, error}})
       :wait -> state
-      :refresh_failed -> emit(state, {:refresh_failed, error, info(state, flow)})
+      :refresh_failed -> refresh_failure(state, flow, error)
     end
   end
 
-  @spec schedule_refresh(t(), flow(), pos_integer()) :: t()
-  defp schedule_refresh(state, flow, expires) do
-    delay = max(div(expires * 1_000, 2), 10)
-    Process.send_after(self(), {:refresh, flow.id, flow.generation}, delay)
-    state
+  @spec refresh_failure(t(), flow(), Error.t()) :: t()
+  defp refresh_failure(state, flow, error) do
+    emit(state, {:refresh_failed, error, info(state, flow)})
+    transient = error.kind in [:transport, :timer_f] or error.status == 503
+
+    if transient and state.refresh == :auto and is_nil(state.outbound) do
+      delay = max(RegistrationPolicy.backoff(flow.failures), error.retry_after || 0)
+      schedule_refresh(state, flow, now() + delay * 1000)
+    else
+      state
+    end
+  end
+
+  @spec schedule_refresh(t(), flow(), integer()) :: t()
+  defp schedule_refresh(state, flow, at) do
+    if at < flow.expires_at do
+      timer =
+        :erlang.start_timer(at, self(), {:lease, :renew, flow.id, flow.generation}, abs: true)
+
+      %{state | flows: replace_flow(state.flows, %{flow | renew_timer: timer})}
+    else
+      state
+    end
   end
 
   @spec info(t(), flow() | nil) :: map()

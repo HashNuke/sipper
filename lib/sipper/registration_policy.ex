@@ -4,6 +4,23 @@ defmodule Sipper.RegistrationPolicy do
   """
 
   @doc false
+  @spec live?(integer(), integer()) :: boolean()
+  def live?(now, deadline), do: now < deadline
+
+  @doc false
+  @spec renew?(boolean(), boolean(), boolean()) :: boolean()
+  def renew?(true, true, false), do: true
+  def renew?(_, _, _), do: false
+
+  @doc false
+  @spec backoff(pos_integer()) :: 1 | 2 | 4 | 8 | 16
+  def backoff(1), do: 1
+  def backoff(2), do: 2
+  def backoff(3), do: 4
+  def backoff(4), do: 8
+  def backoff(_), do: 16
+
+  @doc false
   @spec retirement(boolean(), boolean()) :: :wait | :remove | :cancel
   def retirement(true, _), do: :wait
   def retirement(false, true), do: :remove

@@ -552,6 +552,31 @@ defmodule Sipper.Integration.AsteriskManagedTest do
     assert_received {:sipper_registration, ^b, {:ended, :removed}}
   end
 
+  test "automatic renewal replaces the Asterisk grant before expiry" do
+    env = env()
+    {:ok, ua} = Sipper.start_link(account: account(env))
+    {:ok, b} = Sipper.register(ua, expires: 5, refresh: :auto)
+    assert_receive {:sipper_registration, ^b, {:registered, initial}}, 3000
+    assert_receive {:sipper_registration, ^b, {:refreshed, next}}, 4000
+    assert next.generation == initial.generation + 1
+    assert next.expires_at_ms > initial.expires_at_ms
+    assert System.monotonic_time(:millisecond) < initial.expires_at_ms
+    assert :ok = Sipper.close(ua, 3000)
+    assert_received {:sipper_registration, ^b, {:ended, :removed}}
+  end
+
+  test "an unrenewed Asterisk grant expires with a single loss and terminal event" do
+    env = env()
+    {:ok, ua} = Sipper.start_link(account: account(env))
+    {:ok, b} = Sipper.register(ua, expires: 3)
+    assert_receive {:sipper_registration, ^b, {:registered, initial}}, 3000
+    assert_receive {:sipper_registration, ^b, {:lost, :expired}}, 4000
+    assert System.monotonic_time(:millisecond) >= initial.expires_at_ms
+    assert_receive {:sipper_registration, ^b, {:ended, :expired}}, 500
+    assert :ok = Sipper.close(ua, 1000)
+    refute_received {:sipper_registration, ^b, _}
+  end
+
   test "managed registration grants and removes a contact" do
     env = env()
     {:ok, ua} = Sipper.start_link(account: account(env))
