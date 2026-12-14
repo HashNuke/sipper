@@ -448,6 +448,126 @@ defmodule Sipper.Protocol.SessionRefreshTimersTest do
     end
   end
 
+  @tag :dialog_ack
+  test "a failed re-INVITE 422 ACK ends the operation before retry", ctx do
+    {:ok, call} = Sipper.call(ctx.ua, ctx.uri, offer: "opaque", session_timer: [interval: 120])
+    {inv, src} = packet(ctx)
+    wire(ctx, src, success(ctx, inv, [{"Session-Expires", "120;refresher=uas"}]))
+    assert {%{method: "ACK"}, _} = packet(ctx)
+    assert_receive {:sipper_call, ^call, {:session, :remote, 120, _}}, 500
+    {:ok, _} = Sipper.reoffer(call, "next")
+    {request, _} = packet(ctx)
+    ep = :sys.get_state(ctx.ua).endpoint
+    socket = :sys.get_state(ep).socket
+    {:ok, port} = :inet.port(ctx.s)
+    failure = Message.response(request, 422, "Interval Too Small", [{"Min-SE", "150"}])
+    :sys.suspend(ep)
+
+    try do
+      send(ep, {:udp, socket, @ip, port, IO.iodata_to_binary(Message.encode(failure))})
+      :gen_udp.close(socket)
+    after
+      :sys.resume(ep)
+    end
+
+    assert_receive {:sipper_call, ^call,
+                    {:ended, {:failed, %Error{kind: :transport}},
+                     {:unconfirmed, %Error{kind: :ack_failed}}}},
+                   500
+  end
+
+  for method <- ["UPDATE", "INVITE"], outcome <- [:success, :exhausted] do
+    @tag dialog_retry: true, method: method, outcome: outcome
+    test "#{method} retries 422 with both tags and one application exchange until #{outcome}",
+         ctx do
+      {:ok, call} =
+        Sipper.call(ctx.ua, ctx.uri,
+          offer: "opaque",
+          update: true,
+          session_timer: [interval: 120]
+        )
+
+      {inv, src} = packet(ctx)
+
+      wire(
+        ctx,
+        src,
+        success(ctx, inv, [{"Allow", "UPDATE, INVITE"}, {"Session-Expires", "120;refresher=uas"}])
+      )
+
+      assert {%{method: "ACK"}, _} = packet(ctx)
+      assert_receive {:sipper_call, ^call, {:session, :remote, 120, _}}, 500
+      old = :sys.get_state(call.flow).session
+
+      {:ok, x} =
+        if ctx.method == "UPDATE",
+          do: Sipper.update(call, "a", offer: "next"),
+          else: Sipper.reoffer(call, "next")
+
+      {first, _} = packet(ctx)
+
+      last =
+        Enum.reduce([150, 180], first, fn min, req ->
+          reject_interval(ctx, src, req, min)
+          {retry, _} = packet(ctx)
+          assert Message.top_via_branch(req) != Message.top_via_branch(retry)
+          assert Message.cseq(retry) == {elem(Message.cseq(req), 0) + 1, ctx.method}
+          assert Message.get(retry, "Session-Expires") == "#{min};refresher=uas"
+          assert Message.get(retry, "Min-SE") == "#{min}"
+          assert Message.from_tag(retry) == Message.from_tag(first)
+          assert Message.to_tag(retry) == "a"
+          assert Message.call_id(retry) == Message.call_id(first)
+          assert retry.body == "next"
+          assert :sys.get_state(call.flow).session == old
+          refute_received {:sipper_call, ^call, {:change, _, ^x, _}}
+          retry
+        end)
+
+      if ctx.outcome == :success do
+        final =
+          Message.response(last, 200, "OK", [
+            {"Contact", "<#{ctx.uri}>"},
+            {"Session-Expires", "180;refresher=uac"}
+          ])
+          |> Message.set_body("answer2", "application/sdp")
+
+        wire(ctx, src, final)
+        if ctx.method == "INVITE", do: assert({%{method: "ACK"}, _} = packet(ctx))
+        assert_receive {:sipper_call, ^call, {:change, "a", ^x, :committed}}, 500
+        assert_receive {:sipper_call, ^call, {:session, :local, 180, _}}, 500
+      else
+        reject_interval(ctx, src, last, 210)
+
+        assert_receive {:sipper_call, ^call,
+                        {:change, "a", ^x, {:failed, %Error{kind: :interval_refused}}}},
+                       500
+
+        assert :sys.get_state(call.flow).session == old
+      end
+
+      {:ok, _} = Sipper.update(call, "a", offer: :none)
+      {next, _} = packet(ctx)
+      assert Message.cseq(next) == {5, "UPDATE"}
+      assert Message.get(next, "Min-SE") == if(ctx.outcome == :success, do: "180", else: "210")
+    end
+  end
+
+  @spec reject_interval(map(), :inet.port_number(), Message.t(), pos_integer()) :: :ok
+  defp reject_interval(ctx, src, request, min) do
+    wire(
+      ctx,
+      src,
+      Message.response(request, 422, "Interval Too Small", [{"Min-SE", Integer.to_string(min)}])
+    )
+
+    if request.method == "INVITE" do
+      assert {%{method: "ACK"} = ack, _} = packet(ctx)
+      assert Message.top_via_branch(request) == Message.top_via_branch(ack)
+    end
+
+    :ok
+  end
+
   @spec packet(map()) :: {Message.t(), :inet.port_number()}
   defp packet(ctx) do
     assert {:ok, {@ip, src, raw}} = :gen_udp.recv(ctx.s, 0, 1000)

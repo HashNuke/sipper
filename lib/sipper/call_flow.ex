@@ -75,6 +75,7 @@ defmodule Sipper.CallFlow do
            required(:exchange) => reference(),
            optional(:cleanup) => cleanup(),
            optional(:refused_timer) => true,
+           optional(:session_floor) => non_neg_integer(),
            optional(:answer_failure) => {:unconfirmed, Error.t()},
            optional(:blocked_ack) => Error.t(),
            optional(:final_received) => integer(),
@@ -914,7 +915,7 @@ defmodule Sipper.CallFlow do
              glare_wait?(state.deadlines.glare_until),
          {mime, bytes} when is_binary(bytes) and bytes != "" <- CallContentType.offer(body, nil),
          true <- CallContentType.valid?(mime) do
-      submit_change(state, {mime, bytes})
+      submit_change(state, {mime, bytes}, %{})
     else
       true -> {:reply, {:error, Error.new(:busy, :negotiate)}, state}
       _ -> {:reply, {:error, Error.new(:invalid_option, :negotiate)}, state}
@@ -929,7 +930,7 @@ defmodule Sipper.CallFlow do
     with %{route: {:known, dialog}} = entry <- state.early[leg],
          :ok <- early_admission(state, leg, entry),
          {:ok, body} <- Sipper.Update.offer(opts) do
-      send_update(state, body, carry_sequence(state, dialog))
+      send_update(state, body, carry_sequence(state, dialog), %{})
     else
       :error -> {:reply, {:error, Error.new(:invalid_option, :update)}, state}
       :busy -> {:reply, {:error, Error.new(:busy, :update)}, state}
@@ -948,7 +949,7 @@ defmodule Sipper.CallFlow do
 
     with :ok <- Sipper.Update.admit(enabled, leg, state.dialog.remote_tag, busy),
          {:ok, body} <- Sipper.Update.offer(opts) do
-      send_update(state, body, state.dialog)
+      send_update(state, body, state.dialog, %{})
     else
       :error -> {:reply, {:error, Error.new(:invalid_option, :update)}, state}
       kind -> {:reply, {:error, Error.new(kind, :update)}, state}
@@ -1733,18 +1734,23 @@ defmodule Sipper.CallFlow do
   defp glare_wait?(deadline),
     do: OfferAnswer.glare_wait?(System.monotonic_time(:millisecond), deadline)
 
-  @spec submit_change(t(), OfferAnswer.description()) :: {:reply, result(), t()}
-  defp submit_change(state, body) do
-    case SecureRoute.resolve(state.dialog, state.opts[:tls_route], false, nil) do
-      {:ok, dialog, route} -> submit_routed_change(state, dialog, body, route)
+  @spec submit_change(t(), OfferAnswer.description(), map()) :: {:reply, result(), t()}
+  defp submit_change(state, body, operation) do
+    case SecureRoute.resolve(
+           state.dialog,
+           state.opts[:tls_route],
+           false,
+           operation[:write_deadline]
+         ) do
+      {:ok, dialog, route} -> submit_routed_change(state, dialog, body, route, operation)
       {:error, kind} -> {:reply, {:error, Error.new(kind, :negotiate)}, state}
     end
   end
 
-  @spec submit_routed_change(t(), Dialog.t(), OfferAnswer.description(), keyword()) ::
+  @spec submit_routed_change(t(), Dialog.t(), OfferAnswer.description(), keyword(), map()) ::
           {:reply, result(), t()}
-  defp submit_routed_change(state, dialog, {mime, bytes} = body, route) do
-    exchange = Sipper.Exchange.new()
+  defp submit_routed_change(state, dialog, {mime, bytes} = body, route, operation) do
+    exchange = Map.get_lazy(operation, :exchange, &Sipper.Exchange.new/0)
 
     request =
       Dialog.request(dialog, "INVITE", body: bytes, content_type: mime)
@@ -1764,7 +1770,7 @@ defmodule Sipper.CallFlow do
       prack_hop: cleanup_options(state)[:authorized_hop]
     }
 
-    case send_in_dialog(state, request, pending) do
+    case send_in_dialog(state, request, Map.merge(pending, operation)) do
       {:ok, next} -> {:reply, {:ok, exchange}, %{next | dialog: Dialog.advance(next.dialog)}}
       {:error, error} -> {:reply, {:error, error}, state}
     end
@@ -1775,11 +1781,17 @@ defmodule Sipper.CallFlow do
 
   defp timer_request(%{phase: :confirmed} = state, request, %{kind: kind} = pending)
        when kind in [:update, :reinvite] do
-    headers = Sipper.SessionTimer.in_dialog(state.session_timer, state.session, 0)
+    headers =
+      Sipper.SessionTimer.in_dialog(
+        state.session_timer,
+        state.session,
+        state.early[state.dialog.remote_tag][:session_floor] || 0
+      )
 
     request =
       Enum.reduce(headers, request, fn {name, value}, msg -> Message.add(msg, name, value) end)
 
+    pending = Map.put_new(pending, :write_deadline, state.session && state.session.expires_at)
     {request, Map.put(pending, :timer_request, request)}
   end
 
@@ -1819,6 +1831,7 @@ defmodule Sipper.CallFlow do
       reinvite: pending[:reinvite],
       update_leg: if(pending.kind == :update, do: pending.leg),
       update_dialog: pending[:update_dialog],
+      timer_receipt: Map.has_key?(pending, :timer_request),
       prack_dialog: pending[:prack_dialog],
       managed_dialog: pending.kind == :reinvite,
       tls_route: pending[:tls_route],
@@ -1878,11 +1891,11 @@ defmodule Sipper.CallFlow do
     outstanding or inbound_pending?(state, leg) or entry[:gap] != nil
   end
 
-  @spec send_update(t(), Sipper.Update.offer(), Dialog.t()) :: {:reply, result(), t()}
-  defp send_update(state, body, original) do
-    exchange = Sipper.Exchange.new()
+  @spec send_update(t(), Sipper.Update.offer(), Dialog.t(), map()) :: {:reply, result(), t()}
+  defp send_update(state, body, original, operation) do
+    exchange = Map.get_lazy(operation, :exchange, &Sipper.Exchange.new/0)
 
-    case SecureRoute.resolve(original, state.opts[:tls_route], false, nil) do
+    case SecureRoute.resolve(original, state.opts[:tls_route], false, operation[:write_deadline]) do
       {:ok, dialog, route} ->
         opts = if body == :none, do: [], else: decline_options(body)
 
@@ -1905,7 +1918,7 @@ defmodule Sipper.CallFlow do
           prack_hop: cleanup_options(state)[:authorized_hop]
         }
 
-        case send_in_dialog(state, request, pending) do
+        case send_in_dialog(state, request, Map.merge(pending, operation)) do
           {:ok, next} when state.phase == :calling ->
             advanced =
               put_in(
@@ -2260,6 +2273,17 @@ defmodule Sipper.CallFlow do
     else
       {:noreply, drop_pending(state, ref)}
     end
+  end
+
+  defp handle_transaction(
+         ref,
+         %{kind: :reinvite} = pending,
+         {:transport_error, :challenge_ack},
+         state
+       ) do
+    error = Error.new(:transport, :negotiate)
+    next = commit_failure(lose_dialog(state), pending, error, ref)
+    {:noreply, finish(next, {:failed, error}, {:unconfirmed, Error.new(:ack_failed, :ack)})}
   end
 
   defp handle_transaction(ref, %{kind: kind} = pending, {:transport_error, _}, state)
@@ -3854,6 +3878,26 @@ defmodule Sipper.CallFlow do
   defp handle_change_response(_, %{kind: :update}, %{status: status}, state) when status < 200,
     do: state
 
+  defp handle_change_response(
+         ref,
+         %{timer_request: request} = pending,
+         %{status: 422} = response,
+         state
+       ) do
+    leg = state.dialog.remote_tag
+    floor = Sipper.SessionTimer.dialog_floor(state.early[leg][:session_floor] || 0, response)
+    state = put_in(state.early[leg][:session_floor], floor)
+    count = pending[:timer_retries] || 0
+
+    case Sipper.SessionTimer.retry(request, response, count) do
+      {:ok, _} ->
+        retry_change(state, ref, pending, count + 1)
+
+      :error ->
+        commit_failure(state, pending, Error.new(:interval_refused, :session, status: 422), ref)
+    end
+  end
+
   defp handle_change_response(ref, pending, %{status: 491}, state) do
     wait_ms = Enum.random(210..400) * 10
     state = put_in(state.deadlines.glare_until, System.monotonic_time(:millisecond) + wait_ms)
@@ -3873,6 +3917,25 @@ defmodule Sipper.CallFlow do
       Error.new(kind, stage(pending.kind), status: response.status),
       ref
     )
+  end
+
+  @spec retry_change(t(), reference(), map(), 1..2) :: t()
+  defp retry_change(state, ref, pending, count) do
+    operation =
+      pending |> Map.take([:exchange, :write_deadline]) |> Map.put(:timer_retries, count)
+
+    current = drop_pending(state, ref)
+
+    result =
+      case pending.kind do
+        :reinvite -> submit_change(current, pending.body, operation)
+        :update -> send_update(current, pending.body, current.dialog, operation)
+      end
+
+    case result do
+      {:reply, {:ok, _}, next} -> next
+      {:reply, {:error, error}, next} -> commit_failure(next, pending, error, ref)
+    end
   end
 
   @spec record_difference(t(), map(), OfferAnswer.description() | nil) :: t()

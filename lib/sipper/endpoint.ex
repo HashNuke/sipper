@@ -2160,6 +2160,7 @@ defmodule Sipper.Endpoint do
       tls_route: opts[:tls_route],
       authorized_hop: opts[:prack_hop] || {opts[:route_service], destination},
       managed_dialog?: Keyword.get(opts, :managed_dialog, false),
+      timer_receipt?: opts[:timer_receipt] == true,
       notify_request?: Keyword.get(opts, :notify_request, false)
     }
 
@@ -3084,32 +3085,13 @@ defmodule Sipper.Endpoint do
   defp finish_response(
          state,
          key,
-         %{managed_invite?: true} = record,
+         record,
          %{status: status} = response,
          [{:deliver, _}, {:send_ack, _}] = effects
        )
-       when status in [401, 407, 422, 503] do
-    if status == 503 do
-      delay = Sipper.Retry.delay_seconds(Message.get_all(response, "Retry-After"))
-      if delay, do: send(record.pid, {:sipper, record.ref, {:suppress, delay}})
-    end
-
-    case acknowledge_challenge(state, record, effects) do
-      :ok ->
-        state = start_challenge_timer(state, key, record)
-        record = Map.fetch!(state.by_ref, record.ref)
-
-        if status in [401, 407] && record[:ring_seen] && record.auth && record.auth.retry_window do
-          wait_for_ring(state, record)
-        else
-          finish_response(state, key, record, response, [{:deliver, response}])
-        end
-
-      {:error, _} ->
-        # RFC 3261 §17.1.4. A failed ACK write ends the transaction.
-        {tx, effects} = Transaction.transport_error(record.tx, :challenge_ack)
-        apply_client_effects(state, key, %{record | tx: tx}, effects)
-    end
+       when (record.managed_invite? and status in [401, 407, 422, 503]) or
+              (record.reinvite != nil and status == 422) do
+    accept_challenge(state, key, record, response, effects)
   end
 
   defp finish_response(
@@ -3120,7 +3102,7 @@ defmodule Sipper.Endpoint do
          [{:deliver, _}] = effects
        )
        when status in 200..299 do
-    if record.notify_request? do
+    if record.timer_receipt? do
       send(
         pid,
         {:sipper, record.ref,
@@ -3143,6 +3125,31 @@ defmodule Sipper.Endpoint do
 
       :no_retry ->
         apply_client_effects(state, key, record, effects)
+    end
+  end
+
+  @spec accept_challenge(t(), term(), map(), Message.t(), [Transaction.effect()]) :: t()
+  defp accept_challenge(state, key, record, %{status: status} = response, effects) do
+    if status == 503 do
+      delay = Sipper.Retry.delay_seconds(Message.get_all(response, "Retry-After"))
+      if delay, do: send(record.pid, {:sipper, record.ref, {:suppress, delay}})
+    end
+
+    case acknowledge_challenge(state, record, effects) do
+      :ok ->
+        state = start_challenge_timer(state, key, record)
+        record = Map.fetch!(state.by_ref, record.ref)
+
+        if status in [401, 407] && record[:ring_seen] && record.auth && record.auth.retry_window do
+          wait_for_ring(state, record)
+        else
+          finish_response(state, key, record, response, [{:deliver, response}])
+        end
+
+      {:error, _} ->
+        # RFC 3261 §17.1.4. A failed ACK write ends the transaction.
+        {tx, effects} = Transaction.transport_error(record.tx, :challenge_ack)
+        apply_client_effects(state, key, %{record | tx: tx}, effects)
     end
   end
 

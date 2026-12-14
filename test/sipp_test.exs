@@ -18,7 +18,7 @@ defmodule Sipper.SIPp.RaceTest do
                   |> String.replace("40000", "40010")
 
   @tag :timer_retry
-  test "SIPp sees ACK then 422 retry and negotiates the remote refresher" do
+  test "SIPp sees ACK before initial and in-dialog 422 retries and switches refresher" do
     port = free_port()
     peer = start_sipp("uas_timer_422.xml", port)
 
@@ -33,9 +33,22 @@ defmodule Sipper.SIPp.RaceTest do
 
     assert_receive {:sipper_call, ^call, {:connected, "peer"}}, 1500
     assert_receive {:sipper_call, ^call, {:session, :remote, 120, _}}, 1000
+    {:ok, x} = Sipper.reoffer(call, @accepted_offer)
+    assert_receive {:sipper_call, ^call, {:change, "peer", ^x, :committed}}, 1500
+    assert_receive {:sipper_call, ^call, {:session, :local, 150, _}}, 1000
     :ok = Sipper.hangup(call)
     assert_receive {:sipper_call, ^call, {:ended, :local, {:bye, :confirmed, _}}}, 2000
     assert {0, _} = wait_sipp(peer, 2000)
+    # Both rejected INVITEs retain non-success ACK replay through Timer D.
+    endpoint = :sys.get_state(ua).endpoint
+
+    rejected =
+      for {key, %{tx: %{state: :completed, last_response: %{status: 422}}, timer_refs: %{d: _}}} <-
+            :sys.get_state(endpoint).transactions,
+          do: key
+
+    assert length(rejected) == 2
+    for key <- rejected, do: send(endpoint, {:timer, key, :d})
     :ok = Sipper.TestInviteTimers.expire_accepted(ua)
     :ok = Sipper.close(ua)
   end

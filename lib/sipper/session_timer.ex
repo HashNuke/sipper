@@ -90,6 +90,18 @@ defmodule Sipper.SessionTimer do
     ]
   end
 
+  # A valid higher minimum remains binding even if this operation
+  # has exhausted its retries (RFC 4028 §§7.3–7.4).
+  @spec learn(non_neg_integer(), non_neg_integer(), boolean()) :: non_neg_integer()
+  def learn(_, higher, true), do: higher
+  def learn(floor, _, false), do: floor
+
+  @spec dialog_floor(non_neg_integer(), Message.t()) :: non_neg_integer()
+  def dialog_floor(floor, response) do
+    minimum = seconds(Message.get_all(response, "Min-SE")) || 0
+    learn(floor, minimum, minimum >= 90 and minimum > floor)
+  end
+
   @spec retry?(0..2, pos_integer(), non_neg_integer()) :: boolean()
   def retry?(2, _, _), do: false
   def retry?(_, old, candidate), do: candidate > old

@@ -118,6 +118,24 @@ defmodule Sipper.Protocol.DeferredAckTest do
     refute_receive {:sipper, ^ref, _}, 60
   end
 
+  @tag :raw
+  test "an unmanaged UPDATE reports the final response first even with request notifications",
+       ctx do
+    %{peer: peer, invite: invite, client: client, ref: ref} = ctx
+    success(peer, invite, "a")
+    assert {:ok, {:response, response}} = Client.await_event(ref, 500)
+    assert {:ok, %{dialog: dialog}} = Client.ack(client, ref, response, body: "answer-a")
+    ack(peer, invite, "a")
+    {socket, _, source} = peer
+    update = Sipper.Dialog.request(dialog, "UPDATE")
+    {:ok, change} = Client.request_message(client, update, notify_request: true)
+    assert {:ok, {@ip, ^source, bytes}} = :gen_udp.recv(socket, 0, 500)
+    request = Message.parse!(bytes, framing: :datagram)
+    :ok = :gen_udp.send(socket, @ip, source, Message.encode(Message.response(request, 200, "OK")))
+    assert {:ok, {:response, %{status: 200}}} = Client.await_event(change, 500)
+    refute_receive {:sipper, ^change, _}, 60
+  end
+
   @spec success(peer(), Message.t(), binary()) :: :ok
   defp success({socket, port, source}, invite, tag) do
     response =

@@ -52,6 +52,13 @@ defmodule Sipper.Laws.SessionTimerTest do
       """
     )
 
+    law(remember_refused_minimum(floor, higher),
+      ensures: Sipper.SessionTimer.learn(floor, higher, true) == higher,
+      proof: ~LEAN"""
+      simp [«remember_refused_minimum:ensures/2», Elixir.Sipper.SessionTimer.«learn/3»]
+      """
+    )
+
     law(retry_exhaustion(old, candidate),
       ensures: Sipper.SessionTimer.retry?(2, old, candidate) == false,
       proof: ~LEAN"""

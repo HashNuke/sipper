@@ -50,6 +50,59 @@ m=audio 40002 RTP/AVP 0
 ]]>
   </send>
   <recv request="ACK" timeout="1500"/>
+  <recv request="INVITE" timeout="1500">
+    <action>
+      <ereg regexp="120;refresher=uas" search_in="hdr" header="Session-Expires:" check_it="true" assign_to="5"/>
+      <ereg regexp="90" search_in="hdr" header="Min-SE:" check_it="true" assign_to="6"/>
+      <ereg regexp="3 INVITE" search_in="hdr" header="CSeq:" check_it="true" assign_to="7"/>
+      <ereg regexp="m=audio 40008 RTP/AVP 0" search_in="body" check_it="true" assign_to="8"/>
+    </action>
+  </recv>
+  <send>
+    <![CDATA[
+SIP/2.0 422 Session Interval Too Small
+[last_Via:]
+[last_From:]
+[last_To:]
+[last_Call-ID:]
+[last_CSeq:]
+Min-SE: 150
+Content-Length: 0
+
+]]>
+  </send>
+  <recv request="ACK" timeout="1500"/>
+  <recv request="INVITE" timeout="1500">
+    <action>
+      <ereg regexp="150;refresher=uas" search_in="hdr" header="Session-Expires:" check_it="true" assign_to="9"/>
+      <ereg regexp="150" search_in="hdr" header="Min-SE:" check_it="true" assign_to="10"/>
+      <ereg regexp="4 INVITE" search_in="hdr" header="CSeq:" check_it="true" assign_to="11"/>
+      <ereg regexp="m=audio 40008 RTP/AVP 0" search_in="body" check_it="true" assign_to="12"/>
+    </action>
+  </recv>
+  <send>
+    <![CDATA[
+SIP/2.0 200 OK
+[last_Via:]
+[last_From:]
+[last_To:]
+[last_Call-ID:]
+[last_CSeq:]
+Require: timer
+Session-Expires: 150;refresher=uac
+Contact: <sip:peer@[local_ip]:[local_port]>
+Content-Type: application/sdp
+Content-Length: [len]
+
+v=0
+o=peer 1 2 IN IP4 127.0.0.1
+s=-
+c=IN IP4 127.0.0.1
+t=0 0
+m=audio 40004 RTP/AVP 0
+]]>
+  </send>
+  <recv request="ACK" timeout="1500"/>
   <recv request="BYE" timeout="2000"/>
   <send>
     <![CDATA[
@@ -63,5 +116,5 @@ Content-Length: 0
 
 ]]>
   </send>
-  <Reference variables="1,2,3,4"/>
+  <Reference variables="1,2,3,4,5,6,7,8,9,10,11,12"/>
 </scenario>
