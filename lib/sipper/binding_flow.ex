@@ -374,7 +374,12 @@ defmodule Sipper.BindingFlow do
     %{
       aor: state.aor,
       contact: contact(state, flow, state.outbound != nil),
-      expires: if(flow.expires_at, do: max(div(flow.expires_at - now(), 1_000), 0), else: 0),
+      expires:
+        if flow.expires_at do
+          max(div(max(flow.expires_at - now(), 0) + 999, 1_000), 0)
+        else
+          0
+        end,
       expires_at_ms: flow.expires_at || 0,
       generation: state.generation,
       refresh: state.refresh
