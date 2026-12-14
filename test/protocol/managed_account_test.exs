@@ -25,6 +25,8 @@ defmodule Sipper.Protocol.ManagedAccountTest do
 
       {:ok, ua} = Sipper.start_link(account: account ++ opts)
 
+      socket = :sys.get_state(:sys.get_state(ua).endpoint).socket
+
       result =
         case ctx.method do
           :call -> Sipper.call(ua, ctx.target, offer: "local")
@@ -33,7 +35,8 @@ defmodule Sipper.Protocol.ManagedAccountTest do
 
       assert {:error, %Error{kind: kind, stage: :admit}} = result
       assert kind == ctx.expected
-      assert {:error, :timeout} = :gen_udp.recv(listener, 0, 50)
+      assert {:ok, [send_cnt: 0]} = :inet.getstat(socket, [:send_cnt])
+      if ctx.proxy, do: assert({:error, :timeout} = :gen_udp.recv(listener, 0, 50))
       :ok = Sipper.close(ua)
     end
   end
@@ -47,6 +50,41 @@ defmodule Sipper.Protocol.ManagedAccountTest do
 
     assert {:ok, ua} = Sipper.start_link(account: account ++ [outbound_proxy: "sip:127.0.0.1"])
     :ok = Sipper.close(ua)
+  end
+
+  for {target, proxy, expected} <- [
+        {"sip:601@[::1]:5066", nil, :unreachable_bind},
+        {"sip:601@voice.example.test", "sip:[::1]:5066", :unreachable_bind},
+        {"sip:601@voice.example.test", "sips:edge.example.test", :secure_route_required}
+      ],
+      method <- [:options, :call] do
+    @tag :route_admission
+    @tag target: target, proxy: proxy, expected: expected, method: method
+    test "discovery rejects #{method} to #{target} through #{inspect(proxy)} without a handle",
+         ctx do
+      parent = self()
+
+      resolver = fn name, _ ->
+        send(parent, {:lookup, name})
+        {:error, :nodata}
+      end
+
+      opts = if ctx.proxy, do: [outbound_proxy: ctx.proxy], else: []
+      {:ok, ua} = start_discovery(resolver, opts)
+      socket = :sys.get_state(:sys.get_state(ua).endpoint).socket
+
+      result =
+        case ctx.method do
+          :call -> Sipper.call(ua, ctx.target, offer: "local")
+          :options -> Sipper.options(ua, ctx.target)
+        end
+
+      assert {:error, %Error{kind: kind, stage: :admit}} = result
+      assert kind == ctx.expected
+      assert {:ok, [send_cnt: 0]} = :inet.getstat(socket, [:send_cnt])
+      refute_received {:lookup, _}
+      :ok = Sipper.close(ua)
+    end
   end
 
   @tag :proxy_policy

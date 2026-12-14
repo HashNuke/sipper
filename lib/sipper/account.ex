@@ -823,6 +823,24 @@ defmodule Sipper.Account do
         end
 
       true ->
+        admit_service(state.outbound_proxy || parsed, state, correlation)
+    end
+  end
+
+  # RFC 3263 §4.1. Reject a known impossible hop before scheduling DNS.
+  # A numeric logical target behind a proxy is not the selected hop.
+  @spec admit_service(URI.t(), t(), reference()) :: {:ok, :resolve} | {:error, Error.t()}
+  defp admit_service(service, state, correlation) do
+    ip = URI.ip(service)
+
+    cond do
+      proxy_refusal?(service.scheme == "sips", state.transport == :tls) ->
+        {:error, Error.new(:secure_route_required, :admit, correlation: correlation)}
+
+      ip != nil and not bind_allows?(state.bind.ip, ip) ->
+        {:error, Error.new(:unreachable_bind, :admit, correlation: correlation)}
+
+      true ->
         {:ok, :resolve}
     end
   end
