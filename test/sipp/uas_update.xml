@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="UTF-8" ?>
 <!DOCTYPE scenario SYSTEM "sipp.dtd">
-<scenario name="Accept UPDATE then reject a bodyless request">
+<scenario name="Accept UPDATE then reject another offer">
   <recv request="INVITE"/>
   <send>
     <![CDATA[
@@ -27,6 +27,7 @@ m=audio 40000 RTP/AVP 0
   <recv request="UPDATE" timeout="1500">
     <action>
       <ereg regexp="2 UPDATE" search_in="hdr" header="CSeq:" check_it="true" assign_to="1"/>
+      <ereg regexp="m=audio 40008 RTP/AVP 0" search_in="body" check_it="true" assign_to="13"/>
       <ereg regexp=".+" search_in="hdr" header="Contact:" check_it="true" assign_to="2"/>
     </action>
   </recv>
@@ -55,7 +56,7 @@ m=audio 40002 RTP/AVP 0
     <action>
       <ereg regexp="3 UPDATE" search_in="hdr" header="CSeq:" check_it="true" assign_to="4"/>
       <ereg regexp="UPDATE sip:changed@" search_in="msg" check_it="true" assign_to="5"/>
-      <ereg regexp="0" search_in="hdr" header="Content-Length:" check_it="true" assign_to="6"/>
+      <ereg regexp="m=audio 40010 RTP/AVP 0" search_in="body" check_it="true" assign_to="6"/>
     </action>
   </recv>
   <send>
@@ -88,5 +89,5 @@ Content-Length: 0
 
 ]]>
   </send>
-  <Reference variables="1,2,3,4,5,6"/>
+  <Reference variables="13,1,2,3,4,5,6"/>
 </scenario>

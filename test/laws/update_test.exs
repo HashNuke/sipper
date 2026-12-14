@@ -3,6 +3,20 @@ defmodule Sipper.Laws.UpdateTest do
   use Lynx.Case
 
   laws "UPDATE admission and exclusion" do
+    law(rejected_update(previous),
+      ensures: Sipper.Update.local_body(previous, :rejected) == previous,
+      proof: ~LEAN"""
+      simp [«rejected_update:ensures/1», Elixir.Sipper.Update.«local_body/2»]
+      """
+    )
+
+    law(answered_update(previous, accepted),
+      ensures: Sipper.Update.local_body(previous, {:answered, accepted}) == accepted,
+      proof: ~LEAN"""
+      simp [«answered_update:ensures/2», Elixir.Sipper.Update.«local_body/2»]
+      """
+    )
+
     law(private_prack_keeps_route(same),
       ensures: Sipper.Update.refresh_prack?(true, same) == false,
       proof: ~LEAN"""

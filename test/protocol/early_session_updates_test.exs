@@ -5,6 +5,12 @@ defmodule Sipper.Protocol.EarlySessionUpdatesTest do
   @mime "application/sdp;profile=opaque"
   @bytes <<0, 255, 1, 13, 10>>
 
+  test "a rejected replacement retains the exact accepted local body on its leg" do
+    accepted = Sipper.Update.local_body(nil, {:answered, {@mime, @bytes}})
+    assert Sipper.Update.local_body(accepted, :rejected) == {@mime, @bytes}
+    assert Sipper.Update.local_body(nil, :rejected) == nil
+  end
+
   setup context do
     {:ok, s} = :gen_udp.open(0, [:binary, ip: @ip, active: false])
     {:ok, port} = :inet.port(s)

@@ -92,7 +92,11 @@ m=audio 40004 RTP/AVP 0
       <ereg regexp="3 UPDATE" search_in="hdr" header="CSeq:" check_it="true" assign_to="11"/>
     </action>
   </recv>
-  <recv response="200" timeout="1500"/>
+  <recv response="200" timeout="1500">
+    <action>
+      <ereg regexp="m=audio 40008 RTP/AVP 0" search_in="body" check_it="true" assign_to="13"/>
+    </action>
+  </recv>
   <send>
     <![CDATA[
 UPDATE sip:601@[remote_ip]:[remote_port] SIP/2.0
@@ -164,5 +168,5 @@ Content-Length: 0
 
 ]]>
   </send>
-  <Reference variables="3,9,10,11"/>
+  <Reference variables="13,3,9,10,11"/>
 </scenario>

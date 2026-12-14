@@ -10,6 +10,13 @@ defmodule Sipper.SIPp.RaceTest do
   @moduletag :sipp
   @cancel_offer "v=0\r\no=ua 1 1 IN IP4 127.0.0.1\r\ns=-\r\nc=IN IP4 127.0.0.1\r\nt=0 0\r\nm=audio 40000 RTP/AVP 0\r\n"
 
+  @accepted_offer @cancel_offer
+                  |> String.replace("1 1 IN", "1 2 IN")
+                  |> String.replace("40000", "40008")
+  @rejected_offer @cancel_offer
+                  |> String.replace("1 1 IN", "1 3 IN")
+                  |> String.replace("40000", "40010")
+
   @tag :timer_retry
   test "SIPp sees ACK then 422 retry and negotiates the remote refresher" do
     port = free_port()
@@ -76,12 +83,13 @@ defmodule Sipper.SIPp.RaceTest do
                    1500
 
     assert body =~ "40002"
-    assert {:ok, :answered} = Sipper.answer(call, x, @cancel_offer)
+    assert {:ok, :answered} = Sipper.answer(call, x, @accepted_offer)
     assert_receive {:sipper_call, ^call, {:change, "peer", ^x, :committed}}, 1000
     assert_receive {:sipper_call, ^call, {:target_changed, "peer", 1}}, 1000
     assert_receive {:sipper_call, ^call, {:offer, "peer", y, :update_response, _, _}}, 1500
     assert :ok = Sipper.reject(call, y, :unacceptable)
     assert_receive {:sipper_call, ^call, {:change, "peer", ^y, {:failed, _}}}, 1000
+    assert :sys.get_state(call.flow).committed == {"application/sdp", @accepted_offer}
     :ok = Sipper.hangup(call)
     assert_receive {:sipper_call, ^call, {:ended, :local, {:bye, :confirmed, _}}}, 2000
     assert {0, _} = wait_sipp(peer, 2000)
@@ -110,7 +118,7 @@ defmodule Sipper.SIPp.RaceTest do
 
     assert body =~ "40002"
     await_collision(:sys.get_state(ua).endpoint, 200)
-    assert {:ok, :answered} = Sipper.answer(call, x, @cancel_offer)
+    assert {:ok, :answered} = Sipper.answer(call, x, @accepted_offer)
     assert_receive {:sipper_call, ^call, {:change, "peer", ^x, :committed}}, 1000
     assert_receive {:sipper_call, ^call, {:target_changed, "peer", 1}}, 1000
     assert_receive {:sipper_call, ^call, {:offer, "peer", y, :update_response, _, _}}, 1500
@@ -119,6 +127,7 @@ defmodule Sipper.SIPp.RaceTest do
     assert {:ok, z} = Sipper.update(call, "peer", offer: :none)
     assert_receive {:sipper_call, ^call, {:change, "peer", ^z, :committed}}, 1000
     assert_receive {:sipper_call, ^call, {:connected, "peer"}}, 1500
+    assert :sys.get_state(call.flow).committed == {"application/sdp", @accepted_offer}
     :ok = Sipper.hangup(call)
     assert_receive {:sipper_call, ^call, {:ended, :local, {:bye, :confirmed, _}}}, 2000
     assert {0, _} = wait_sipp(peer, 2000)
@@ -492,7 +501,7 @@ defmodule Sipper.SIPp.RaceTest do
   end
 
   @tag :update
-  test "SIPp answers UPDATE, rejects a refresh and checks the next BYE target" do
+  test "SIPp answers UPDATE, rejects another offer and checks the next BYE target" do
     port = free_port()
     peer = start_sipp("uas_update.xml", port)
 
@@ -501,7 +510,7 @@ defmodule Sipper.SIPp.RaceTest do
 
     {:ok, call} = Sipper.call(ua, "sip:600@127.0.0.1:#{port}", offer: @cancel_offer, update: true)
     assert_receive {:sipper_call, ^call, {:connected, "peer"}}, 1500
-    {:ok, x} = Sipper.update(call, "peer", offer: @cancel_offer)
+    {:ok, x} = Sipper.update(call, "peer", offer: @accepted_offer)
 
     assert_receive {:sipper_call, ^call,
                     {:answer, "peer", ^x, :final, {"application/sdp", body}}},
@@ -509,8 +518,9 @@ defmodule Sipper.SIPp.RaceTest do
 
     assert body =~ "40002"
     assert_receive {:sipper_call, ^call, {:change, "peer", ^x, :committed}}, 1000
-    {:ok, y} = Sipper.update(call, "peer", offer: :none)
+    {:ok, y} = Sipper.update(call, "peer", offer: @rejected_offer)
     assert_receive {:sipper_call, ^call, {:change, "peer", ^y, {:failed, %{status: 488}}}}, 1500
+    assert :sys.get_state(call.flow).committed == {"application/sdp", @accepted_offer}
     :ok = Sipper.hangup(call)
     assert_receive {:sipper_call, ^call, {:ended, :local, {:bye, :confirmed, _}}}, 2000
     assert {0, _} = wait_sipp(peer, 2000)
@@ -550,10 +560,7 @@ defmodule Sipper.SIPp.RaceTest do
 
     assert_receive {:sipper_call, ^call, {:progress, "peer", 180}}, 1500
 
-    changed =
-      @cancel_offer |> String.replace("1 1 IN", "1 2 IN") |> String.replace("40000", "40008")
-
-    {:ok, x} = Sipper.update(call, "peer", offer: changed)
+    {:ok, x} = Sipper.update(call, "peer", offer: @accepted_offer)
 
     assert_receive {:sipper_call, ^call,
                     {:answer, "peer", ^x, :final, {"application/sdp", body}}},
@@ -561,11 +568,11 @@ defmodule Sipper.SIPp.RaceTest do
 
     assert body =~ "40002"
     assert_receive {:sipper_call, ^call, {:change, "peer", ^x, :committed}}, 1000
-    {:ok, y} = Sipper.update(call, "peer", offer: :none)
+    {:ok, y} = Sipper.update(call, "peer", offer: @rejected_offer)
     assert_receive {:sipper_call, ^call, {:change, "peer", ^y, {:failed, %{status: 488}}}}, 1500
     assert_receive {:sipper_call, ^call, {:connected, "peer"}}, 1500
-    assert :sys.get_state(call.flow).committed == {"application/sdp", changed}
     assert :sys.get_state(call.flow).deadlines.inbound == %{}
+    assert :sys.get_state(call.flow).committed == {"application/sdp", @accepted_offer}
     :ok = Sipper.hangup(call)
     assert_receive {:sipper_call, ^call, {:ended, :local, {:bye, :confirmed, _}}}, 2000
     assert {0, _} = wait_sipp(peer, 2000)

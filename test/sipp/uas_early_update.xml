@@ -62,6 +62,7 @@ Content-Length: 0
   <recv request="UPDATE" timeout="1500">
     <action>
       <ereg regexp="3 UPDATE" search_in="hdr" header="CSeq:" check_it="true" assign_to="1"/>
+      <ereg regexp="m=audio 40008 RTP/AVP 0" search_in="body" check_it="true" assign_to="13"/>
       <ereg regexp=".+" search_in="hdr" header="Contact:" check_it="true" assign_to="2"/>
       <ereg regexp=".+" search_in="hdr" header="Via:" check_it="true" assign_to="10"/>
       <ereg regexp=".+" search_in="hdr" header="From:" check_it="true" assign_to="11"/>
@@ -115,7 +116,7 @@ m=audio 40002 RTP/AVP 0
     <action>
       <ereg regexp="4 UPDATE" search_in="hdr" header="CSeq:" check_it="true" assign_to="4"/>
       <ereg regexp="UPDATE sip:changed@" search_in="msg" check_it="true" assign_to="5"/>
-      <ereg regexp="0" search_in="hdr" header="Content-Length:" check_it="true" assign_to="6"/>
+      <ereg regexp="m=audio 40010 RTP/AVP 0" search_in="body" check_it="true" assign_to="6"/>
     </action>
   </recv>
   <send>
@@ -164,5 +165,5 @@ Content-Length: 0
 
 ]]>
   </send>
-  <Reference variables="1,2,3,4,5,6,7,8,9"/>
+  <Reference variables="13,1,2,3,4,5,6,7,8,9"/>
 </scenario>

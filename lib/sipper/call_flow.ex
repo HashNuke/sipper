@@ -89,7 +89,7 @@ defmodule Sipper.CallFlow do
            optional(:premature) => true,
            optional(:private_ack) => {reference() | :waiting, Message.t()},
            optional(:allow_update) => boolean(),
-           optional(:changed_body) => OfferAnswer.description(),
+           optional(:changed_body) => OfferAnswer.description() | nil,
            optional(:target_generation) => non_neg_integer(),
            optional(:glare_until) => integer(),
            optional(:lost) => true,
@@ -3611,8 +3611,23 @@ defmodule Sipper.CallFlow do
     fail_incoming(state, pending, Error.new(:change_rejected, stage, status: status))
   end
 
+  @spec resolve_update(t(), binary(), Sipper.Update.resolution()) :: t()
+  defp resolve_update(%{dialog: %{remote_tag: leg}} = state, leg, result),
+    do: update_in(state.committed, &Sipper.Update.local_body(&1, result))
+
+  defp resolve_update(state, leg, result) do
+    if Map.has_key?(state.early, leg),
+      do: update_in(state.early[leg][:changed_body], &Sipper.Update.local_body(&1, result)),
+      else: state
+  end
+
   @spec fail_incoming(t(), inbound(), Error.t()) :: t()
   defp fail_incoming(state, pending, error) do
+    state =
+      if pending.request.method == "UPDATE",
+        do: resolve_update(state, Message.from_tag(pending.request), :rejected),
+        else: state
+
     emit(
       update_in(state.deadlines.inbound, &Map.delete(&1, pending.exchange)),
       {:change, Message.from_tag(pending.request), pending.exchange, {:failed, error}}
@@ -3644,7 +3659,7 @@ defmodule Sipper.CallFlow do
           if state.phase == :confirmed do
             state |> apply_change(%{body: body}, :answered, target) |> renew_session()
           else
-            state = put_in(state.early[leg][:changed_body], body)
+            state = resolve_update(state, leg, {:answered, body})
             refresh_early(state, leg, pending.request)
           end
 
@@ -3671,7 +3686,7 @@ defmodule Sipper.CallFlow do
         fail_early(state, ref, pending, Error.new(:missing_answer, :update))
 
       true ->
-        state = put_in(state.early[pending.leg][:changed_body], pending.body)
+        state = resolve_update(state, pending.leg, {:answered, pending.body})
 
         state
         |> emit({:answer, pending.leg, pending.exchange, :final, answer})
@@ -3743,6 +3758,8 @@ defmodule Sipper.CallFlow do
 
   @spec fail_early(t(), reference(), map(), Error.t()) :: t()
   defp fail_early(state, ref, pending, error) do
+    state = resolve_update(state, pending.leg, :rejected)
+
     state =
       if Sipper.Update.disqualify?(error.kind, error.status) do
         :ok = Endpoint.forget_dialog(state.endpoint, pending.update_dialog)
@@ -3949,6 +3966,7 @@ defmodule Sipper.CallFlow do
   defp commit_failure(state, pending, error, ref) do
     next =
       state
+      |> resolve_update(pending.leg, :rejected)
       |> emit({:change, pending.leg, pending.exchange, {:failed, error}})
       |> drop_pending(ref)
 

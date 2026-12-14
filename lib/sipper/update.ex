@@ -6,6 +6,15 @@ defmodule Sipper.Update do
   @type offer :: OfferAnswer.description() | :none
   @type admission :: :ok | :busy | :update_disallowed
 
+  @type resolution :: :rejected | {:answered, OfferAnswer.description()}
+
+  # RFC 3311 §5 and RFC 3264 §4. A refused offer leaves the previous
+  # description in force. A nil early override inherits the initial one.
+  @spec local_body(OfferAnswer.description() | nil, resolution()) ::
+          OfferAnswer.description() | nil
+  def local_body(previous, :rejected), do: previous
+  def local_body(_, {:answered, body}), do: body
+
   # RFC 3311 §§4–5 and RFC 3261 §20.5. Method tokens are case-sensitive.
   @spec supported?(Message.t()) :: boolean()
   def supported?(message) do
