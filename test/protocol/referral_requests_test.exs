@@ -10,6 +10,17 @@ defmodule Sipper.Protocol.ReferralRequestsTest do
     |> Message.set_body(fragment, "message/sipfrag;version=2.0")
   end
 
+  test "the same status line is valid sipfrag and incomplete as a transport message" do
+    body = "SIP/2.0 486 Busy Here\r\n"
+
+    assert Referral.evidence(notification("terminated;reason=noresource", body)) ==
+             {:ok, :terminated, 486, nil}
+
+    for framing <- [:stream, :datagram] do
+      refute match?({:ok, _, _}, Message.parse(body, framing: framing))
+    end
+  end
+
   test "REFER acceptance never supplies action success" do
     for status <- [200, 202] do
       assert Referral.outcome(:accepted, status) == :accepted

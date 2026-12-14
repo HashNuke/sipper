@@ -829,8 +829,9 @@ defmodule Sipper.Protocol.OutboundStreamTest do
       ])
   end
 
-  @tag :inbound_tls
-  test "the verified edge receives status-only NOTIFY for a separately answered call" do
+  @spec tls_target() ::
+          {socket(), binary(), Sipper.Transfer.t(), Sipper.Call.t(), binary(), binary(), binary()}
+  defp tls_target do
     {_, _, s, host, _, t} = tls_decision()
     assert {:ok, target} = Sipper.accept_refer(t, offer: "second")
     {frames, rest} = Enum.map_reduce(1..3, "", fn _, acc -> tls_frame(s, acc) end)
@@ -841,6 +842,69 @@ defmodule Sipper.Protocol.OutboundStreamTest do
     assert initial =~ "Event: refer;id=7\r\n"
     assert String.ends_with?(initial, "\r\n\r\nSIP/2.0 100 Trying\r\n")
     confirm_notify(s, initial)
+
+    assert_receive {:sipper_transfer, ^t, :accepted}, 1000
+    {s, host, t, target, invite, initial, rest}
+  end
+
+  @tag :inbound_tls
+  test "the independent TLS peer sees the target refusal after acceptance" do
+    {s, _, t, target, invite, _, rest} = tls_target()
+
+    :ok =
+      :ssl.send(s, [
+        "SIP/2.0 486 Private\r\n",
+        transaction_fields(invite),
+        "\r\nContent-Length: 0\r\n\r\n"
+      ])
+
+    {<<"ACK ", _::binary>>, rest} = tls_frame(s, rest)
+    {<<"NOTIFY ", _::binary>> = last, ""} = tls_frame(s, rest)
+    assert last =~ "Subscription-State: terminated;reason=noresource\r\n"
+    assert String.ends_with?(last, "\r\n\r\nSIP/2.0 486 Busy Here\r\n")
+    confirm_notify(s, last)
+
+    assert_receive {:sipper_transfer, ^t, {:ended, {:failed, %{kind: :sip_final, status: 486}}}},
+                   1000
+
+    assert_receive {:sipper_call, ^target, {:ending, {:failed, %{status: 486}}}}, 1000
+  end
+
+  @tag :inbound_tls
+  test "the independent TLS subscriber expires before the target call ends" do
+    {s, host, t, target, invite, initial, rest} = tls_target()
+    [_, tag] = Regex.run(~r/From: [^\r\n]+;tag=([^;\r\n]+)/, initial)
+
+    req =
+      "SUBSCRIBE sip:device@#{host};gr=local SIP/2.0\r\nVia: SIP/2.0/TLS #{host};branch=z9hG4bK-lease\r\nFrom: <sip:peer@#{host}>;tag=a\r\nTo: <sip:device@#{host};gr=local>;tag=#{tag}\r\nCall-ID: inbound\r\nCSeq: 8 SUBSCRIBE\r\nMax-Forwards: 70\r\nContact: <sip:peer@#{host};gr=other>\r\nEvent: refer;id=7\r\nExpires: 1\r\nContent-Length: 0\r\n\r\n"
+
+    :ok = :ssl.send(s, req)
+    {<<"SIP/2.0 200 ", _::binary>> = grant, rest} = tls_frame(s, rest)
+    assert grant =~ "Expires: 1\r\n"
+    {<<"NOTIFY ", _::binary>> = active, rest} = tls_frame(s, rest)
+    assert active =~ "Subscription-State: active;"
+    confirm_notify(s, active)
+    {<<"NOTIFY ", _::binary>> = last, rest} = tls_frame(s, rest)
+    assert last =~ "Subscription-State: terminated;reason=timeout\r\n"
+    assert String.ends_with?(last, "\r\n\r\nSIP/2.0 100 Trying\r\n")
+    confirm_notify(s, last)
+    assert_receive {:sipper_transfer, ^t, {:ended, {:failed, %{kind: :notify_timeout}}}}, 1000
+
+    :ok =
+      :ssl.send(s, [
+        "SIP/2.0 486 Busy\r\n",
+        transaction_fields(invite),
+        "\r\nContent-Length: 0\r\n\r\n"
+      ])
+
+    {<<"ACK ", _::binary>>, ""} = tls_frame(s, rest)
+    assert_receive {:sipper_call, ^target, {:ending, {:failed, %{status: 486}}}}, 1000
+    assert {:error, :timeout} = :ssl.recv(s, 0, 100)
+  end
+
+  @tag :inbound_tls
+  test "the verified edge receives status-only NOTIFY for a separately answered call" do
+    {s, host, t, target, invite, _, rest} = tls_target()
 
     :ok =
       :ssl.send(s, [
