@@ -403,6 +403,61 @@ defmodule Sipper.Protocol.ManagedForkTest do
     end
   end
 
+  @tag reliable: :supported
+  test "discarded reliable ringing cannot arm the ring timer", ctx do
+    :sys.replace_state(ctx.call.flow, &put_in(&1.deadlines.ring_timeout, 500))
+    send_packet(ctx.peer, reliable(ctx, "a", "1"))
+    {prack, _} = expect_packet(ctx.peer, "PRACK", "a")
+    send_packet(ctx.peer, Message.response(prack, 200, "OK"))
+
+    for seq <- ["1", "3", "4294967296"] do
+      send_packet(ctx.peer, %{reliable(ctx, "a", seq) | status: 180})
+      assert_quiet(ctx.peer)
+      refute :sys.get_state(ctx.call.flow).deadlines.ring_started?
+    end
+
+    send_packet(ctx.peer, reliable(ctx, "a", "2"))
+    {next, _} = expect_packet(ctx.peer, "PRACK", "a")
+    send_packet(ctx.peer, Message.response(next, 200, "OK"))
+    before = System.monotonic_time(:millisecond)
+    send_packet(ctx.peer, %{reliable(ctx, "a", "3") | status: 180})
+    expect_packet(ctx.peer, "PRACK", "a")
+    assert {deadline, :ring_timeout} = :sys.get_state(ctx.call.flow).deadlines.limit
+    assert deadline >= before + 500
+  end
+
+  for cause <- [:setup_timeout, :ring_timeout] do
+    @cause cause
+    @tag reliable: :supported
+    test "an accepted 200 queued across #{@cause} preserves the gap failure", ctx do
+      send_packet(ctx.peer, reliable(ctx, "a", "1"))
+      {prack, _} = expect_packet(ctx.peer, "PRACK", "a")
+      send_packet(ctx.peer, Message.response(prack, 200, "OK"))
+      send_packet(ctx.peer, reliable(ctx, "a", "3"))
+      assert_quiet(ctx.peer)
+
+      :sys.replace_state(
+        ctx.call.flow,
+        &put_in(&1.deadlines.limit, {System.monotonic_time(:millisecond) + 100, @cause})
+      )
+
+      :sys.suspend(ctx.call.flow)
+
+      try do
+        send_packet(ctx.peer, success(ctx.peer, ctx.invite, "a"))
+        expect_packet(ctx.peer, "ACK", "a")
+        Process.sleep(150)
+      after
+        :sys.resume(ctx.call.flow)
+      end
+
+      accept_bye(ctx.peer, "a")
+
+      assert_receive {:sipper_call, _,
+                      {:ended, {:failed, %{kind: :sequence_gap}}, {:bye, :confirmed, _}}}
+    end
+  end
+
   @spec reliable(map(), binary(), binary()) :: Message.t()
   defp reliable(ctx, tag, seq) do
     progress(ctx, tag, 183) |> Message.add("Require", "100rel") |> Message.add("RSeq", seq)

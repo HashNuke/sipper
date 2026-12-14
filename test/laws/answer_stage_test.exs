@@ -5,6 +5,36 @@ defmodule Sipper.Laws.AnswerStageTest do
 
   # RFC 6337 §3.1.1. Phase and opaque body presence per dialog.
   laws "initial answer delivery" do
+    law(active_gap(deadline),
+      ensures: OfferAnswer.expiry(true, deadline) == :sequence_gap,
+      proof: ~LEAN"""
+      simp [«active_gap:ensures/1», Elixir.Sipper.OfferAnswer.«expiry/2»]
+      """
+    )
+
+    law(previous_generation(current, original),
+      requires: current !== original,
+      ensures: OfferAnswer.current_invite?(current, original) == false,
+      proof: ~LEAN"""
+      simp [«previous_generation:requires/2»,«previous_generation:ensures/2»,Elixir.Sipper.OfferAnswer.«current_invite?/2», Erlang.erlang.«=/=/2», Erlang.erlang.«=:=/2», Lynx.Term.true] at *
+      split <;> simp_all
+      """
+    )
+
+    law(provisional_never_owns_visible_bye(mode),
+      ensures: OfferAnswer.visible_cleanup?(true, mode) == false,
+      proof: ~LEAN"""
+      simp [«provisional_never_owns_visible_bye:ensures/1», Elixir.Sipper.OfferAnswer.«visible_cleanup?/2»]
+      """
+    )
+
+    law(pending_prack_precedes_bye(mode),
+      ensures: OfferAnswer.bye_order(:waiting, mode) == :wait,
+      proof: ~LEAN"""
+      simp [«pending_prack_precedes_bye:ensures/1», Elixir.Sipper.OfferAnswer.«bye_order/2»]
+      """
+    )
+
     law(no_gap_for_retransmission(seq),
       ensures: OfferAnswer.gap?(seq, seq) == false,
       proof: ~LEAN"""

@@ -1161,6 +1161,112 @@ defmodule Sipper.Protocol.ManagedByeTest do
     assert {"CANCEL", ""} = wire(c, 500)
   end
 
+  @tag timers: [reliable: :supported], auth: true
+  test "a replacement INVITE cannot accept an old PRACK answer", %{peer: c} do
+    x = early_offer(c, "a")
+
+    challenge =
+      Message.response(c.inv, 401, "Unauthorized")
+      |> Message.put_first("To", Message.get(c.inv, "To") <> ";tag=a")
+      |> Message.add("WWW-Authenticate", ~s(Digest realm="lab", nonce="abc", qop="auth"))
+
+    :ok = :gen_udp.send(c.s, @ip, c.src, Message.encode(challenge))
+    assert {"ACK", ""} = wire(c, 500)
+    inv = receive_request(c, "INVITE")
+    assert Message.cseq(inv) == {2, "INVITE"}
+    assert {:error, %{kind: :expired_exchange}} = reply(c, c.r, x, "old")
+    new = early_offer(%{c | inv: inv}, "a")
+    assert new != x
+    assert {:ok, :declined} = reply(c, c.f, x, {:decline, "no-old"})
+    old = receive_request(c, "PRACK")
+    assert Message.get(old, "RAck") == "15 1 INVITE"
+    assert old.body == "no-old"
+    assert {:ok, :answered} = reply(c, c.r, new, "new")
+    req = receive_request(c, "PRACK")
+    assert Message.get(req, "RAck") == "15 2 INVITE"
+    assert Message.cseq(req) == {3, "PRACK"}
+    respond(c, old, 481)
+    respond(c, req, 200)
+    success(%{c | inv: inv}, "a", "")
+    assert {"ACK", ""} = wire(c, 500)
+    assert_receive {:sipper_call, _, {:connected, "a"}}
+    end_a(c)
+  end
+
+  @tag timers: [reliable: :supported]
+  test "hangup tracks the confirmed leg when an older PRACK offer remains open", %{peer: c} do
+    a = early_offer(c, "a")
+    assert {:ok, :reserved} = reply(c, c.f, a, {:decline, "no-a"})
+    b = second(c)
+    assert {:ok, :reserved} = reply(c, c.f, b, {:decline, "no-b"})
+    :ok = Sipper.hangup(c.call)
+
+    reqs =
+      for _ <- 1..3 do
+        {:ok, {_, _, bytes}} = :gen_udp.recv(c.s, 0, 500)
+        req = Message.parse!(bytes, framing: :datagram)
+        if req.method != "ACK", do: respond(c, req, 200)
+        {req.method, Message.to_tag(req), req.body}
+      end
+
+    assert Enum.sort(reqs) == [{"ACK", "b", "no-b"}, {"BYE", "b", ""}, {"PRACK", "a", "no-a"}]
+    :ok = Sipper.TestInviteTimers.expire_accepted(c.ua)
+    assert_receive {:sipper_call, _, {:ended, :local, {:bye, :confirmed, _}}}, 500
+    assert :ok = Sipper.close(c.ua, 500)
+  end
+
+  @tag timers: [reliable: :supported]
+  test "late fallback on a premature final advances PRACK before BYE", %{peer: c} do
+    x = early_offer(c, "a")
+    success(c, "a", "")
+    assert {"ACK", ""} = wire(c, 500)
+    assert :timeout = wire(c, 80)
+    assert {:ok, :declined} = reply(c, c.f, x, {:decline, "no"})
+    prack = receive_request(c, "PRACK")
+    assert Message.cseq(prack) == {2, "PRACK"}
+    respond(c, prack, 200)
+    req = bye(c)
+    assert Message.cseq(req) == {3, "BYE"}
+    respond(c, req, 200)
+    assert_receive {:sipper_call, _, {:ended, {:failed, %{stage: :prack}}, _}}
+  end
+
+  @tag timers: [reliable: :supported], auth: true
+  test "a queued PRACK acceptance cannot outlive its endpoint INVITE generation", %{peer: c} do
+    x = early_offer(c, "a")
+    :sys.suspend(c.call.flow)
+
+    try do
+      send(c.r, {:reply, c.ua, c.call, x, "old"})
+      Process.sleep(50)
+
+      challenge =
+        Message.response(c.inv, 401, "Unauthorized")
+        |> Message.put_first("To", Message.get(c.inv, "To") <> ";tag=a")
+        |> Message.add("WWW-Authenticate", ~s(Digest realm="lab", nonce="abc", qop="auth"))
+
+      :ok = :gen_udp.send(c.s, @ip, c.src, Message.encode(challenge))
+      assert {"ACK", ""} = wire(c, 500)
+      receive_request(c, "INVITE")
+    after
+      :sys.resume(c.call.flow)
+    end
+
+    assert_receive {:out, {:error, %{kind: :expired_exchange}}}, 500
+    assert :timeout = wire(c, 80)
+  end
+
+  @tag timers: [reliable: :supported]
+  test "a failed fallback PRACK write releases the deferred BYE", %{peer: c} do
+    x = early_offer(c, "a")
+    success(c, "a", "")
+    assert {"ACK", ""} = wire(c, 500)
+    ep = :sys.get_state(c.ua).endpoint
+    :gen_udp.close(:sys.get_state(ep).socket)
+    send(c.call.flow, {:answer_timeout, x})
+    assert_receive {:sipper_call, _, {:ended, _, {:unconfirmed, %{stage: :prack}}}}, 500
+  end
+
   @spec provisional(peer(), binary(), integer()) :: :ok
   defp provisional(c, leg, n) do
     m =

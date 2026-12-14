@@ -53,6 +53,21 @@ defmodule Sipper.OfferAnswer do
   def early_mode(true, nil, :live), do: :candidate
   def early_mode(true, cause, _), do: {:cancelled, cause}
 
+  @doc false
+  @spec current_invite?(pos_integer(), pos_integer()) :: boolean()
+  def current_invite?(current, original), do: current === original
+
+  @doc false
+  @spec visible_cleanup?(boolean(), :candidate | :loser | {:cancelled, cause()}) :: boolean()
+  def visible_cleanup?(false, :candidate), do: true
+  def visible_cleanup?(_, _), do: false
+
+  @doc false
+  @spec bye_order(early_answer(), :loser | {:cancelled, cause()}) :: :wait | :private | :visible
+  def bye_order(:waiting, _), do: :wait
+  def bye_order(_, :loser), do: :private
+  def bye_order(_, _), do: :visible
+
   @type early_answer :: {:answered, {binary(), binary()}} | :declined | :waiting
   @doc false
   @spec prack_final(early_answer(), :candidate | :loser | {:cancelled, term()}) ::
@@ -67,6 +82,12 @@ defmodule Sipper.OfferAnswer do
   def prack_action(_, _, _), do: :empty
 
   # RFC 3262 §4. Retain only the highest missing sequence number.
+  @doc false
+  @spec expiry(boolean(), :setup_timeout | :ring_timeout) ::
+          :sequence_gap | :setup_timeout | :ring_timeout
+  def expiry(true, _), do: :sequence_gap
+  def expiry(false, deadline), do: deadline
+
   @doc false
   @spec gap?(pos_integer() | nil, pos_integer()) :: boolean()
   def gap?(seq, seq), do: false

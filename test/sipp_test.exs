@@ -30,6 +30,10 @@ defmodule Sipper.SIPp.RaceTest do
 
     for {leg, seq} <- [{"a", 7}, {"b", 7}, {"a", 8}, {"a", 9}] do
       assert_receive {:sipper_call, ^call, {:reliable, ^leg, ^seq}}, 2000
+      bytes = if {leg, seq} == {"a", 7}, do: first, else: next_prack()
+      packet = Message.parse!(bytes, framing: :datagram)
+      assert Message.get_all(packet, "RAck") == ["#{seq} 1 INVITE"]
+      assert Message.to_tag(packet) == leg
     end
 
     assert_receive {:sipper_call, ^call, {:connected, "a"}}, 2000
@@ -41,6 +45,12 @@ defmodule Sipper.SIPp.RaceTest do
     assert {0, _} = wait_sipp(sipp, 4000)
     :ok = Sipper.TestInviteTimers.expire_accepted(ua)
     assert :ok = Sipper.close(ua)
+  end
+
+  @spec next_prack() :: binary()
+  defp next_prack do
+    assert_receive {:prack, bytes}, 1500
+    bytes
   end
 
   @spec relay_packets(

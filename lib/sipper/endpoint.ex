@@ -1347,10 +1347,25 @@ defmodule Sipper.Endpoint do
     end
   end
 
+  @spec current_acceptance?(t(), nil | {reference(), pos_integer()}) :: boolean()
+  defp current_acceptance?(_, nil), do: true
+
+  defp current_acceptance?(state, {ref, cseq}) do
+    case state.by_ref[ref] do
+      %{request: request, tx: %{state: :proceeding}} ->
+        {current, _} = Message.cseq(request)
+        Sipper.OfferAnswer.current_invite?(current, cseq)
+
+      _ ->
+        false
+    end
+  end
+
   @spec initial_write(t(), map(), Message.t(), term(), keyword()) :: :ok | {:error, term()}
   defp initial_write(state, record, message, socket, opts) do
     if commit_allowed?(System.monotonic_time(:millisecond), opts[:commit_before]) and
-         Sipper.Call.may_send?(opts[:accept_ref], :accept) do
+         Sipper.Call.may_send?(opts[:accept_ref], :accept) and
+         current_acceptance?(state, opts[:accepting_invite]) do
       case write_request(state, record, message, socket) do
         {:error, _} when message.method == "PRACK" and record.notify_request? ->
           {:error, :prack_write}
