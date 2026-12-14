@@ -733,8 +733,13 @@ defmodule Sipper.BindingFlow do
   defp handle_event(ref, _pending, {:register_attempts, attempts}, state),
     do: put_in(state.pending[ref].attempts, attempts)
 
-  defp handle_event(ref, _pending, {:register_stream, socket}, state) do
-    put_in(state.pending[ref][:socket], socket)
+  defp handle_event(ref, pending, {:register_stream, socket}, state) do
+    state = put_in(state.pending[ref][:socket], socket)
+    flow = Enum.find(state.flows, &(&1.id == pending.flow_id))
+
+    if pending[:withdrawn],
+      do: state,
+      else: %{state | flows: replace_flow(state.flows, %{flow | replace?: false})}
   end
 
   defp handle_event(ref, pending, {:register_sent, seq, sent}, state) do
@@ -905,7 +910,7 @@ defmodule Sipper.BindingFlow do
 
   @spec finish_lookup(t(), flow(), map(), {:ok, socket_address()} | {:error, Error.t()}) :: t()
   defp finish_lookup(state, flow, pending, {:ok, socket}) do
-    flow = %{flow | destination: socket, replace?: false}
+    flow = %{flow | destination: socket}
     state = %{state | flows: replace_flow(state.flows, flow)}
     opts = Keyword.put(pending.opts, :destination, socket)
     entry = Map.drop(pending, [:lookup, :lookup_monitor, :opts, :deadline])
@@ -919,7 +924,11 @@ defmodule Sipper.BindingFlow do
   @spec lookup_error(t(), flow(), map(), Error.t()) :: t()
   defp lookup_error(state, flow, %{cleanup: true}, error), do: finish_cleanup(state, flow, error)
   defp lookup_error(state, _, %{expires: 0}, error), do: finish_removal(state, error)
-  defp lookup_error(state, flow, _, error), do: outage(state, flow, error)
+
+  defp lookup_error(state, flow, pending, error) do
+    retry = if pending.retries > 0, do: {pending.expires, pending.retries, pending.attempts}
+    outage(state, %{flow | minimum_retry: retry}, error)
+  end
 
   # RFC 3261 §10.2.8. The new physical association continues
   # the same interval negotiation and challenge budget.

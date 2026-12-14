@@ -1133,7 +1133,7 @@ defmodule Sipper.Protocol.SipOutboundFlowsTest do
           status -> reply(r, status, [{"Retry-After", "250"}])
         end
 
-        Process.sleep(30)
+        await_queued_reply(f.endpoint)
         send(b.flow, {:probe, f.endpoint, 1, g, :failed})
         assert_receive {:sipper_registration, ^b, {:lost, _}}, 500
         send(b.flow, {:timeout, hd(:sys.get_state(b.flow).flows).recovery, {:recover, 1, g}})
@@ -1309,7 +1309,7 @@ defmodule Sipper.Protocol.SipOutboundFlowsTest do
             reply(r, 423, [{"Min-Expires", "150"}])
         end
 
-        Process.sleep(30)
+        await_queued_reply(f.endpoint)
         send(b.flow, {:probe, f.endpoint, 1, g, :failed})
         assert_receive {:sipper_registration, ^b, {:lost, _}}, 500
         send(b.flow, {:timeout, hd(:sys.get_state(b.flow).flows).recovery, {:recover, 1, g}})
@@ -1501,5 +1501,95 @@ defmodule Sipper.Protocol.SipOutboundFlowsTest do
     assert Message.get(zero, "Expires") == "0"
     reply(removal, 200, [])
     assert_receive {:sipper_registration, ^b, {:ended, :removed}}, 500
+  end
+
+  for scenario <- [:cancelled, :minimum] do
+    @tag dns_hold: true, scenario: scenario
+    test "resolved replacement with #{scenario} crossing", ctx do
+      a = edge()
+      ua = resolving_account(["sip:edge.example.test;transport=udp"], edge_resolver(self()))
+      {:ok, b} = Sipper.register(ua)
+      assert_receive {:srv, pid}, 500
+      {:ok, port} = :inet.port(elem(a, 0))
+      send(pid, {:answer, port})
+      {_, src, _} = initial = request(a)
+      grant(initial, 60)
+      assert_receive {:sipper_registration, ^b, {:flow, 1, g, :up}}, 500
+      [f] = :sys.get_state(b.flow).flows
+
+      if ctx.scenario == :minimum do
+        send(b.flow, {:timeout, f.renew_timer, {:lease, :renew, 1, f.generation}})
+        r = request(a)
+        :sys.suspend(f.endpoint)
+        reply(r, 423, [{"Min-Expires", "150"}])
+        await_queued_reply(f.endpoint)
+      end
+
+      send(b.flow, {:probe, f.endpoint, 1, g, :failed})
+      assert_receive {:sipper_registration, ^b, {:lost, _}}, 500
+      send(b.flow, {:timeout, hd(:sys.get_state(b.flow).flows).recovery, {:recover, 1, g}})
+      if ctx.scenario == :minimum, do: :sys.resume(f.endpoint)
+      assert_receive {:srv, next}, 500
+
+      if ctx.scenario == :minimum do
+        send(next, :fail)
+        assert_receive {:sipper_registration, ^b, {:flow, 1, ng, {:down, _}}} when ng != g, 900
+        send(b.flow, {:timeout, hd(:sys.get_state(b.flow).flows).recovery, {:recover, 1, ng}})
+        assert_receive {:srv, last}, 500
+        send(last, {:answer, port})
+        {_, _, retry} = request(a)
+        assert Message.get(retry, "Expires") == "150"
+      else
+        :sys.suspend(f.endpoint)
+
+        try do
+          send(next, {:answer, port})
+
+          await_condition(fn ->
+            [pending] = Map.values(:sys.get_state(b.flow).pending)
+            is_nil(pending[:lookup])
+          end)
+
+          :ok = Sipper.unregister(b)
+          assert_receive {:sipper_registration, ^b, {:ending, :remove}}, 500
+          :sys.get_state(b.flow)
+        after
+          :sys.resume(f.endpoint)
+        end
+
+        receive do
+          {:srv, again} -> send(again, {:answer, port})
+        after
+          120 -> :ok
+        end
+
+        {_, rotated, zero} = removal = request(a)
+        assert Message.get(zero, "Expires") == "0"
+        refute rotated == src
+        reply(removal, 200, [])
+        assert_receive {:sipper_registration, ^b, {:ended, :removed}}, 500
+      end
+    end
+  end
+
+  @spec await_queued_reply(pid()) :: :ok
+  defp await_queued_reply(endpoint) do
+    await_condition(fn ->
+      {:messages, messages} = Process.info(endpoint, :messages)
+      Enum.any?(messages, &match?({:udp, _, _, _, _}, &1))
+    end)
+  end
+
+  @spec await_condition((-> boolean()), non_neg_integer()) :: :ok
+  defp await_condition(check, attempts \\ 100)
+  defp await_condition(_, 0), do: flunk("crossing did not reach the expected state")
+
+  defp await_condition(check, attempts) do
+    if check.() do
+      :ok
+    else
+      Process.sleep(2)
+      await_condition(check, attempts - 1)
+    end
   end
 end
