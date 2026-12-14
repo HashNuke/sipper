@@ -1252,6 +1252,7 @@ defmodule Sipper.CallFlow do
       )
       when is_reference(ref) do
     state = %{state | invite_window: :open}
+    state = notice_withdrawal(state)
 
     early = get_in(state.early, [Message.to_tag(response), :prack_answer])
 
@@ -1659,6 +1660,7 @@ defmodule Sipper.CallFlow do
           Sipper.RegistrationRoute.secure_contact?(route, state.opts[:secure_contact] == true),
         tls_route: state.opts[:tls_route],
         referral_target: is_integer(state.opts[:refer_deadline]),
+        submission: state.opts[:submission],
         managed_invite: true,
         registered_route: route,
         outbound_enabled: enabled,
@@ -1743,6 +1745,9 @@ defmodule Sipper.CallFlow do
           integer() | nil
         ) ::
           attempt()
+  defp invite_result(state, {:error, :withdrawn}, _),
+    do: {:error, Error.new(:withdrawn, :admit, correlation: state.call.ref), state}
+
   defp invite_result(state, {:uncertain, cause}, _deadline), do: {:uncertain, cause, state}
 
   defp invite_result(state, {:sent, ref, cause}, deadline) do
@@ -3636,6 +3641,22 @@ defmodule Sipper.CallFlow do
       eligible_success(ref, response, receipt, state)
     end
   end
+
+  # The owner may have withdrawn while the account relay is stalled.
+  @spec notice_withdrawal(t()) :: t()
+  defp notice_withdrawal(%{phase: :calling} = state) do
+    cancelled = Sipper.Attempt.cancelling?(state.opts[:submission])
+    cause = Sipper.Attempt.cancellation(state.cancel_cause, cancelled)
+
+    if cause && is_nil(state.cancel_cause) do
+      state = state |> cancel_deadlines() |> emit_ending(cause)
+      release_losers(%{state | phase: :ending, cancel_cause: cause})
+    else
+      state
+    end
+  end
+
+  defp notice_withdrawal(state), do: state
 
   @spec handle_invite_success(reference(), Message.t(), invite_ack(), t()) :: t()
   defp handle_invite_success(ref, response, receipt, state) do

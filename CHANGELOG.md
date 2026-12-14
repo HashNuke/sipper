@@ -8,6 +8,13 @@
   invitations with bounded dispatch, expiry and cancellation.
 - Assign an incoming call to one owner and supply an opaque SDP answer.
   Receive ACK, hangup and cleanup outcomes through the account.
+- Prepare an outbound attempt, correlate it before submission and withdraw
+  it against first INVITE write authorization.
+
+### Changed
+
+- Bound ordinary call admission to one second. Existing call setup and
+  ringing timers still apply after admission.
 
 ### Fixed
 

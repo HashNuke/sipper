@@ -17,6 +17,27 @@ defmodule Sipper.SIPp.RaceTest do
                   |> String.replace("1 1 IN", "1 3 IN")
                   |> String.replace("40000", "40010")
 
+  @tag :trunk_submit
+  test "withdrawal racing SIPp success privately ACKs and ends the call" do
+    port = free_port()
+    peer = start_sipp("uas_cancel_race.xml", port, ["-key", "relay", Integer.to_string(port)])
+    {:ok, ua} = Sipper.start_link(account: [aor: "sip:600@127.0.0.1"])
+    uri = "sip:600@127.0.0.1:#{port}"
+    opts = [offer: @cancel_offer]
+    attempt = Sipper.prepare_call(ua)
+    {:ok, call} = Sipper.submit_call(attempt, uri, opts, 3000)
+    assert_receive {:sipper_call, ^call, {:progress, _, 180}}, 5000
+    result = Sipper.withdraw(attempt)
+    assert_receive {:sipper_call, ^call, {:ending, :local}}, 1000
+    assert_receive {:sipper_call, ^call, {:ended, :local, {:bye, :confirmed, _}}}, 3000
+    assert {0, _} = wait_sipp(peer, 2000)
+    ref = Sipper.correlation(attempt)
+    assert ref == Sipper.correlation(call)
+    assert {:error, %Sipper.Error{kind: :admission_unknown, correlation: ^ref}} = result
+    refute_received {:sipper_call, ^call, {:connected, _}}
+    refute_received {:sipper_call, ^call, {:ended, _, _}}
+  end
+
   @tag :trunk_answer
   test "SIPp sends CANCEL after acceptance, then ACK and remote BYE" do
     port = free_port()

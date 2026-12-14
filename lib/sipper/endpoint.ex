@@ -2916,6 +2916,7 @@ defmodule Sipper.Endpoint do
       notify_timeout: opts[:notify_timeout],
       referral_target: opts[:referral_target] == true,
       stop_ref: opts[:stop_ref],
+      submission: opts[:submission],
       managed_invite?: Keyword.get(opts, :managed_invite, false),
       session_timer: opts[:session_timer] || :disabled,
       answer_timeout: opts[:answer_timeout],
@@ -2944,11 +2945,8 @@ defmodule Sipper.Endpoint do
          opts
        ) do
     case tracked_write(state, record, message, socket, opts) do
-      {:error, :notify_expired} ->
-        {{:error, :notify_expired}, state}
-
-      {:error, :expired_exchange} ->
-        {{:error, :expired_exchange}, state}
+      {:error, reason} when reason in [:withdrawn, :notify_expired, :expired_exchange] ->
+        {{:error, reason}, state}
 
       {:error, :prack_write} ->
         {{:error, :transport}, state}
@@ -3487,13 +3485,57 @@ defmodule Sipper.Endpoint do
          true <- registration_open?(record, kind),
          true <- probe_active?(record[:probe_ref]),
          true <- is_nil(record[:options_owner]) or Process.alive?(record.options_owner) do
-      if socket,
-        do: transport_send(state, socket, Message.encode(message)),
-        else: send_datagram(state, record.conn_key || record.destination, message)
+      write_checked(state, record, message, socket, kind)
     else
       false -> {:error, :options_deadline}
       error -> error
     end
+  end
+
+  # Complete encoding and socket selection before the first-write claim.
+  # Retransmission belongs to the committed transaction.
+  @spec write_checked(
+          t(),
+          map(),
+          Message.t(),
+          port() | :ssl.sslsocket() | nil,
+          :new | :retransmit
+        ) :: :ok | {:error, term()}
+  defp write_checked(
+         %{transport: :udp} = state,
+         %{managed_invite?: true, submission: submission} = r,
+         message,
+         nil,
+         :new
+       ) do
+    socket = udp_socket(state, message)
+    {ip, port} = r.destination
+    wire = Message.encode(message)
+    with :ok <- Sipper.Attempt.authorize(submission), do: :gen_udp.send(socket, ip, port, wire)
+  end
+
+  defp write_checked(
+         state,
+         %{managed_invite?: true, submission: submission} = r,
+         message,
+         override_socket,
+         :new
+       ) do
+    wire = Message.encode(message)
+
+    case override_socket || r.connection do
+      nil ->
+        {:error, :no_connection}
+
+      socket ->
+        with :ok <- Sipper.Attempt.authorize(submission), do: transport_send(state, socket, wire)
+    end
+  end
+
+  defp write_checked(state, record, message, socket, _) do
+    if socket,
+      do: transport_send(state, socket, Message.encode(message)),
+      else: send_datagram(state, record.conn_key || record.destination, message)
   end
 
   @spec transport_send(t(), port() | :ssl.sslsocket(), iodata()) :: :ok | {:error, term()}

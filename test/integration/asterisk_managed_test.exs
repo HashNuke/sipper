@@ -10,6 +10,25 @@ defmodule Sipper.Integration.AsteriskManagedTest do
   alias Sipper.Call
 
   @moduletag :asterisk
+  @tag :trunk_submit
+  test "withdrawal after 601 rings cancels the admitted attempt" do
+    env = env()
+    {:ok, ua} = Sipper.start_link(account: account(env))
+    uri = target(env, "601")
+    opts = [offer: pcmu_offer(1, 40_000)]
+    attempt = Sipper.prepare_call(ua)
+    {:ok, call} = Sipper.submit_call(attempt, uri, opts, 3000)
+    assert_receive {:sipper_call, ^call, {:progress, _, 180}}, 5000
+    result = Sipper.withdraw(attempt)
+    assert_receive {:sipper_call, ^call, {:ending, :local}}, 1000
+    assert_receive {:sipper_call, ^call, {:ended, :local, :cancelled}}, 3000
+    ref = Sipper.correlation(attempt)
+    assert ref == Sipper.correlation(call)
+    assert {:error, %Sipper.Error{kind: :admission_unknown, correlation: ^ref}} = result
+    refute_received {:sipper_call, ^call, {:connected, _}}
+    refute_received {:sipper_call, ^call, {:ended, _, _}}
+  end
+
   @tag :trunk_answer
   test "602 originates a trunk call, ACKs the answer and sends BYE" do
     env = env()

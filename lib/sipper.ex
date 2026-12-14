@@ -9,7 +9,7 @@ defmodule Sipper do
   processing outside Sipper.
   """
 
-  alias Sipper.{Account, Binding, Call, Error, Invitation, Probe}
+  alias Sipper.{Account, Attempt, Binding, Call, Error, Invitation, Probe}
 
   @type ua :: GenServer.server()
   @type answer_result ::
@@ -77,8 +77,27 @@ defmodule Sipper do
     :exit, _ -> {:error, Error.new(:admission_unknown, :admit)}
   end
 
-  @doc "Local reference for this incoming attempt."
-  @spec correlation(Invitation.t()) :: reference()
+  @doc "Prepare a one-use outbound attempt before sending anything."
+  @spec prepare_call(pid()) :: Attempt.t()
+  def prepare_call(ua) when is_pid(ua), do: Attempt.new(ua)
+
+  @doc "Bound admission and first INVITE write authorization in milliseconds."
+  @spec submit_call(Attempt.t(), binary(), keyword(), 1..60_000) :: Attempt.result()
+  def submit_call(a, uri, opts, budget) when is_integer(budget),
+    do: Attempt.submit(a, uri, opts, budget)
+
+  @doc """
+  Return `:withdrawn` if no first write can occur. After authorization,
+  request cancellation and return an `:admission_unknown` error. Continue
+  receiving call events and avoid redialing the uncertain attempt.
+  """
+  @spec withdraw(Attempt.t()) :: Attempt.withdrawal()
+  def withdraw(a), do: Attempt.withdraw(a)
+
+  @doc "Local reference shared by a prepared attempt and its admitted call, or an invitation."
+  @spec correlation(Invitation.t() | Attempt.t() | Call.t()) :: reference()
+  def correlation(%Attempt{ref: ref}), do: ref
+  def correlation(%Call{ref: ref}), do: ref
   def correlation(%Invitation{ref: ref}), do: ref
 
   @doc "Send ringing without extending the decision deadline."

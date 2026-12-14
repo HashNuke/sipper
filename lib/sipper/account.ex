@@ -11,6 +11,7 @@ defmodule Sipper.Account do
 
   alias Sipper.{
     Address,
+    Attempt,
     Auth,
     Binding,
     BindingFlow,
@@ -241,7 +242,10 @@ defmodule Sipper.Account do
 
   @spec call(GenServer.server(), binary(), keyword()) :: {:ok, Call.t()} | {:error, Error.t()}
   def call(account, uri, opts) do
-    GenServer.call(account, {:call, uri, opts}, :infinity)
+    case GenServer.whereis(account) do
+      nil -> {:error, Error.new(:ua_down, :admit)}
+      pid -> Attempt.submit(Attempt.new(pid), uri, opts, :legacy)
+    end
   end
 
   @spec hangup(GenServer.server(), Call.t()) :: :ok | {:error, Error.t()}
@@ -982,14 +986,18 @@ defmodule Sipper.Account do
     end
   end
 
-  def handle_call({:call, _uri, _opts}, _from, %{closing: %{}} = state) do
-    {:reply, {:error, Error.new(:closing, :admit)}, state}
-  end
+  def handle_call({:submit_call, {a, _} = submission, uri, opts, deadline}, {owner, _}, state) do
+    result =
+      cond do
+        owner != a.owner or a.account != self() -> {:error, Error.new(:not_owner, :admit)}
+        expired?(deadline) or not Attempt.queued?(a) -> {:error, Error.new(:withdrawn, :admit)}
+        state.closing != false -> {:error, Error.new(:closing, :admit)}
+        true -> admit_call(uri, opts, owner, state, nil, submission)
+      end
 
-  def handle_call({:call, uri, opts}, {owner, _tag}, state) do
-    case admit_call(uri, opts, owner, state) do
-      {:ok, call, state} -> {:reply, {:ok, call}, state}
-      {:error, %Error{} = error} -> {:reply, {:error, error}, state}
+    case result do
+      {:ok, call, next} -> {:reply, {:ok, call}, next}
+      {:error, error} -> {:reply, {:error, error}, state}
     end
   end
 
@@ -1447,6 +1455,17 @@ defmodule Sipper.Account do
 
   @impl true
   @spec handle_info(term(), t()) :: {:noreply, t()} | {:stop, :normal, t()}
+  def handle_info({:withdraw_attempt, %Attempt{} = a}, state) do
+    case state.calls[a.ref] do
+      %{attempt: ^a, ended_delivered?: false} = record ->
+        {:reply, _, next} = admit_stop(state, record, :local)
+        {:noreply, next}
+
+      _ ->
+        {:noreply, state}
+    end
+  end
+
   def handle_info(
         {:trunk_event, channel, owner, event},
         %{bind: %{trunk_channel: channel}} = state
@@ -3037,9 +3056,9 @@ defmodule Sipper.Account do
       :forced
   end
 
-  @spec admit_call(binary(), keyword(), pid(), t(), integer() | nil) ::
+  @spec admit_call(binary(), keyword(), pid(), t(), integer() | nil, Attempt.submission() | nil) ::
           {:ok, Call.t(), t()} | {:error, Error.t()}
-  defp admit_call(uri, opts, owner, state, decision \\ nil) do
+  defp admit_call(uri, opts, owner, state, decision, submission \\ nil) do
     with :ok <- validate_call_offer(opts, owner),
          :ok <-
            Sipper.SessionTimer.admit(
@@ -3048,7 +3067,7 @@ defmodule Sipper.Account do
            ),
          {:ok, opts} <- bind_reference(uri, opts, state),
          {:ok, opts} <- prepare_call_contact(uri, opts, state) do
-      start_call(uri, opts, owner, state, decision)
+      start_call(uri, opts, owner, state, decision, submission)
     end
   end
 
@@ -3196,19 +3215,26 @@ defmodule Sipper.Account do
       do: filter_credentials(state.credentials, uri, state)
   end
 
-  @spec start_call(binary(), keyword(), pid(), t(), integer() | nil) ::
+  @spec call_identity(Attempt.submission() | nil) :: {Attempt.t() | nil, reference(), reference()}
+  defp call_identity(nil), do: {nil, make_ref(), :atomics.new(1, [])}
+  defp call_identity({a, _}), do: {a, a.ref, a.stop}
+
+  @spec start_call(binary(), keyword(), pid(), t(), integer() | nil, Attempt.submission() | nil) ::
           {:ok, Call.t(), t()} | {:error, Error.t()}
-  defp start_call(uri, opts, owner, state, decision) do
+  defp start_call(uri, opts, owner, state, decision, submission) do
     with {:ok, candidates, lookup} <- call_route(uri, opts, state) do
+      {attempt, ref, stop} = call_identity(submission)
+
       call = %Call{
         account: self(),
         incarnation: state.incarnation,
-        ref: make_ref(),
+        ref: ref,
         account_aor: state.aor
       }
 
       call_opts =
         opts
+        |> Keyword.put(:submission, submission)
         |> Keyword.put(:refer_deadline, decision)
         |> Keyword.put(:t1, state.t1)
         |> Keyword.put(:auth_profile, state.bind.profile)
@@ -3227,7 +3253,7 @@ defmodule Sipper.Account do
         |> Keyword.put_new(:contact, state.bind.local_contact)
 
       config = %{
-        stop_ref: :atomics.new(1, []),
+        stop_ref: stop,
         endpoint: state.endpoint,
         call: call,
         owner: owner,
@@ -3264,6 +3290,7 @@ defmodule Sipper.Account do
 
           record = %{
             tls_reference: config.tls_reference,
+            attempt: attempt,
             stop_ref: config.stop_ref,
             flow: flow,
             owner: owner,

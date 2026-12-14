@@ -28,6 +28,7 @@ defmodule Sipper.Error do
           | :busy
           | :closing
           | :ua_down
+          | :withdrawn
           | :admission_unknown
           | :drain_incomplete
           | :limit
@@ -114,6 +115,7 @@ defmodule Sipper.Error do
   end
 
   @spec default_summary(kind(), stage()) :: String.t()
+  defp default_summary(:withdrawn, _), do: "withdrawn before first INVITE write"
   defp default_summary(:invalid_option, stage), do: "invalid option at #{stage}"
   defp default_summary(:invalid_target, stage), do: "invalid target at #{stage}"
   defp default_summary(:transport, stage), do: "transport failure at #{stage}"

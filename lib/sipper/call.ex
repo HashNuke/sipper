@@ -17,7 +17,7 @@ defmodule Sipper.Call do
             account_aor: binary() | nil
           }
 
-  # Only the account writes this one-way flag. The worker and endpoint
+  # The account or the withdrawing attempt sets this one-way flag. The worker and endpoint
   # read it before a signed retry or accepting delayed answer. Mandatory
   # declines, retransmitted ACKs and private BYEs still have to be sent.
   @type action :: :accept | :retry | :cleanup
