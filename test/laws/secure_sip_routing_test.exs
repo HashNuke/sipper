@@ -5,9 +5,20 @@ defmodule Sipper.Laws.SecureSipRoutingTest do
   alias Sipper.SecureRoute
 
   laws "PRACK transport errors" do
+    law(managed_dns_failure(reason),
+      requires: reason === :nxdomain or reason === :no_route,
+      ensures: SecureRoute.managed_error(reason) == :no_route,
+      proof: ~LEAN"""
+      simp [«managed_dns_failure:requires/1», Erlang.erlang.«=:=/2», Lynx.Term.true] at requires
+      simp [«managed_dns_failure:ensures/1», Elixir.Sipper.SecureRoute.«managed_error/1»]
+      split <;> simp_all
+      """
+    )
+
     law(tls_failure_survives_fallback(kind),
       requires:
-        kind === :tls_identity or kind === :tls_handshake or kind === :secure_route_required,
+        kind === :tls_identity or kind === :tls_handshake or kind === :secure_route_required or
+          kind === :no_route or kind === :dns_unavailable,
       ensures: SecureRoute.prack_failure(kind) == kind,
       proof: ~LEAN"""
       simp [«tls_failure_survives_fallback:requires/1», Erlang.erlang.«=:=/2», Lynx.Term.true] at requires

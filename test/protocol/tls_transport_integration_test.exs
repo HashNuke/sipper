@@ -1140,12 +1140,17 @@ defmodule Sipper.Protocol.TLSTransportIntegrationTest do
               "INVITE" ->
                 Process.put(:invite, req)
 
-                Message.response(req, 183, "Progress", [
-                  {"Contact", "<sips:callee@voice.example.test>"},
-                  {"Record-Route", "<sip:fast.example.test;lr>"},
-                  {"Require", "100rel"},
-                  {"RSeq", "17"}
-                ])
+                Message.response(
+                  req,
+                  if(ctx[:limit] == :ring_timeout, do: 180, else: 183),
+                  "Progress",
+                  [
+                    {"Contact", "<sips:callee@voice.example.test>"},
+                    {"Record-Route", "<sip:fast.example.test;lr>"},
+                    {"Require", "100rel"},
+                    {"RSeq", "17"}
+                  ]
+                )
                 |> Message.put_first("To", Message.get(req, "To") <> ";tag=early")
                 |> Message.set_body("remote", "application/sdp")
 
@@ -1178,7 +1183,7 @@ defmodule Sipper.Protocol.TLSTransportIntegrationTest do
         case ctx[:failure] do
           :tls_identity -> {ctx.bad_cert, ctx.bad_key}
           :tls_handshake -> {ctx.wrong_cert, ctx.wrong_key}
-          nil -> {ctx.fast_cert, ctx.fast_key}
+          _ -> {ctx.fast_cert, ctx.fast_key}
         end
 
       early =
@@ -1203,6 +1208,11 @@ defmodule Sipper.Protocol.TLSTransportIntegrationTest do
           {"_sips._tcp.fast.example.test", :srv} => [srv(0, early.port, "edge.test")],
           {"edge.test", :a} => [a_record()]
         })
+
+      resolver = fn
+        "fast.example.test", _ when ctx.failure == :no_route -> {:error, :nxdomain}
+        name, type -> resolver.(name, type)
+      end
 
       {:ok, ua} =
         Account.start_link(
@@ -1266,7 +1276,46 @@ defmodule Sipper.Protocol.TLSTransportIntegrationTest do
       :ok = Sipper.close(ctx.ua)
     end
 
-    for kind <- [:tls_identity, :tls_handshake] do
+    for limit <- [:setup_timeout, :ring_timeout] do
+      @tag limit: limit
+      test "reserved PRACK keeps #{limit} on a stalled handshake", ctx do
+        owner = self()
+        responder = spawn(fn -> Process.sleep(:infinity) end)
+
+        fallback =
+          spawn(fn ->
+            receive do
+              {:sipper_fallback, call, {:decline_needed, _, exchange, _, _}} ->
+                send(owner, {:reserve, Sipper.answer(call, exchange, {:decline, "reserve"})})
+            end
+
+            Process.sleep(:infinity)
+          end)
+
+        on_exit(fn -> for pid <- [responder, fallback], do: Process.exit(pid, :kill) end)
+        limit = ctx.limit
+        :erlang.suspend_process(ctx.early.pid)
+        opts = [offer: :delayed, reliable: :supported, responder: responder, fallback: fallback]
+
+        {:ok, call} =
+          Sipper.call(ctx.ua, "sips:601@voice.example.test", Keyword.put(opts, limit, 1300))
+
+        assert_receive {:reserve, {:ok, :reserved}}, 1000
+        assert_receive {:sipper_call, ^call, {:ending, ^limit}}, 2000
+
+        assert_receive {:sipper_call, ^call,
+                        {:ended, ^limit,
+                         {:unconfirmed, %Error{kind: :tls_handshake, stage: :prack}}}},
+                       1000
+
+        :erlang.resume_process(ctx.early.pid)
+        assert_receive {:origin, %{method: "ACK"}}, 1000
+        refute_received {:early, _}
+        :ok = Sipper.close(ctx.ua)
+      end
+    end
+
+    for kind <- [:tls_identity, :tls_handshake, :no_route] do
       @tag failure: kind
       test "fallback retains #{kind} from the PRACK attempt", ctx do
         owner = self()

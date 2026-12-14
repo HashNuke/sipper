@@ -1765,11 +1765,12 @@ defmodule Sipper.CallFlow do
           t()
   defp after_prack(state, %{mode: :candidate}, :declined, nil) do
     error = Error.new(:answer_unavailable, :prack)
-    state |> emit_ending({:failed, error}, {:error, error}) |> begin_cancel({:failed, error})
+    cause = prack_cause(state, {:failed, error})
+    state |> emit_ending(cause, {:error, error}) |> begin_cancel(cause)
   end
 
   defp after_prack(state, %{mode: :candidate}, :declined, _),
-    do: begin_cancel(state, :media_failed)
+    do: begin_cancel(state, prack_cause(state, :media_failed))
 
   defp after_prack(state, %{mode: :loser} = answer, :declined, nil),
     do: record_prack_failure(state, answer, Error.new(:answer_unavailable, :prack))
@@ -2479,7 +2480,19 @@ defmodule Sipper.CallFlow do
   end
 
   defp fail_prack_write(state, _, error) do
-    begin_cancel(emit_ending(state, {:failed, error}, {:error, error}), {:failed, error})
+    cause = prack_cause(state, {:failed, error})
+    begin_cancel(emit_ending(state, cause, {:error, error}), cause)
+  end
+
+  @spec prack_cause(t(), bye_cause()) :: bye_cause()
+  defp prack_cause(%{deadlines: %{limit: {deadline, cause}}} = state, fallback) do
+    if Endpoint.commit_allowed?(System.monotonic_time(:millisecond), deadline),
+      do: fallback,
+      else: expiry_cause(state, cause)
+  end
+
+  defp prack_cause(_, fallback) do
+    fallback
   end
 
   @spec retry_decline(t(), answer_entry(), Error.t()) :: t()

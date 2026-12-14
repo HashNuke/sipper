@@ -28,10 +28,17 @@ defmodule Sipper.SecureRoute do
   def recovered?(false, _), do: false
   def recovered?(true, done), do: done
 
+  @spec managed_error(Discovery.error()) ::
+          :no_route | :dns_unavailable | :invalid_target | :secure_route_required
+  def managed_error(:nxdomain), do: :no_route
+  def managed_error(reason), do: reason
+
   @spec prack_failure(Sipper.Error.kind()) :: Sipper.Error.kind()
   def prack_failure(:tls_identity), do: :tls_identity
   def prack_failure(:tls_handshake), do: :tls_handshake
   def prack_failure(:secure_route_required), do: :secure_route_required
+  def prack_failure(:no_route), do: :no_route
+  def prack_failure(:dns_unavailable), do: :dns_unavailable
   def prack_failure(_), do: :prack_failed
 
   @spec failure(term(), Sipper.Error.kind()) :: Sipper.Error.kind()
@@ -110,6 +117,8 @@ defmodule Sipper.SecureRoute do
              deadline_ms: deadline
            ) do
       {:ok, routed, Keyword.put(route, :destination, {ip, port})}
+    else
+      {:error, reason} -> {:error, managed_error(reason)}
     end
   end
 
