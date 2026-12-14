@@ -1091,6 +1091,7 @@ defmodule Sipper.CallFlow do
         secure_contact: state.opts[:secure_contact],
         tls_route: state.opts[:tls_route],
         managed_invite: true,
+        route_service: state.opts[:route_service],
         retry_window: state.opts[:retry_window],
         managed_dialog: true,
         headers: reliable_headers(state) ++ timer_headers(state)

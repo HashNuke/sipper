@@ -55,6 +55,58 @@ defmodule Sipper.Protocol.ManagedForkTest do
     %{peer: {socket, port, source}, ua: ua, call: call, invite: invite}
   end
 
+  for leg <- ["selected", "private"], changed <- [:route, :target] do
+    @tag :signed_ack
+    @tag authenticate: true, via_proxy: changed == :route, changed: changed, leg: leg
+    test "a signed #{leg} ACK stays inside the approved #{changed}", ctx do
+      {:ok, edge} = :gen_udp.open(0, [:binary, active: false, ip: @ip])
+      {:ok, port} = :inet.port(edge)
+      {_, original, source} = ctx.peer
+
+      {status, header, auth} =
+        if ctx.changed == :route,
+          do: {407, "Proxy-Authenticate", "Proxy-Authorization"},
+          else: {401, "WWW-Authenticate", "Authorization"}
+
+      challenge =
+        Message.response(ctx.invite, status, "Challenge", [
+          {header, ~s(Digest realm="lab", nonce="abc", algorithm=SHA-256, qop="auth")}
+        ])
+        |> Message.put_first("To", Message.get(ctx.invite, "To") <> ";tag=auth")
+
+      send_packet(ctx.peer, challenge)
+      expect_packet(ctx.peer, "ACK", "auth")
+      {retry, _} = expect_packet(ctx.peer, "INVITE", nil)
+      assert Message.get(retry, auth)
+
+      if ctx.leg == "private" do
+        send_packet(ctx.peer, success(ctx.peer, retry, "winner"))
+        {ack, _} = expect_packet(ctx.peer, "ACK", "winner")
+        assert Message.get(ack, auth) == Message.get(retry, auth)
+        assert_receive {:sipper_call, _, {:connected, "winner"}}
+      end
+
+      response =
+        case ctx.changed do
+          :route ->
+            success(ctx.peer, retry, ctx.leg)
+            |> Message.add("Record-Route", "<sip:127.0.0.1:#{port};lr>")
+
+          :target ->
+            success({edge, port, source}, retry, ctx.leg)
+            |> Message.add("Record-Route", "<sip:127.0.0.1:#{original};lr>")
+        end
+
+      for _ <- 1..2, do: send_packet(ctx.peer, response)
+      assert_quiet({edge, port, source})
+      assert_quiet(ctx.peer)
+      refute_received {:sipper_call, _, {:connected, _}}
+
+      if ctx.leg == "selected",
+        do: assert_receive({:sipper_call, _, {:ended, _, {:unconfirmed, _}}}, 500)
+    end
+  end
+
   for leg <- ["selected", "private"] do
     @tag :route_transport
     @tag authenticate: true, via_proxy: true, cleanup_leg: leg

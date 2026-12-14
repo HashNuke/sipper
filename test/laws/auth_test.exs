@@ -17,6 +17,20 @@ defmodule Sipper.Laws.AuthTest do
       """
     )
 
+    law(changed_ack_target(hop),
+      ensures: Sipper.Endpoint.signed_ack_allowed?(false, hop) == false,
+      proof: ~LEAN"""
+      simp [«changed_ack_target:ensures/1», Elixir.Sipper.Endpoint.«signed_ack_allowed?/2»]
+      """
+    )
+
+    law(changed_ack_hop(target),
+      ensures: Sipper.Endpoint.signed_ack_allowed?(target, false) == false,
+      proof: ~LEAN"""
+      simp [«changed_ack_hop:ensures/1», Elixir.Sipper.Endpoint.«signed_ack_allowed?/2»]
+      """
+    )
+
     law(changed_cleanup_hop(service, initial, current),
       requires: initial !== current,
       ensures: Sipper.Endpoint.cleanup_hop?({service, initial}, {service, current}) == false,

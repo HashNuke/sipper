@@ -29,6 +29,7 @@ defmodule Sipper.Protocol.ManagedByeTest do
 
     {:ok, s} = :gen_udp.open(0, [:binary, active: false, ip: @ip])
     {:ok, port} = :inet.port(s)
+    service = if ctx[:auth] && !ctx[:implicit_port], do: "127.0.0.1:#{port}", else: "127.0.0.1"
     account = [aor: "sip:600@127.0.0.1", next_hop: {@ip, port}, t1: ctx[:t1] || 400, t2: 800]
 
     account =
@@ -42,7 +43,7 @@ defmodule Sipper.Protocol.ManagedByeTest do
             scope: :origin,
             realm: "lab",
             username: "600",
-            service: "sip:127.0.0.1",
+            service: "sip:#{service}",
             source: {:env, variable}
           )
 
@@ -59,7 +60,7 @@ defmodule Sipper.Protocol.ManagedByeTest do
     start_call = fn ->
       Sipper.call(
         ua,
-        "sip:600@127.0.0.1",
+        "sip:600@#{service}",
         (ctx[:timers] || []) ++ [offer: :delayed, responder: r, fallback: f]
       )
     end
@@ -734,6 +735,18 @@ defmodule Sipper.Protocol.ManagedByeTest do
     refute_received {_, {:sipper_call, _, {:offer, _, _, _, _, _}}}
     select_a(c, offer(c))
     end_a(c)
+  end
+
+  @tag auth: true, implicit_port: true
+  test "a delayed signed ACK cannot acquire an explicit service port after M", %{peer: c} do
+    c = authenticated_retry(c)
+    exchange = offer(c)
+    endpoint = :sys.get_state(c.ua).endpoint
+    send(endpoint, {:timer, {Message.top_via_branch(c.inv), "INVITE"}, :m})
+    assert map_size(:sys.get_state(endpoint).owed_answers) == 1
+    assert {:error, %{kind: :ack_failed}} = reply(c, c.r, exchange, "yes-a")
+    assert :timeout = wire(c, 100)
+    refute_received {:sipper_call, _, {:connected, _}}
   end
 
   @tag auth: true

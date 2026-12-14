@@ -1451,6 +1451,36 @@ defmodule Sipper.Endpoint do
     end
   end
 
+  # RFC 3261 §13.2.2.4 requires every INVITE credential on the ACK.
+  # Block the entire write if either service changed.
+  @doc false
+  @spec signed_ack_allowed?(boolean(), boolean()) :: boolean()
+  def signed_ack_allowed?(true, true), do: true
+  def signed_ack_allowed?(_, _), do: false
+
+  @spec authorize_ack(t(), map(), Dialog.t(), keyword(), boolean()) ::
+          :ok | {:error, term()}
+  defp authorize_ack(state, %{managed_dialog?: true, tls_route: nil} = record, dialog, opts, true) do
+    next = Dialog.routing(dialog).destination
+    origin = Sipper.Account.service_key(record.request.request_uri)
+    target = Sipper.Account.service_key(dialog.remote_target)
+
+    with {:ok, socket} <- destination(state, next, opts),
+         hop = {Sipper.Account.service_key(next), socket},
+         true <-
+           signed_ack_allowed?(
+             origin != nil and origin == target,
+             cleanup_hop?(record.authorized_hop, hop)
+           ) do
+      :ok
+    else
+      false -> {:error, :auth_scope}
+      {:error, _} = failure -> failure
+    end
+  end
+
+  defp authorize_ack(_, _, _, _, _), do: :ok
+
   @spec build_and_send_ack(
           t(),
           map(),
@@ -1467,7 +1497,10 @@ defmodule Sipper.Endpoint do
         &(Message.get(record.request, &1) != nil)
       )
 
-    with true <- record[:tls_route] == nil or SecureRoute.single_contact?(response),
+    with true <-
+           (record[:tls_route] == nil and not (signed and record.managed_dialog?)) or
+             SecureRoute.single_contact?(response),
+         :ok <- authorize_ack(state, record, dialog, opts, signed),
          {:ok, dialog, route} <-
            SecureRoute.resolve(dialog, record[:tls_route], signed, opts[:commit_before]) do
       send_dialog_ack(state, record, dialog, Keyword.merge(opts, route), key)
@@ -1675,6 +1708,7 @@ defmodule Sipper.Endpoint do
       stop_ref: opts[:stop_ref],
       managed_invite?: Keyword.get(opts, :managed_invite, false),
       tls_route: opts[:tls_route],
+      authorized_hop: {opts[:route_service], destination},
       managed_dialog?: Keyword.get(opts, :managed_dialog, false),
       notify_request?: Keyword.get(opts, :notify_request, false)
     }
@@ -3042,6 +3076,7 @@ defmodule Sipper.Endpoint do
         managed_dialog?: true,
         managed_invite?: true,
         tls_route: record[:tls_route],
+        authorized_hop: record[:authorized_hop],
         defer_ack: true,
         deferred_acks: pending,
         timer: timer,
