@@ -817,19 +817,50 @@ defmodule Sipper.Protocol.ManagedTransferTest do
 
   @tag t1: 20
   test "a late transaction keeps its receiving port until its own Timer J", ctx do
+    endpoint = Sipper.TestUDPTrace.start(:sys.get_state(ctx.call.flow).endpoint)
     {t, req} = refer(ctx)
+    first = Sipper.TestUDPTrace.sent_at(endpoint, req)
+    # Force Timer E before the final. Only this transaction may repeat.
+    {src, repeat} = packet(ctx.s)
+    assert src == ctx.src
+    assert repeat == req
+    assert Sipper.TestUDPTrace.sent_at(endpoint, repeat) > first
     final(ctx, req, 200)
     assert_receive {:sipper_transfer, ^t, :accepted}, 500
-    deliver(ctx, notify(ctx, req, 1, 200), 200)
+    check_notify(ctx, req, notify(ctx, req, 1, 200), 200)
     assert_receive {:sipper_transfer, ^t, {:ended, :succeeded}}, 500
     fresh = rotate(ctx)
     Process.sleep(620)
     late = notify(ctx, req, 2, 200)
-    deliver(ctx, late, 481)
+    response = check_notify(ctx, req, late, 481)
     Process.sleep(780)
     wire(ctx.s, fresh, late)
     assert {:error, :timeout} = :gen_udp.recv(ctx.s, 0, 50)
-    deliver(ctx, late, 481)
+    assert check_notify(ctx, req, late, 481) == response
+  end
+
+  @spec check_notify(map(), Message.t(), Message.t(), pos_integer()) :: Message.t()
+  defp check_notify(ctx, refer, notification, status) do
+    wire(ctx.s, ctx.src, notification)
+    response = notify_reply(ctx, refer, System.monotonic_time(:millisecond) + 1000)
+    assert response.status == status
+    assert Message.cseq(response) == Message.cseq(notification)
+    assert Message.call_id(response) == Message.call_id(notification)
+    assert Message.top_via_branch(response) == Message.top_via_branch(notification)
+    response
+  end
+
+  @spec notify_reply(map(), Message.t(), integer()) :: Message.t()
+  defp notify_reply(ctx, refer, deadline) do
+    remaining = deadline - System.monotonic_time(:millisecond)
+    assert remaining > 0
+    assert {:ok, {@ip, src, raw}} = :gen_udp.recv(ctx.s, 0, remaining)
+    assert src == ctx.src
+
+    case Message.parse!(raw) do
+      ^refer -> notify_reply(ctx, refer, deadline)
+      response -> response
+    end
   end
 
   for {name, value} <- [{"Contact", "; gr=peer"}, {"To", ";gr = local"}, {"Require", ""}] do

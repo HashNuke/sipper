@@ -17,18 +17,32 @@ defmodule Sipper.Protocol.BindingLeaseTest do
         account: [aor: "sip:600@127.0.0.1", registrar: "sip:127.0.0.1:#{peer.port}"]
       )
 
+    if ctx[:trace_renewal], do: Sipper.TestUDPTrace.start(:sys.get_state(ua).endpoint)
     {:ok, b} = Sipper.register(ua, refresh: ctx[:refresh] || :manual)
-    assert_receive {:request, req, start}, 500
-    %{peer: peer, ua: ua, b: b, req: req, start: start}
+    assert_receive {:request, req, _}, 500
+    %{peer: peer, ua: ua, b: b, req: req}
   end
 
-  @tag refresh: :auto
+  @tag refresh: :auto, trace_renewal: true
   test "automatic renewal uses half the grant from transmission", ctx do
-    Process.sleep(350)
+    endpoint = :sys.get_state(ctx.ua).endpoint
+    start = Sipper.TestUDPTrace.sent_at(endpoint, ctx.req)
+    {seq, "REGISTER"} = Message.cseq(ctx.req)
+
+    # Withhold the grant until Timer E repeats the original transaction.
+    assert_receive {:request, repeat, _}, 1000
+    assert repeat == ctx.req
+    assert Sipper.TestUDPTrace.sent_at(endpoint, repeat) > start
     grant(ctx, ctx.req, "2")
     assert_receive {:sipper_registration, _, {:registered, _}}, 500
-    assert_receive {:request, _, sent}, 1200
-    assert_in_delta sent - ctx.start, 1000, 190
+
+    assert_receive {:request, renewal, _}, 1200
+    assert renewal.method == "REGISTER"
+    assert Message.cseq(renewal) == {seq + 1, "REGISTER"}
+    assert Message.call_id(renewal) == Message.call_id(ctx.req)
+    refute Message.top_via_branch(renewal) == Message.top_via_branch(ctx.req)
+    sent = Sipper.TestUDPTrace.sent_at(endpoint, renewal)
+    assert_in_delta sent - start, 1000, 190
   end
 
   @tag refresh: :auto
