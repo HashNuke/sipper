@@ -34,6 +34,13 @@ defmodule Sipper.Laws.AccountTest do
   # RFC 3263 §§4.1–4.2 and API-001. A proxy changes the service being
   # resolved, independent of the request target retained by the operation.
   laws "managed discovery service" do
+    law(no_empty_uri_user(host),
+      ensures: Account.valid_service_host?(host, "") == false,
+      proof: ~LEAN"""
+      simp [«no_empty_uri_user:ensures/1», Elixir.Sipper.Account.«valid_service_host?/2»]
+      """
+    )
+
     law(tls_service_scheme(scheme),
       ensures: Account.discovery_scheme(scheme, [:tls]) == "sips",
       proof: ~LEAN"""

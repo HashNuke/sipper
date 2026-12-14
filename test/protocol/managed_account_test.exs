@@ -6,6 +6,49 @@ defmodule Sipper.Protocol.ManagedAccountTest do
   alias Sipper.Test.DNS, as: Zone
   alias Sipper.TestLoopbackPeer, as: Peer
 
+  for {target, proxy, expected} <- [
+        {"sip:601@[::1]:5066", nil, :unreachable_bind},
+        {"sip:@127.0.0.1:5066", nil, :invalid_target},
+        {"sip:601@127.0.0.1", "sip:127.0.0.1;transport=tcp", :invalid_option},
+        {"sip:601@127.0.0.1", "sip:127.0.0.1;transport=tls", :invalid_target}
+      ],
+      method <- [:options, :call] do
+    @tag :route_admission
+    @tag target: target, proxy: proxy, expected: expected, method: method
+    test "#{method} validates #{target} through #{inspect(proxy)} before sending", ctx do
+      {:ok, listener} = :gen_udp.open(0, [:binary, active: false, ip: {127, 0, 0, 1}])
+      {:ok, port} = :inet.port(listener)
+      account = [aor: "sip:600@127.0.0.1"]
+
+      opts =
+        if ctx.proxy, do: [outbound_proxy: ctx.proxy, next_hop: {{127, 0, 0, 1}, port}], else: []
+
+      {:ok, ua} = Sipper.start_link(account: account ++ opts)
+
+      result =
+        case ctx.method do
+          :call -> Sipper.call(ua, ctx.target, offer: "local")
+          :options -> Sipper.options(ua, ctx.target)
+        end
+
+      assert {:error, %Error{kind: kind, stage: :admit}} = result
+      assert kind == ctx.expected
+      assert {:error, :timeout} = :gen_udp.recv(listener, 0, 50)
+      :ok = Sipper.close(ua)
+    end
+  end
+
+  @tag :route_admission
+  test "host-only proxies are valid but explicit empty users are not" do
+    account = [aor: "sip:600@127.0.0.1"]
+
+    assert {:error, %Error{kind: :invalid_option}} =
+             Sipper.start_link(account: account ++ [outbound_proxy: "sip:@127.0.0.1"])
+
+    assert {:ok, ua} = Sipper.start_link(account: account ++ [outbound_proxy: "sip:127.0.0.1"])
+    :ok = Sipper.close(ua)
+  end
+
   @tag :proxy_policy
   test "a proxy cannot hide unsupported target parameters" do
     parent = self()

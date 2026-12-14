@@ -228,6 +228,18 @@ defmodule Sipper.Integration.AsteriskManagedTest do
     end
   end
 
+  test "a TCP-only proxy cannot send UDP to the pinned Asterisk account" do
+    env = env()
+    config = Keyword.put(account(env), :outbound_proxy, "sip:proxy.test;transport=tcp")
+    {:ok, ua} = Sipper.start_link(account: config)
+    socket = :sys.get_state(:sys.get_state(ua).endpoint).socket
+    result = Sipper.options(ua, target(env, "600"))
+    if match?({:ok, _}, result), do: assert_receive({:sipper_options, _, _}, 3000)
+    assert {:ok, [send_cnt: 0]} = :inet.getstat(socket, [:send_cnt])
+    assert {:error, %Sipper.Error{kind: :invalid_option, stage: :admit}} = result
+    :ok = Sipper.close(ua)
+  end
+
   test "managed INVITE 600 establishes and a re-INVITE commits" do
     env = env()
     {:ok, ua} = Sipper.start_link(account: account(env))

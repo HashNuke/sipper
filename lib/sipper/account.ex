@@ -582,7 +582,7 @@ defmodule Sipper.Account do
       value ->
         with true <- is_binary(value),
              %URI{password: nil, headers: []} = uri <- URI.parse(value),
-             true <- Credential.strict_host?(uri.host) do
+             true <- valid_service_host?(Credential.strict_host?(uri.host), uri.user) do
           {:ok, uri}
         else
           _other ->
@@ -793,9 +793,11 @@ defmodule Sipper.Account do
   @spec validate_parsed_options(URI.t(), binary(), keyword(), t(), reference()) ::
           {:ok, {:direct, [map()]} | :resolve} | {:error, Error.t()}
   defp validate_parsed_options(parsed, uri, opts, state, correlation) do
-    case transport_override_error(parsed, state) do
-      nil -> validated_routing(parsed, uri, opts, state, correlation)
-      %Error{} = error -> {:error, put_correlation(error, correlation)}
+    with :ok <- validate_route_service(parsed, state),
+         :ok <- validate_route_service(state.outbound_proxy, state) do
+      validated_routing(parsed, uri, opts, state, correlation)
+    else
+      {:error, error} -> {:error, put_correlation(error, correlation)}
     end
   end
 
@@ -806,10 +808,10 @@ defmodule Sipper.Account do
       parsed.scheme not in ["sip", "sips"] ->
         {:error, Error.new(:invalid_target, :admit, correlation: correlation)}
 
-      not valid_route_parameters?(parsed, state.outbound_proxy) ->
+      not valid_service_host?(Credential.strict_host?(parsed.host), parsed.user) ->
         {:error, Error.new(:invalid_target, :admit, correlation: correlation)}
 
-      parsed.password != nil or parsed.headers != [] or not Credential.strict_host?(parsed.host) ->
+      parsed.password != nil or parsed.headers != [] ->
         {:error, Error.new(:invalid_target, :admit, correlation: correlation)}
 
       secure_refusal?(parsed.scheme == "sips", state.transport == :tls) ->
@@ -825,11 +827,11 @@ defmodule Sipper.Account do
     end
   end
 
-  @spec valid_route_parameters?(URI.t(), URI.t() | nil) :: boolean()
-  defp valid_route_parameters?(target, nil), do: SecureRoute.valid_parameters?(target)
-
-  defp valid_route_parameters?(target, proxy),
-    do: SecureRoute.valid_parameters?(target) and SecureRoute.valid_parameters?(proxy)
+  # RFC 3261 §19.1.1. An omitted user is legal, an explicit empty one is not.
+  @doc false
+  @spec valid_service_host?(boolean(), binary() | nil) :: boolean()
+  def valid_service_host?(_, ""), do: false
+  def valid_service_host?(valid, _), do: valid
 
   # RFC 5630 §§3.1.4 and 5.1.1. Explicit TCP on SIPS still requires TLS.
   # Select the secure policy error before checking ordinary URI overrides.
@@ -2067,20 +2069,10 @@ defmodule Sipper.Account do
     }
   end
 
-  @spec literal_candidate(URI.t(), t()) :: {:ok, [map()]}
+  @spec literal_candidate(URI.t(), t()) :: {:ok, [map()]} | {:error, Error.t()}
   defp literal_candidate(parsed, state) do
     port = parsed.port || if(state.transport == :tls, do: 5061, else: 5060)
-
-    {:ok,
-     [
-       %{
-         transport: state.transport,
-         address: URI.ip(parsed),
-         port: port,
-         host: parsed.host,
-         secure?: false
-       }
-     ]}
+    bound_candidate(state, URI.ip(parsed), port, parsed.host)
   end
 
   @spec discovery_candidates(
@@ -2303,9 +2295,7 @@ defmodule Sipper.Account do
   defp prepare_call_contact(uri, opts, %{transport: :tls} = state) do
     target = URI.parse(uri)
 
-    with :ok <- validate_call_service(target, state),
-         :ok <- validate_call_service(state.outbound_proxy, state),
-         {:ok, _} <- prepare_options(uri, opts, state, make_ref()) do
+    with {:ok, _} <- prepare_options(uri, opts, state, make_ref()) do
       secure = SecureRoute.secure_contact?(target.scheme == "sips", false)
 
       policy = %{
@@ -2321,10 +2311,10 @@ defmodule Sipper.Account do
 
   defp prepare_call_contact(_, opts, _), do: {:ok, opts}
 
-  @spec validate_call_service(URI.t() | nil, t()) :: :ok | {:error, Error.t()}
-  defp validate_call_service(nil, _state), do: :ok
+  @spec validate_route_service(URI.t() | nil, t()) :: :ok | {:error, Error.t()}
+  defp validate_route_service(nil, _state), do: :ok
 
-  defp validate_call_service(uri, state) do
+  defp validate_route_service(uri, state) do
     if SecureRoute.valid_parameters?(uri) do
       case transport_override_error(uri, state) do
         nil -> :ok
