@@ -79,6 +79,15 @@ defmodule Sipper do
     Account.call(ua, uri, opts)
   end
 
+  @doc "Resolves a pending application offer by supplying the ACK answer."
+  @spec answer(ua(), Call.t(), reference(), term()) ::
+          {:ok, :connected} | {:error, Error.t()}
+  def answer(ua, call, exchange, body), do: Account.answer(ua, call, exchange, body)
+
+  @doc "Rejects a pending application offer where a negative final is allowed."
+  @spec reject(ua(), Call.t(), reference(), term()) :: {:error, Error.t()}
+  def reject(ua, call, exchange, reason), do: Account.reject(ua, call, exchange, reason)
+
   @doc "Latches call termination. A repeated request is idempotent."
   @spec hangup(ua(), Call.t()) :: :ok | {:error, Error.t()}
   def hangup(ua, call), do: Account.hangup(ua, call)

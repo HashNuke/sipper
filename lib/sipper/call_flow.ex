@@ -46,6 +46,7 @@ defmodule Sipper.CallFlow do
           account_monitor: reference() | nil,
           ending?: boolean(),
           seen_provisional?: boolean(),
+          answer: map() | nil,
           retirement: %{
             accepted?: boolean(),
             t1: pos_integer(),
@@ -88,6 +89,7 @@ defmodule Sipper.CallFlow do
             account_monitor: nil,
             ending?: false,
             seen_provisional?: false,
+            answer: nil,
             retirement: %{accepted?: false, t1: 500, timer: nil},
             cancel_timer: nil,
             cancel_cause: nil,
@@ -105,7 +107,12 @@ defmodule Sipper.CallFlow do
   end
 
   @type command ::
-          :hangup | {:reoffer, binary()} | {:update, term(), keyword()} | {:refer, binary()}
+          :hangup
+          | {:reoffer, binary()}
+          | {:update, term(), keyword()}
+          | {:refer, binary()}
+          | {:answer, reference(), term()}
+          | {:reject, reference(), term()}
   @type result :: :ok | {:ok, reference()} | {:error, Error.t()}
 
   @spec command(GenServer.server(), Call.t(), command()) :: result()
@@ -130,6 +137,8 @@ defmodule Sipper.CallFlow do
   defp command_stage({:reoffer, _}), do: :negotiate
   defp command_stage({:update, _, _}), do: :update
   defp command_stage({:refer, _}), do: :refer
+  defp command_stage({:answer, _, _}), do: :negotiate
+  defp command_stage({:reject, _, _}), do: :negotiate
 
   @impl true
   @spec init(map()) :: {:ok, t(), {:continue, :start}}
@@ -174,13 +183,70 @@ defmodule Sipper.CallFlow do
   def handle_call({:command, %Call{} = call, action}, {caller, _tag}, state) do
     current = if state.phase != :ended, do: state.call
 
+    {authorized?, reason} = authorize_command(action, caller, current, call, state)
+
+    if authorized? do
+      dispatch(action, state)
+    else
+      {:reply, {:error, Error.new(reason, command_stage(action))}, state}
+    end
+  end
+
+  @spec authorize_command(command(), pid(), Call.t() | nil, Call.t(), t()) ::
+          {boolean(), atom()}
+  defp authorize_command({:answer, _exchange, _body}, caller, current, call, state) do
+    {caller in [state.owner, state.opts[:responder], state.opts[:fallback]] and
+       current != nil and call.ref == current.ref, :not_owner}
+  end
+
+  defp authorize_command({:reject, _exchange, _reason}, caller, current, call, state) do
+    {caller in [state.owner, state.opts[:responder], state.opts[:fallback]] and
+       current != nil and call.ref == current.ref, :not_owner}
+  end
+
+  defp authorize_command(_action, caller, current, call, state) do
     case Call.authorize(current, call, caller, state.owner) do
-      :ok -> dispatch(action, state)
-      reason -> {:reply, {:error, Error.new(reason, command_stage(action))}, state}
+      :ok -> {true, :not_owner}
+      reason -> {false, reason}
     end
   end
 
   @spec dispatch(command(), t()) :: {:reply, result(), t()}
+  defp dispatch({:answer, exchange, body}, state) do
+    case state.answer do
+      %{exchange: ^exchange, response: response, ref: ref} ->
+        {content_type, bytes} = normalize_answer(body)
+
+        case Endpoint.ack(state.endpoint, state.invite_ref, response,
+               body: bytes,
+               content_type: content_type
+             ) do
+          {:ok, %{dialog: dialog}} ->
+            state = %{
+              state
+              | dialog: dialog,
+                phase: :confirmed,
+                committed: {content_type, bytes},
+                answer: nil,
+                retirement: %{state.retirement | accepted?: true}
+            }
+
+            state = emit(state, {:connected, Message.to_tag(response)})
+            state = drop_pending(state, ref)
+            {:reply, {:ok, :connected}, state}
+
+          {:error, _reason} ->
+            {:reply, {:error, Error.new(:ack_failed, :ack)}, state}
+        end
+
+      _other ->
+        {:reply, {:error, Error.new(:expired_exchange, :negotiate)}, state}
+    end
+  end
+
+  defp dispatch({:reject, _exchange, _reason}, state),
+    do: {:reply, {:error, Error.new(:unsupported, :negotiate)}, state}
+
   defp dispatch(:hangup, %{phase: :confirmed} = state) do
     {:noreply, state} = send_bye(state, :local)
     {:reply, :ok, state}
@@ -347,6 +413,21 @@ defmodule Sipper.CallFlow do
   end
 
   def handle_info(:owner_down, state), do: process_loss(:owner, state)
+
+  def handle_info({:answer_timeout, exchange}, %{answer: %{exchange: exchange}} = state) do
+    _ = Endpoint.ack(state.endpoint, state.invite_ref, state.answer.response, [])
+    error = Error.new(:answer_unavailable, :ack)
+    {:noreply, finish(state, {:failed, error}, {:unconfirmed, error}, state.answer.ref)}
+  end
+
+  def handle_info({:answer_timeout, _exchange}, state), do: {:noreply, state}
+
+  def handle_info({:call_deadline, kind}, %{phase: :answering} = state)
+      when kind in [:setup, :ring] do
+    cause = if kind == :ring, do: :ring_timeout, else: :setup_timeout
+    {:noreply, finish(state, cause, :unconfirmed)}
+  end
+
   def handle_info(:retire, %{phase: :ended} = state), do: {:stop, :normal, state}
   def handle_info(:retire, state), do: {:noreply, state}
   def handle_info(:account_close, %{phase: :ended} = state), do: {:stop, :normal, state}
@@ -362,8 +443,16 @@ defmodule Sipper.CallFlow do
   def handle_info(_message, state), do: {:noreply, state}
 
   @spec send_invite(t()) :: {:ok, t()} | {:error, Error.t()}
+  defp send_invite(%{offer: :delayed} = state) do
+    send_invite_request(state, nil, "application/sdp", defer_ack: true)
+  end
+
   defp send_invite(state) do
     {content_type, body} = state.offer
+    send_invite_request(state, body, content_type, [])
+  end
+
+  defp send_invite_request(state, body, content_type, extra) do
     destination = state.candidates |> List.first() |> candidate_destination()
 
     request_opts =
@@ -379,7 +468,7 @@ defmodule Sipper.CallFlow do
         notify_request: true,
         managed_invite: true,
         headers: reliable_headers(state) ++ timer_headers(state)
-      ]
+      ] ++ extra
 
     case Endpoint.request(state.endpoint, "INVITE", state.uri, request_opts) do
       {:ok, ref} ->
@@ -704,7 +793,52 @@ defmodule Sipper.CallFlow do
     end
   end
 
+  @spec deferred_offer(reference(), Message.t(), t()) :: t()
+  defp deferred_offer(ref, response, state) do
+    case body(response) do
+      nil ->
+        finish(state, {:failed, Error.new(:missing_offer, :invite)}, :final_acked, ref)
+
+      {_content_type, _bytes} = offer ->
+        leg = Message.to_tag(response)
+        exchange = exchange(state, leg)
+        deadline = System.monotonic_time(:millisecond) + 5_000
+        event = {:offer, leg, exchange, :ack, offer, deadline}
+
+        Enum.each([state.opts[:responder], state.opts[:fallback]], fn pid ->
+          notify_answerer(pid, state.call, event)
+        end)
+
+        timer = Process.send_after(self(), {:answer_timeout, exchange}, 5_000)
+
+        %{
+          state
+          | phase: :answering,
+            answer: %{
+              exchange: exchange,
+              response: response,
+              ref: ref,
+              offer: offer,
+              timer: timer,
+              deadline: deadline
+            },
+            seen_provisional?: true
+        }
+    end
+  end
+
+  @spec notify_answerer(pid() | nil, Call.t(), term()) :: :ok
+  defp notify_answerer(pid, call, event) when is_pid(pid) do
+    send(pid, {:sipper_call, call, event})
+    :ok
+  end
+
+  defp notify_answerer(_pid, _call, _event), do: :ok
+
   @spec handle_invite_success(reference(), Message.t(), invite_ack(), t()) :: t()
+  defp handle_invite_success(ref, response, :deferred, %{offer: :delayed} = state),
+    do: deferred_offer(ref, response, state)
+
   defp handle_invite_success(ref, response, ack, state) do
     case ack do
       {:ok, dialog} ->
@@ -1087,6 +1221,16 @@ defmodule Sipper.CallFlow do
   end
 
   defp maybe_emit_target(state, false, _leg), do: state
+
+  @spec normalize_answer(term()) :: {binary(), binary()}
+  defp normalize_answer({content_type, bytes}) when is_binary(content_type) and is_binary(bytes),
+    do: {content_type, bytes}
+
+  defp normalize_answer({:decline, {content_type, bytes}})
+       when is_binary(content_type) and is_binary(bytes),
+       do: {content_type, bytes}
+
+  defp normalize_answer(bytes) when is_binary(bytes), do: {"application/sdp", bytes}
 
   @spec emit(t(), term()) :: t()
   defp emit(state, event) do

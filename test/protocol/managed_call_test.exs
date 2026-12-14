@@ -166,6 +166,70 @@ defmodule Sipper.Protocol.ManagedCallTest do
     assert :ok = Sipper.close(ua)
   end
 
+  test "delayed offer requires live responder and fallback" do
+    peer = Peer.start(fn _request -> nil end)
+    {:ok, ua} = Sipper.start_link(account: account(peer))
+
+    assert {:error, %Sipper.Error{kind: :invalid_option, stage: :admit}} =
+             Sipper.call(ua, "sip:600@127.0.0.1", offer: :delayed)
+
+    assert :ok = Sipper.close(ua)
+  end
+
+  test "a delayed offer is answered in the ACK" do
+    parent = self()
+    responder = spawn(fn -> answer_responder(parent) end)
+    fallback = spawn(fn -> answer_responder(parent) end)
+
+    peer =
+      Peer.start(fn request ->
+        if request.method == "INVITE" do
+          success(request, contact(), "remote-offer")
+        end
+      end)
+
+    remember_contact(peer)
+    {:ok, ua} = Sipper.start_link(account: account(peer))
+
+    assert {:ok, call} =
+             Sipper.call(ua, "sip:600@127.0.0.1",
+               offer: :delayed,
+               responder: responder,
+               fallback: fallback
+             )
+
+    assert_receive {:offer, ^responder, ^call, {:offer, _leg, exchange, :ack, _offer, _deadline}},
+                   2_000
+
+    send(responder, {:answer, ua, call, exchange, "app-answer"})
+    assert_receive {:answer_result, {:ok, :connected}}, 2_000
+    assert_receive {:sipper_call, ^call, {:connected, _}}, 2_000
+
+    Process.sleep(50)
+    ack = Enum.find(Peer.requests(peer), &(&1.method == "ACK"))
+    assert ack.body == "app-answer"
+    assert :ok = Sipper.close(ua)
+  end
+
+  defp answer_responder(parent) do
+    receive do
+      {:sipper_call, call, {:offer, _leg, _exchange, :ack, _offer, _deadline} = event} ->
+        send(parent, {:offer, self(), call, event})
+        answer_responder(parent)
+
+      {:answer, ua, call, exchange, body} ->
+        result =
+          try do
+            Sipper.answer(ua, call, exchange, body)
+          catch
+            kind, reason -> {:error, {kind, reason, __STACKTRACE__}}
+          end
+
+        send(parent, {:answer_result, result})
+        answer_responder(parent)
+    end
+  end
+
   test "a normal call retires after its Timer M window" do
     peer = Peer.start(fn request -> handle(request, @offer, :accept) end)
     remember_contact(peer)

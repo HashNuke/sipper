@@ -1094,6 +1094,7 @@ defmodule Sipper.Endpoint do
       pid: pid,
       request: message,
       destination: destination,
+      defer_ack: Keyword.get(opts, :defer_ack, false),
       conn_key: conn_key(state, destination, opts),
       timer_refs: %{},
       provisional: false,
@@ -1425,20 +1426,26 @@ defmodule Sipper.Endpoint do
        )
        when status in 200..299 do
     state = apply_client_effects(state, key, record, [])
-    offered? = record.managed_invite? and record.request.body != ""
-    cached = Sipper.Ack.cached(state.acks, response)
 
-    case Sipper.Ack.receipt(offered?, cached, response) do
-      :delegate ->
-        run_client_effect(state, record, {:deliver, response})
-        resend_ack(state, response)
+    if Map.get(record, :defer_ack, false) do
+      send(record.pid, {:sipper, record.ref, {:invite_ack, response, :deferred}})
+      state
+    else
+      offered? = record.managed_invite? and record.request.body != ""
+      cached = Sipper.Ack.cached(state.acks, response)
 
-      {:ack, success} ->
-        acknowledge_offer(state, record, success)
+      case Sipper.Ack.receipt(offered?, cached, response) do
+        :delegate ->
+          run_client_effect(state, record, {:deliver, response})
+          resend_ack(state, response)
 
-      {:replay, ack, destination} ->
-        send_datagram(state, destination, ack)
-        state
+        {:ack, success} ->
+          acknowledge_offer(state, record, success)
+
+        {:replay, ack, destination} ->
+          send_datagram(state, destination, ack)
+          state
+      end
     end
   end
 

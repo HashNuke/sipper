@@ -198,6 +198,15 @@ defmodule Sipper.Account do
           {:ok, reference()} | {:error, Error.t()}
   def update(account, call, leg, opts), do: CallFlow.command(account, call, {:update, leg, opts})
 
+  @spec answer(GenServer.server(), Call.t(), reference(), term()) ::
+          {:ok, :connected} | {:error, Error.t()}
+  def answer(account, %Call{} = call, exchange, body),
+    do: CallFlow.command(account, call, {:answer, exchange, body})
+
+  @spec reject(GenServer.server(), Call.t(), reference(), term()) :: {:error, Error.t()}
+  def reject(account, %Call{} = call, exchange, reason),
+    do: CallFlow.command(account, call, {:reject, exchange, reason})
+
   @spec refer(GenServer.server(), Call.t(), binary()) ::
           {:ok, reference()} | {:error, Error.t()}
   def refer(account, call, target), do: CallFlow.command(account, call, {:refer, target})
@@ -2049,7 +2058,7 @@ defmodule Sipper.Account do
 
   @spec admit_call(binary(), keyword(), pid(), t()) :: {:ok, Call.t(), t()} | {:error, Error.t()}
   defp admit_call(uri, opts, owner, state) do
-    with :ok <- validate_call_offer(opts) do
+    with :ok <- validate_call_offer(opts, owner) do
       start_call(uri, opts, owner, state)
     end
   end
@@ -2065,10 +2074,10 @@ defmodule Sipper.Account do
     :session_timer
   ]
 
-  @spec validate_call_offer(keyword()) :: :ok | {:error, Error.t()}
-  defp validate_call_offer(opts) do
+  @spec validate_call_offer(keyword(), pid()) :: :ok | {:error, Error.t()}
+  defp validate_call_offer(opts, owner) do
     with :ok <- validate_call_keys(opts),
-         :ok <- validate_offer(opts[:offer]) do
+         :ok <- validate_offer(opts[:offer], opts, owner) do
       validate_call_timers(opts)
     end
   end
@@ -2084,12 +2093,25 @@ defmodule Sipper.Account do
     end
   end
 
-  @spec validate_offer(term()) :: :ok | {:error, Error.t()}
-  defp validate_offer(:delayed),
-    do: {:error, Error.new(:unsupported, :admit, summary: "delayed offer is not enabled")}
+  @spec validate_offer(term(), keyword(), pid()) :: :ok | {:error, Error.t()}
+  defp validate_offer(:delayed, opts, owner) do
+    responder = opts[:responder]
+    fallback = opts[:fallback]
 
-  defp validate_offer(offer) when is_binary(offer) and offer != "", do: :ok
-  defp validate_offer(_offer), do: {:error, Error.new(:missing_offer, :admit)}
+    if is_pid(responder) and is_pid(fallback) and responder != fallback and
+         responder != owner and fallback != owner and Process.alive?(responder) and
+         Process.alive?(fallback) do
+      :ok
+    else
+      {:error,
+       Error.new(:invalid_option, :admit,
+         summary: "delayed offer requires responder and fallback"
+       )}
+    end
+  end
+
+  defp validate_offer(offer, _opts, _owner) when is_binary(offer) and offer != "", do: :ok
+  defp validate_offer(_offer, _opts, _owner), do: {:error, Error.new(:missing_offer, :admit)}
 
   @spec validate_call_timers(keyword()) :: :ok | {:error, Error.t()}
   defp validate_call_timers(opts) do
@@ -2131,7 +2153,11 @@ defmodule Sipper.Account do
         call: call,
         owner: owner,
         uri: uri,
-        offer: {opts[:content_type] || "application/sdp", opts[:offer]},
+        offer:
+          if(opts[:offer] == :delayed,
+            do: :delayed,
+            else: {opts[:content_type] || "application/sdp", opts[:offer]}
+          ),
         opts: call_opts,
         candidates: candidates,
         reliable: opts[:reliable] || :disabled,
