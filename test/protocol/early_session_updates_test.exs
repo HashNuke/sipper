@@ -150,9 +150,26 @@ defmodule Sipper.Protocol.EarlySessionUpdatesTest do
 
     try do
       assert 1 = :trace.function(trace, {:gen_udp, :send, 4}, [{:_, [], [{:return_trace}]}], [])
+
+      assert 1 =
+               :trace.function(
+                 trace,
+                 {Sipper.Endpoint, :note_ringing, 3},
+                 [{:_, [], [{:return_trace}]}],
+                 [:local]
+               )
+
       assert 1 = :trace.process(trace, ep, true, [:call, :monotonic_timestamp])
-      start = System.monotonic_time(:millisecond)
-      wire(ctx, ringing)
+      # Simulate a queued 180 before the endpoint can start its ringing clock.
+      :sys.suspend(ep)
+
+      try do
+        wire(ctx, ringing)
+        Process.sleep(187)
+      after
+        :sys.resume(ep)
+      end
+
       wire(ctx, incoming(ctx, 1, "peer"))
       assert %{status: 504} = packet(ctx)
       # Measure the completed UDP write independently of observer scheduling.
@@ -164,9 +181,21 @@ defmodule Sipper.Protocol.EarlySessionUpdatesTest do
       [record] = for {_, %{request: %{method: "UPDATE"}} = r} <- state.servers, do: r
       [dialog] = Map.values(state.managed_dialogs)
       assert record.decision_at == :atomics.get(dialog.retry_window, 1)
-      assert record.decision_at in (start + 460)..(record.started_at + 460)
+      # Bound the 460 ms deadline by the actual 180 processing interval.
+      assert_receive {:trace_ts, ^ep, :call,
+                      {Sipper.Endpoint, :note_ringing, [_, %{status: 180}, _]}, entered},
+                     500
+
+      assert_receive {:trace_ts, ^ep, :return_from, {Sipper.Endpoint, :note_ringing, 3}, :ok,
+                      returned},
+                     500
+
+      first = System.convert_time_unit(entered, :native, :millisecond)
+      last = System.convert_time_unit(returned, :native, :millisecond)
+      assert record.decision_at in (first + 460)..(last + 460)
+      assert last <= record.started_at
       assert written >= record.decision_at
-      assert_in_delta written - start, 460, 150
+      assert_in_delta written, record.decision_at, 150
     after
       :trace.session_destroy(trace)
       :sys.resume(ctx.call.flow)
