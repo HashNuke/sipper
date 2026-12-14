@@ -806,7 +806,7 @@ defmodule Sipper.Account do
       parsed.scheme not in ["sip", "sips"] ->
         {:error, Error.new(:invalid_target, :admit, correlation: correlation)}
 
-      not SecureRoute.valid_parameters?(parsed) ->
+      not valid_route_parameters?(parsed, state.outbound_proxy) ->
         {:error, Error.new(:invalid_target, :admit, correlation: correlation)}
 
       parsed.password != nil or parsed.headers != [] or not Credential.strict_host?(parsed.host) ->
@@ -824,6 +824,12 @@ defmodule Sipper.Account do
         {:ok, :resolve}
     end
   end
+
+  @spec valid_route_parameters?(URI.t(), URI.t() | nil) :: boolean()
+  defp valid_route_parameters?(target, nil), do: SecureRoute.valid_parameters?(target)
+
+  defp valid_route_parameters?(target, proxy),
+    do: SecureRoute.valid_parameters?(target) and SecureRoute.valid_parameters?(proxy)
 
   # RFC 5630 §§3.1.4 and 5.1.1. Explicit TCP on SIPS still requires TLS.
   # Select the secure policy error before checking ordinary URI overrides.
@@ -1905,7 +1911,8 @@ defmodule Sipper.Account do
   @spec call_route(binary(), keyword(), t()) ::
           {:ok, [map()], CallFlow.lookup() | nil} | {:error, Error.t()}
   defp call_route(uri, opts, %{routing: :direct} = state) do
-    with {:ok, routes} <- direct_candidates(uri, opts, state), do: {:ok, routes, nil}
+    with {:ok, {:direct, routes}} <- prepare_options(uri, opts, state, make_ref()),
+         do: {:ok, routes, nil}
   end
 
   defp call_route(uri, opts, state) do

@@ -52,7 +52,7 @@ defmodule Sipper.Endpoint do
   def close_transports(nil), do: :ok
 
   def close_transports(table) do
-    Enum.each(:ets.tab2list(table), fn {_, tcp, _} -> :gen_tcp.close(tcp) end)
+    Enum.each(:ets.tab2list(table), fn {_, tcp, _} -> abort_tcp(tcp) end)
   rescue
     ArgumentError -> :ok
   end
@@ -74,9 +74,17 @@ defmodule Sipper.Endpoint do
   @doc false
   @spec retire_stream(pid(), :ssl.sslsocket() | :gen_tcp.socket(), :gen_tcp.socket()) :: :ok
   def retire_stream(endpoint, socket, tcp) do
-    :gen_tcp.close(tcp)
+    abort_tcp(tcp)
     send(endpoint, {if(socket == tcp, do: :tcp_closed, else: :ssl_closed), socket})
     :ok
+  end
+
+  # Forced retirement cannot wait for an unresponsive reader to drain
+  # the inet driver's output queue. Normal transaction close is unchanged.
+  @spec abort_tcp(:gen_tcp.socket()) :: :ok
+  defp abort_tcp(tcp) do
+    :inet.setopts(tcp, linger: {true, 0})
+    :gen_tcp.close(tcp)
   end
 
   @spec start_link(keyword()) :: GenServer.on_start()
@@ -822,7 +830,7 @@ defmodule Sipper.Endpoint do
   def handle_info({:stream_handoff, ref, socket}, state) do
     case state.stream_dials[ref] do
       nil ->
-        close_stream(socket)
+        close_stream(state.transport, socket)
         {:noreply, state}
 
       dial ->
@@ -834,7 +842,7 @@ defmodule Sipper.Endpoint do
   def handle_info({:stream_dialed, ref, result}, state) do
     case Map.pop(state.stream_dials, ref) do
       {nil, _} ->
-        with {:ok, {socket, _}} <- result, do: close_stream(socket)
+        with {:ok, {socket, _}} <- result, do: close_stream(state.transport, socket)
         {:noreply, state}
 
       {dial, rest} ->
@@ -853,8 +861,8 @@ defmodule Sipper.Endpoint do
         {:noreply, clear_monitored_answers(state, monitor)}
 
       {ref, dial} ->
-        close_handoff(dial)
-        send(dial.account, {:sipper, ref, {:tls_error, :tls_handshake}})
+        close_handoff(state.transport, dial)
+        send(dial.account, {:sipper, ref, dial_failure(state.transport)})
         {:noreply, %{state | stream_dials: Map.delete(state.stream_dials, ref)}}
     end
   end
@@ -982,7 +990,9 @@ defmodule Sipper.Endpoint do
     endpoint = self()
     ref = opts[:probe_ref] || make_ref()
     key = conn_key(state, destination, opts)
-    config = {state.ip, state.tls, opts[:options_deadline] || opts[:commit_before]}
+
+    config =
+      {state.ip, state.tls, opts[:options_deadline] || opts[:commit_before], opts[:stop_ref]}
 
     {worker, monitor} =
       spawn_monitor(fn ->
@@ -992,7 +1002,7 @@ defmodule Sipper.Endpoint do
         receive do
           {:protected, ^guardian} ->
             result =
-              with {:ok, socket} <- dial_stream(key, config),
+              with {:ok, socket} <- prepare_stream_dial(key, config),
                    do: transfer_socket(socket, endpoint, ref)
 
             send(endpoint, {:stream_dialed, ref, result})
@@ -1003,6 +1013,24 @@ defmodule Sipper.Endpoint do
     {:reply, {:ok, ref}, %{state | stream_dials: Map.put(state.stream_dials, ref, dial)}}
   end
 
+  @doc false
+  @spec dial_allowed?(boolean(), integer(), integer() | nil) :: boolean()
+  def dial_allowed?(false, _, _), do: false
+  def dial_allowed?(true, now, deadline), do: write_open?(now, deadline)
+
+  @doc false
+  @spec prepare_stream_dial(
+          stream_key(),
+          {:inet.ip_address(), keyword(), integer() | nil, reference() | nil}
+        ) :: stream_result()
+  def prepare_stream_dial(key, {ip, tls, deadline, stop}) do
+    allowed = Sipper.Call.may_send?(stop, :accept)
+
+    if dial_allowed?(allowed, System.monotonic_time(:millisecond), deadline),
+      do: dial_stream(key, {ip, tls, deadline}),
+      else: {:error, :expired_exchange}
+  end
+
   @spec dial_stream(stream_key(), {:inet.ip_address(), keyword(), integer() | nil}) ::
           stream_result()
   defp dial_stream({ip, port}, {bind_ip, _, deadline}) when is_integer(port) do
@@ -1010,7 +1038,7 @@ defmodule Sipper.Endpoint do
     timeout = remaining_ms(min(deadline || limit, limit))
     opts = [:binary, active: false, ip: bind_ip, nodelay: true]
 
-    case :gen_tcp.connect(ip, port, opts, timeout) do
+    case connect_before_expiry(ip, port, opts, timeout) do
       {:ok, tcp} -> {:ok, {tcp, tcp}}
       {:error, reason} -> {:error, {:transport_error, reason}}
     end
@@ -1035,15 +1063,15 @@ defmodule Sipper.Endpoint do
     end
   end
 
-  @spec close_stream(:ssl.sslsocket() | :gen_tcp.socket()) :: :ok | {:error, term()}
-  defp close_stream(socket) when is_port(socket), do: :gen_tcp.close(socket)
-  defp close_stream(socket), do: :ssl.close(socket, 0)
+  @spec close_stream(:tcp | :tls, :ssl.sslsocket() | :gen_tcp.socket()) :: :ok | {:error, term()}
+  defp close_stream(:tcp, socket), do: :gen_tcp.close(socket)
+  defp close_stream(:tls, socket), do: :ssl.close(socket, 0)
 
-  @spec close_handoff(map()) :: :ok
-  defp close_handoff(%{socket: nil}), do: :ok
+  @spec close_handoff(:tcp | :tls, map()) :: :ok
+  defp close_handoff(_, %{socket: nil}), do: :ok
 
-  defp close_handoff(%{socket: socket}) do
-    close_stream(socket)
+  defp close_handoff(transport, %{socket: socket}) do
+    close_stream(transport, socket)
     :ok
   end
 
@@ -1077,7 +1105,7 @@ defmodule Sipper.Endpoint do
       {dial, rest} ->
         Process.demonitor(dial.monitor, [:flush])
         Process.exit(dial.worker, :kill)
-        close_handoff(dial)
+        close_handoff(state.transport, dial)
         %{state | stream_dials: rest}
     end
   end
@@ -1110,8 +1138,15 @@ defmodule Sipper.Endpoint do
   defp finish_stream_dial(state, _key, {:error, {:tls_identity, _reason}}),
     do: {{:tls_error, :tls_identity}, state}
 
+  defp finish_stream_dial(state, _key, {:error, :expired_exchange}),
+    do: {{:transport_error, :closed}, state}
+
   defp finish_stream_dial(state, _key, {:error, _reason}),
-    do: {{:tls_error, :tls_handshake}, state}
+    do: {dial_failure(state.transport), state}
+
+  @spec dial_failure(:tcp | :tls) :: {:transport_error, :closed} | {:tls_error, :tls_handshake}
+  defp dial_failure(:tcp), do: {:transport_error, :closed}
+  defp dial_failure(:tls), do: {:tls_error, :tls_handshake}
 
   @spec connect_tls(t(), {:inet.ip_address(), :inet.port_number()}, keyword()) ::
           {:ok, t()} | {:error, term()}
@@ -1182,7 +1217,7 @@ defmodule Sipper.Endpoint do
     cutoff = min(deadline || limit, limit)
     tcp_opts = [:binary, active: false, ip: bind_ip, nodelay: true]
 
-    case :gen_tcp.connect(ip, port, tcp_opts, remaining_ms(cutoff)) do
+    case connect_before_expiry(ip, port, tcp_opts, remaining_ms(cutoff)) do
       {:ok, tcp} ->
         case :ssl.connect(tcp, tls_opts, remaining_ms(cutoff)) do
           {:ok, socket} ->
@@ -1197,6 +1232,13 @@ defmodule Sipper.Endpoint do
         {:error, {:transport_error, reason}}
     end
   end
+
+  @spec connect_before_expiry(:inet.ip_address(), :inet.port_number(), list(), non_neg_integer()) ::
+          {:ok, :gen_tcp.socket()} | {:error, term()}
+  defp connect_before_expiry(_, _, _, 0), do: {:error, :timeout}
+
+  defp connect_before_expiry(ip, port, opts, timeout),
+    do: :gen_tcp.connect(ip, port, opts, timeout)
 
   @spec remaining_ms(integer()) :: non_neg_integer()
   defp remaining_ms(cutoff), do: max(0, cutoff - System.monotonic_time(:millisecond))

@@ -52,6 +52,13 @@ defmodule Sipper.Laws.TLSIdentityTest do
 
   # RFC 3261 §17.1.2.2. UDP is the only unreliable client transport.
   laws "SIP stream reliability" do
+    law(stopped_stream_cannot_dial(now, deadline),
+      ensures: Sipper.Endpoint.dial_allowed?(false, now, deadline) == false,
+      proof: ~LEAN"""
+      simp [«stopped_stream_cannot_dial:ensures/2», Elixir.Sipper.Endpoint.«dial_allowed?/3»]
+      """
+    )
+
     law(stream_invite_requires_preparation(transport),
       requires: transport == :tcp or transport == :tls,
       ensures: Sipper.Endpoint.reliable_transport?(transport),

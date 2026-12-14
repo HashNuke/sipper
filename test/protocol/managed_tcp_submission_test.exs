@@ -25,6 +25,111 @@ defmodule Sipper.Protocol.ManagedTCPSubmissionTest do
     }
   end
 
+  test "a short account drain releases a backpressured managed stream", ctx do
+    {:ok, call} = Sipper.call(ctx.ua, ctx.target, offer: "local")
+    {:ok, peer} = :gen_tcp.accept(ctx.listener, 1000)
+    assert {:ok, "INVITE " <> _} = :gen_tcp.recv(peer, 0, 1000)
+    socket = :sys.get_state(ctx.endpoint).conns[ctx.destination]
+    :ok = :inet.setopts(socket, sndbuf: 4096)
+    :ok = :inet.setopts(peer, recbuf: 4096)
+    :ok = :gen_tcp.send(socket, :binary.copy("x", 1_000_000))
+    {:ok, [send_pend: pending]} = :inet.getstat(socket, [:send_pend])
+    assert pending > 0
+    monitor = Process.monitor(ctx.ua)
+    before = System.monotonic_time(:millisecond)
+
+    assert {:error, %Sipper.Error{kind: :drain_incomplete, incomplete: refs}} =
+             Sipper.close(ctx.ua, 75)
+
+    assert call.ref in refs
+    assert_receive {:DOWN, ^monitor, :process, _, :normal}, 250
+    assert System.monotonic_time(:millisecond) - before < 500
+    assert {:error, _} = :inet.sockname(socket)
+  end
+
+  test "forced retirement aborts queued output without waiting for the peer", ctx do
+    {ip, port} = ctx.destination
+    {:ok, socket} = :gen_tcp.connect(ip, port, [:binary, active: false, sndbuf: 4096])
+    {:ok, peer} = :gen_tcp.accept(ctx.listener)
+    :ok = :inet.setopts(peer, recbuf: 4096)
+    :ok = :gen_tcp.send(socket, :binary.copy("x", 1_000_000))
+    {:ok, [send_pend: pending]} = :inet.getstat(socket, [:send_pend])
+    assert pending > 0
+    parent = self()
+
+    spawn(fn ->
+      send(parent, {:retired, Endpoint.retire_stream(ctx.endpoint, socket, socket)})
+    end)
+
+    assert_receive {:retired, :ok}, 250
+    assert {:error, _} = :inet.sockname(socket)
+    :ok = Sipper.close(ctx.ua)
+  end
+
+  test "an abandoned socket-backend TCP handoff is closed as TCP", ctx do
+    {ip, port} = ctx.destination
+    {:ok, socket} = :gen_tcp.connect(ip, port, inet_backend: :socket, active: false)
+    {:ok, peer} = :gen_tcp.accept(ctx.listener)
+    state = :sys.get_state(ctx.endpoint)
+    assert {:noreply, ^state} = Endpoint.handle_info({:stream_handoff, make_ref(), socket}, state)
+    assert {:error, :closed} = :gen_tcp.recv(peer, 0, 250)
+    :ok = Sipper.close(ctx.ua)
+  end
+
+  test "a TCP worker exit reports a transport error", ctx do
+    monitor = make_ref()
+    ref = make_ref()
+    dial = %{account: self(), monitor: monitor, socket: nil}
+    state = %{:sys.get_state(ctx.endpoint) | stream_dials: %{ref => dial}}
+
+    assert {:noreply, %{stream_dials: %{}}} =
+             Endpoint.handle_info({:DOWN, monitor, :process, self(), :killed}, state)
+
+    assert_receive {:sipper, ^ref, {:transport_error, :closed}}
+    :ok = Sipper.close(ctx.ua)
+  end
+
+  test "an expired or stopped worker cannot start TCP setup", ctx do
+    stop = :atomics.new(1, [])
+    now = System.monotonic_time(:millisecond)
+
+    assert {:error, :expired_exchange} =
+             Endpoint.prepare_stream_dial(ctx.destination, {{127, 0, 0, 1}, [], now, stop})
+
+    :atomics.put(stop, 1, 1)
+
+    assert {:error, :expired_exchange} =
+             Endpoint.prepare_stream_dial(ctx.destination, {{127, 0, 0, 1}, [], now + 5000, stop})
+
+    assert {:error, :timeout} = :gen_tcp.accept(ctx.listener, 100)
+    :ok = Sipper.close(ctx.ua)
+  end
+
+  test "direct calls validate the target before using a fixed hop", ctx do
+    {:ok, ua} =
+      Sipper.start_link(account: [aor: "sip:600@voice.example.test", next_hop: ctx.destination])
+
+    assert {:error, %Sipper.Error{kind: :invalid_target}} =
+             Sipper.call(ua, ctx.target <> ";maddr=other.test", offer: "local")
+
+    :ok = Sipper.close(ua)
+  end
+
+  test "a discovered proxy with conflicting transports fails at admission", ctx do
+    account = [
+      aor: "sip:600@voice.example.test",
+      routing: :rfc3263,
+      outbound_proxy: "sip:proxy.test;transport=tcp;Transport=udp"
+    ]
+
+    {:ok, ua} = Account.start_link([account: account], fn _, _ -> {:error, :nodata} end)
+
+    assert {:error, %Sipper.Error{kind: :invalid_target}} =
+             Sipper.call(ua, ctx.target, offer: "local")
+
+    :ok = Sipper.close(ua)
+  end
+
   test "managed TCP hands the connection to the transaction through a non-2xx ACK", ctx do
     {:ok, call} = Sipper.call(ctx.ua, ctx.target, offer: "local")
     assert {:ok, peer} = :gen_tcp.accept(ctx.listener, 1000)
