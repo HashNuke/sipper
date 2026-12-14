@@ -169,16 +169,20 @@ defmodule Sipper.Protocol.SIPServerDiscoveryTest do
       accepted = naptr(20, 10, "SIP+D2U", "_sip._udp.selected.example.test")
 
       lookup =
-        resolver(%{
-          {"voice.example.test", :naptr} => [%{ignored | flags: flag}, %{accepted | flags: "S"}],
-          {"_sip._udp.selected.example.test", :srv} => [srv(0, 1, 5081, "udp.example.test")],
-          {"udp.example.test", :a} => [a({192, 0, 2, 35})],
-          {"udp.example.test", :aaaa} => {:error, :nodata}
-        })
+        resolver(
+          %{
+            {"voice.example.test", :naptr} => [%{ignored | flags: flag}, %{accepted | flags: "S"}],
+            {"_sip._udp.selected.example.test", :srv} => [srv(0, 1, 5081, "udp.example.test")],
+            {"udp.example.test", :a} => [a({192, 0, 2, 35})],
+            {"udp.example.test", :aaaa} => {:error, :nodata}
+          },
+          self()
+        )
 
       assert {:ok, [%{transport: :udp, port: 5081}]} =
                Discovery.resolve("sip:600@voice.example.test", resolver: lookup)
 
+      assert_received {:query, "_sip._udp.selected.example.test", :srv}
       refute_received {:query, "_sip._tcp.voice.example.test", :srv}
     end
   end

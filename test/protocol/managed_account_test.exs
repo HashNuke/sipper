@@ -1363,6 +1363,122 @@ defmodule Sipper.Protocol.ManagedAccountTest do
     assert Enum.all?(first_requests, &(Message.top_via_branch(&1) == first_branch))
   end
 
+  @tag :retry_contract
+  test "a candidate change drops both signatures while preserving challenge increments" do
+    variable = "SIPPER_TEST_CHANGE_#{System.unique_integer([:positive])}"
+    System.put_env(variable, "fixture")
+    on_exit(fn -> System.delete_env(variable) end)
+
+    credentials =
+      for {role, host} <- [origin: "origin.example.test", proxy: "voice.example.test"] do
+        Sipper.Credential.new!(
+          scope: role,
+          realm: "lab",
+          username: "600",
+          service: "sip:" <> host,
+          source: {:env, variable}
+        )
+      end
+
+    one =
+      Peer.start(fn req ->
+        cond do
+          !Message.get(req, "Proxy-Authorization") ->
+            Message.response(req, 407, "Challenge", [
+              {"Proxy-Authenticate", ~s(Digest realm="lab", nonce="p", qop="auth")}
+            ])
+
+          !Message.get(req, "Authorization") ->
+            Message.response(req, 401, "Challenge", [
+              {"WWW-Authenticate", ~s(Digest realm="lab", nonce="o", qop="auth")}
+            ])
+
+          true ->
+            Message.response(req, 503, "Busy")
+        end
+      end)
+
+    two = Peer.start(fn req -> Message.response(req, 200, "OK") end)
+
+    account = [
+      aor: "sip:600@origin.example.test",
+      profile: :loopback_lab,
+      routing: :rfc3263,
+      outbound_proxy: "sip:voice.example.test",
+      credentials: credentials
+    ]
+
+    {:ok, ua} =
+      Account.start_link([account: account, observer: self()], two_candidate_resolver([one, two]))
+
+    assert {:ok, probe} = Sipper.options(ua, "sip:601@origin.example.test")
+    ref = Sipper.Probe.correlation(probe)
+
+    for ordinal <- 1..2 do
+      assert_receive event, 1000
+      assert event == {:route, ref, :udp, ordinal}
+    end
+
+    assert_receive {:sipper_options, ^probe, {:ok, 200}}, 1000
+    :ok = Sipper.close(ua)
+    refute_received {:route, ^ref, _, _}
+    refute_received {:sipper_options, ^probe, _}
+    assert [first, second, signed] = Peer.requests(one)
+    assert [fresh] = Peer.requests(two)
+    assert Message.get(signed, "Authorization")
+    assert Message.get(signed, "Proxy-Authorization")
+    refute Message.get(fresh, "Authorization")
+    refute Message.get(fresh, "Proxy-Authorization")
+    requests = [first, second, signed, fresh]
+    assert length(Enum.uniq_by(requests, &Message.top_via_branch/1)) == 4
+
+    assert length(
+             Enum.uniq_by(
+               requests,
+               &{&1.request_uri, &1.body, Message.get(&1, "From"), Message.get(&1, "To"),
+                Message.call_id(&1)}
+             )
+           ) == 1
+
+    {initial, "OPTIONS"} = Message.cseq(first)
+    assert Message.cseq(second) == {initial + 1, "OPTIONS"}
+    assert Message.cseq(signed) == {initial + 2, "OPTIONS"}
+    assert Message.cseq(fresh) == Message.cseq(signed)
+  end
+
+  @tag :retry_contract
+  test "one OPTIONS deadline covers a delayed 503 and the silent second peer" do
+    one =
+      Peer.start(fn req ->
+        Process.sleep(300)
+        Message.response(req, 503, "Busy")
+      end)
+
+    two = Peer.start(fn _ -> nil end)
+    account = [aor: "sip:600@voice.example.test", routing: :rfc3263, t1: 1000]
+
+    {:ok, ua} =
+      Account.start_link([account: account, observer: self()], two_candidate_resolver([one, two]))
+
+    assert {:ok, probe} = Sipper.options(ua, "sip:601@voice.example.test", timeout_ms: 650)
+    ref = Sipper.Probe.correlation(probe)
+
+    for ordinal <- 1..2 do
+      assert_receive event, 1000
+      assert event == {:route, ref, :udp, ordinal}
+    end
+
+    assert_receive {:sipper_options, ^probe,
+                    {:error, %Error{kind: :options_deadline, status: nil}}},
+                   530
+
+    :ok = Sipper.close(ua)
+    assert [_] = Peer.requests(one)
+    assert [_] = Peer.requests(two)
+    refute_received {:route, ^ref, _, _}
+    refute_received {:sipper_options, ^probe, _}
+  end
+
   test "a 503 advances to the next candidate" do
     refusing = Peer.start(fn request -> Message.response(request, 503, "Service Unavailable") end)
     accepting = Peer.start(fn request -> Message.response(request, 200, "OK") end)
