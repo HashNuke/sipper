@@ -6,6 +6,21 @@ defmodule Sipper.Laws.AccountTest do
   alias Sipper.Credential
 
   laws "OPTIONS admission work" do
+    law(bracketed_address(reserved),
+      ensures: Sipper.Address.form_allowed?(true, reserved) == true,
+      proof: ~LEAN"""
+      simp [«bracketed_address:ensures/1», Elixir.Sipper.Address.«form_allowed?/2»]
+      """
+    )
+
+    law(bare_address(reserved),
+      ensures: Sipper.Address.form_allowed?(false, reserved) == (reserved == false),
+      proof: ~LEAN"""
+      simp [«bare_address:ensures/1», Elixir.Sipper.Address.«form_allowed?/2», Erlang.erlang.«==/2», Lynx.Term.true,Lynx.Term.false]
+      all_goals split <;> simp_all
+      """
+    )
+
     law(reject_multicast(method),
       ensures: Sipper.SecureRoute.probe_parameters?(true, method) == false,
       proof: ~LEAN"""

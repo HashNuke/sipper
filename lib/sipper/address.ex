@@ -67,6 +67,34 @@ defmodule Sipper.Address do
   @token ~r/\A[a-zA-Z0-9.!%*_+`'~-]+\z/
   @quoted ~r/\A"(?:[\t !\x23-\x5B\x5D-\x7E\x80-\xFF]|\\[\x00-\x09\x0B\x0C\x0E-\x7F])*"\z/
 
+  # RFC 8217 §3 updates RFC 3261 §20. A bare From or To has no
+  # URI parameters. Split the header suffix without opening quoted values.
+  @doc false
+  @spec header_uri(binary() | nil) :: URI.t() | nil
+  def header_uri(nil), do: nil
+
+  def header_uri(field) do
+    {bracketed, raw, valid} =
+      case angle_brackets(field) do
+        nil ->
+          [address | params] = Message.split_unquoted(field, ?;)
+          {false, Message.trim_ows(address), parameters_valid?(["" | params])}
+
+        {display, inside, suffix} ->
+          {true, inside,
+           display_valid?(display) and parameters_valid?(Message.split_unquoted(suffix, ?;))}
+      end
+
+    if valid and form_allowed?(bracketed, String.contains?(raw, [",", ";", "?"])) and
+         raw_route?(raw),
+       do: URI.parse(raw)
+  end
+
+  @doc false
+  @spec form_allowed?(boolean(), boolean()) :: boolean()
+  def form_allowed?(true, _), do: true
+  def form_allowed?(false, reserved), do: reserved == false
+
   @doc false
   @spec route_entry?(binary()) :: boolean()
   def route_entry?(entry) do

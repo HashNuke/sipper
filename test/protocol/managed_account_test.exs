@@ -2535,6 +2535,14 @@ defmodule Sipper.Protocol.ManagedAccountTest do
 
   for {address, valid} <- [
         {~s(sip:peer@127.0.0.1;tag=t;other="<"), true},
+        {~s(sip:peer@127.0.0.1;tag=t;other="x;ttl=foo"), true},
+        {~s(<sip:peer@127.0.0.1>;tag=t;other="x;ttl=foo"), true},
+        {~s(sip:peer@127.0.0.1;tag=t;method=INVITE), true},
+        {~s(sip:peer@127.0.0.1;tag=t;user="extension value"), true},
+        {~s(sip:peer@127.0.0.1;tag=t;user="unclosed), false},
+        {~s(sip:peer@127.0.0.1;tag=t;other=a;OTHER=b), false},
+        {~s(sip:pe?er@127.0.0.1;tag=t), false},
+        {~s(<sip:pe?er@127.0.0.1>;tag=t), true},
         {~s(<sip:peer@127.0.0.1>;tag=t;other="<"), true},
         {"<sip:peer@127.0.0.1;user=bad:token>;tag=t", false},
         {"<sip:peer@127.0.0.1;%75ser=bad:token>;tag=t", false},

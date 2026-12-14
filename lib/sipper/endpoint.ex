@@ -3730,16 +3730,10 @@ defmodule Sipper.Endpoint do
 
   @spec probe_address?(binary() | nil) :: boolean()
   defp probe_address?(field) do
-    with %Sipper.Address{uri: uri} <- Sipper.Address.parse(field),
-         true <- Sipper.Credential.strict_host?(uri.host),
-         policy = URI.policy_parameters(uri),
-         true <- SecureRoute.valid_parameters?(policy) and SecureRoute.request_parameters?(policy) do
-      if Sipper.Address.angle_brackets(field) do
-        Sipper.Address.route_entry?(field)
-      else
-        Sipper.Address.raw_route?(uri.raw) and
-          Sipper.Address.parameters_valid?(["" | tl(Message.split_unquoted(field, ?;))])
-      end
+    with %URI{} = uri <- Sipper.Address.header_uri(field),
+         true <- Sipper.Credential.strict_host?(uri.host) do
+      policy = URI.policy_parameters(uri)
+      SecureRoute.valid_parameters?(policy) and SecureRoute.request_parameters?(policy)
     else
       _ -> false
     end
