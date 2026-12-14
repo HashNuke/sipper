@@ -1,0 +1,74 @@
+defmodule Sipper.Integration.AsteriskDeferredAckTest do
+  use ExUnit.Case, async: false
+
+  @moduletag :asterisk
+  @moduletag capture_log: true
+
+  test "managed 600 retransmits the delayed success without replacing the exchange" do
+    host = System.fetch_env!("SIPPER_ASTERISK_HOST")
+    port = System.fetch_env!("SIPPER_ASTERISK_PORT")
+    user = System.fetch_env!("SIPPER_ASTERISK_USER")
+    {:ok, ip} = :inet.parse_address(String.to_charlist(host))
+    service = "sip:#{host}:#{port}"
+
+    credential =
+      Sipper.Credential.new!(
+        scope: :origin,
+        realm: "asterisk",
+        service: service,
+        username: user,
+        source: {:env, "SIPPER_ASTERISK_PASSWORD"}
+      )
+
+    account = [
+      aor: "sip:#{user}@#{host}:#{port}",
+      registrar: service,
+      next_hop: {ip, String.to_integer(port)},
+      credentials: [credential]
+    ]
+
+    {:ok, ua} = Sipper.start_link(account: account)
+    parent = self()
+    responder = spawn_link(fn -> respond(parent, ua) end)
+    fallback = spawn_link(fn -> Process.sleep(:infinity) end)
+
+    on_exit(fn ->
+      Process.exit(responder, :kill)
+      Process.exit(fallback, :kill)
+    end)
+
+    assert {:ok, call} =
+             Sipper.call(ua, "sip:600@#{host}:#{port}",
+               offer: :delayed,
+               responder: responder,
+               fallback: fallback
+             )
+
+    assert_receive {:answer_needed, exchange}, 5_000
+    # Leave the first 200 unacknowledged past the peer's T1. Only pass
+    # exchange IDs to the test process, never packets or credentials.
+    refute_receive {:answer_needed, _}, 1_100
+    send(responder, {:answer, call, exchange})
+    assert_receive {:sipper_call, ^call, {:connected, _}}, 3_000
+    assert :ok = Sipper.hangup(ua, call)
+    assert_receive {:sipper_call, ^call, {:ended, :local, {:bye, :confirmed, _}}}, 5_000
+    assert :ok = Sipper.close(ua)
+  end
+
+  @spec respond(pid(), pid()) :: no_return()
+  defp respond(parent, ua) do
+    receive do
+      {:sipper_call, _, {:offer, _, exchange, :ack, _, _}} ->
+        send(parent, {:answer_needed, exchange})
+        respond(parent, ua)
+
+      {:answer, call, exchange} ->
+        answer =
+          "v=0\r\no=sipper 1 1 IN IP4 127.0.0.1\r\ns=Test\r\nc=IN IP4 127.0.0.1\r\n" <>
+            "t=0 0\r\nm=audio 40000 RTP/AVP 0\r\na=rtpmap:0 PCMU/8000\r\n"
+
+        Sipper.answer(ua, call, exchange, answer)
+        respond(parent, ua)
+    end
+  end
+end

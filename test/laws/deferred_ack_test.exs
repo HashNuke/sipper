@@ -1,0 +1,53 @@
+defmodule Sipper.Laws.DeferredAckTest do
+  use ExUnit.Case, async: true
+  use Lynx.Case
+
+  alias Sipper.Ack
+
+  # For one INVITE CSeq and dialog, nil denotes no pending receipt.
+  # A pending count is a positive integer. The endpoint owns the clock,
+  # dialog lookup, actual writes and Timer M retirement.
+  laws "managed delayed INVITE receipts" do
+    law(manual_invite_never_defers(flag, body),
+      ensures: Ack.defer?(false, flag, body) == false,
+      proof: ~LEAN"""
+      simp [«manual_invite_never_defers:ensures/2», Elixir.Sipper.Ack.«defer?/3»]
+      """
+    )
+
+    law(first_receipt_delivers(response),
+      ensures: Ack.deferred_receipt(nil, nil, response) == {:defer, response, 1},
+      proof: ~LEAN"""
+      simp [«first_receipt_delivers:ensures/1», Elixir.Sipper.Ack.«deferred_receipt/3»]
+      """
+    )
+
+    law(answer_needs_an_outstanding_receipt(count),
+      ensures:
+        Ack.fresh_allowed?(true, nil) == false and
+          Ack.fresh_allowed?(true, {:pending, count}) == true,
+      proof: ~LEAN"""
+      simp [«answer_needs_an_outstanding_receipt:ensures/1», Elixir.Sipper.Ack.«fresh_allowed?/2»]
+      """
+    )
+
+    law(pending_receipt_adds_one(count, response),
+      requires: is_integer(count) and count > 0,
+      ensures: Ack.deferred_receipt(nil, {:pending, count}, response) == {:queue, count + 1},
+      proof: ~LEAN"""
+      simp only [«pending_receipt_adds_one:requires/2», Lynx.Term.true,
+        Lynx.Except.andAlso_eq_true] at requires
+      cases count <;> simp [Erlang.erlang.«is_integer/1», Lynx.Term.true, Lynx.Term.false] at requires
+      simp [«pending_receipt_adds_one:ensures/2», Elixir.Sipper.Ack.«deferred_receipt/3»]
+      """
+    )
+
+    law(cache_takes_precedence(ack, destination, pending, response),
+      ensures:
+        Ack.deferred_receipt({ack, destination}, pending, response) == {:replay, ack, destination},
+      proof: ~LEAN"""
+      simp [«cache_takes_precedence:ensures/4», Elixir.Sipper.Ack.«deferred_receipt/3»]
+      """
+    )
+  end
+end

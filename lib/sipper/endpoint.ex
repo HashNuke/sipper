@@ -419,12 +419,18 @@ defmodule Sipper.Endpoint do
       dialog = Dialog.from_response(record.request, response)
       key = Sipper.Ack.key(response)
 
-      case Sipper.AckFields.choose(Map.get(state.acks, key), :fresh) do
-        :fresh ->
-          {result, state} = build_and_send_ack(state, record, dialog, response, opts, key)
-          {:reply, result, state}
+      choice = Sipper.AckFields.choose(Map.get(state.acks, key), :fresh)
+      allowed? = Sipper.Ack.fresh_allowed?(record.defer_ack, record.deferred_acks[key])
 
-        cached ->
+      case {choice, allowed?} do
+        {:fresh, false} ->
+          {:reply, {:error, :unknown_dialog}, state}
+
+        {:fresh, true} ->
+          {result, state} = build_and_send_ack(state, record, dialog, response, opts, key)
+          {:reply, result, flush_deferred(state, record, key, result)}
+
+        {cached, _} ->
           cached_ack_reply(state, dialog, cached, record.managed_invite?)
       end
     else
@@ -1094,7 +1100,13 @@ defmodule Sipper.Endpoint do
       pid: pid,
       request: message,
       destination: destination,
-      defer_ack: Keyword.get(opts, :defer_ack, false),
+      defer_ack:
+        Sipper.Ack.defer?(
+          Keyword.get(opts, :managed_invite, false),
+          Keyword.get(opts, :defer_ack, false),
+          message.body
+        ),
+      deferred_acks: %{},
       conn_key: conn_key(state, destination, opts),
       timer_refs: %{},
       provisional: false,
@@ -1425,12 +1437,11 @@ defmodule Sipper.Endpoint do
          [{:deliver, response}]
        )
        when status in 200..299 do
-    state = apply_client_effects(state, key, record, [])
-
-    if Map.get(record, :defer_ack, false) do
-      send(record.pid, {:sipper, record.ref, {:invite_ack, response, :deferred}})
-      state
+    if record.defer_ack do
+      record = deferred_success(state, record, response)
+      apply_client_effects(state, key, record, [])
     else
+      state = apply_client_effects(state, key, record, [])
       offered? = record.managed_invite? and record.request.body != ""
       cached = Sipper.Ack.cached(state.acks, response)
 
@@ -1456,6 +1467,55 @@ defmodule Sipper.Endpoint do
 
       :no_retry ->
         apply_client_effects(state, key, record, effects)
+    end
+  end
+
+  # Pending counts live on the INVITE transaction and expire with Timer M.
+  # Keep the application exchange private to the first receipt for each leg.
+  @spec deferred_success(t(), map(), Message.t()) :: map()
+  defp deferred_success(state, record, response) do
+    key = Sipper.Ack.key(response)
+    pending = Map.get(record.deferred_acks, key)
+
+    case Sipper.Ack.deferred_receipt(state.acks[key], pending, response) do
+      {:defer, offer, count} ->
+        send(record.pid, {:sipper, record.ref, {:invite_ack, offer, :deferred}})
+        put_in(record.deferred_acks[key], {:pending, count})
+
+      {:queue, count} ->
+        put_in(record.deferred_acks[key], {:pending, count})
+
+      {:replay, ack, destination} ->
+        {:pending, owed} = pending || {:pending, 0}
+        replay_pending(state, record, key, {ack, destination}, owed + 1)
+    end
+  end
+
+  # build_and_send_ack has already written the first ACK. A failed write
+  # leaves the count intact so that a retry can still cover every receipt.
+  @spec flush_deferred(t(), map(), Sipper.Ack.key(), {:ok, map()} | {:error, term()}) :: t()
+  defp flush_deferred(state, %{defer_ack: true} = record, key, {:ok, _}) do
+    {:pending, count} = Map.fetch!(record.deferred_acks, key)
+    record = replay_pending(state, record, key, Map.fetch!(state.acks, key), count - 1)
+    apply_client_effects(state, {record.tx.branch, "INVITE"}, record, [])
+  end
+
+  defp flush_deferred(state, _, _, _), do: state
+
+  @spec replay_pending(
+          t(),
+          map(),
+          Sipper.Ack.key(),
+          {Message.t(), Sipper.AckFields.destination()},
+          non_neg_integer()
+        ) :: map()
+  defp replay_pending(_state, record, key, _cached, 0),
+    do: %{record | deferred_acks: Map.delete(record.deferred_acks, key)}
+
+  defp replay_pending(state, record, key, {ack, destination} = cached, count) do
+    case send_datagram(state, destination, ack) do
+      :ok -> replay_pending(state, record, key, cached, count - 1)
+      {:error, _} -> put_in(record.deferred_acks[key], {:pending, count})
     end
   end
 

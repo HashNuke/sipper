@@ -11,6 +11,29 @@ defmodule Sipper.Ack do
   alias Sipper.{Dialog, Message}
 
   @type identity :: %{via: binary(), cseq: integer(), branch: binary()}
+  @type key :: {binary() | nil, binary() | nil, binary() | nil, integer() | nil}
+  @type pending :: {:pending, pos_integer()} | nil
+
+  @doc false
+  @spec defer?(boolean(), boolean(), binary()) :: boolean()
+  def defer?(true, true, ""), do: true
+  def defer?(_, _, _), do: false
+
+  @doc false
+  @spec fresh_allowed?(boolean(), pending()) :: boolean()
+  def fresh_allowed?(true, nil), do: false
+  def fresh_allowed?(_, _), do: true
+
+  # RFC 3261 §13.2.2.4 and RFC 6026 §7.2. One application exchange per
+  # offer, but one ACK per 2xx received, even while the answer is pending.
+  @doc false
+  @spec deferred_receipt(Sipper.AckFields.cached(), pending(), Message.t()) ::
+          {:defer, Message.t(), 1}
+          | {:queue, pos_integer()}
+          | {:replay, Message.t(), Sipper.AckFields.destination()}
+  def deferred_receipt(nil, nil, response), do: {:defer, response, 1}
+  def deferred_receipt(nil, {:pending, count}, _response), do: {:queue, count + 1}
+  def deferred_receipt({ack, destination}, _, _response), do: {:replay, ack, destination}
 
   @doc false
   @spec receipt(boolean(), Sipper.AckFields.cached(), Message.t()) ::
@@ -93,8 +116,7 @@ defmodule Sipper.Ack do
   end
 
   @doc "Returns the cache key for a 2xx response and its dialog."
-  @spec key(Sipper.Message.t()) ::
-          {binary() | nil, binary() | nil, binary() | nil, integer() | nil}
+  @spec key(Sipper.Message.t()) :: key()
   def key(response) do
     {Message.call_id(response), Message.from_tag(response), Message.to_tag(response),
      elem(Message.cseq(response), 0)}
