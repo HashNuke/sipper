@@ -781,6 +781,7 @@ defmodule Sipper.Account do
       monitor: monitor,
       owner: call.owner,
       endpoint: plan.route.endpoint,
+      endpoint_monitor: Process.monitor(plan.route.endpoint, tag: {:transfer_endpoint, ref}),
       call: call.call.ref,
       gate: gate
     }
@@ -796,9 +797,9 @@ defmodule Sipper.Account do
         state
 
       {entry, remaining} ->
-        Process.demonitor(entry.monitor, [:flush])
+        if entry.monitor, do: Process.demonitor(entry.monitor, [:flush])
+        Process.demonitor(entry.endpoint_monitor, [:flush])
         :atomics.put(entry.gate, 1, 1)
-        GenServer.cast(entry.endpoint, {:retire_transfer, entry.channel})
         %{state | transfers: remaining}
     end
   end
@@ -937,7 +938,7 @@ defmodule Sipper.Account do
           {:sipper_transfer, entry.handle, Sipper.Subscription.failure(:closing, :drain)}
         )
 
-        Process.demonitor(entry.monitor, [:flush])
+        if entry.monitor, do: Process.demonitor(entry.monitor, [:flush])
         :atomics.put(entry.gate, 1, 1)
         GenServer.cast(entry.endpoint, {:drain_transfer, entry.handle, entry.channel})
         put_in(acc.transfers[ref].monitor, nil)
@@ -1381,11 +1382,29 @@ defmodule Sipper.Account do
     {:noreply, %{next | bind: %{next.bind | refer_owner: nil, refer_monitor: nil}}}
   end
 
+  def handle_info({{:transfer_endpoint, ref}, monitor, :process, _, _}, state) do
+    case state.transfers[ref] do
+      %{endpoint_monitor: ^monitor} = entry ->
+        if entry.monitor,
+          do:
+            send(
+              entry.owner,
+              {:sipper_transfer, entry.handle, Sipper.Subscription.failure(:transport, :refer)}
+            )
+
+        send(self(), :check_drain)
+        {:noreply, drop_transfer(state, ref)}
+
+      _ ->
+        {:noreply, state}
+    end
+  end
+
   def handle_info({:transfer_retired, ref, channel}, state) do
     case state.transfers[ref] do
       %{channel: ^channel, monitor: nil} ->
         send(self(), :check_drain)
-        {:noreply, %{state | transfers: Map.delete(state.transfers, ref)}}
+        {:noreply, drop_transfer(state, ref)}
 
       _ ->
         {:noreply, state}
@@ -1394,7 +1413,7 @@ defmodule Sipper.Account do
 
   def handle_info({:transfer_event, ref, channel, event}, %{closing: false} = state) do
     case state.transfers[ref] do
-      %{channel: ^channel} = entry ->
+      %{channel: ^channel, monitor: monitor} = entry when is_reference(monitor) ->
         send(entry.owner, {:sipper_transfer, entry.handle, event})
 
         if match?({:ended, _}, event),
@@ -1408,8 +1427,13 @@ defmodule Sipper.Account do
 
   def handle_info({{:transfer_owner, ref}, monitor, :process, _, _}, state) do
     case state.transfers[ref] do
-      %{monitor: ^monitor} -> {:noreply, drop_transfer(state, ref)}
-      _ -> {:noreply, state}
+      %{monitor: ^monitor} = entry when is_reference(monitor) ->
+        :atomics.put(entry.gate, 1, 1)
+        GenServer.cast(entry.endpoint, {:drain_transfer, entry.handle, entry.channel})
+        {:noreply, put_in(state.transfers[ref].monitor, nil)}
+
+      _ ->
+        {:noreply, state}
     end
   end
 

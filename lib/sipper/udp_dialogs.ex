@@ -18,6 +18,16 @@ defmodule Sipper.UdpDialogs do
     end)
   end
 
+  # REFER has an independent Call-ID. Its lease ends with the last
+  # NOTIFY server transaction, even if the original call has ended.
+  def pin(pins, %{transfer?: true} = record, socket, port) do
+    Map.put(pins, Message.call_id(record.request), %{
+      socket: socket,
+      port: port,
+      monitor: record.ref
+    })
+  end
+
   def pin(pins, _, _, _), do: pins
 
   @spec accept?(t(), Message.t(), :gen_udp.socket(), :gen_udp.socket()) :: boolean()

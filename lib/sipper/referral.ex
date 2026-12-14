@@ -15,6 +15,10 @@ defmodule Sipper.Referral do
   def outcome(_, status) when status < 200, do: :progress
   def outcome(_, _), do: :invalid_notify
 
+  # RFC 6665 §4.2.2. A notification alone cannot extend the grant.
+  @spec expiry(integer(), integer()) :: integer()
+  def expiry(previous, proposed), do: if(previous < proposed, do: previous, else: proposed)
+
   @spec authorized?(boolean(), boolean()) :: boolean()
   def authorized?(true, true), do: true
   def authorized?(_, _), do: false

@@ -97,11 +97,13 @@ defmodule Sipper.Subscription do
   defp evidence(s, req, n, now) do
     target = Dialog.remote_target(req)
 
-    with true <- SecureRoute.refresh_contact?(req) and is_binary(target) and Gruu.valid?(target),
+    with true <- valid_routes?(req),
+         true <- SecureRoute.refresh_contact?(req) and is_binary(target) and Gruu.valid?(target),
          true <- not s.plan.secure or Sipper.URI.parse(target).scheme == "sips",
          {:ok, kind, status, expires} <- Referral.evidence(req) do
       routes = s.routes || Message.get_all(req, "Record-Route")
-      deadline = if expires, do: min(s.limit, now + expires * 1000), else: s.limit
+      previous = if s.notified, do: s.deadline, else: s.limit
+      deadline = if expires, do: Referral.expiry(previous, now + expires * 1000), else: previous
 
       s = %{
         s
@@ -117,6 +119,17 @@ defmodule Sipper.Subscription do
     else
       _ -> {400, buffer(s, failure(:invalid_notify, :notify))}
     end
+  end
+
+  @spec valid_routes?(Message.t()) :: boolean()
+  defp valid_routes?(req) do
+    req
+    |> Message.get_all("Record-Route")
+    |> Enum.flat_map(&Sipper.Address.split_list/1)
+    |> Enum.all?(fn entry ->
+      field = Message.trim_ows(entry)
+      Sipper.Address.route_entry?(field) and Sipper.Address.parse(field) != nil
+    end)
   end
 
   @spec record(t(), :progress | :sip_final | :succeeded | :invalid_notify, 100..699) :: step()
@@ -154,11 +167,10 @@ defmodule Sipper.Subscription do
   def result(s, {:response, %{status: code}}) when code < 200, do: {s, []}
   def result(%{accepted: true} = s, _), do: {s, []}
 
-  def result(s, {:response, %{status: code} = response}) when code in [200, 202] do
+  def result(s, {:response, %{status: code}}) when code in [200, 202] do
     event = Referral.outcome(:accepted, code)
 
-    {%{s | accepted: true, peer: s.peer || Message.to_tag(response), events: []},
-     [event | s.events]}
+    {%{s | accepted: true, events: []}, [event | s.events]}
   end
 
   def result(s, {:response, %{status: code}}), do: {s, [failure(:sip_final, :refer, code)]}

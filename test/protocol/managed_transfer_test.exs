@@ -78,7 +78,9 @@ defmodule Sipper.Protocol.ManagedTransferTest do
         assert_receive {:call, call}, 500
         call
       else
-        {:ok, call} = Sipper.call(ua, peer, offer: "first", transfer: !ctx[:disabled])
+        {:ok, call} =
+          Sipper.call(ua, peer, offer: "first", update: true, transfer: !ctx[:disabled])
+
         call
       end
 
@@ -87,6 +89,7 @@ defmodule Sipper.Protocol.ManagedTransferTest do
     response =
       Message.response(inv, 200, "OK", [
         {"Contact", "<#{remote}>"},
+        {"Allow", "UPDATE"},
         {"Supported", if(ctx[:unsupported], do: "gruu", else: "gruu, tdialog")}
       ])
       |> Message.put_first("To", Message.get(inv, "To") <> ";tag=leg")
@@ -245,6 +248,8 @@ defmodule Sipper.Protocol.ManagedTransferTest do
     final(ctx, req, 200)
     assert_receive {:sipper_transfer, ^t, :accepted}, 500
     deliver(ctx, notify(ctx, req, 1, 200) |> Message.put("Event", "refer;id=9"), 481)
+    deliver(ctx, notify(ctx, req, 0, 100), 200)
+    assert_receive {:sipper_transfer, ^t, {:progress, 100}}, 500
 
     deliver(
       ctx,
@@ -489,5 +494,203 @@ defmodule Sipper.Protocol.ManagedTransferTest do
     assert_receive {:sipper_refer, t, {:requested, _, _, _}}, 500
     assert :ok = Sipper.decline_refer(t)
     assert {_, %{status: 603}} = packet(ctx.s)
+  end
+
+  test "a first notification may select a tag different from REFER acceptance", ctx do
+    {t, req} = refer(ctx)
+    final(ctx, req, 200)
+    assert_receive {:sipper_transfer, ^t, :accepted}, 500
+    other = Message.put(notify(ctx, req, 1, 200), "From", Message.get(req, "To") <> ";tag=first")
+    deliver(ctx, other, 200)
+    assert_receive {:sipper_transfer, ^t, {:ended, :succeeded}}, 500
+  end
+
+  test "an active notification cannot extend a pending one second lease", ctx do
+    {t, req} = refer(ctx)
+    final(ctx, req, 200)
+    assert_receive {:sipper_transfer, ^t, :accepted}, 500
+
+    deliver(
+      ctx,
+      Message.put(notify(ctx, req, 1, 100), "Subscription-State", "pending;expires=1"),
+      200
+    )
+
+    deliver(ctx, notify(ctx, req, 2, 180), 200)
+    assert_receive {:sipper_transfer, ^t, {:ended, {:failed, %{kind: :notify_timeout}}}}, 1600
+  end
+
+  test "unsupported extensions and malformed routes cannot confirm an action", ctx do
+    {t, req} = refer(ctx)
+    final(ctx, req, 200)
+    assert_receive {:sipper_transfer, ^t, :accepted}, 500
+    deliver(ctx, Message.add(notify(ctx, req, 1, 200), "Require", "unknown"), 420)
+    refute_received {:sipper_transfer, ^t, _}
+    deliver(ctx, Message.add(notify(ctx, req, 2, 200), "Record-Route", "<>"), 400)
+    assert_receive {:sipper_transfer, ^t, {:ended, {:failed, %{kind: :invalid_notify}}}}, 500
+  end
+
+  test "terminal replay is restricted to the original source", ctx do
+    {t, req} = refer(ctx)
+    final(ctx, req, 200)
+    assert_receive {:sipper_transfer, ^t, :accepted}, 500
+    msg = notify(ctx, req, 1, 200)
+    deliver(ctx, msg, 200)
+    assert_receive {:sipper_transfer, ^t, {:ended, :succeeded}}, 500
+    {:ok, other} = :gen_udp.open(0, [:binary, active: false, ip: @ip])
+    wire(other, ctx.src, msg)
+    assert {:error, :timeout} = :gen_udp.recv(ctx.s, 0, 100)
+    deliver(ctx, msg, 200)
+  end
+
+  @spec grant(map(), Message.t(), :inet.port_number(), binary()) :: :ok
+  defp grant(ctx, reg, src, local) do
+    wire(
+      ctx.s,
+      src,
+      Message.response(reg, 200, "OK", [
+        {"Contact", Message.get(reg, "Contact") <> ~s(;pub-gruu="#{local}")},
+        {"Expires", "120"},
+        {"Require", "outbound"}
+      ])
+    )
+  end
+
+  @spec loss(map()) :: map()
+  defp loss(ctx) do
+    b = ctx.b
+    [f] = :sys.get_state(b.flow).flows
+    send(b.flow, {:probe, f.endpoint, 1, f.physical, :failed})
+    assert_receive {:sipper_registration, ^b, {:lost, _}}, 500
+    f
+  end
+
+  @spec rotate(map()) :: pos_integer()
+  defp rotate(ctx) do
+    b = ctx.b
+    f = loss(ctx)
+    [down] = :sys.get_state(b.flow).flows
+    send(b.flow, {:timeout, down.recovery, {:recover, 1, f.physical}})
+    {fresh, %{method: "REGISTER"} = reg} = packet(ctx.s)
+    refute fresh == ctx.src
+    grant(ctx, reg, fresh, ctx.local)
+    assert_receive {:sipper_registration, ^b, {:refreshed, _}}, 500
+    fresh
+  end
+
+  for step <- [:response, :notify, :replay] do
+    @tag rotate: step
+    test "pin UDP through replacement before #{step}", ctx do
+      {t, req} = refer(ctx)
+      msg = notify(ctx, req, 1, 200)
+
+      if ctx.rotate != :response do
+        final(ctx, req, 200)
+        assert_receive {:sipper_transfer, ^t, :accepted}, 500
+      end
+
+      if ctx.rotate == :replay do
+        deliver(ctx, msg, 200)
+        assert_receive {:sipper_transfer, ^t, {:ended, :succeeded}}, 500
+      end
+
+      fresh = rotate(ctx)
+
+      if ctx.rotate == :response do
+        final(%{ctx | src: fresh}, req, 200)
+        refute_receive {:sipper_transfer, ^t, :accepted}, 50
+        final(ctx, req, 200)
+        assert_receive {:sipper_transfer, ^t, :accepted}, 300
+      end
+
+      wire(ctx.s, fresh, msg)
+      assert {:error, :timeout} = :gen_udp.recv(ctx.s, 0, 50)
+      deliver(ctx, msg, 200)
+
+      unless ctx.rotate == :replay,
+        do: assert_receive({:sipper_transfer, ^t, {:ended, :succeeded}}, 500)
+    end
+  end
+
+  @tag t1: 50
+  test "a failed Timer E write ends the operation promptly", ctx do
+    {t, _} = refer(ctx)
+    loss(ctx)
+    assert_receive {:sipper_transfer, ^t, {:ended, {:failed, %{kind: :transport}}}}, 500
+  end
+
+  test "endpoint exit ends an accepted subscription", ctx do
+    {t, req} = refer(ctx)
+    final(ctx, req, 200)
+    assert_receive {:sipper_transfer, ^t, :accepted}, 500
+    GenServer.stop(:sys.get_state(ctx.ua).transfers[t.ref].endpoint)
+    assert_receive {:sipper_transfer, ^t, {:ended, {:failed, %{kind: :transport}}}}, 500
+  end
+
+  test "successful UPDATE commits the new local GRUU for REFER", ctx do
+    b = ctx.b
+    [f] = :sys.get_state(b.flow).flows
+    send(b.flow, {:timeout, f.renew_timer, {:lease, :renew, 1, f.generation}})
+    {src, reg} = packet(ctx.s)
+    fresh = ctx.local <> "s"
+    grant(ctx, reg, src, fresh)
+    assert_receive {:sipper_registration, ^b, {:refreshed, _}}, 500
+    assert {:ok, x} = Sipper.update(ctx.call, "leg", offer: :none)
+    {^src, %{method: "UPDATE"} = up} = packet(ctx.s)
+    assert Message.get(up, "Contact") == "<#{fresh}>"
+    wire(ctx.s, src, Message.response(up, 200, "OK", [{"Contact", "<#{ctx.remote}>"}]))
+    assert_receive {:sipper_call, _, {:change, "leg", ^x, :committed}}, 500
+    refer(%{ctx | local: fresh})
+  end
+
+  test "renewal of the same identity permits the queued write", ctx do
+    b = ctx.b
+    [f] = :sys.get_state(b.flow).flows
+    send(b.flow, {:timeout, f.renew_timer, {:lease, :renew, 1, f.generation}})
+    {src, reg} = packet(ctx.s)
+    :sys.suspend(b.flow)
+    grant(ctx, reg, src, ctx.local)
+    wait_for_response(b.flow, 100)
+    :sys.suspend(f.endpoint)
+
+    try do
+      assert {:ok, _} = Sipper.refer(ctx.call, @target)
+      :sys.resume(b.flow)
+      assert_receive {:sipper_registration, ^b, {:refreshed, _}}, 500
+      :sys.resume(f.endpoint)
+      assert {^src, %{method: "REFER"}} = packet(ctx.s)
+    after
+      :sys.resume(b.flow)
+      :sys.resume(f.endpoint)
+    end
+  end
+
+  @spec wait_for_response(pid(), non_neg_integer()) :: :ok
+  defp wait_for_response(_, 0), do: flunk("missing REGISTER response")
+
+  defp wait_for_response(pid, n) do
+    {:messages, msgs} = Process.info(pid, :messages)
+
+    unless Enum.any?(msgs, &match?({:sipper, _, {:response, _}}, &1)) do
+      Process.sleep(5)
+      wait_for_response(pid, n - 1)
+    end
+
+    :ok
+  end
+
+  @tag :secondary
+  test "owner loss keeps retirement visible through a suspended endpoint drain", ctx do
+    assert_receive {:ok, %Sipper.Transfer{} = t}, 500
+    {_, %{method: "REFER"}} = packet(ctx.s)
+    entry = :sys.get_state(ctx.ua).transfers[t.ref]
+    :sys.suspend(entry.endpoint)
+    monitor = Process.monitor(ctx.owner)
+    send(ctx.owner, :stop)
+    assert_receive {:DOWN, ^monitor, :process, _, _}, 500
+    for _ <- 1..100, :atomics.get(entry.gate, 1) == 0, do: Process.sleep(2)
+    assert :atomics.get(entry.gate, 1) == 1
+    assert {:error, %{kind: :drain_incomplete, incomplete: refs}} = Sipper.close(ctx.ua, 100)
+    assert t.ref in refs
   end
 end

@@ -1104,7 +1104,8 @@ defmodule Sipper.Endpoint do
 
   @spec submit_transfer(t(), Subscription.t()) :: t()
   defp submit_transfer(state, sub) do
-    plan = sub.plan
+    plan = %{sub.plan | route: Sipper.RegistrationRoute.retry(sub.plan.route)}
+    sub = %{sub | plan: plan}
     route = plan.route
 
     opts = [
@@ -1175,7 +1176,13 @@ defmodule Sipper.Endpoint do
 
       {sub, remaining} ->
         if sub.timer, do: Process.cancel_timer(sub.timer)
-        abort_request(put_in(state.routing.subscriptions, remaining), ref)
+        state = abort_request(put_in(state.routing.subscriptions, remaining), ref)
+
+        if state.transport == :udp do
+          Process.send_after(self(), {:release_refer, sub.id, ref}, 64 * state.t1)
+        end
+
+        state
     end
   end
 
@@ -1301,6 +1308,11 @@ defmodule Sipper.Endpoint do
        state.routing.udp_dialogs,
        &Sipper.UdpDialogs.release(&1, id, monitor, state.socket)
      )}
+  end
+
+  def handle_info({:release_refer, id, ref}, state) do
+    {:noreply,
+     update_in(state.routing.udp_dialogs, &Sipper.UdpDialogs.release(&1, id, ref, state.socket))}
   end
 
   def handle_info({:udp, socket, ip, port, data}, state) do
@@ -4446,6 +4458,24 @@ defmodule Sipper.Endpoint do
     end
   end
 
+  @spec report_refresh(t(), map(), [Transaction.effect()]) :: :ok
+  defp report_refresh(state, %{request: %{method: method} = req, pid: flow}, effects)
+       when method in ["UPDATE", "INVITE"] do
+    id = {Message.call_id(req), Message.from_tag(req), Message.to_tag(req)}
+
+    if state.managed_dialogs[id][:flow] == flow and Enum.any?(effects, &successful_refresh?/1) do
+      send(flow, {:local_refresh, id, Dialog.remote_target(req)})
+    end
+
+    :ok
+  end
+
+  defp report_refresh(_, _, _), do: :ok
+
+  @spec successful_refresh?(Transaction.effect()) :: boolean()
+  defp successful_refresh?({:deliver, %{status: status}}), do: status in 200..299
+  defp successful_refresh?(_), do: false
+
   @spec retire_update(t(), map(), [Transaction.effect()]) :: t()
   defp retire_update(
          state,
@@ -4485,7 +4515,7 @@ defmodule Sipper.Endpoint do
   @spec retransmit_probe(t(), map(), Transaction.t(), [Transaction.effect()]) ::
           {Transaction.t(), [Transaction.effect()]}
   defp retransmit_probe(state, %{probe_ref: ref} = record, tx, [{:send_request, _} = effect])
-       when is_reference(ref) do
+       when is_reference(ref) or record.transfer? do
     case run_client_effect(state, record, effect) do
       :ok -> {tx, []}
       {:error, reason} -> Transaction.transport_error(tx, reason)
@@ -4496,6 +4526,7 @@ defmodule Sipper.Endpoint do
 
   @spec apply_client_effects(t(), term(), map(), [Sipper.Transaction.effect()]) :: t()
   defp apply_client_effects(state, key, record, effects) do
+    report_refresh(state, record, effects)
     state = retire_update(state, record, effects)
     state = retire_referral(state, record, effects)
     {state, record} = finish_offers(state, record)
@@ -4802,6 +4833,14 @@ defmodule Sipper.Endpoint do
           :ignore | :reject | :deliver
   # Reject a different peer before it can create or replay a transaction.
   defp incoming_action(
+         %{handler: {:managed, _}},
+         %{method: "NOTIFY"},
+         source,
+         {:ok, _, %{source: previous}}
+       )
+       when source != previous, do: :ignore
+
+  defp incoming_action(
          %{handler: {:managed, _}} = state,
          %{method: "NOTIFY"} = req,
          source,
@@ -5013,6 +5052,17 @@ defmodule Sipper.Endpoint do
     end
   end
 
+  @spec subscription_policy(t(), Message.t()) :: :sips | :both
+  defp subscription_policy(state, %{method: "NOTIFY"} = req) do
+    id = Message.call_id(req)
+
+    if Enum.any?(state.routing.subscriptions, fn {_, s} -> s.id == id and s.plan.secure end),
+      do: :sips,
+      else: :both
+  end
+
+  defp subscription_policy(_, _), do: :both
+
   @spec route_managed_request(t(), Message.t(), term()) :: t()
   defp route_managed_request(state, request, key) do
     id = {Message.call_id(request), Message.to_tag(request), Message.from_tag(request)}
@@ -5020,7 +5070,7 @@ defmodule Sipper.Endpoint do
     policy =
       case {state.transport, state.managed_dialogs[id]} do
         {:tls, %{secure: true}} -> :sips
-        {:tls, _} -> :both
+        {:tls, _} -> subscription_policy(state, request)
         _ -> :sip
       end
 
@@ -5451,10 +5501,12 @@ defmodule Sipper.Endpoint do
 
     with {_, sub} <- Enum.find(state.routing.subscriptions, fn {_, s} -> s.id == id end),
          true <- Subscription.matches?(sub, request, record.source),
-         {:ok, n} <- remote_sequence(request) do
+         {:ok, n} <- remote_sequence(request),
+         [] <- unsupported_requirements(request) do
       {code, step} = Subscription.notify(sub, request, n, record.started_at)
       state |> dialog_response(key, request, code) |> advance_transfer(step)
     else
+      [_ | _] = tags -> respond_unsupported(state, request, key, tags)
       _ -> dialog_response(state, key, request, 481)
     end
   end

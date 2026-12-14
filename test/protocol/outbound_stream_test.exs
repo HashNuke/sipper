@@ -708,8 +708,8 @@ defmodule Sipper.Protocol.OutboundStreamTest do
     [_, from, to, id, _] = String.split(transaction_fields(req), "\r\n")
     body = "SIP/2.0 200 OK\r\n"
 
-    :ok =
-      :ssl.send(s, [
+    payload =
+      [
         "NOTIFY #{local} SIP/2.0\r\nVia: SIP/2.0/TLS #{host};branch=z9hG4bK-nt1\r\n",
         String.replace_prefix(to, "To:", "From:"),
         "\r\n",
@@ -718,8 +718,17 @@ defmodule Sipper.Protocol.OutboundStreamTest do
         id,
         "\r\nCSeq: 1 NOTIFY\r\nMax-Forwards: 70\r\nEvent: refer;id=1\r\nSubscription-State: terminated;reason=noresource\r\nContact: <#{remote}>\r\nContent-Type: message/sipfrag\r\nContent-Length: #{byte_size(body)}\r\n\r\n",
         body
-      ])
+      ]
+      |> IO.iodata_to_binary()
 
+    downgraded =
+      payload
+      |> String.replace_prefix("NOTIFY sips:", "NOTIFY sip:")
+      |> String.replace("nt1", "nt0")
+
+    :ok = :ssl.send(s, downgraded)
+    assert {:ok, <<"SIP/2.0 480 ", _::binary>>} = :ssl.recv(s, 0, 1500)
+    :ok = :ssl.send(s, payload)
     assert {:ok, <<"SIP/2.0 200 ", _::binary>>} = :ssl.recv(s, 0, 1500)
     refute_received {:sipper_transfer, ^t, _}
 

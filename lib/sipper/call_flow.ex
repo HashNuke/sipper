@@ -1087,6 +1087,25 @@ defmodule Sipper.CallFlow do
     end
   end
 
+  def handle_info(
+        {:local_refresh, {id, local, remote}, contact},
+        %{dialog: %{call_id: id, local_tag: local, remote_tag: remote}} = state
+      )
+      when is_binary(contact) do
+    if Gruu.marked?(state.opts[:contact]) and state.opts[:transfer] == true do
+      next = %{state | opts: Keyword.put(state.opts, :contact, contact)}
+
+      send(
+        state.account,
+        {:refer_dialog, state.call.ref, state.stop_ref, state.dialog, contact, state.endpoint}
+      )
+
+      {:noreply, next}
+    else
+      {:noreply, state}
+    end
+  end
+
   def handle_info({:bye_retried, ref}, state) do
     case state.pending[ref] do
       %{kind: kind} when kind in [:fork_bye, :bye] ->
