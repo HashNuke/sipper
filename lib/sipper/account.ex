@@ -2746,6 +2746,7 @@ defmodule Sipper.Account do
 
   @spec force_binding(map()) :: :ok
   defp force_binding(record) do
+    :atomics.put(record.stop_ref, 2, -9_223_372_036_854_775_808)
     Process.exit(record.flow, :kill)
     error = Error.new(:timer_f, :remove)
 
@@ -2761,6 +2762,8 @@ defmodule Sipper.Account do
 
   @spec release_binding(t(), map(), boolean()) :: t()
   defp release_binding(state, record, failed) do
+    :atomics.put(record.stop_ref, 2, -9_223_372_036_854_775_808)
+    Endpoint.abort_registration(state.endpoint, record.stop_ref)
     if record.timer, do: Process.cancel_timer(record.timer)
     Process.demonitor(record.monitor, [:flush])
     Process.demonitor(record.owner_monitor, [:flush])
@@ -2781,6 +2784,8 @@ defmodule Sipper.Account do
   end
 
   @spec relay_binding(t(), map(), term()) :: t()
+  defp relay_binding(state, %{phase: :removing}, {:ended, {:failed, _}}), do: state
+
   defp relay_binding(state, record, {:ended, cause} = event) do
     unless record.expired, do: send(record.owner, {:sipper_registration, record.binding, event})
     BindingFlow.command(record.flow, record.channel, :retire)
@@ -2811,12 +2816,23 @@ defmodule Sipper.Account do
 
   @spec begin_removal(t(), map() | nil) :: t()
   defp begin_removal(state, nil), do: state
-  defp begin_removal(state, %{phase: :removing}), do: state
+
+  defp begin_removal(state, %{phase: :removing} = record) do
+    if state.closing do
+      current = :atomics.get(record.stop_ref, 2)
+      :atomics.put(record.stop_ref, 2, min(current, state.closing.deadline))
+    end
+
+    state
+  end
 
   defp begin_removal(state, record) do
     :atomics.put(record.stop_ref, 1, 1)
     ref = record.binding.ref
-    timer = :erlang.start_timer(65_000, self(), {:binding_cutoff, ref})
+    cutoff = System.monotonic_time(:millisecond) + 65_000
+    deadline = if state.closing, do: min(cutoff, state.closing.deadline), else: cutoff
+    :atomics.put(record.stop_ref, 2, deadline)
+    timer = :erlang.start_timer(deadline, self(), {:binding_cutoff, ref}, abs: true)
 
     unless record.expired,
       do: send(record.owner, {:sipper_registration, record.binding, {:ending, :remove}})
@@ -2898,11 +2914,17 @@ defmodule Sipper.Account do
           {binary(), keyword() | nil, registration_routes()}
         ) :: {:ok, Binding.t(), t()} | {:error, Error.t()}
   defp start_binding(state, binding, owner, opts, {registrar, outbound, destinations}) do
+    # Slot one withdraws positive requests. Slot two bounds all writes,
+    # including retransmissions and authenticated zero-expiry requests.
+    guard = :atomics.new(2, [])
+    :atomics.put(guard, 2, 9_223_372_036_854_775_807)
+
     config = %{
       endpoint: state.endpoint,
       binding: binding,
       channel: make_ref(),
-      stop_ref: :atomics.new(1, []),
+      stop_ref: guard,
+      local_contact: state.bind.local_contact,
       aor: state.aor,
       registrar: registrar,
       destinations: destinations,
@@ -2949,7 +2971,7 @@ defmodule Sipper.Account do
   defp local_contact(endpoint, user) do
     ip = endpoint |> Endpoint.local_ip() |> :inet.ntoa() |> to_string()
     port = Endpoint.local_port(endpoint)
-    "sip:#{user}@#{ip}:#{port}"
+    Sipper.URI.to_string(%Sipper.URI{user: user, host: ip, port: port})
   end
 
   # RFC 3261 §§10.2.6–7. Check literal next hops before publishing

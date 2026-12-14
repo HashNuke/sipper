@@ -113,8 +113,12 @@ defmodule Sipper.Endpoint do
   @spec local_ip(GenServer.server()) :: :inet.ip_address()
   def local_ip(endpoint), do: GenServer.call(endpoint, :local_ip)
 
-  # Allocate correlation before dispatch. The account owns cancellation
-  # even while a prior endpoint callback or transport operation is blocked.
+  @doc false
+  @spec abort_registration(pid(), reference()) :: :ok
+  def abort_registration(endpoint, guard),
+    do: GenServer.cast(endpoint, {:abort_registration, guard})
+
+  # Allocate correlation before dispatch, even while the endpoint is blocked.
   @doc false
   @spec submit_register(pid(), binary(), keyword()) :: {:ok, reference()}
   def submit_register(endpoint, target, opts) do
@@ -672,6 +676,7 @@ defmodule Sipper.Endpoint do
           {:prepare_invite, reference(), binary(), keyword(), pid()}
           | {:queue_invite, reference(), binary(), keyword(), pid()}
           | {:abort, reference()}
+          | {:abort_registration, reference()}
           | {:submit_register, reference(), binary(), keyword(), pid()}
           | {:submit_options, reference(), binary(), keyword(), pid()},
           t()
@@ -742,6 +747,20 @@ defmodule Sipper.Endpoint do
     else
       {:noreply, state}
     end
+  end
+
+  def handle_cast({:abort_registration, guard}, state) do
+    next =
+      Enum.reduce(state.by_ref, state, fn
+        {ref, %{registration_guard: ^guard, tx: %{state: phase}}}, acc
+        when phase in [:trying, :proceeding] ->
+          abort_request(acc, ref)
+
+        _, acc ->
+          acc
+      end)
+
+    {:noreply, next}
   end
 
   def handle_cast({:abort, ref}, state), do: {:noreply, abort_request(state, ref)}
@@ -1775,6 +1794,7 @@ defmodule Sipper.Endpoint do
       options_deadline: opts[:options_deadline],
       options_owner: opts[:options_owner],
       probe_ref: opts[:probe_ref],
+      registration_guard: opts[:registration_guard],
       stop_ref: opts[:stop_ref],
       managed_invite?: Keyword.get(opts, :managed_invite, false),
       tls_route: opts[:tls_route],
@@ -1958,6 +1978,7 @@ defmodule Sipper.Endpoint do
     if commit_allowed?(System.monotonic_time(:millisecond), opts[:commit_before]) and
          Sipper.Call.may_send?(opts[:accept_ref], :accept) and
          current_acceptance?(state, opts[:accepting_invite]) and
+         claim_registration(opts[:registration_gate]) and
          claim_write(opts[:write_gate], Map.put(record, :write_guard, opts[:write_guard]), state) do
       case write_new_request(state, record, message, socket) do
         {:error, _} when message.method == "PRACK" and record.notify_request? ->
@@ -2083,9 +2104,27 @@ defmodule Sipper.Endpoint do
   defp write_new_request(state, record, message, socket),
     do: write_request(state, record, message, socket)
 
+  @spec claim_registration(reference() | nil) :: boolean()
+  defp claim_registration(nil), do: true
+  defp claim_registration(gate), do: :atomics.compare_exchange(gate, 1, 0, 1) == :ok
+
+  @spec registration_open?(map()) :: boolean()
+  defp registration_open?(%{registration_guard: guard} = record) when is_reference(guard) do
+    stopped = :atomics.get(guard, 1) == 1
+
+    live =
+      Sipper.RegistrationPolicy.live?(System.monotonic_time(:millisecond), :atomics.get(guard, 2))
+
+    Process.alive?(record.pid) and
+      Sipper.RegistrationPolicy.write?(stopped, is_nil(record.stop_ref), live)
+  end
+
+  defp registration_open?(_), do: true
+
   @spec write_request(t(), map(), Message.t(), port() | nil) :: :ok | {:error, term()}
   defp write_request(state, record, message, socket) do
     with :ok <- check_write(record.options_deadline),
+         true <- registration_open?(record),
          true <- probe_active?(record[:probe_ref]),
          true <- is_nil(record[:options_owner]) or Process.alive?(record.options_owner) do
       if socket,
@@ -2814,6 +2853,7 @@ defmodule Sipper.Endpoint do
   defp authenticate_retry(state, key, record, response, effects) do
     with %{attempts: attempts} = auth when not is_nil(auth) <- record.auth,
          :ok <- check_write(record.options_deadline),
+         true <- registration_open?(record),
          true <- active_request?(state, record),
          true <- Sipper.Call.may_send?(record[:stop_ref], :retry),
          true <- Enum.any?(effects, &match?({:deliver, ^response}, &1)),

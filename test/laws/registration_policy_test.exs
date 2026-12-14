@@ -5,6 +5,14 @@ defmodule Sipper.Laws.RegistrationPolicyTest do
   alias Sipper.RegistrationPolicy
 
   laws "registration admission" do
+    law(cutoff_blocks_writes(stopped, removal),
+      requires: is_boolean(stopped) and is_boolean(removal),
+      ensures: RegistrationPolicy.write?(stopped, removal, false) == false,
+      proof: ~LEAN"""
+      simp [«cutoff_blocks_writes:ensures/2», Elixir.Sipper.RegistrationPolicy.«write?/3»]
+      """
+    )
+
     law(first_failure(pending),
       requires: is_integer(pending),
       ensures:

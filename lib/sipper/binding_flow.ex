@@ -34,6 +34,7 @@ defmodule Sipper.BindingFlow do
           aor: binary(),
           registrar: binary(),
           destinations: %{pos_integer() => {:inet.ip_address(), :inet.port_number()}},
+          local_contact: binary(),
           user: binary(),
           credentials: list(),
           auth_profile: :standard | :loopback_lab,
@@ -58,6 +59,7 @@ defmodule Sipper.BindingFlow do
             aor: nil,
             registrar: nil,
             destinations: %{},
+            local_contact: nil,
             user: nil,
             credentials: [],
             auth_profile: :standard,
@@ -105,7 +107,12 @@ defmodule Sipper.BindingFlow do
   def handle_cast({channel, :retire}, %{channel: channel} = state), do: {:stop, :normal, state}
 
   def handle_cast({channel, :unregister}, %{channel: channel, retiring: false} = state) do
-    {:noreply, maybe_remove(%{state | retiring: true})}
+    pending =
+      Map.reject(state.pending, fn {_, request} ->
+        :atomics.compare_exchange(request.gate, 1, 0, 2) == :ok
+      end)
+
+    {:noreply, maybe_remove(%{state | retiring: true, pending: pending})}
   end
 
   def handle_cast({channel, :refresh}, %{channel: channel} = state) do
@@ -310,6 +317,7 @@ defmodule Sipper.BindingFlow do
   defp send_register(state, flow, expires, retries \\ 0) do
     aor = BindingGrant.address(state.aor)
     contact = contact(state)
+    gate = :atomics.new(1, [])
     stop = if expires > 0, do: state.stop_ref
     identity = if state.outbound, do: {state.outbound[:instance], flow.id}
     headers = supported_headers(state) ++ [{"Expires", Integer.to_string(expires)}]
@@ -322,6 +330,8 @@ defmodule Sipper.BindingFlow do
         call_id: flow.call_id,
         cseq: flow.cseq + 1,
         notify_request: true,
+        registration_guard: state.stop_ref,
+        registration_gate: gate,
         stop_ref: stop,
         accept_ref: stop,
         user: state.user,
@@ -341,6 +351,7 @@ defmodule Sipper.BindingFlow do
       expires: expires,
       contact: contact,
       identity: identity,
+      gate: gate,
       sent_at: nil,
       retries: retries
     }
@@ -356,9 +367,7 @@ defmodule Sipper.BindingFlow do
 
   @spec contact(t()) :: binary()
   defp contact(state) do
-    ip = state.endpoint |> Endpoint.local_ip() |> format_ip()
-    port = Endpoint.local_port(state.endpoint)
-    base = Sipper.URI.to_string(%Sipper.URI{user: state.user, host: ip, port: port})
+    base = state.local_contact
     if state.outbound, do: base <> ";ob", else: base
   end
 
@@ -605,9 +614,6 @@ defmodule Sipper.BindingFlow do
 
   @spec unique_id() :: binary()
   defp unique_id, do: Base.encode16(:crypto.strong_rand_bytes(8), case: :lower)
-
-  @spec format_ip(:inet.ip_address()) :: binary()
-  defp format_ip(ip), do: ip |> :inet.ntoa() |> to_string()
 
   @spec host(binary()) :: binary()
   defp host(aor) do

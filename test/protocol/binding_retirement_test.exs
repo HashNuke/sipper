@@ -127,6 +127,83 @@ defmodule Sipper.Protocol.BindingRetirementTest do
     assert {:error, %Error{kind: :stale_handle}} = Sipper.unregister(b)
   end
 
+  test "retirement before a queued initial write cancels locally", ctx do
+    ep = :sys.get_state(ctx.ua).endpoint
+    :sys.suspend(ep)
+
+    try do
+      {:ok, b} = Sipper.register(ctx.ua)
+      :ok = Sipper.unregister(b)
+      assert_receive {:sipper_registration, ^b, {:ended, :cancelled}}, 5500
+    after
+      :sys.resume(ep)
+    end
+
+    refute_receive {:request, _}, 120
+  end
+
+  test "cutoff aborts outstanding removal retransmissions", ctx do
+    {:ok, b} = Sipper.register(ctx.ua)
+    assert_receive {:request, req}, 500
+    reply(ctx, req, 200)
+    assert_receive {:sipper_registration, ^b, {:registered, _}}, 500
+    :ok = Sipper.unregister(b)
+    assert_receive {:request, zero}, 500
+    assert Message.get(zero, "Expires") == "0"
+    record = :sys.get_state(ctx.ua).bindings[b.ref]
+    send(ctx.ua, {:timeout, record.timer, {:binding_cutoff, b.ref}})
+    assert_receive {:sipper_registration, ^b, {:ended, {:removal_unconfirmed, _}}}, 500
+    refute_receive {:request, _}, 700
+    ep = :sys.get_state(ctx.ua).endpoint
+
+    refute Map.has_key?(
+             :sys.get_state(ep).transactions,
+             {Message.top_via_branch(zero), "REGISTER"}
+           )
+  end
+
+  test "a refresh failure queued after close cannot settle an active grant", ctx do
+    {:ok, b} = Sipper.register(ctx.ua)
+    assert_receive {:request, req}, 500
+    reply(ctx, req, 200)
+    assert_receive {:sipper_registration, ^b, {:registered, _}}, 500
+    :ok = Sipper.refresh(b)
+    assert_receive {:request, refresh}, 500
+    :sys.suspend(ctx.ua)
+    admin = self()
+    deadline = System.monotonic_time(:millisecond) + 1000
+    ref = make_ref()
+    send(ctx.ua, {:"$gen_call", {admin, ref}, {:close, deadline}})
+    reply(ctx, refresh, 403)
+    Process.sleep(80)
+    :sys.resume(ctx.ua)
+    assert_receive {:request, zero}, 500
+    assert Message.get(zero, "Expires") == "0"
+    refute_receive {^ref, _}, 60
+    reply(ctx, zero, 200)
+    assert_receive {^ref, :ok}, 500
+    assert_received {:sipper_registration, ^b, {:ended, :removed}}
+    refute_received {:sipper_registration, ^b, {:refresh_failed, _, _}}
+  end
+
+  test "a queued renewal timer cannot repeat confirmed removal", ctx do
+    {:ok, b} = Sipper.register(ctx.ua, refresh: :auto)
+    assert_receive {:request, req}, 500
+    reply(ctx, req, 200)
+    assert_receive {:sipper_registration, ^b, {:registered, _}}, 500
+    [flow] = :sys.get_state(b.flow).flows
+    :ok = Sipper.unregister(b)
+    assert_receive {:request, zero}, 500
+    :sys.suspend(b.flow)
+    send(b.flow, {:timeout, flow[:renew_timer], {:lease, :renew, flow.id, flow.generation}})
+    send(b.flow, {:refresh, flow.id, flow.generation})
+    reply(ctx, zero, 200)
+    Process.sleep(80)
+    :sys.resume(b.flow)
+    assert_receive {:sipper_registration, ^b, {:ended, :removed}}, 500
+    refute_receive {:request, _}, 150
+  end
+
   @spec read_request(:gen_tcp.socket(), binary()) :: Message.t()
   defp read_request(socket, buffer) do
     {:ok, bytes} = :gen_tcp.recv(socket, 0, 1000)

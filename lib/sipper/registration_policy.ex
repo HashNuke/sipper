@@ -4,6 +4,12 @@ defmodule Sipper.RegistrationPolicy do
   """
 
   @doc false
+  @spec write?(boolean(), boolean(), boolean()) :: boolean()
+  def write?(_, _, false), do: false
+  def write?(true, false, _), do: false
+  def write?(_, _, true), do: true
+
+  @doc false
   @spec live?(integer(), integer()) :: boolean()
   def live?(now, deadline), do: now < deadline
 
