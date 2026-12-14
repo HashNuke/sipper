@@ -41,6 +41,7 @@ defmodule Sipper.Endpoint do
   @typep lookup_key :: reference() | {reference(), Sipper.Ack.key()}
   @typep continuation :: {:reply, GenServer.from(), tuple()} | {:offer, Message.t()}
   @typep routing :: %{
+           trunk: Sipper.Trunk.t() | nil,
            refer_replays: %{term() => {term(), term(), Message.t(), integer()}},
            refer_channel: reference() | nil,
            notifiers: %{reference() => Notifier.t()},
@@ -63,6 +64,7 @@ defmodule Sipper.Endpoint do
 
   defstruct transport: :udp,
             routing: %{
+              trunk: nil,
               refer_replays: %{},
               refer_channel: nil,
               notifiers: %{},
@@ -568,6 +570,7 @@ defmodule Sipper.Endpoint do
           t2: Keyword.get(opts, :t2, 4_000),
           t4: Keyword.get(opts, :t4, 5_000),
           routing: %{
+            trunk: nil,
             refer_replays: %{},
             refer_channel: opts[:refer_channel],
             notifiers: %{},
@@ -609,6 +612,7 @@ defmodule Sipper.Endpoint do
           t2: Keyword.get(opts, :t2, 4_000),
           t4: Keyword.get(opts, :t4, 5_000),
           routing: %{
+            trunk: nil,
             refer_replays: %{},
             refer_channel: opts[:refer_channel],
             notifiers: %{},
@@ -632,6 +636,20 @@ defmodule Sipper.Endpoint do
 
   @impl true
   @spec handle_call(term(), GenServer.from(), t()) :: {:reply, term(), t()} | {:noreply, t()}
+  def handle_call(
+        {:listen, dispatcher, peer, opts, channel},
+        {account, _},
+        %{handler: {:managed, account}} = state
+      ) do
+    {result, state} = Sipper.Trunk.install(state, dispatcher, peer, opts, channel)
+    {:reply, result, state}
+  end
+
+  def handle_call({:invitation, %Sipper.Invitation{} = i, action}, {caller, _}, state) do
+    {result, state} = Sipper.Trunk.command(state, i, action, caller)
+    {:reply, result, state}
+  end
+
   def handle_call(:stream_registry, _from, state), do: {:reply, state.stream_registry, state}
 
   def handle_call(:local_port, _from, %{transport: transport} = state)
@@ -1454,6 +1472,12 @@ defmodule Sipper.Endpoint do
 
   @impl true
   @spec handle_info(term(), t()) :: {:noreply, t()}
+  def handle_info({:trunk_down, monitor, :process, _, _}, state),
+    do: {:noreply, Sipper.Trunk.down(state, monitor)}
+
+  def handle_info({:timeout, timer, {:invitation, ref}}, state),
+    do: {:noreply, Sipper.Trunk.timeout(state, ref, timer)}
+
   def handle_info({:tcp_accepted, socket}, state) do
     :inet.setopts(socket, active: true)
     peer = tcp_peer(socket)
@@ -5185,7 +5209,12 @@ defmodule Sipper.Endpoint do
     branch = Message.top_via_branch(request)
     match = find_server(state, request, branch)
 
-    case incoming_action(state, request, source, match) do
+    action =
+      if Sipper.Trunk.permits?(state, request, source, match),
+        do: incoming_action(state, request, source, match),
+        else: :ignore
+
+    case action do
       :deliver ->
         deliver_request(state, request, source, branch, match)
 
@@ -5571,6 +5600,9 @@ defmodule Sipper.Endpoint do
     state = apply_server_effects(state, key, %{record | tx: tx}, effects)
 
     case invite_record do
+      %{trunk_ref: ref} ->
+        Sipper.Trunk.cancel(state, ref)
+
       %{change_flow: flow, tx: %{state: :proceeding}, request: invite} ->
         invite_key = put_elem(key, 3, "INVITE")
 
@@ -6449,8 +6481,9 @@ defmodule Sipper.Endpoint do
 
   # RFC 3261 §§12.2.2, 20.16 and 25.1. Check the original spelling
   # before conversion. Integer.parse alone would also accept a sign.
+  @doc false
   @spec remote_sequence(Message.t()) :: {:ok, non_neg_integer()} | :error
-  defp remote_sequence(%{method: method} = request) do
+  def remote_sequence(%{method: method} = request) do
     with [value] <- Message.get_all(request, "CSeq"),
          [digits, ^method] <-
            Regex.run(~r/\A0*([0-9]{1,10})[ \t]+([^ \t]+)\z/, value, capture: :all_but_first),
@@ -6474,9 +6507,47 @@ defmodule Sipper.Endpoint do
   def bye_status(true, {n, "BYE"}) when is_integer(n) and n >= 0 and n < 2_147_483_648, do: 200
   def bye_status(true, _), do: 400
 
+  @doc false
+  @spec trunk_response(t(), term(), integer()) :: {Sipper.Invitation.result(), t()}
+  def trunk_response(state, key, status) do
+    r = Map.fetch!(state.servers, key)
+
+    headers =
+      case status do
+        180 -> [{"Contact", "<sip:127.0.0.1:#{state.port}>"}]
+        415 -> [{"Accept", "application/sdp"}]
+        _ -> []
+      end
+
+    response =
+      Message.response(r.request, status, Message.reason_phrase(status), headers)
+      |> prepare_response(r.request, r.source, r.to_tag)
+
+    {tx, [{:send_response, wire}]} = Transaction.respond(r.tx, response)
+
+    result =
+      case send_response(state, r.source, wire) do
+        :ok -> :ok
+        {:error, _} -> {:error, Sipper.Error.new(:transport, :invite)}
+      end
+
+    {result, apply_server_effects(state, key, %{r | tx: tx}, [])}
+  end
+
   @spec dispatch_handler(t(), term()) :: t()
   # RFC 3261 §18.2.2. Only the receiving endpoint owns this server
   # transaction and its reply socket, including a dedicated Outbound edge.
+  defp dispatch_handler(
+         %{handler: {:managed, _}, routing: %{trunk: trunk}} = state,
+         {:request, %{method: "INVITE"} = request, key}
+       )
+       when not is_nil(trunk) do
+    case unsupported_requirements(request) do
+      [] -> Sipper.Trunk.invite(state, key, request)
+      tags -> respond_unsupported(state, request, key, tags)
+    end
+  end
+
   defp dispatch_handler(%{handler: {:managed, _}} = state, {:request, request, key}) do
     case request.method do
       "ACK" ->

@@ -10,6 +10,37 @@ defmodule Sipper.Integration.AsteriskManagedTest do
   alias Sipper.Call
 
   @moduletag :asterisk
+  @tag :trunk_decline
+  test "602 originates a fresh INVITE to the dispatcher and observes busy" do
+    env = env()
+    {:ok, inbound} = Sipper.start_link(account: account(env))
+    peer = {{127, 0, 0, 1}, String.to_integer(env.port)}
+
+    assert {:ok, _} = Sipper.listen(inbound, self(), peer, [])
+
+    {:ok, b} = Sipper.register(inbound)
+    assert_receive {:sipper_registration, ^b, {:registered, _}}, 5000
+    {:ok, outbound} = Sipper.start_link(account: account(env))
+    {:ok, call} = Sipper.call(outbound, target(env, "602"), offer: pcmu_offer(1, 40_000))
+
+    try do
+      assert_receive {:sipper_incoming, invitation,
+                      %{peer: ^peer, offer: {"application/sdp", body}}},
+                     3000
+
+      assert body != ""
+      assert :ok = Sipper.ring(invitation)
+      assert_receive {:sipper_call, ^call, {:progress, _, 180}}, 2000
+      assert :ok = Sipper.decline(invitation, :busy)
+      assert_receive {:sipper_invitation, ^invitation, {:ended, :busy, :final_sent}}, 1000
+
+      assert_receive {:sipper_call, ^call, {:ended, {:failed, %{status: 486}}, :final_acked}},
+                     3000
+    after
+      :ok = Sipper.unregister(b)
+      assert_receive {:sipper_registration, ^b, {:ended, :removed}}, 2000
+    end
+  end
 
   test "a Digest retry over 1300 bytes stops after the unsigned OPTIONS" do
     env = env()

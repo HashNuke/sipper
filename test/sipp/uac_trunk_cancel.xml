@@ -1,0 +1,76 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<!DOCTYPE scenario SYSTEM "sipp.dtd">
+<scenario name="Direct trunk caller">
+  <send><![CDATA[
+OPTIONS sip:600@[remote_ip]:[remote_port] SIP/2.0
+Via: SIP/2.0/UDP [local_ip]:[local_port];branch=z9hG4bK[call_number]probe;rport
+From: <sip:601@[local_ip]>;tag=caller[call_number]
+To: <sip:600@[remote_ip]>
+Call-ID: [call_id]
+CSeq: 1 OPTIONS
+Contact: <sip:601@[local_ip]:[local_port]>
+Max-Forwards: 70
+Content-Length: [len]
+
+]]></send>
+  <recv response="200" timeout="1500"/>
+  <send><![CDATA[
+INVITE sip:600@[remote_ip]:[remote_port] SIP/2.0
+Via: SIP/2.0/UDP [local_ip]:[local_port];branch=z9hG4bK[call_number]invite;rport
+From: <sip:601@[local_ip]>;tag=caller[call_number]
+To: <sip:600@[remote_ip]>
+Call-ID: [call_id]
+CSeq: 2 INVITE
+Contact: <sip:601@[local_ip]:[local_port]>
+Max-Forwards: 70
+Content-Type: application/sdp
+Content-Length: [len]
+
+v=0
+s=opaque
+]]></send>
+  <recv response="100" timeout="1500"/>
+  <recv response="180" timeout="1500"/>
+  <send><![CDATA[
+INVITE sip:600@[remote_ip]:[remote_port] SIP/2.0
+Via: SIP/2.0/UDP [local_ip]:[local_port];branch=z9hG4bK[call_number]invite;rport
+From: <sip:601@[local_ip]>;tag=caller[call_number]
+To: <sip:600@[remote_ip]>
+Call-ID: [call_id]
+CSeq: 2 INVITE
+Contact: <sip:601@[local_ip]:[local_port]>
+Max-Forwards: 70
+Content-Type: application/sdp
+Content-Length: [len]
+
+v=0
+s=opaque
+]]></send>
+  <send><![CDATA[
+CANCEL sip:600@[remote_ip]:[remote_port] SIP/2.0
+Via: SIP/2.0/UDP [local_ip]:[local_port];branch=z9hG4bK[call_number]invite;rport
+From: <sip:601@[local_ip]>;tag=caller[call_number]
+To: <sip:600@[remote_ip]>
+Call-ID: [call_id]
+CSeq: 2 CANCEL
+Contact: <sip:601@[local_ip]:[local_port]>
+Max-Forwards: 70
+Content-Length: [len]
+
+]]></send>
+  <recv response="180" optional="true"/>
+  <recv response="200" timeout="1500"/>
+  <recv response="487" timeout="1500"/>
+  <send><![CDATA[
+ACK sip:600@[remote_ip]:[remote_port] SIP/2.0
+Via: SIP/2.0/UDP [local_ip]:[local_port];branch=z9hG4bK[call_number]invite;rport
+From: <sip:601@[local_ip]>;tag=caller[call_number]
+To: <sip:600@[remote_ip]>[peer_tag_param]
+Call-ID: [call_id]
+CSeq: 2 ACK
+Contact: <sip:601@[local_ip]:[local_port]>
+Max-Forwards: 70
+Content-Length: [len]
+
+]]></send>
+</scenario>

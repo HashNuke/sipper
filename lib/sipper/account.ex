@@ -62,6 +62,7 @@ defmodule Sipper.Account do
             refer_owner: pid() | nil,
             refer_monitor: reference() | nil,
             refer_channel: reference(),
+            trunk_channel: reference() | nil,
             incoming: %{reference() => IncomingRefer.t()},
             retired_failures: [reference()],
             profile: :standard | :loopback_lab,
@@ -448,6 +449,7 @@ defmodule Sipper.Account do
            observer: observer,
            profile: profile,
            refer_owner: refer_owner,
+           trunk_channel: nil,
            refer_channel: make_ref()
          },
          credentials: credentials,
@@ -887,6 +889,30 @@ defmodule Sipper.Account do
   @impl true
   @spec handle_call(term(), GenServer.from(), t()) ::
           {:reply, term(), t()} | {:noreply, t()}
+  def handle_call({:listen, _, _, _}, {caller, _}, state) when caller != state.admin,
+    do: {:reply, {:error, Error.new(:not_owner, :admit)}, state}
+
+  def handle_call({:listen, dispatcher, peer, opts}, _, state) do
+    cond do
+      state.closing != false ->
+        {:reply, {:error, Error.new(:closing, :admit)}, state}
+
+      state.bind.trunk_channel != nil ->
+        {:reply, {:error, Error.new(:busy, :admit)}, state}
+
+      state.transport != :udp or state.routing != :direct or state.outbound != nil ->
+        {:reply, {:error, Error.new(:unsupported, :admit)}, state}
+
+      true ->
+        channel = make_ref()
+
+        case GenServer.call(state.endpoint, {:listen, dispatcher, peer, opts, channel}, :infinity) do
+          {:ok, _} = ok -> {:reply, ok, put_in(state.bind.trunk_channel, channel)}
+          error -> {:reply, error, state}
+        end
+    end
+  end
+
   def handle_call(
         {:options, _uri, _opts, _owner, correlation, _deadline},
         _from,
@@ -1413,6 +1439,15 @@ defmodule Sipper.Account do
 
   @impl true
   @spec handle_info(term(), t()) :: {:noreply, t()} | {:stop, :normal, t()}
+  def handle_info(
+        {:trunk_event, channel, owner, event},
+        %{bind: %{trunk_channel: channel}} = state
+      )
+      when is_reference(channel) do
+    send(owner, event)
+    {:noreply, state}
+  end
+
   def handle_info({:timeout, timer, {:binding_cutoff, ref}}, state) do
     case state.bindings[ref] do
       %{timer: ^timer} = record ->

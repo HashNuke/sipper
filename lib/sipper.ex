@@ -9,7 +9,7 @@ defmodule Sipper do
   processing outside Sipper.
   """
 
-  alias Sipper.{Account, Binding, Call, Error, Probe}
+  alias Sipper.{Account, Binding, Call, Error, Invitation, Probe}
 
   @type ua :: GenServer.server()
   @type start_option ::
@@ -56,6 +56,38 @@ defmodule Sipper do
       shutdown: 70_000
     }
   end
+
+  @doc """
+  Enable incoming INVITEs from one pinned loopback UDP peer.
+  Only the account administrator may install a dispatcher. The result
+  is the existing UDP port. The pending limit defaults to 16 and the
+  monotonic decision timeout to 15,000 ms.
+  """
+  @spec listen(pid(), pid(), Invitation.peer(), keyword()) :: Sipper.Trunk.listen_result()
+  def listen(ua, dispatcher, peer, opts \\ []) when is_pid(ua) do
+    if Process.alive?(ua) do
+      GenServer.call(ua, {:listen, dispatcher, peer, opts}, 1000)
+    else
+      {:error, Error.new(:ua_down, :admit)}
+    end
+  catch
+    :exit, _ -> {:error, Error.new(:admission_unknown, :admit)}
+  end
+
+  @doc "Local reference for this incoming attempt."
+  @spec correlation(Invitation.t()) :: reference()
+  def correlation(%Invitation{ref: ref}), do: ref
+
+  @doc "Send ringing without extending the decision deadline."
+  @spec ring(Invitation.t()) :: Invitation.result()
+  def ring(invitation), do: Invitation.command(invitation, :ring)
+
+  @doc "Refuse a pending INVITE with busy (486) or decline (603)."
+  @spec decline(Invitation.t(), :busy | :declined) :: Invitation.result()
+  def decline(invitation, reason) when reason in [:busy, :declined],
+    do: Invitation.command(invitation, reason)
+
+  def decline(_, _), do: {:error, Error.new(:invalid_option, :invite)}
 
   @doc """
   Sends an OPTIONS probe and returns an opaque handle.
@@ -186,8 +218,9 @@ defmodule Sipper do
   def refresh(ua, binding), do: Account.refresh(ua, binding)
 
   @doc "Monitors the exact account process."
-  @spec monitor(ua() | Call.t() | Probe.t() | Binding.t() | Sipper.Transfer.t()) ::
+  @spec monitor(Invitation.t() | ua() | Call.t() | Probe.t() | Binding.t() | Sipper.Transfer.t()) ::
           reference() | nil
+  def monitor(%Invitation{account: pid}), do: Process.monitor(pid)
   def monitor(%Sipper.Transfer{account: pid}), do: Process.monitor(pid)
   def monitor(%Binding{account: pid}), do: Process.monitor(pid)
   def monitor(%Call{account: pid}), do: Process.monitor(pid)

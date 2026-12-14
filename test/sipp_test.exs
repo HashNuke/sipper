@@ -17,6 +17,21 @@ defmodule Sipper.SIPp.RaceTest do
                   |> String.replace("1 1 IN", "1 3 IN")
                   |> String.replace("40000", "40010")
 
+  @tag :trunk_cancel
+  test "SIPp probes, originates and cancels one ringing invitation" do
+    port = free_port()
+    {:ok, ua} = Sipper.start_link(account: [aor: "sip:600@127.0.0.1"])
+    target = Sipper.Endpoint.local_port(:sys.get_state(ua).endpoint)
+    assert {:ok, ^target} = Sipper.listen(ua, self(), {{127, 0, 0, 1}, port}, [])
+    peer = start_sipp("uac_trunk_cancel.xml", port, ["127.0.0.1:#{target}"])
+    assert_receive {:sipper_incoming, i, _}, 1500
+    assert :ok = Sipper.ring(i)
+    assert_receive {:sipper_invitation, ^i, {:ended, :cancelled, :final_sent}}, 2000
+    assert {0, _} = wait_sipp(peer, 2500)
+    refute_received {:sipper_incoming, _, _}
+    :ok = Sipper.close(ua)
+  end
+
   @tag :trunk_identity
   test "a fixed trunk identity survives INVITE, ACK and BYE at the peer" do
     port = free_port()

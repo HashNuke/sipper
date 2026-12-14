@@ -1,0 +1,345 @@
+defmodule Sipper.Trunk do
+  @moduledoc false
+  alias Sipper.{Address, Dialog, Endpoint, Error, Invitation, Message, OfferAnswer, URI}
+  alias Sipper.Transport.UDP
+  @ip {127, 0, 0, 1}
+  @type phase :: :new | :pending | :accepted | :ended
+  @type event :: :invite | :ring | :accept | :decline | :expire | :cancel
+  @type entry :: %{
+          handle: Invitation.t(),
+          owner: pid(),
+          key: term(),
+          timer: reference(),
+          deadline: integer(),
+          expiry: 480 | 487,
+          phase: phase()
+        }
+  @type t :: %{
+          peer: Invitation.peer(),
+          dispatcher: pid() | nil,
+          monitor: reference(),
+          channel: reference(),
+          limit: pos_integer(),
+          timeout: pos_integer(),
+          entries: %{reference() => entry()}
+        }
+  @type listen_result :: {:ok, 1..65_535} | {:error, Error.t()}
+
+  # RFC 3261 §§9.2, 13.3.1 and RFC 6026 §7.1. Only a new transaction
+  # can enter pending. CANCEL cannot reverse a committed final response.
+  @spec transition(phase(), event()) :: phase()
+  def transition(:new, :invite), do: :pending
+  def transition(:pending, :accept), do: :accepted
+  def transition(:pending, :cancel), do: :ended
+  def transition(:pending, :decline), do: :ended
+  def transition(:pending, :expire), do: :ended
+  def transition(phase, _), do: phase
+
+  @spec install(Endpoint.t(), pid(), Invitation.peer(), keyword(), reference()) ::
+          {listen_result(), Endpoint.t()}
+  def install(
+        %{routing: %{trunk: nil}, transport: :udp, ip: @ip} = state,
+        dispatcher,
+        {@ip, port} = peer,
+        opts,
+        channel
+      )
+      when is_pid(dispatcher) and node(dispatcher) == node() and port in 1..65_535 and
+             is_list(opts) do
+    with true <- Process.alive?(dispatcher) and Keyword.keyword?(opts),
+         [] <- Keyword.keys(opts) -- [:pending_limit, :decision_timeout],
+         limit when limit in 1..128 <- Keyword.get(opts, :pending_limit, 16),
+         timeout when timeout in 1..30_000 <- Keyword.get(opts, :decision_timeout, 15_000) do
+      monitor = Process.monitor(dispatcher, tag: :trunk_down)
+
+      trunk = %{
+        peer: peer,
+        dispatcher: dispatcher,
+        monitor: monitor,
+        channel: channel,
+        limit: limit,
+        timeout: timeout,
+        entries: %{}
+      }
+
+      {{:ok, state.port}, put_in(state.routing.trunk, trunk)}
+    else
+      _ -> {{:error, Error.new(:invalid_option, :admit)}, state}
+    end
+  end
+
+  def install(state, _, _, _, _), do: {{:error, Error.new(:invalid_option, :admit)}, state}
+
+  @spec permits?(Endpoint.t(), Message.t(), term(), term()) :: boolean()
+  def permits?(%{routing: %{trunk: nil}}, _, _, _), do: true
+
+  def permits?(state, req, source, match) do
+    fresh = req.method == "INVITE" and Message.to_tag(req) == nil
+    bound = match?({:ok, _, %{trunk_ref: _}}, match)
+    pinned = fresh or bound or trunk_cancel?(state, req)
+
+    authorized?(pinned, source == state.routing.trunk.peer) and
+      valid_delivery?(pinned, req, source, match, state)
+  end
+
+  @spec authorized?(boolean(), boolean()) :: boolean()
+  def authorized?(true, same), do: same
+  def authorized?(false, _), do: true
+
+  @spec valid_delivery?(boolean(), Message.t(), term(), term(), Endpoint.t()) :: boolean()
+  defp valid_delivery?(false, _, _, _, _), do: true
+
+  defp valid_delivery?(true, req, source, match, state) do
+    safe_via?(req, source) and (match != :error or map_size(state.servers) < 512)
+  end
+
+  @spec trunk_cancel?(Endpoint.t(), Message.t()) :: boolean()
+  defp trunk_cancel?(state, %{method: "CANCEL"} = req) do
+    via = Message.top_via_sent_by(req)
+    key = {Message.top_via_branch(req), via && via.host, via && via.port, "INVITE"}
+    is_nil(Message.to_tag(req)) or match?(%{trunk_ref: _}, state.servers[key])
+  end
+
+  defp trunk_cancel?(_, _), do: false
+
+  @spec safe_via?(Message.t(), Invitation.peer()) :: boolean()
+  defp safe_via?(request, {ip, port} = peer) do
+    with "z9hG4bK" <> suffix when suffix != "" <- Message.top_via_branch(request),
+         %{transport: "UDP"} <- Message.parse_via(Message.top_via_value(request)) do
+      response =
+        UDP.add_received_rport(Message.response(request, 100, "Trying"), request, ip, port)
+
+      UDP.response_destination(response, peer) == {:ok, peer}
+    else
+      _ -> false
+    end
+  end
+
+  @spec invite(Endpoint.t(), term(), Message.t()) :: Endpoint.t()
+  def invite(state, key, req) do
+    record = state.servers[key]
+    trunk = state.routing.trunk
+    offer = OfferAnswer.description(req)
+    expires = expiry(req, record.started_at, trunk.timeout)
+
+    cond do
+      not valid?(req) or expires == :error ->
+        refuse(state, key, 400)
+
+      merged?(state, key, req) ->
+        refuse(state, key, 482)
+
+      rejected = refusal(req, offer, trunk) ->
+        refuse(state, key, rejected)
+
+      true ->
+        dispatch(state, key, req, offer, expires)
+    end
+  end
+
+  @spec refusal(Message.t(), OfferAnswer.description() | nil, t()) :: integer() | nil
+  defp refusal(req, offer, trunk) do
+    cond do
+      Message.get(req, "Record-Route") != nil or Message.get(req, "Route") != nil -> 403
+      req.body == "" -> 488
+      is_nil(offer) or Message.get(req, "Content-Encoding") != nil -> 415
+      not contact?(req, trunk.peer) -> 400
+      not available?(trunk) -> 503
+      true -> nil
+    end
+  end
+
+  @spec available?(t()) :: boolean()
+  defp available?(t),
+    do: is_pid(t.dispatcher) and Process.alive?(t.dispatcher) and map_size(t.entries) < t.limit
+
+  @spec valid?(Message.t()) :: boolean()
+  defp valid?(req) do
+    match?({:ok, _}, Endpoint.remote_sequence(req)) and
+      Message.call_id(req) not in [nil, ""] and Message.from_tag(req) not in [nil, ""] and
+      match?(%URI{scheme: "sip", password: nil}, URI.parse(req.request_uri)) and
+      Enum.all?(["From", "To"], fn h -> Address.parse(Message.get(req, h)) != nil end)
+  end
+
+  @spec merged?(Endpoint.t(), term(), Message.t()) :: boolean()
+  defp merged?(state, key, req) do
+    Enum.any?(state.servers, fn {k, r} ->
+      k != key and r.request.method == "INVITE" and Message.to_tag(r.request) == nil and
+        Message.call_id(req) == Message.call_id(r.request) and
+        Message.from_tag(req) == Message.from_tag(r.request) and
+        Message.cseq(req) == Message.cseq(r.request)
+    end)
+  end
+
+  @spec contact?(Message.t(), Invitation.peer()) :: boolean()
+  defp contact?(req, {@ip, port}) do
+    with [c] <- Message.get_all(req, "Contact"),
+         [_] <- Address.split_list(c),
+         target when is_binary(target) <- Dialog.remote_target(req),
+         %URI{
+           scheme: "sip",
+           host: "127.0.0.1",
+           port: ^port,
+           password: nil,
+           headers: [],
+           params: params
+         } <- URI.parse(target) do
+      params in [[], [{"transport", "udp"}]]
+    else
+      _ -> false
+    end
+  end
+
+  @spec expiry(Message.t(), integer(), pos_integer()) :: {integer(), 480 | 487} | :error
+  defp expiry(req, start, timeout) do
+    case Message.get_all(req, "Expires") do
+      [] ->
+        {start + timeout, 480}
+
+      [raw] ->
+        if Regex.match?(~r/\A[0-9]{1,10}\z/, raw) do
+          lifetime(start, String.to_integer(raw) * 1000, timeout)
+        else
+          :error
+        end
+
+      _ ->
+        :error
+    end
+  end
+
+  @spec lifetime(integer(), non_neg_integer(), pos_integer()) :: {integer(), 480 | 487}
+  defp lifetime(start, duration, timeout) when duration <= timeout, do: {start + duration, 487}
+  defp lifetime(start, _, timeout), do: {start + timeout, 480}
+
+  @spec dispatch(Endpoint.t(), term(), Message.t(), {binary(), binary()}, {integer(), 480 | 487}) ::
+          Endpoint.t()
+  defp dispatch(state, key, req, offer, {deadline, status}) do
+    record = state.servers[key]
+    phase = Map.get(record, :phase, :new)
+
+    cond do
+      transition(phase, :invite) == phase ->
+        state
+
+      now() >= deadline ->
+        refuse(state, key, status)
+
+      true ->
+        {:managed, account} = state.handler
+        ref = make_ref()
+        i = %Invitation{account: account, endpoint: self(), ref: ref}
+        timer = :erlang.start_timer(deadline, self(), {:invitation, ref}, abs: true)
+
+        entry = %{
+          handle: i,
+          owner: state.routing.trunk.dispatcher,
+          key: key,
+          timer: timer,
+          deadline: deadline,
+          expiry: status,
+          phase: :pending
+        }
+
+        meta = %{
+          attempt: ref,
+          target: req.request_uri,
+          reported_from: Message.get(req, "From"),
+          peer: record.source,
+          transport: :udp,
+          verified_identity: nil,
+          offer: offer,
+          deadline: deadline
+        }
+
+        notify(state, entry, {:sipper_incoming, i, meta})
+        state = put_in(state.servers[key], Map.merge(record, %{trunk_ref: ref, phase: :pending}))
+        put_in(state.routing.trunk.entries[ref], entry)
+    end
+  end
+
+  @spec command(Endpoint.t(), Invitation.t(), Invitation.action(), pid()) ::
+          {Invitation.result(), Endpoint.t()}
+  def command(state, i, action, caller) do
+    case get_in(state.routing.trunk, [:entries, i.ref]) do
+      %{handle: ^i, owner: ^caller} = e -> decide(state, e, action)
+      %{handle: ^i} -> {{:error, Error.new(:not_owner, :invite)}, state}
+      _ -> {{:error, Error.new(:stale_handle, :invite)}, state}
+    end
+  end
+
+  @spec decide(Endpoint.t(), entry(), Invitation.action()) :: {Invitation.result(), Endpoint.t()}
+  defp decide(state, e, action) do
+    cond do
+      now() >= e.deadline ->
+        {{:error, Error.new(:expired_exchange, :invite)}, expire(state, e)}
+
+      action == :ring ->
+        Endpoint.trunk_response(state, e.key, 180)
+
+      action in [:busy, :declined] ->
+        finish(state, e, :decline, action, if(action == :busy, do: 486, else: 603))
+
+      true ->
+        {{:error, Error.new(:invalid_option, :invite)}, state}
+    end
+  end
+
+  @spec cancel(Endpoint.t(), reference()) :: Endpoint.t()
+  def cancel(state, ref) do
+    case state.routing.trunk.entries[ref] do
+      nil -> state
+      e -> elem(finish(state, e, :cancel, :cancelled, 487), 1)
+    end
+  end
+
+  @spec timeout(Endpoint.t(), reference(), reference()) :: Endpoint.t()
+  def timeout(state, ref, timer) do
+    case get_in(state.routing.trunk, [:entries, ref]) do
+      %{timer: ^timer} = e -> expire(state, e)
+      _ -> state
+    end
+  end
+
+  @spec expire(Endpoint.t(), entry()) :: Endpoint.t()
+  defp expire(state, e), do: elem(finish(state, e, :expire, :expired, e.expiry), 1)
+
+  @spec down(Endpoint.t(), reference()) :: Endpoint.t()
+  def down(%{routing: %{trunk: %{monitor: monitor}}} = state, monitor) do
+    state = put_in(state.routing.trunk.dispatcher, nil)
+
+    Enum.reduce(state.routing.trunk.entries, state, fn {_, e}, acc ->
+      elem(finish(acc, e, :decline, :owner_down, 480), 1)
+    end)
+  end
+
+  def down(state, _), do: state
+
+  @spec finish(Endpoint.t(), entry(), event(), Invitation.reason(), integer()) ::
+          {Invitation.result(), Endpoint.t()}
+  defp finish(state, e, event, reason, status) do
+    if transition(e.phase, event) == :ended and e.phase == :pending do
+      Process.cancel_timer(e.timer)
+      {result, state} = Endpoint.trunk_response(state, e.key, status)
+      notify(state, e, {:sipper_invitation, e.handle, {:ending, reason}})
+      cleanup = if result == :ok, do: :final_sent, else: :unconfirmed
+      notify(state, e, {:sipper_invitation, e.handle, {:ended, reason, cleanup}})
+      state = put_in(state.servers[e.key].phase, :ended)
+      {result, update_in(state.routing.trunk.entries, &Map.delete(&1, e.handle.ref))}
+    else
+      {{:error, Error.new(:stale_handle, :invite)}, state}
+    end
+  end
+
+  @spec notify(Endpoint.t(), entry(), Invitation.message()) :: :ok
+  defp notify(state, e, message) do
+    send(e.handle.account, {:trunk_event, state.routing.trunk.channel, e.owner, message})
+    :ok
+  end
+
+  @spec refuse(Endpoint.t(), term(), integer()) :: Endpoint.t()
+  defp refuse(state, key, status), do: elem(Endpoint.trunk_response(state, key, status), 1)
+
+  @spec now() :: integer()
+  defp now, do: System.monotonic_time(:millisecond)
+end
