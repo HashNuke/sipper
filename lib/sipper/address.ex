@@ -112,16 +112,18 @@ defmodule Sipper.Address do
     param |> :binary.split("=") |> Enum.all?(&Regex.match?(@param, &1))
   end
 
+  @doc false
   @spec display_valid?(binary()) :: boolean()
-  defp display_valid?(display) do
+  def display_valid?(display) do
     String.valid?(display) and
       (Regex.match?(@quoted, Message.trim_ows(display)) or display == "" or
          (String.ends_with?(display, [" ", "\t"]) and
             Enum.all?(String.split(display, [" ", "\t"], trim: true), &Regex.match?(@token, &1))))
   end
 
+  @doc false
   @spec parameters_valid?(nonempty_list(binary())) :: boolean()
-  defp parameters_valid?([start | params]) do
+  def parameters_valid?([start | params]) do
     entries =
       Enum.map(params, fn param ->
         param |> String.split("=", parts: 2) |> Enum.map(&Message.trim_ows/1)
@@ -168,8 +170,9 @@ defmodule Sipper.Address do
     end
   end
 
+  @doc false
   @spec angle_brackets(binary()) :: {binary(), binary(), binary()} | nil
-  defp angle_brackets(value) do
+  def angle_brackets(value) do
     case find_unquoted(value, ?<) do
       nil ->
         nil

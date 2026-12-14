@@ -2079,11 +2079,19 @@ defmodule Sipper.Endpoint do
   @spec add_contact(Sipper.Message.t(), t(), binary(), keyword()) :: Sipper.Message.t()
   defp add_contact(request, state, method, opts) do
     if opts[:contact] || method in ["REGISTER", "INVITE"] do
-      Message.add(request, "Contact", "<#{opts[:contact] || default_contact_uri(state, opts)}>")
+      base = "<#{opts[:contact] || default_contact_uri(state, opts)}>"
+      Message.add(request, "Contact", contact_identity(base, method, opts[:outbound_identity]))
     else
       request
     end
   end
+
+  # RFC 5626 §§4.1–4.2. Identity parameters belong to Contact outside the URI.
+  @spec contact_identity(binary(), binary(), {binary(), pos_integer()} | nil) :: binary()
+  defp contact_identity(base, "REGISTER", {instance, id}),
+    do: "#{base};+sip.instance=\"<#{instance}>\";reg-id=#{id}"
+
+  defp contact_identity(base, _, _), do: base
 
   @spec add_body(Sipper.Message.t(), keyword()) :: Sipper.Message.t()
   defp add_body(request, opts) do

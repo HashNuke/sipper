@@ -177,7 +177,29 @@ defmodule Sipper.Protocol.OutboundRegistrationTest do
     contact = Message.get(request, "Contact")
     assert contact =~ "+sip.instance=\"<#{@instance}>\""
     assert contact =~ "reg-id=1"
-    assert contact =~ ";ob"
+    assert contact =~ ";ob>;+sip.instance="
+  end
+
+  test "another Outbound flow cannot confirm this registration" do
+    peer =
+      Peer.start(fn req ->
+        wrong = String.replace(Message.get(req, "Contact"), "reg-id=1", "reg-id=2")
+        Message.response(req, 200, "OK", [{"Contact", wrong}, {"Expires", "60"}])
+      end)
+
+    {:ok, ua} = Sipper.start_link(account: account(peer))
+
+    {:ok, b} =
+      Sipper.register(ua,
+        outbound: [
+          instance: @instance,
+          flows: [{1, "sip:127.0.0.1:#{peer.port}"}],
+          mode: :required
+        ]
+      )
+
+    assert_receive {:sipper_registration, ^b, event}, 500
+    assert {:ended, {:failed, %Error{kind: :binding_missing}}} = event
   end
 
   test "unregister sends zero expiry and ends the binding" do
@@ -200,6 +222,7 @@ defmodule Sipper.Protocol.OutboundRegistrationTest do
 
     last = Peer.requests(peer) |> List.last()
     assert Message.get(last, "Expires") == "0"
+    assert Message.get(last, "Contact") == Message.get(hd(Peer.requests(peer)), "Contact")
   end
 
   test "required outbound fails with outbound_required on 439" do
@@ -281,6 +304,7 @@ defmodule Sipper.Protocol.OutboundRegistrationTest do
   end
 
   defp register_response(request, status, expires) do
+    expires = if Message.get(request, "Expires") == "0", do: 0, else: expires
     contact = Message.get(request, "Contact") || ""
 
     Message.response(request, status, "", [
