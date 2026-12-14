@@ -24,6 +24,14 @@ defmodule Sipper.Protocol.SipOutboundFlowsTest do
     }
   end
 
+  # The first snapshot triggers a passive socket drain before the
+  # peer handles the second request.
+  @spec assert_idle(Peer.t()) :: true
+  defp assert_idle(peer) do
+    _ = Peer.requests(peer)
+    assert Peer.requests(peer) == []
+  end
+
   # Startup validates configured policies before the supervisor retains
   # arguments. A command supplied later must also fail without losing the UA.
   @spec refuse_policy(keyword(), keyword()) :: :ok
@@ -85,7 +93,7 @@ defmodule Sipper.Protocol.SipOutboundFlowsTest do
         :ok = Sipper.close(ua)
       end
 
-      assert Peer.requests(ctx.peer) == []
+      assert_idle(ctx.peer)
     end
   end
 
@@ -161,8 +169,7 @@ defmodule Sipper.Protocol.SipOutboundFlowsTest do
         :ok = Sipper.close(ua)
       end
 
-      _ = Peer.requests(ctx.peer)
-      assert Peer.requests(ctx.peer) == []
+      assert_idle(ctx.peer)
     end
   end
 
@@ -190,7 +197,7 @@ defmodule Sipper.Protocol.SipOutboundFlowsTest do
         end
 
       refuse_policy(ctx.account, Keyword.put(ctx.policy, :flows, [{1, bad}]))
-      assert Peer.requests(ctx.peer) == []
+      assert_idle(ctx.peer)
     end
   end
 
@@ -198,7 +205,7 @@ defmodule Sipper.Protocol.SipOutboundFlowsTest do
   test "reject improper edge lists at startup and on a running account", ctx do
     bad = Keyword.put(ctx.policy, :flows, [{1, ctx.account[:registrar]} | :tail])
     refuse_policy(ctx.account, bad)
-    assert Peer.requests(ctx.peer) == []
+    assert_idle(ctx.peer)
   end
 
   @ip {127, 0, 0, 1}

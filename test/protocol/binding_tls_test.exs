@@ -142,6 +142,7 @@ defmodule Sipper.Protocol.BindingTLSTest do
              Sipper.register(ua, outbound: policy)
 
     assert Process.alive?(ua)
+    assert TLSPeer.handshake_failures(ctx.peer) == 0
     assert TLSPeer.connections(ctx.peer) == 0
     :ok = Sipper.close(ua)
   end
