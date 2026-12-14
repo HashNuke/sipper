@@ -28,7 +28,7 @@ defmodule Sipper.Stun do
       when kind in [0x101, 0x111] and rem(n, 4) == 0 do
     if matches?(expected, id) do
       initial = if kind == 0x111, do: :failed, else: :missing
-      attributes(attrs, packet, id, initial)
+      attributes(attrs, packet, id, {initial, :open})
     else
       :discard
     end
@@ -37,9 +37,19 @@ defmodule Sipper.Stun do
   def response(_, _), do: :discard
 
   @typep outcome :: :missing | :failed | {:ok, mapping()}
-  @spec attributes(binary(), binary(), id(), outcome()) :: result()
-  defp attributes(<<>>, _, _, :missing), do: :failed
-  defp attributes(<<>>, _, _, result), do: result
+  @typep boundary :: :open | :sha1 | :sealed
+  @typep scan :: {outcome(), boundary()} | :discard
+
+  # RFC 8489 §9. FINGERPRINT is checked separately, even after integrity.
+  @spec process?(boundary(), 0..65_535) :: boolean()
+  def process?(:open, _), do: true
+  def process?(:sha1, 28), do: true
+  def process?(_, _), do: false
+
+  @spec attributes(binary(), binary(), id(), scan()) :: result()
+  defp attributes(_, _, _, :discard), do: :discard
+  defp attributes(<<>>, _, _, {:missing, _}), do: :failed
+  defp attributes(<<>>, _, _, {result, _}), do: result
 
   defp attributes(<<0x8028::16, 4::16, crc::32>>, packet, id, result) do
     prefix = binary_part(packet, 0, byte_size(packet) - 8)
@@ -56,7 +66,7 @@ defmodule Sipper.Stun do
 
     case rest do
       <<_::binary-size(pad), tail::binary>> ->
-        attributes(tail, packet, id, attribute(type, value, id, result))
+        attributes(tail, packet, id, scan(type, value, id, result))
 
       _ ->
         :discard
@@ -64,6 +74,35 @@ defmodule Sipper.Stun do
   end
 
   defp attributes(_, _, _, _), do: :discard
+
+  @spec scan(non_neg_integer(), binary(), id(), {outcome(), boundary()}) :: scan()
+  defp scan(type, value, id, {result, boundary} = current) do
+    cond do
+      not process?(boundary, type) -> current
+      not valid?(type, value) -> :discard
+      type == 8 -> {result, :sha1}
+      type == 28 -> {result, :sealed}
+      true -> {attribute(type, value, id, result), boundary}
+    end
+  end
+
+  # RFC 8489 §§14.1–2, 14.5–6, 14.8. Validate before duplicate handling.
+  @spec valid?(non_neg_integer(), binary()) :: boolean()
+  defp valid?(type, <<_, 1, _::48>>) when type in [1, 32], do: true
+  defp valid?(type, <<_, 2, _::144>>) when type in [1, 32], do: true
+
+  defp valid?(type, <<_, family, _::16, _::binary>>)
+       when type in [1, 32] and family not in [1, 2], do: true
+
+  defp valid?(8, value), do: byte_size(value) == 20
+  defp valid?(28, value), do: byte_size(value) == 32
+
+  defp valid?(9, <<_::21, class::3, number, reason::binary>>) do
+    class in 3..6 and number < 100 and byte_size(reason) <= 508 and String.valid?(reason) and
+      length(String.to_charlist(reason)) < 128
+  end
+
+  defp valid?(type, _), do: type not in [1, 32, 9]
 
   # RFC 8489 §§6.3.3–4, 14.2. Ignore known unexpected and optional attributes.
   @spec attribute(non_neg_integer(), binary(), id(), outcome()) :: outcome()

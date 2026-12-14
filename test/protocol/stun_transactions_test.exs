@@ -65,4 +65,54 @@ defmodule Sipper.Protocol.StunTransactionsTest do
   test "seven retransmissions and a final 16 RTO wait" do
     assert Enum.map(0..7, &Stun.delay/1) == [500, 1000, 2000, 4000, 8000, 16_000, 32_000, 8000]
   end
+
+  @spec fingerprint(binary()) :: binary()
+  defp fingerprint(attrs) do
+    prefix = <<0x101::16, byte_size(attrs) + 8::16, @cookie::32, @id::binary, attrs::binary>>
+    crc = Bitwise.bxor(:erlang.crc32(prefix), 0x5354554E)
+    <<prefix::binary, 0x8028::16, 4::16, crc::32>>
+  end
+
+  test "integrity ends semantic processing but preserves frame and fingerprint checks" do
+    sha1 = <<8::16, 20::16, 0::160>>
+    sha256 = <<28::16, 32::16, 0::256>>
+
+    for seal <- [sha1, sha256, sha1 <> sha256] do
+      assert Stun.response(fingerprint(seal <> @mapped), @id) == :failed
+      attrs = @mapped <> seal <> <<0x7FFE::16, 0::16>>
+      assert Stun.response(fingerprint(attrs), @id) == {:ok, @address}
+      assert Stun.response(packet(attrs <> <<32::16, 8::16>>), @id) == :discard
+      assert Stun.response(packet(attrs <> <<0x8028::16, 4::16, 0::32>>), @id) == :discard
+    end
+  end
+
+  test "bad mapping lengths never complete even alongside a valid duplicate" do
+    for bad <- [
+          <<32::16, 4::16, 0, 1, 1::16>>,
+          <<32::16, 8::16, 0, 2, 0::48>>,
+          <<1::16, 0::16>>,
+          <<8::16, 4::16, 0::32>>,
+          <<28::16, 4::16, 0::32>>
+        ],
+        other <- [<<>>, @mapped] do
+      assert Stun.response(packet(bad <> other), @id) == :discard
+      assert Stun.response(packet(other <> bad), @id) == :discard
+    end
+  end
+
+  test "malformed error codes are discarded" do
+    for value <- [
+          <<>>,
+          <<0, 0, 2, 99>>,
+          <<0, 0, 7, 0>>,
+          <<0, 0, 4, 100>>,
+          <<0, 0, 4, 0, 255, 255, 255, 255>>,
+          <<0, 0, 4, 0, 0::1024>>
+        ] do
+      assert Stun.response(packet(<<9::16, byte_size(value)::16, value::binary>>, 0x111), @id) ==
+               :discard
+    end
+
+    assert Stun.response(packet(<<9::16, 4::16, 255, 255, 252, 99>>, 0x111), @id) == :failed
+  end
 end
