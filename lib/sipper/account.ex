@@ -1355,11 +1355,14 @@ defmodule Sipper.Account do
     end
   end
 
-  def handle_info({:refer_dialog, ref, stop, dialog, local, endpoint}, state) do
+  def handle_info({:refer_dialog, ref, stop, dialog, local, endpoint, physical}, state) do
     case state.calls[ref] do
       %{stop_ref: ^stop} = record ->
         {:noreply,
-         put_in(state.calls[ref], Map.put(record, :refer_dialog, {dialog, local, endpoint}))}
+         put_in(
+           state.calls[ref],
+           Map.put(record, :refer_dialog, {dialog, local, endpoint, physical})
+         )}
 
       _ ->
         {:noreply, state}

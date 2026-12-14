@@ -1092,14 +1092,10 @@ defmodule Sipper.CallFlow do
         %{dialog: %{call_id: id, local_tag: local, remote_tag: remote}} = state
       )
       when is_binary(contact) do
-    if Gruu.marked?(state.opts[:contact]) and state.opts[:transfer] == true do
+    if is_reference(state.opts[:formation_guard]) and state.opts[:transfer] == true do
       next = %{state | opts: Keyword.put(state.opts, :contact, contact)}
 
-      send(
-        state.account,
-        {:refer_dialog, state.call.ref, state.stop_ref, state.dialog, contact, state.endpoint}
-      )
-
+      publish_dialog(next)
       {:noreply, next}
     else
       {:noreply, state}
@@ -1127,6 +1123,10 @@ defmodule Sipper.CallFlow do
       _ ->
         {:noreply, state}
     end
+  end
+
+  def handle_info({:formation_guard, ref, physical}, %{invite_ref: ref} = state) do
+    {:noreply, %{state | opts: Keyword.put(state.opts, :formation_guard, physical)}}
   end
 
   def handle_info({:sipper_request, ref, request}, state) do
@@ -4496,6 +4496,8 @@ defmodule Sipper.CallFlow do
     generation = OfferAnswer.target_generation(old, target, state.target_generation)
     next = %{state | dialog: dialog, committed: session, target_generation: generation}
 
+    publish_dialog(next)
+
     if generation == state.target_generation,
       do: next,
       else: emit(next, {:target_changed, dialog.remote_tag, generation})
@@ -5468,16 +5470,22 @@ defmodule Sipper.CallFlow do
 
   defp normalize_answer(_body), do: :error
 
-  @spec emit(t(), term()) :: t()
-  defp emit(state, event) do
-    if match?({:connected, _}, event) and state.opts[:transfer] == true and is_pid(state.account) do
+  @spec publish_dialog(t()) :: :ok
+  defp publish_dialog(state) do
+    if state.opts[:transfer] == true and is_pid(state.account) do
       send(
         state.account,
         {:refer_dialog, state.call.ref, state.stop_ref, state.dialog, state.opts[:contact],
-         state.endpoint}
+         state.endpoint, state.opts[:formation_guard]}
       )
     end
 
+    :ok
+  end
+
+  @spec emit(t(), term()) :: t()
+  defp emit(state, event) do
+    if match?({:connected, _}, event), do: publish_dialog(state)
     send(state.account || state.owner, {:sipper_call, state.call, event})
     state
   end

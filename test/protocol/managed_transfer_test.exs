@@ -693,4 +693,100 @@ defmodule Sipper.Protocol.ManagedTransferTest do
     assert {:error, %{kind: :drain_incomplete, incomplete: refs}} = Sipper.close(ctx.ua, 100)
     assert t.ref in refs
   end
+
+  for {name, value} <- [
+        {"Call-ID", "bad id"},
+        {"Max-Forwards", "-1"},
+        {"Refer-To", "<>"},
+        {"Refer-To", "noURI"},
+        {"Via", "SIP/2.0/UDP 127.0.0.1;branch=bad:branch;rport"},
+        {"Contact", :bare},
+        {"From", :malformed},
+        {"To", :bare},
+        {"Target-Dialog", :quoted}
+      ] do
+    @tag receiver: true, field: name, bad: value
+    test "reject invalid incoming #{name} #{inspect(value)}", ctx do
+      req = incoming(ctx)
+      raw = Message.get(req, ctx.field)
+
+      bad =
+        case ctx.bad do
+          :malformed -> raw <> ";bad==x"
+          :bare -> String.slice(raw, 1..-2//1)
+          :quoted -> String.replace(raw, "remote-tag=leg", ~s(remote-tag="leg"))
+          value -> value
+        end
+
+      deliver(ctx, Message.put(req, ctx.field, bad), 400)
+      refute_received {:sipper_refer, _, _}
+    end
+  end
+
+  @tag :receiver
+  test "reject an unknown required extension before approval", ctx do
+    wire(ctx.s, ctx.src, Message.put(incoming(ctx), "Require", "tdialog, unavailable"))
+    {_, %{status: 420} = resp} = packet(ctx.s)
+    assert Message.get(resp, "Unsupported") == "unavailable"
+    refute_received {:sipper_refer, _, _}
+  end
+
+  @tag :receiver
+  test "escaped transport spelling obeys the same service policy", ctx do
+    deliver(
+      ctx,
+      Message.put(incoming(ctx), "Refer-To", "<sip:other@127.0.0.1;%74ransport=tcp>"),
+      403
+    )
+
+    refute_received {:sipper_refer, _, _}
+  end
+
+  @tag :receiver
+  test "allow equivalent escaped UDP transport", ctx do
+    wire(
+      ctx.s,
+      ctx.src,
+      Message.put(incoming(ctx), "Refer-To", "<sip:other@127.0.0.1;transport=%75dp>")
+    )
+
+    assert_receive {:sipper_refer, t, _}, 500
+    assert :ok = Sipper.decline_refer(t)
+  end
+
+  @tag :receiver
+  test "deny a request from a replacement association", ctx do
+    fresh = rotate(ctx)
+    deliver(%{ctx | src: fresh}, incoming(ctx), 403)
+    refute_received {:sipper_refer, _, _}
+  end
+
+  @tag :receiver
+  test "a merged REFER does not create another decision", ctx do
+    req = incoming(ctx)
+    wire(ctx.s, ctx.src, req)
+    assert_receive {:sipper_refer, t, _}, 500
+    assert :ok = Sipper.decline_refer(t)
+    {_, %{status: 603}} = packet(ctx.s)
+
+    deliver(
+      ctx,
+      Message.put(req, "Via", String.replace(Message.get(req, "Via"), "inc", "inc2")),
+      482
+    )
+
+    refute_received {:sipper_refer, _, _}
+  end
+
+  @tag :receiver
+  test "committed remote refresh changes inbound authorization", ctx do
+    assert {:ok, x} = Sipper.update(ctx.call, "leg", offer: :none)
+    {_, up} = packet(ctx.s)
+    fresh = ctx.remote <> "s"
+    wire(ctx.s, ctx.src, Message.response(up, 200, "OK", [{"Contact", "<#{fresh}>"}]))
+    assert_receive {:sipper_call, _, {:change, "leg", ^x, :committed}}, 500
+    wire(ctx.s, ctx.src, incoming(%{ctx | remote: fresh}))
+    assert_receive {:sipper_refer, t, _}, 500
+    assert :ok = Sipper.decline_refer(t)
+  end
 end

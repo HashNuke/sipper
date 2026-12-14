@@ -37,6 +37,7 @@ defmodule Sipper.Endpoint do
   @typep lookup_key :: reference() | {reference(), Sipper.Ack.key()}
   @typep continuation :: {:reply, GenServer.from(), tuple()} | {:offer, Message.t()}
   @typep routing :: %{
+           refer_replays: %{term() => {term(), term(), Message.t(), integer()}},
            refer_channel: reference() | nil,
            subscriptions: %{reference() => Subscription.t()},
            pings: Sipper.StreamProbe.t(),
@@ -57,6 +58,7 @@ defmodule Sipper.Endpoint do
 
   defstruct transport: :udp,
             routing: %{
+              refer_replays: %{},
               refer_channel: nil,
               subscriptions: %{},
               pings: %{},
@@ -560,6 +562,7 @@ defmodule Sipper.Endpoint do
           t2: Keyword.get(opts, :t2, 4_000),
           t4: Keyword.get(opts, :t4, 5_000),
           routing: %{
+            refer_replays: %{},
             refer_channel: opts[:refer_channel],
             subscriptions: %{},
             pings: %{},
@@ -599,6 +602,7 @@ defmodule Sipper.Endpoint do
           t2: Keyword.get(opts, :t2, 4_000),
           t4: Keyword.get(opts, :t4, 5_000),
           routing: %{
+            refer_replays: %{},
             refer_channel: opts[:refer_channel],
             subscriptions: %{},
             pings: %{},
@@ -2089,11 +2093,23 @@ defmodule Sipper.Endpoint do
     end
   end
 
+  @spec report_local_contact(pid() | nil, dialog_id(), Message.t()) :: :ok
+  defp report_local_contact(flow, id, %{status: status} = response)
+       when is_pid(flow) and status in 200..299 do
+    send(flow, {:local_refresh, id, Dialog.remote_target(response)})
+    :ok
+  end
+
+  defp report_local_contact(_, _, _), do: :ok
+
   @spec commit_remote_target(t(), Message.t(), Message.t()) :: {t(), binary() | nil}
   defp commit_remote_target(state, request, response) do
     id = {Message.call_id(request), Message.to_tag(request), Message.from_tag(request)}
     {n, _} = Message.cseq(request)
     state = remember_contacts(state, id, request, response)
+
+    report_local_contact(state.managed_dialogs[id][:flow], id, response)
+
     previous = state.managed_dialogs[id][:refreshed_at]
     newer = is_nil(previous) or previous < n
 
@@ -2984,10 +3000,14 @@ defmodule Sipper.Endpoint do
 
   @spec notify_initial_invite(map(), reference(), Message.t()) :: :ok
   defp notify_initial_invite(
-         %{notify_request?: true, managed_dialog?: true, pid: pid},
+         %{notify_request?: true, managed_dialog?: true, pid: pid} = record,
          ref,
          %{method: "INVITE"} = message
        ) do
+    if record[:managed_invite?] && Sipper.Gruu.marked?(Dialog.remote_target(message)) do
+      send(pid, {:formation_guard, ref, record[:registered_route][:physical_guard]})
+    end
+
     send(pid, {:sipper_request, ref, message})
     :ok
   end
@@ -5252,9 +5272,27 @@ defmodule Sipper.Endpoint do
 
       {tx, effects} ->
         record = cancel_trying(record)
+        state = cache_refer(state, key, record, response)
         {{:ok, response}, apply_server_effects(state, key, %{record | tx: tx}, effects)}
     end
   end
+
+  # Reliable transports retire J immediately. Retain the decision for
+  # the UDP equivalent replay interval independently of the transaction.
+  @spec cache_refer(t(), term(), map(), Message.t()) :: t()
+  defp cache_refer(
+         %{transport: :tls, handler: {:managed, _}} = state,
+         key,
+         %{request: %{method: "REFER"} = req} = record,
+         %{status: status} = response
+       )
+       when status in [200, 603] do
+    id = refer_identity(req)
+    entry = {key, record.source, response, System.monotonic_time(:millisecond) + 64 * state.t1}
+    update_in(state.routing.refer_replays, &Map.put_new(&1, id, entry))
+  end
+
+  defp cache_refer(state, _, _, _), do: state
 
   @spec cancel_trying(map()) :: map()
   defp cancel_trying(%{trying_ref: nil} = record), do: record
@@ -5836,7 +5874,64 @@ defmodule Sipper.Endpoint do
   def remote_cseq(true, _, incoming), do: incoming
 
   @spec receive_refer(t(), term(), Message.t()) :: t()
-  defp receive_refer(%{handler: {:managed, account}} = state, key, request) do
+  defp receive_refer(state, key, request) do
+    now = System.monotonic_time(:millisecond)
+
+    entries =
+      Map.reject(state.routing.refer_replays, fn {_, {_, _, _, until}} -> until <= now end)
+
+    state = put_in(state.routing.refer_replays, entries)
+    id = refer_identity(request)
+    source = state.servers[key].source
+
+    case entries[id] do
+      {^key, ^source, response, _} ->
+        {_, next} = respond_to_server(state, key, state.servers[key], response)
+        next
+
+      nil ->
+        process_refer(state, key, request)
+
+      _ ->
+        dialog_response(state, key, request, 482)
+    end
+  end
+
+  @spec refer_identity(Message.t()) :: tuple()
+  defp refer_identity(req), do: {Message.from_tag(req), Message.call_id(req), Message.cseq(req)}
+
+  @spec process_refer(t(), term(), Message.t()) :: t()
+  defp process_refer(%{handler: {:managed, account}} = state, key, request) do
+    id = refer_identity(request)
+
+    merged =
+      Enum.any?(state.servers, fn {other, r} ->
+        other != key and r.request.method == "REFER" and refer_identity(r.request) == id
+      end)
+
+    unsupported =
+      Enum.reject(unsupported_requirements(request), &(Message.ascii_downcase(&1) == "tdialog"))
+
+    cond do
+      merged ->
+        dialog_response(state, key, request, 482)
+
+      unsupported != [] ->
+        respond_unsupported(state, request, key, unsupported)
+
+      Sipper.IncomingRefer.malformed_relation?(request) ->
+        dialog_response(state, key, request, 400)
+
+      map_size(state.routing.refer_replays) >= 512 ->
+        dialog_response(state, key, request, 503)
+
+      true ->
+        offer_refer(state, key, request, account)
+    end
+  end
+
+  @spec offer_refer(t(), term(), Message.t(), pid()) :: t()
+  defp offer_refer(state, key, request, account) do
     with {:ok, seq} <- remote_sequence(request),
          {:ok, inc} <- Sipper.IncomingRefer.parse(request, key, state.servers[key], state.t1, seq) do
       send(account, {:incoming_refer, state.routing.refer_channel, inc})
@@ -5847,7 +5942,12 @@ defmodule Sipper.Endpoint do
     end
   end
 
-  @spec dialog_response(t(), term(), Message.t(), 200 | 400 | 403 | 481 | 500 | 501 | 603) :: t()
+  @spec dialog_response(
+          t(),
+          term(),
+          Message.t(),
+          200 | 400 | 403 | 481 | 482 | 500 | 501 | 503 | 603
+        ) :: t()
   defp dialog_response(state, key, request, status) do
     reason = Message.reason_phrase(status)
     response = Message.response(request, status, reason)

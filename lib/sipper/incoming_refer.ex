@@ -54,7 +54,8 @@ defmodule Sipper.IncomingRefer do
   @spec parse(Message.t(), term(), map(), pos_integer(), non_neg_integer()) ::
           {:ok, t()} | 400 | 403
   def parse(req, key, record, t1, seq) do
-    with [field] <- Message.get_all(req, "Refer-To"),
+    with true <- fields?(req),
+         [field] <- Message.get_all(req, "Refer-To"),
          [^field] <- Address.split_list(field),
          true <- SecureRoute.refresh_contact?(req),
          true <- is_binary(Message.from_tag(req)),
@@ -83,6 +84,33 @@ defmodule Sipper.IncomingRefer do
     end
   end
 
+  @spec malformed_relation?(Message.t()) :: boolean()
+  def malformed_relation?(request),
+    do: Message.get(request, "Target-Dialog") != nil and is_nil(relation(request))
+
+  @spec fields?(Message.t()) :: boolean()
+  defp fields?(req) do
+    with [hops] <- Message.get_all(req, "Max-Forwards"),
+         true <- Regex.match?(~r/\A[0-9]+\z/, hops),
+         true <- String.to_integer(hops) <= 255,
+         [_ | _] <- Message.get_all(req, "Via"),
+         true <- is_binary(Message.top_via_branch(req)),
+         true <- Sipper.Sipfrag.valid_field?("call-id", Message.call_id(req)) do
+      Enum.all?(~w(via to from contact record-route), fn name ->
+        Enum.all?(Message.get_all(req, name), &field?(name, &1))
+      end)
+    else
+      _ -> false
+    end
+  end
+
+  @spec field?(binary(), binary()) :: boolean()
+  defp field?(name, value) do
+    Sipper.Sipfrag.valid_field?(name, value) and
+      (name not in ["from", "to", "contact"] or Address.angle_brackets(value) != nil or
+         not Regex.match?(~r/[;?](?:gr|ob|transport|user|ttl|maddr|method|lr)(?:[=;]|$)/i, value))
+  end
+
   @spec destination(binary()) :: {:ok, binary()} | :denied | :invalid
   defp destination(field) do
     case Address.angle_brackets(field) do
@@ -99,14 +127,22 @@ defmodule Sipper.IncomingRefer do
     end
   end
 
-  @spec validate_target(binary()) :: {:ok, binary()} | :denied
-  defp validate_target(uri), do: if(TransferRoute.target?(uri), do: {:ok, uri}, else: :denied)
+  @spec validate_target(binary()) :: {:ok, binary()} | :denied | :invalid
+  defp validate_target(uri) do
+    cond do
+      TransferRoute.target?(uri) -> {:ok, uri}
+      Sipper.Sipfrag.valid_uri?(uri) -> :denied
+      true -> :invalid
+    end
+  end
 
   @spec relation(Message.t()) :: id() | nil
   defp relation(req) do
     with [value] <- Message.get_all(req, "Target-Dialog"),
          [id | params] <- Message.split_unquoted(value, ?;),
          true <- Address.parameters_valid?(["" | params]),
+         true <- Sipper.Sipfrag.valid_field?("call-id", Message.trim_ows(id)),
+         false <- Enum.any?(params, &Regex.match?(~r/^\s*(?:local|remote)-tag\s*=\s*["\[]/i, &1)),
          {_, pairs} <- Message.parameters(value),
          tags = Map.new(pairs, fn {name, v} -> {Message.ascii_downcase(name), v} end),
          %{"local-tag" => local, "remote-tag" => remote}
@@ -121,8 +157,9 @@ defmodule Sipper.IncomingRefer do
   def authorize(state, inc) do
     with true <- enabled?(state, inc),
          [record] <- Enum.filter(Map.values(state.calls), &related?(&1, inc)),
-         {dialog, local, _} = record.refer_dialog,
+         {dialog, local, _, physical} = record.refer_dialog,
          {:ok, plan} <- TransferRoute.select(state, dialog, local, inc.endpoint, inc.target),
+         true <- plan.route.physical_guard == physical,
          true <- Referral.authorized?(identity?(inc, plan, state), peer?(inc, plan)) do
       {:ok, %{inc | call: record.call, plan: plan}}
     else
@@ -137,11 +174,11 @@ defmodule Sipper.IncomingRefer do
     state.closing == false and is_pid(owner) and Process.alive?(owner) and
       System.monotonic_time(:millisecond) < inc.deadline and
       Account.service_key(inc.target) == Account.service_key(state.aor) and
-      SecureRoute.supports_hop?(URI.parse(inc.target), state.transport)
+      SecureRoute.supports_hop?(URI.policy_parameters(URI.parse(inc.target)), state.transport)
   end
 
   @spec related?(map(), t()) :: boolean()
-  defp related?(%{refer_dialog: {dialog, _, endpoint}, first_cause: nil} = record, inc) do
+  defp related?(%{refer_dialog: {dialog, _, endpoint, _}, first_cause: nil} = record, inc) do
     endpoint == inc.endpoint and
       {dialog.call_id, dialog.local_tag, dialog.remote_tag} == inc.relation and
       Process.alive?(record.flow) and :atomics.get(record.stop_ref, 1) == 0
@@ -155,8 +192,7 @@ defmodule Sipper.IncomingRefer do
       Message.to_tag(req) == nil and
       address(req, "To") in [plan.local, state.aor] and
       address(req, "From") == plan.dialog.remote_uri and
-      Enum.all?(["Refer-Sub", "Replaces"], &(Message.get_all(req, &1) == [])) and
-      Enum.all?(Message.get_all(req, "Require"), &(Message.ascii_downcase(&1) == "tdialog"))
+      Enum.all?(["Refer-Sub", "Replaces"], &(Message.get_all(req, &1) == []))
   end
 
   @spec address(Message.t(), binary()) :: binary() | nil

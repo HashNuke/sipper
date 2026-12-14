@@ -51,6 +51,14 @@ defmodule Sipper.Sipfrag do
     end
   end
 
+  @doc false
+  @spec valid_field?(binary(), binary()) :: boolean()
+  def valid_field?(name, value), do: valid?(name, value)
+
+  @doc false
+  @spec valid_uri?(binary()) :: boolean()
+  def valid_uri?(uri), do: uri?(uri)
+
   @spec valid?(binary(), binary()) :: boolean()
   defp valid?("call-id", value), do: Regex.match?(@id, value)
 

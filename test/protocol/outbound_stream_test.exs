@@ -127,7 +127,13 @@ defmodule Sipper.Protocol.OutboundStreamTest do
       outbound: policy
     ]
 
-    {:ok, ua} = Sipper.start_link(account: config, advertised: {"ua.example.test", 5091})
+    {:ok, ua} =
+      Sipper.start_link(
+        account: config,
+        refer_owner: self(),
+        advertised: {"ua.example.test", 5091}
+      )
+
     {:ok, b} = Sipper.register(ua)
     {:ok, s} = :ssl.transport_accept(l, 2000)
     {:ok, s} = :ssl.handshake(s, 2000)
@@ -746,5 +752,57 @@ defmodule Sipper.Protocol.OutboundStreamTest do
   @spec transaction_fields(binary()) :: binary()
   defp transaction_fields(req) do
     req |> String.split("\r\n") |> copy_fields() |> Enum.take(5) |> Enum.join("\r\n")
+  end
+
+  @tag :inbound_tls
+  test "the same TLS REFER cannot recreate a declined decision" do
+    {ua, b, s, host} = tls_edge()
+    {:ok, register} = :ssl.recv(s, 0, 1500)
+    local = "sip:device@#{host};gr=local"
+    remote = "sip:peer@#{host};gr=other"
+
+    fields =
+      register
+      |> String.split("\r\n")
+      |> copy_fields()
+      |> List.update_at(5, &(&1 <> ~s(;pub-gruu="#{local}")))
+
+    :ok =
+      :ssl.send(s, [
+        "SIP/2.0 200 OK\r\n",
+        Enum.join(fields, "\r\n"),
+        "\r\nRequire: outbound\r\nContent-Length: 0\r\n\r\n"
+      ])
+
+    assert_receive {:sipper_registration, ^b, {:registered, _}}, 500
+    assert {:ok, call} = Sipper.call(ua, "sip:peer@#{host}", offer: "local", transfer: true)
+    assert {:ok, <<"INVITE ", _::binary>> = invite} = :ssl.recv(s, 0, 1500)
+    assert invite =~ "Contact: <#{local}>"
+
+    :ok =
+      :ssl.send(s, [
+        "SIP/2.0 200 OK\r\n",
+        transaction_fields(invite),
+        "\r\nContact: <#{remote}>\r\nSupported: gruu, tdialog\r\nContent-Type: application/sdp\r\nContent-Length: 6\r\n\r\nanswer"
+      ])
+
+    assert {:ok, <<"ACK ", _::binary>>} = :ssl.recv(s, 0, 1500)
+    assert_receive {:sipper_call, ^call, {:connected, "edge"}}, 500
+    [_, tag] = Regex.run(~r/From: [^\r\n]+;tag=([^;\r\n]+)/, invite)
+    [_, id] = Regex.run(~r/Call-ID: ([^\r\n]+)/, invite)
+
+    req =
+      "REFER #{local} SIP/2.0\r\nVia: SIP/2.0/TLS #{host};branch=z9hG4bK-rr\r\nFrom: <sip:peer@#{host}>;tag=a\r\nTo: <#{local}>\r\nCall-ID: inbound\r\nCSeq: 7 REFER\r\nMax-Forwards: 70\r\nContact: <#{remote}>\r\nRefer-To: <sip:other@#{host}>\r\nTarget-Dialog: #{id};local-tag=#{tag};remote-tag=edge\r\nContent-Length: 0\r\n\r\n"
+
+    :ok = :ssl.send(s, req)
+    assert_receive {:sipper_refer, t, _}, 1000
+    assert :ok = Sipper.decline_refer(t)
+    assert {:ok, <<"SIP/2.0 603 ", _::binary>> = first} = :ssl.recv(s, 0, 1000)
+    [route] = :sys.get_state(ua).bindings[b.ref].routes
+    for _ <- 1..100, map_size(:sys.get_state(route.endpoint).servers) > 0, do: Process.sleep(2)
+    assert :sys.get_state(route.endpoint).servers == %{}
+    :ok = :ssl.send(s, req)
+    refute_receive {:sipper_refer, _, _}, 100
+    assert {:ok, ^first} = :ssl.recv(s, 0, 1000)
   end
 end
