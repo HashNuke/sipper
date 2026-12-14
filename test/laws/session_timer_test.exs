@@ -3,6 +3,25 @@ defmodule Sipper.Laws.SessionTimerTest do
   use Lynx.Case
 
   laws "RFC 4028 session interval" do
+    law(maintain_interval(n),
+      ensures: Sipper.SessionTimer.request_interval(n, n) == n,
+      proof: ~LEAN"""
+      simp [«maintain_interval:ensures/1», Elixir.Sipper.SessionTimer.«request_interval/2», Erlang.erlang.«</2», Erlang.erlang.«==/2»]
+      """
+    )
+
+    law(dialog_floor(n, floor),
+      requires: is_integer(n) and is_integer(floor),
+      ensures: Sipper.SessionTimer.request_interval(n, floor) >= floor,
+      proof: ~LEAN"""
+      simp only [«dialog_floor:requires/2», Lynx.Term.true, Lynx.Except.andAlso_eq_true] at requires
+      cases n <;> simp [Erlang.erlang.«is_integer/1», Lynx.Term.true, Lynx.Term.false] at requires
+      cases floor <;> simp at requires
+      simp [«dialog_floor:ensures/2», Elixir.Sipper.SessionTimer.«request_interval/2»]
+      split <;> simp_all <;> omega
+      """
+    )
+
     law(refusal_on_exhaustion(reason),
       ensures: Sipper.SessionTimer.exhaustion(true, reason) == :interval_refused,
       proof: ~LEAN"""

@@ -1191,6 +1191,16 @@ defmodule Sipper.CallFlow do
     {:noreply, arm_retirement(next)}
   end
 
+  def handle_info({:sipper, ref, {:received_final, _, received}}, state) do
+    case state.pending[ref] do
+      %{timer_request: _} = pending ->
+        {:noreply, put_in(state.pending[ref], Map.put_new(pending, :received, received))}
+
+      _ ->
+        {:noreply, state}
+    end
+  end
+
   def handle_info({:sipper, ref, event}, state) do
     case Map.fetch(state.pending, ref) do
       :error -> {:noreply, state}
@@ -1760,8 +1770,24 @@ defmodule Sipper.CallFlow do
     end
   end
 
+  @spec timer_request(t(), Message.t(), map()) :: {Message.t(), map()}
+  defp timer_request(%{session_timer: :disabled}, request, pending), do: {request, pending}
+
+  defp timer_request(%{phase: :confirmed} = state, request, %{kind: kind} = pending)
+       when kind in [:update, :reinvite] do
+    headers = Sipper.SessionTimer.in_dialog(state.session_timer, state.session, 0)
+
+    request =
+      Enum.reduce(headers, request, fn {name, value}, msg -> Message.add(msg, name, value) end)
+
+    {request, Map.put(pending, :timer_request, request)}
+  end
+
+  defp timer_request(_, request, pending), do: {request, pending}
+
   @spec send_in_dialog(t(), Message.t(), map()) :: {:ok, t()} | {:error, Error.t()}
   defp send_in_dialog(state, request, pending) do
+    {request, pending} = timer_request(state, request, pending)
     endpoint = pending[:endpoint] || state.endpoint
 
     case Endpoint.request_message(endpoint, request, dialog_options(state, pending)) do
@@ -2250,7 +2276,7 @@ defmodule Sipper.CallFlow do
          {:invite_ack, response, {:ok, dialog}},
          state
        ) do
-    {:noreply, acknowledged_change(state, ref, pending, response, dialog)}
+    {:noreply, complete_change(state, ref, pending, response, dialog)}
   end
 
   defp handle_transaction(ref, %{kind: :reinvite} = pending, {:invite_ack, _, _}, state) do
@@ -3836,7 +3862,7 @@ defmodule Sipper.CallFlow do
 
   defp handle_change_response(ref, pending, %{status: status} = response, state)
        when status in 200..299,
-       do: handle_change_success(ref, pending, response, state)
+       do: complete_change(state, ref, pending, response, nil)
 
   defp handle_change_response(ref, pending, response, state) do
     kind = if pending.kind == :update, do: :change_rejected, else: :sip_final
@@ -3857,6 +3883,46 @@ defmodule Sipper.CallFlow do
           Map.put(entry || %{exchange: pending.exchange}, :last_mismatch, pending.exchange)
         end),
       else: state
+  end
+
+  @spec complete_change(t(), reference(), map(), Message.t(), Dialog.t() | nil) :: t()
+  defp complete_change(state, ref, pending, response, dialog) do
+    grant =
+      case pending do
+        %{timer_request: request} ->
+          Sipper.SessionTimer.grant(state.session_timer, request, response)
+
+        _ ->
+          :off
+      end
+
+    case grant do
+      :invalid ->
+        error = Error.new(:interval_refused, :session)
+        target = if dialog, do: dialog.remote_target, else: update_target(state, response)
+
+        next =
+          state |> apply_change(pending, :missing, target) |> commit_failure(pending, error, ref)
+
+        {:noreply, next} = send_bye(next, {:failed, error})
+        next
+
+      _ ->
+        pending = Map.put(pending, :grant, grant)
+
+        if dialog,
+          do: acknowledged_change(state, ref, pending, response, dialog),
+          else: handle_change_success(ref, pending, response, state)
+    end
+  end
+
+  @spec update_target(t(), Message.t()) :: binary()
+  defp update_target(state, response) do
+    OfferAnswer.refresh_target(
+      state.dialog.remote_target,
+      Dialog.remote_target(response),
+      SecureRoute.refresh_contact?(response)
+    )
   end
 
   @spec acknowledged_change(t(), reference(), map(), Message.t(), Dialog.t()) :: t()
@@ -3887,25 +3953,20 @@ defmodule Sipper.CallFlow do
         |> emit(event)
         |> apply_change(pending, :answered, dialog.remote_target)
         |> emit({:change, leg, pending.exchange, :committed})
-        |> renew_session()
+        |> install_session(pending.grant, pending[:received])
         |> drop_pending(ref)
     end
   end
 
   @spec handle_change_success(reference(), map(), Message.t(), t()) :: t()
   defp handle_change_success(ref, %{kind: :update} = pending, response, state) do
-    target =
-      OfferAnswer.refresh_target(
-        state.dialog.remote_target,
-        Dialog.remote_target(response),
-        SecureRoute.refresh_contact?(response)
-      )
+    target = update_target(state, response)
 
     if pending.body == :none do
       state
       |> apply_change(pending, :missing, target)
       |> emit({:change, pending.leg, pending.exchange, :committed})
-      |> renew_session()
+      |> install_session(pending.grant, pending[:received])
       |> drop_pending(ref)
     else
       case OfferAnswer.description(response) do
@@ -3925,7 +3986,7 @@ defmodule Sipper.CallFlow do
           |> emit({:answer, pending.leg, pending.exchange, :final, answer})
           |> apply_change(pending, :answered, target)
           |> emit({:change, pending.leg, pending.exchange, :committed})
-          |> renew_session()
+          |> install_session(pending.grant, pending[:received])
           |> drop_pending(ref)
       end
     end
@@ -4321,24 +4382,25 @@ defmodule Sipper.CallFlow do
 
   @spec start_session(t(), Message.t()) :: t()
   defp start_session(state, response) do
-    case Sipper.SessionTimer.grant(state.session_timer, state.invite, response) do
-      :off ->
-        state
+    grant = Sipper.SessionTimer.grant(state.session_timer, state.invite, response)
+    install_session(state, grant, state.early[Message.to_tag(response)][:final_received])
+  end
 
-      {interval, role} ->
-        received = state.early[Message.to_tag(response)].final_received
+  @spec install_session(t(), :off | {pos_integer(), session_role()}, integer() | nil) :: t()
+  defp install_session(%{session: nil} = state, :off, _), do: state
+  defp install_session(state, :off, _), do: emit(%{state | session: nil}, {:session, :disabled})
 
-        session = %{
-          interval: interval,
-          role: role,
-          expires_at: received + interval * 1000,
-          generation: make_ref()
-        }
+  defp install_session(state, {interval, role}, received) do
+    session = %{
+      interval: interval,
+      role: role,
+      expires_at: received + interval * 1000,
+      generation: make_ref()
+    }
 
-        %{state | session: session}
-        |> emit({:session, role, interval, session.expires_at})
-        |> schedule_session()
-    end
+    %{state | session: session}
+    |> emit({:session, role, interval, session.expires_at})
+    |> schedule_session()
   end
 
   @spec schedule_session(t()) :: t()

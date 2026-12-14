@@ -354,11 +354,36 @@ defmodule Sipper.Integration.AsteriskManagedTest do
         session_timer: [mode: :required, interval: 1800, min_se: 120, refresher: :local]
       )
 
-    assert_receive {:sipper_call, ^call, {:connected, _}}, 3000
+    assert_receive {:sipper_call, ^call, {:connected, leg}}, 3000
     assert_receive {:sipper_call, ^call, {:session, :local, 1800, _}}, 1000
     invite = :sys.get_state(call.flow).invite
     assert Sipper.Message.get(invite, "Min-SE") == "120"
     assert "timer" in Sipper.Message.get_all(invite, "Require")
+
+    for method <- ["UPDATE", "INVITE"] do
+      {:ok, x} =
+        if method == "UPDATE",
+          do: Sipper.update(call, leg, offer: :none),
+          else: Sipper.reoffer(call, pcmu_offer(2, 40_002))
+
+      assert_receive {:sipper_call, ^call, {:change, ^leg, ^x, :committed}}, 3000
+      assert_receive {:sipper_call, ^call, {:session, :local, 1800, _}}, 1000
+      endpoint = :sys.get_state(ua).endpoint
+
+      assert [request] =
+               for(
+                 {_, %{request: request}} <- :sys.get_state(endpoint).transactions,
+                 request.method == method,
+                 Sipper.Message.get(request, "CSeq") != Sipper.Message.get(invite, "CSeq"),
+                 Sipper.Message.to_tag(request) == leg,
+                 do: request
+               )
+
+      assert Sipper.Message.get(request, "Session-Expires") == "1800;refresher=uac"
+      assert Sipper.Message.get(request, "Min-SE") == "120"
+      assert "timer" in Sipper.Message.get_all(request, "Require")
+    end
+
     assert :ok = Sipper.hangup(call)
     assert_receive {:sipper_call, ^call, {:ended, :local, {:bye, :confirmed, _}}}, 3000
     :ok = Sipper.TestInviteTimers.expire_accepted(ua)

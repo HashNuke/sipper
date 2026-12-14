@@ -357,6 +357,97 @@ defmodule Sipper.Protocol.SessionRefreshTimersTest do
     refute_receive {:sipper_call, ^call, {:session, _, _, _}}, 50
   end
 
+  for method <- ["UPDATE", "INVITE"], grant <- [:off, :local, :invalid] do
+    @tag dialog_timer: true, method: method, grant: grant
+    test "#{method} processes #{grant} grant from endpoint receipt", ctx do
+      {:ok, call} =
+        Sipper.call(ctx.ua, ctx.uri,
+          offer: "opaque",
+          update: true,
+          session_timer: [interval: 180, min_se: 100]
+        )
+
+      {inv, src} = packet(ctx)
+
+      wire(
+        ctx,
+        src,
+        success(ctx, inv, [{"Allow", "UPDATE, INVITE"}, {"Session-Expires", "150;refresher=uas"}])
+      )
+
+      assert {%{method: "ACK"}, _} = packet(ctx)
+      assert_receive {:sipper_call, ^call, {:session, :remote, 150, _}}, 500
+      old = :sys.get_state(call.flow).session
+
+      {:ok, x} =
+        if ctx.method == "UPDATE",
+          do: Sipper.update(call, "a", offer: :none),
+          else: Sipper.reoffer(call, "second")
+
+      {request, _} = packet(ctx)
+      assert request.method == ctx.method
+      assert Message.get(request, "Session-Expires") == "150;refresher=uas"
+      assert Message.get(request, "Min-SE") == "100"
+      assert "timer" in Message.get_all(request, "Supported")
+
+      fields =
+        case ctx.grant do
+          :off -> []
+          :local -> [{"Session-Expires", "120;refresher=uac"}]
+          :invalid -> [{"Session-Expires", "151;refresher=uas"}]
+        end
+
+      response = Message.response(request, 200, "OK", [{"Contact", "<#{ctx.uri}>"} | fields])
+
+      response =
+        if ctx.method == "INVITE",
+          do: Message.set_body(response, "answer2", "application/sdp"),
+          else: response
+
+      :sys.suspend(call.flow)
+      before = System.monotonic_time(:millisecond)
+
+      resumed =
+        try do
+          wire(ctx, src, response)
+          if ctx.method == "INVITE", do: assert({%{method: "ACK"}, _} = packet(ctx))
+          Process.sleep(100)
+          System.monotonic_time(:millisecond)
+        after
+          :sys.resume(call.flow)
+        end
+
+      case ctx.grant do
+        :invalid ->
+          assert_receive {:sipper_call, ^call,
+                          {:change, "a", ^x, {:failed, %Error{kind: :interval_refused}}}},
+                         500
+
+          assert {%{method: "BYE"} = bye, _} = packet(ctx)
+          wire(ctx, src, Message.response(bye, 200, "OK"))
+
+          assert_receive {:sipper_call, ^call,
+                          {:ended, {:failed, %Error{kind: :interval_refused}},
+                           {:bye, :confirmed, _}}},
+                         500
+
+        _ ->
+          assert_receive {:sipper_call, ^call, {:change, "a", ^x, :committed}}, 500
+
+          if ctx.grant == :off do
+            assert_receive {:sipper_call, ^call, {:session, :disabled}}, 500
+            assert :sys.get_state(call.flow).session == nil
+          else
+            assert_receive {:sipper_call, ^call, {:session, :local, 120, expires}}, 500
+            assert expires >= before + 120_000 and expires < resumed + 120_000
+          end
+
+          send(call.flow, {:session_expiry, old.generation})
+          refute_receive {:sipper_call, ^call, {:ended, _, _}}, 50
+      end
+    end
+  end
+
   @spec packet(map()) :: {Message.t(), :inet.port_number()}
   defp packet(ctx) do
     assert {:ok, {@ip, src, raw}} = :gen_udp.recv(ctx.s, 0, 1000)

@@ -3018,7 +3018,8 @@ defmodule Sipper.Endpoint do
 
   @spec notify_final_receipt(t(), map(), Message.t()) :: :ok
   defp notify_final_receipt(state, record, response) do
-    if record.managed_invite? and is_nil(Sipper.Ack.cached(state.acks, response)) do
+    if record.managed_dialog? and (record.managed_invite? or record[:reinvite] != nil) and
+         is_nil(Sipper.Ack.cached(state.acks, response)) do
       send(
         record.pid,
         {:sipper, record.ref,
@@ -3119,6 +3120,14 @@ defmodule Sipper.Endpoint do
          [{:deliver, _}] = effects
        )
        when status in 200..299 do
+    if record.notify_request? do
+      send(
+        pid,
+        {:sipper, record.ref,
+         {:received_final, Message.to_tag(response), System.monotonic_time(:millisecond)}}
+      )
+    end
+
     state =
       if same_generation?(state, record),
         do: accept_response_target(state, request, response, pid),

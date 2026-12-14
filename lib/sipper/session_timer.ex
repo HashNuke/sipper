@@ -59,6 +59,37 @@ defmodule Sipper.SessionTimer do
     ]
   end
 
+  # RFC 4028 §7.4. The dialog floor is independent of pre-dialog retries.
+  @spec request_interval(pos_integer(), pos_integer()) :: pos_integer()
+  def request_interval(interval, floor), do: if(interval < floor, do: floor, else: interval)
+
+  @spec in_dialog(config(), Sipper.CallFlow.session() | nil, non_neg_integer()) :: [
+          {binary(), binary()}
+        ]
+  def in_dialog(:disabled, _, _), do: []
+
+  def in_dialog(config, session, floor) do
+    opts = Keyword.merge(@defaults, config)
+    minimum = max(opts[:min_se], floor)
+    current = if session, do: session.interval, else: opts[:interval]
+    role = if session, do: session.role, else: opts[:refresher]
+
+    suffix =
+      case role do
+        :local -> ";refresher=uac"
+        :remote -> ";refresher=uas"
+        :negotiate -> ""
+      end
+
+    required = if opts[:mode] == :required, do: [{"Require", "timer"}], else: []
+
+    [
+      {"Supported", "timer"},
+      {"Session-Expires", "#{request_interval(current, minimum)}#{suffix}"},
+      {"Min-SE", Integer.to_string(minimum)} | required
+    ]
+  end
+
   @spec retry?(0..2, pos_integer(), non_neg_integer()) :: boolean()
   def retry?(2, _, _), do: false
   def retry?(_, old, candidate), do: candidate > old
