@@ -124,6 +124,11 @@ defmodule Sipper.Outbound do
 
   # The configured first hop supplies the TLS service name even when pinned.
   @doc false
+  @spec lookup_required?(boolean(), boolean()) :: boolean()
+  def lookup_required?(_, false), do: false
+  def lookup_required?(configured, true), do: configured
+
+  @doc false
   @spec edge_route(transport(), boolean(), boolean()) :: :refuse | :literal | :pinned | :resolve
   def edge_route(:tls, true, _), do: :refuse
   def edge_route(_, true, _), do: :literal

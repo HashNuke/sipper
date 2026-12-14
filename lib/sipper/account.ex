@@ -3159,7 +3159,7 @@ defmodule Sipper.Account do
 
   # RFC 3261 §§10.2.6–7. Check literal next hops before publishing
   # a binding. Resolved destinations are checked by the endpoint too.
-  @typep registration_routes :: %{pos_integer() => socket_address()}
+  @typep registration_routes :: %{pos_integer() => BindingFlow.route()}
   @spec parse_registrar(binary()) :: {:ok, URI.t()} | {:error, Error.t()}
   defp parse_registrar(registrar) do
     with true <- is_binary(registrar),
@@ -3269,7 +3269,7 @@ defmodule Sipper.Account do
     end)
   end
 
-  @spec registration_edge(t(), binary()) :: {:ok, socket_address()} | {:error, Error.t()}
+  @spec registration_edge(t(), binary()) :: {:ok, BindingFlow.route()} | {:error, Error.t()}
   defp registration_edge(state, hop) do
     with %URI{password: nil, headers: []} = parsed <- URI.parse(hop),
          true <- valid_service_host?(Credential.strict_host?(parsed.host), parsed.user),
@@ -3278,11 +3278,8 @@ defmodule Sipper.Account do
          :ok <- validate_route_service(uri, state),
          {:ok, :resolve} <- admit_service(uri, state, make_ref()),
          true <- state.outbound_proxy in [nil, parsed],
-         true <- SecureRoute.supports_hop?(uri, state.transport),
-         {:ok, [candidate]} <- edge_candidate(uri, state),
-         socket = {candidate.address, candidate.port},
-         true <- registration_pin?(state.next_hop, socket) do
-      {:ok, socket}
+         true <- SecureRoute.supports_hop?(uri, state.transport) do
+      registration_route(uri, state)
     else
       {:error, %Error{kind: :invalid_target}} -> {:error, Error.new(:invalid_option, :admit)}
       {:error, _} = failure -> failure
@@ -3311,13 +3308,52 @@ defmodule Sipper.Account do
     end)
   end
 
-  @spec edge_candidate(URI.t(), t()) :: {:ok, [map()]} | {:error, Error.t()}
-  defp edge_candidate(uri, state) do
+  @spec registration_route(URI.t(), t()) :: {:ok, BindingFlow.route()} | {:error, Error.t()}
+  defp registration_route(uri, state) do
     case Outbound.edge_route(state.transport, URI.ip(uri) != nil, state.next_hop != nil) do
       :refuse -> {:error, Error.new(:secure_route_required, :admit)}
-      :literal -> literal_candidate(uri, state)
-      :pinned -> pinned_edge(uri, state)
+      :literal -> edge_socket(literal_candidate(uri, state), state.next_hop)
+      :pinned -> edge_socket(pinned_edge(uri, state), state.next_hop)
+      :resolve when state.routing == :rfc3263 -> {:ok, edge_lookup(uri, state)}
       :resolve -> {:error, Error.new(:no_route, :admit)}
+    end
+  end
+
+  @spec edge_socket({:ok, [map()]} | {:error, Error.t()}, socket_address() | nil) ::
+          {:ok, socket_address()} | {:error, Error.t()}
+  defp edge_socket({:error, _} = failure, _), do: failure
+
+  defp edge_socket({:ok, [candidate]}, pin) do
+    socket = {candidate.address, candidate.port}
+
+    if registration_pin?(pin, socket),
+      do: {:ok, socket},
+      else: {:error, Error.new(:invalid_option, :admit)}
+  end
+
+  # RFC 3263 §§4.1–4.2 and RFC 5626 §4.5. Freeze the service and
+  # transport, then resolve outside admission for each new association.
+  @spec edge_lookup(URI.t(), t()) :: BindingFlow.lookup()
+  defp edge_lookup(uri, state) do
+    service = URI.to_string(uri)
+    resolver = state.resolver
+
+    safe = fn name, type ->
+      try do
+        resolver.(name, type)
+      catch
+        _, _ -> {:error, :temporary}
+      end
+    end
+
+    config = %{resolver: safe, supported: [state.transport]}
+    ip = state.bind.ip
+
+    fn deadline ->
+      with {:ok, [first | _]} <-
+             reachable_routes(discovery_candidates(service, config, deadline), ip) do
+        {:ok, {first.address, first.port}}
+      end
     end
   end
 

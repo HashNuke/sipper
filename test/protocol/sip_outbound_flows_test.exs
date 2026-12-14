@@ -1349,4 +1349,157 @@ defmodule Sipper.Protocol.SipOutboundFlowsTest do
       assert error.kind == expected
     end
   end
+
+  @spec resolving_account([binary()], Sipper.Discovery.resolver()) :: pid()
+  defp resolving_account(services, resolver) do
+    flows = for {uri, id} <- Enum.with_index(services, 1), do: {id, uri}
+    policy = [instance: @instance, flows: flows, mode: :required]
+
+    config = [
+      aor: "sip:600@127.0.0.1",
+      registrar: "sip:127.0.0.1",
+      transport: :udp,
+      routing: :rfc3263,
+      outbound: policy
+    ]
+
+    {:ok, ua} = Sipper.Account.start_link([account: config], resolver)
+    ua
+  end
+
+  @spec edge_resolver(pid()) :: Sipper.Discovery.resolver()
+  defp edge_resolver(owner) do
+    fn
+      "_sip._udp.edge.example.test", :srv ->
+        send(owner, {:srv, self()})
+
+        receive do
+          {:answer, port} ->
+            {:ok,
+             [
+               %{
+                 type: :srv,
+                 priority: 1,
+                 weight: 1,
+                 target: "host.example.test",
+                 port: port,
+                 ttl: 0
+               }
+             ]}
+
+          :fail ->
+            {:error, :temporary}
+        after
+          1600 -> {:error, :temporary}
+        end
+
+      "host.example.test", :a ->
+        {:ok, [%{type: :a, address: @ip, ttl: 0}]}
+
+      _, _ ->
+        {:error, :nodata}
+    end
+  end
+
+  @tag :edge_dns
+  test "a replacement re-resolves the configured service while live renewal and removal stay pinned" do
+    a = edge()
+    c = edge()
+    ua = resolving_account(["sip:edge.example.test;transport=udp"], edge_resolver(self()))
+    assert {:ok, b} = Sipper.register(ua)
+    assert_receive {:srv, pid}, 500
+    {:ok, port} = :inet.port(elem(a, 0))
+    send(pid, {:answer, port})
+    {_, src, req} = initial = request(a)
+    grant(initial, 60)
+    assert_receive {:sipper_registration, ^b, {:flow, 1, g, :up}}, 500
+    [f] = :sys.get_state(b.flow).flows
+    send(b.flow, {:timeout, f.renew_timer, {:lease, :renew, 1, f.generation}})
+    {_, ^src, _} = renewal = request(a)
+    grant(renewal, 60)
+    assert_receive {:sipper_registration, ^b, {:refreshed, _}}, 500
+    send(b.flow, {:probe, f.endpoint, 1, g, :failed})
+    assert_receive {:sipper_registration, ^b, {:lost, _}}, 500
+    send(b.flow, {:timeout, hd(:sys.get_state(b.flow).flows).recovery, {:recover, 1, g}})
+    assert_receive {:srv, next}, 500
+    {:ok, other} = :inet.port(elem(c, 0))
+    send(next, {:answer, other})
+    {_, rotated, replacement} = p = request(c)
+    refute rotated == src
+    assert Message.get(replacement, "Call-ID") == Message.get(req, "Call-ID")
+    assert Message.cseq(replacement) == {3, "REGISTER"}
+    grant(p, 60)
+    assert_receive {:sipper_registration, ^b, {:flow, 1, _, :up}}, 500
+    :ok = Sipper.unregister(b)
+    {_, ^rotated, zero} = removal = request(c)
+    assert Message.get(zero, "Expires") == "0"
+    reply(removal, 200, [])
+    assert_receive {:sipper_registration, ^b, {:ended, :removed}}, 500
+    refute_receive {:srv, _}, 60
+  end
+
+  @tag :edge_dns
+  test "a stalled lookup permits a sibling grant and cannot publish after removal" do
+    {_, service} = a = edge()
+
+    ua =
+      resolving_account(["sip:edge.example.test;transport=udp", service], edge_resolver(self()))
+
+    assert {:ok, b} = Sipper.register(ua)
+    assert_receive {:srv, pid}, 500
+    grant(request(a), 60)
+    assert_receive {:sipper_registration, ^b, {:flow, 2, _, :up}}, 500
+    :ok = Sipper.unregister(b)
+    {_, _, zero} = removal = request(a)
+    assert Message.get(zero, "Expires") == "0"
+    reply(removal, 200, [])
+    assert_receive {:sipper_registration, ^b, {:ended, :removed}}, 500
+    {:ok, port} = :inet.port(elem(a, 0))
+    send(pid, {:answer, port})
+    assert {:error, :timeout} = :gen_udp.recv(elem(a, 0), 0, 100)
+  end
+
+  @tag :edge_dns
+  test "a resolver exit cannot strand an admitted edge" do
+    ua =
+      resolving_account(["sip:edge.example.test;transport=udp"], fn _, _ ->
+        exit(:resolver_failed)
+      end)
+
+    assert {:ok, b} = Sipper.register(ua)
+
+    assert_receive {:sipper_registration, ^b,
+                    {:flow, 1, _, {:down, %Error{kind: :dns_unavailable}}}},
+                   900
+
+    :ok = Sipper.unregister(b)
+    assert_receive {:sipper_registration, ^b, {:ended, :cancelled}}, 500
+  end
+
+  @tag :edge_dns
+  test "removal after loss resolves the same service and preserves the previous Contact" do
+    a = edge()
+    c = edge()
+    ua = resolving_account(["sip:edge.example.test;transport=udp"], edge_resolver(self()))
+    assert {:ok, b} = Sipper.register(ua)
+    assert_receive {:srv, pid}, 500
+    {:ok, port} = :inet.port(elem(a, 0))
+    send(pid, {:answer, port})
+    {_, src, req} = initial = request(a)
+    grant(initial, 60)
+    assert_receive {:sipper_registration, ^b, {:flow, 1, g, :up}}, 500
+    [f] = :sys.get_state(b.flow).flows
+    send(b.flow, {:probe, f.endpoint, 1, g, :failed})
+    assert_receive {:sipper_registration, ^b, {:lost, _}}, 500
+    :ok = Sipper.unregister(b)
+    assert_receive {:srv, next}, 500
+    {:ok, other} = :inet.port(elem(c, 0))
+    send(next, {:answer, other})
+    {_, rotated, zero} = removal = request(c)
+    refute rotated == src
+    assert Message.get(zero, "Contact") == Message.get(req, "Contact")
+    assert Message.get(zero, "Expires") == "0"
+    reply(removal, 200, [])
+    assert_receive {:sipper_registration, ^b, {:ended, :removed}}, 500
+  end
 end

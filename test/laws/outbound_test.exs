@@ -35,6 +35,13 @@ defmodule Sipper.Laws.OutboundTest do
       """
     )
 
+    law(live_edge_route(configured),
+      ensures: Outbound.lookup_required?(configured, false) == false,
+      proof: ~LEAN"""
+      simp [«live_edge_route:ensures/1», Elixir.Sipper.Outbound.«lookup_required?/2»]
+      """
+    )
+
     law(complete_target(server, user),
       ensures: Outbound.target_possible?(false, server, user) === server,
       proof: ~LEAN"""

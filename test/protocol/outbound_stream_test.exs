@@ -368,4 +368,52 @@ defmodule Sipper.Protocol.OutboundStreamTest do
       end
     end
   end
+
+  @tag :edge_dns
+  test "a replacement stream remains pinned through renewal and removal" do
+    {:ok, l} = :gen_tcp.listen(0, [:binary, active: false, ip: @ip])
+    {:ok, port} = :inet.port(l)
+    parent = self()
+
+    resolver = fn
+      "edge.example.test", :a ->
+        send(parent, :edge_query)
+        {:ok, [%{type: :a, address: @ip, ttl: 0}]}
+
+      _, _ ->
+        {:error, :nodata}
+    end
+
+    policy = [instance: @instance, flows: [{1, "sip:edge.example.test:#{port}"}], mode: :required]
+
+    config = [
+      aor: "sip:600@127.0.0.1",
+      registrar: "sip:127.0.0.1",
+      transport: :tcp,
+      routing: :rfc3263,
+      outbound: policy
+    ]
+
+    {:ok, ua} = Sipper.Account.start_link([account: config], resolver)
+    assert {:ok, b} = Sipper.register(ua)
+    assert_receive :edge_query, 500
+    {:ok, s} = :gen_tcp.accept(l, 1000)
+    call = grant({:gen_tcp, s}, "1")
+    assert_receive {:sipper_registration, ^b, {:flow, 1, g, :up}}, 500
+    :gen_tcp.close(s)
+    assert_receive {:sipper_registration, ^b, {:lost, _}}, 500
+    send(b.flow, {:timeout, hd(:sys.get_state(b.flow).flows).recovery, {:recover, 1, g}})
+    assert_receive :edge_query, 500
+    {:ok, next} = :gen_tcp.accept(l, 1000)
+    assert ^call = grant({:gen_tcp, next}, "2")
+    assert_receive {:sipper_registration, ^b, {:flow, 1, _, :up}}, 500
+    f = hd(:sys.get_state(b.flow).flows)
+    send(b.flow, {:timeout, f.renew_timer, {:lease, :renew, 1, f.generation}})
+    assert ^call = grant({:gen_tcp, next}, "3")
+    assert_receive {:sipper_registration, ^b, {:refreshed, _}}, 500
+    :ok = Sipper.unregister(b)
+    assert ^call = grant({:gen_tcp, next}, "4")
+    assert_receive {:sipper_registration, ^b, {:ended, :removed}}, 500
+    refute_received :edge_query
+  end
 end

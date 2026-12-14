@@ -6,12 +6,15 @@ defmodule Sipper.BindingFlow do
 
   alias Sipper.{Binding, BindingGrant, Endpoint, Error, Message, Outbound, RegistrationPolicy}
 
+  @typep socket_address :: {:inet.ip_address(), :inet.port_number()}
+  @type lookup :: (integer() -> {:ok, socket_address()} | {:error, Error.t()})
+  @type route :: socket_address() | lookup()
   @type flow :: %{
           id: pos_integer(),
           endpoint: pid(),
           contact: binary(),
           uri: binary(),
-          destination: {:inet.ip_address(), :inet.port_number()},
+          destination: route(),
           call_id: binary(),
           cseq: non_neg_integer(),
           state: :new | :registered | :failed | :unsupported,
@@ -48,7 +51,7 @@ defmodule Sipper.BindingFlow do
           endpoint_monitor: reference(),
           aor: binary(),
           registrar: binary(),
-          destinations: %{pos_integer() => {:inet.ip_address(), :inet.port_number()}},
+          destinations: %{pos_integer() => route()},
           local_contact: binary(),
           user: binary(),
           credentials: [Sipper.Credential.t()] | nil,
@@ -142,7 +145,7 @@ defmodule Sipper.BindingFlow do
         withdrawn =
           request.expires > 0 and :atomics.compare_exchange(request.gate, 1, 0, 2) == :ok
 
-        if withdrawn, do: Endpoint.abort_async(request.endpoint, ref)
+        if withdrawn, do: cancel_submission(request, ref)
         withdrawn
       end)
 
@@ -161,6 +164,15 @@ defmodule Sipper.BindingFlow do
 
   def handle_cast(_, state), do: {:noreply, state}
 
+  @spec cancel_submission(map(), reference()) :: :ok
+  defp cancel_submission(%{lookup: pid, lookup_monitor: monitor}, _) do
+    Process.demonitor(monitor, [:flush])
+    Process.exit(pid, :kill)
+    :ok
+  end
+
+  defp cancel_submission(request, ref), do: Endpoint.abort_async(request.endpoint, ref)
+
   @impl true
   @spec handle_info(term(), t()) :: {:noreply, t()} | {:stop, :normal, t()}
   def handle_info({:DOWN, ref, :process, _, _}, %{account_monitor: ref} = state),
@@ -172,6 +184,19 @@ defmodule Sipper.BindingFlow do
       else: emit(state, {:ended, {:failed, Error.new(:transport, :register)}})
 
     {:stop, :normal, state}
+  end
+
+  def handle_info({:DOWN, monitor, :process, _, _}, state) do
+    case Enum.find(state.pending, fn {_, p} -> p[:lookup_monitor] == monitor end) do
+      nil ->
+        {:noreply, state}
+
+      {ref, _} ->
+        handle_info(
+          {:sipper, ref, {:resolved, {:error, Error.new(:dns_unavailable, :route)}}},
+          state
+        )
+    end
   end
 
   def handle_info({:sipper, ref, event}, state) do
@@ -616,8 +641,6 @@ defmodule Sipper.BindingFlow do
         tls_reference: registration_reference(state, flow)
       ]
 
-    {:ok, ref} = Endpoint.submit_register(flow.endpoint, state.registrar, opts)
-
     pending = %{
       flow_id: flow.id,
       endpoint: flow.endpoint,
@@ -630,9 +653,46 @@ defmodule Sipper.BindingFlow do
       retries: retries
     }
 
-    {:ok, %{state | pending: Map.put(state.pending, ref, pending)}, ref}
+    lookup = Map.fetch!(state.destinations, flow.id)
+    fresh = is_function(flow.destination, 1) or flow.replace?
+
+    if Outbound.lookup_required?(is_function(lookup, 1), fresh) do
+      start_lookup(state, pending, opts, lookup)
+    else
+      submit_pending(state, pending, opts)
+    end
   catch
     :exit, _ -> {:error, Error.new(:transport, :register), state}
+  end
+
+  @spec submit_pending(t(), map(), keyword()) :: {:ok, t(), reference()}
+  defp submit_pending(state, pending, opts) do
+    {:ok, ref} = Endpoint.submit_register(pending.endpoint, state.registrar, opts)
+    {:ok, put_in(state.pending[ref], pending), ref}
+  end
+
+  @spec start_lookup(t(), map(), keyword(), lookup()) :: {:ok, t(), reference()}
+  defp start_lookup(state, pending, opts, lookup) do
+    ref = make_ref()
+    parent = self()
+    deadline = min(now() + 5000, :atomics.get(state.stop_ref, 2))
+
+    {pid, monitor} =
+      spawn_monitor(fn ->
+        send(parent, {:sipper, ref, {:resolved, resolve(lookup, deadline)}})
+      end)
+
+    entry =
+      Map.merge(pending, %{lookup: pid, lookup_monitor: monitor, opts: opts, deadline: deadline})
+
+    {:ok, put_in(state.pending[ref], entry), ref}
+  end
+
+  @spec resolve(lookup(), integer()) :: {:ok, socket_address()} | {:error, Error.t()}
+  defp resolve(lookup, deadline) do
+    lookup.(deadline)
+  catch
+    _, _ -> {:error, Error.new(:dns_unavailable, :route)}
   end
 
   @spec registration_reference(t(), flow()) :: binary() | nil
@@ -649,6 +709,23 @@ defmodule Sipper.BindingFlow do
   defp supported_headers(_state), do: [{"Supported", "path, outbound"}]
 
   @spec handle_event(reference(), map(), term(), t()) :: t()
+  defp handle_event(ref, %{lookup: _} = pending, {:resolved, result}, state) do
+    Process.demonitor(pending.lookup_monitor, [:flush])
+    state = drop_pending(state, ref)
+    flow = Enum.find(state.flows, &(&1.id == pending.flow_id))
+
+    cond do
+      pending.expires > 0 and stopped?(state) ->
+        consume_pending(state, pending, false)
+
+      now() >= pending.deadline ->
+        lookup_error(state, flow, pending, Error.new(:dns_unavailable, :route))
+
+      true ->
+        finish_lookup(state, flow, pending, result)
+    end
+  end
+
   defp handle_event(ref, _pending, {:register_attempts, attempts}, state),
     do: put_in(state.pending[ref].attempts, attempts)
 
@@ -821,6 +898,24 @@ defmodule Sipper.BindingFlow do
 
   defp handle_event(ref, pending, _, state),
     do: failed_request(drop_pending(state, ref), pending, :protocol)
+
+  @spec finish_lookup(t(), flow(), map(), {:ok, socket_address()} | {:error, Error.t()}) :: t()
+  defp finish_lookup(state, flow, pending, {:ok, socket}) do
+    flow = %{flow | destination: socket, replace?: false}
+    state = %{state | flows: replace_flow(state.flows, flow)}
+    opts = Keyword.put(pending.opts, :destination, socket)
+    entry = Map.drop(pending, [:lookup, :lookup_monitor, :opts, :deadline])
+    {:ok, next, _} = submit_pending(state, entry, opts)
+    next
+  end
+
+  defp finish_lookup(state, flow, pending, {:error, error}),
+    do: lookup_error(state, flow, pending, error)
+
+  @spec lookup_error(t(), flow(), map(), Error.t()) :: t()
+  defp lookup_error(state, flow, %{cleanup: true}, error), do: finish_cleanup(state, flow, error)
+  defp lookup_error(state, _, %{expires: 0}, error), do: finish_removal(state, error)
+  defp lookup_error(state, flow, _, error), do: outage(state, flow, error)
 
   # RFC 3261 §10.2.8. The new physical association continues
   # the same interval negotiation and challenge budget.
