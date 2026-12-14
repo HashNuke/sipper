@@ -219,7 +219,20 @@ defmodule Sipper.Protocol.OutboundStreamTest do
     end
   end
 
-  for scenario <- [:retiring, :queued, :split, :lf, :bad_cr, :cadence, :long_finish] do
+  for scenario <- [
+        :retiring,
+        :queued,
+        :split,
+        :lf,
+        :bad_cr,
+        :cadence,
+        :long_finish,
+        :non_digit,
+        :zero,
+        :request_version,
+        :later_invalid,
+        :while_finishing
+      ] do
     @tag scenario: scenario, stream_holds: true
     test "stream deadline with #{scenario}", ctx do
       {ua, b, _, {:gen_tcp, s} = stream} = tcp()
@@ -232,6 +245,32 @@ defmodule Sipper.Protocol.OutboundStreamTest do
       timeout = {:timeout, probe.timer, {:pong, socket, g}}
 
       case ctx.scenario do
+        :while_finishing ->
+          send(ep, {:tcp, socket, "SIP/2.0 200 OK\r\nContent-Length: 2\r\n\r\nx"})
+          send(ep, timeout)
+          assert {:ok, "\r\n\r\n"} = :gen_tcp.recv(s, 4, 1400)
+          assert :sys.get_state(ep).routing.pings[socket].timer == probe.timer
+          send(ep, {:tcp, socket, "y"})
+          assert_receive {:sipper_registration, ^b, {:lost, _}}, 500
+
+        kind when kind in [:non_digit, :zero, :request_version, :later_invalid] ->
+          fragment = %{
+            non_digit: "SIP/2.0 X",
+            zero: "SIP/2.0 000 Bad\r\n",
+            request_version: "OPTIONS sip:a@b SIP/3",
+            later_invalid: "SIP/2.0 2"
+          }
+
+          send(ep, {:tcp, socket, fragment[kind]})
+          send(ep, timeout)
+
+          if kind == :later_invalid do
+            assert :sys.get_state(ep).routing.pings[socket].phase == :finishing
+            send(ep, {:tcp, socket, "X"})
+          end
+
+          assert_receive {:sipper_registration, ^b, {:lost, _}}, 500
+
         :long_finish ->
           send(ep, {:tcp, socket, "SIP/2.0 200 OK\r\nContent-Length: 2\r\n\r\nx"})
           send(ep, timeout)

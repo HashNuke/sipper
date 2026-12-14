@@ -5798,7 +5798,9 @@ defmodule Sipper.Endpoint do
         end
 
       {:incomplete, _needed} ->
-        %{state | buffers: Map.put(state.buffers, socket, buffer)}
+        if Sipper.StreamProbe.invalid_fragment?(state.routing.pings, socket, buffer),
+          do: probe_outcome(state, socket, :failed),
+          else: %{state | buffers: Map.put(state.buffers, socket, buffer)}
 
       {:error, _reason} ->
         if Sipper.StreamProbe.finishing?(state.routing.pings, socket),

@@ -92,11 +92,12 @@ defmodule Sipper.StreamProbe do
           t() | :failed
   def tick(pings, socket, g, timer, partial, write) do
     case pings[socket] do
-      %{spec: %{generation: ^g}, cadence: ^timer, phase: phase} = p
-      when phase not in [:finishing, :checking] ->
-        if UdpProbe.active?(p.spec),
-          do: ping(pings, socket, p, partial, write),
-          else: remove(pings, g)
+      %{spec: %{generation: ^g}, cadence: cadence, phase: phase} = p ->
+        cond do
+          not Outbound.ping_due?(cadence == timer, phase) -> pings
+          UdpProbe.active?(p.spec) -> ping(pings, socket, p, partial, write)
+          true -> remove(pings, g)
+        end
 
       _ ->
         pings
@@ -151,19 +152,53 @@ defmodule Sipper.StreamProbe do
     end
   end
 
-  # SIP request methods start with a token. Response lines start with SIP/.
+  # RFC 3261 §§7.1–7.2. A trailing CR may only split a complete line.
+  @response ~r/\ASIP\/2\.0 [1-6][0-9]{2} [^\r\n]*\z/
+  @request ~r/\A[A-Za-z][a-zA-Z0-9.!%*_+`'~-]* [^\x00-\x20\x7f]+ SIP\/2\.0\z/
+  @method ~r/\A[A-Za-z][a-zA-Z0-9.!%*_+`'~-]*\z/
   @spec sip_prefix?(binary()) :: boolean()
+  defp sip_prefix?(""), do: false
+
   defp sip_prefix?(buffer) do
     case :binary.split(buffer, "\r\n") do
-      [line] ->
-        Regex.match?(
-          ~r/\A(?:SIP\/2\.0 |[a-zA-Z0-9.!%*_+`'~-]+(?: |\z)|SIP\/(?:2(?:\.(?:0)?)?)?\z)/,
-          line
-        )
-
       [line, _] ->
-        Regex.match?(~r/\A(?:SIP\/2\.0 [0-9]{3} |[a-zA-Z0-9.!%*_+`'~-]+ [^ ]+ SIP\/2\.0\z)/, line)
+        complete_line?(line)
+
+      [line] ->
+        if String.ends_with?(line, "\r"),
+          do: complete_line?(binary_part(line, 0, byte_size(line) - 1)),
+          else: partial_line?(line)
     end
+  end
+
+  @spec complete_line?(binary()) :: boolean()
+  defp complete_line?(line), do: Regex.match?(@response, line) or Regex.match?(@request, line)
+
+  @spec partial_line?(binary()) :: boolean()
+  defp partial_line?("SIP/2.0 " <> status),
+    do: Regex.match?(~r/\A(?:[1-6](?:[0-9](?:[0-9](?: [^\r\n]*)?)?)?)?\z/, status)
+
+  defp partial_line?(line) do
+    case String.split(line, " ", parts: 3) do
+      [method] ->
+        String.starts_with?("SIP/2.0", method) or Regex.match?(@method, method)
+
+      [method, uri] ->
+        Regex.match?(@method, method) and valid_target_prefix?(uri)
+
+      [method, uri, version] ->
+        Regex.match?(@method, method) and uri != "" and valid_target_prefix?(uri) and
+          String.starts_with?("SIP/2.0", version)
+    end
+  end
+
+  @spec valid_target_prefix?(binary()) :: boolean()
+  defp valid_target_prefix?(uri), do: not Regex.match?(~r/[\x00-\x20\x7f]/, uri)
+
+  @spec invalid_fragment?(t(), socket(), binary()) :: boolean()
+  def invalid_fragment?(pings, socket, buffer) do
+    match?(%{phase: :finishing}, pings[socket]) and finishing?(pings, socket) and
+      not sip_prefix?(buffer)
   end
 
   @spec before_read(t(), socket(), binary()) :: t() | :failed

@@ -35,6 +35,13 @@ defmodule Sipper.Laws.OutboundTest do
       """
     )
 
+    law(finishing_cadence(current),
+      ensures: Outbound.ping_due?(current, :finishing) === current,
+      proof: ~LEAN"""
+      simp [«finishing_cadence:ensures/1», Elixir.Sipper.Outbound.«ping_due?/2», Erlang.erlang.«=:=/2»]
+      """
+    )
+
     law(pong_timeout(partial),
       ensures: Outbound.pong_deadline(false, partial) == :ignore,
       proof: ~LEAN"""
