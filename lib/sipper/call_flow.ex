@@ -48,6 +48,7 @@ defmodule Sipper.CallFlow do
            required(:deadline) => integer(),
            optional(:prack) => pos_integer(),
            optional(:prack_dialog) => Dialog.t(),
+           optional(:prack_endpoint) => pid(),
            optional(:bye_after) => {Dialog.t(), :loser | {:cancelled, bye_cause()}},
            optional(:retrying) => true,
            optional(:fallback) => {{binary(), binary()}, boolean()}
@@ -88,7 +89,11 @@ defmodule Sipper.CallFlow do
           invite_ref: reference() | nil,
           invite_cseq: integer() | nil,
           phase: phase(),
-          candidates: [map()],
+          discovery: %{
+            candidates: [map()],
+            previous_cleanup: cleanup() | nil,
+            auth_progress: {non_neg_integer(), map()}
+          },
           reliable: reliable(),
           allow_update: boolean(),
           pending: %{reference() => map()},
@@ -134,7 +139,7 @@ defmodule Sipper.CallFlow do
             invite_ref: nil,
             invite_cseq: nil,
             phase: :calling,
-            candidates: [],
+            discovery: %{candidates: [], previous_cleanup: nil, auth_progress: {0, %{}}},
             reliable: :disabled,
             allow_update: false,
             pending: %{},
@@ -209,6 +214,7 @@ defmodule Sipper.CallFlow do
   def init(config) do
     {lookup, config} = Map.pop(config, :lookup)
     state = struct(__MODULE__, config)
+    state = put_in(state.discovery.candidates, Map.get(config, :candidates, []))
     state = %{state | call: %{state.call | flow: self()}}
     state = monitor_account(state)
     state = put_in(state.monitors.endpoint, Process.monitor(state.endpoint))
@@ -262,11 +268,11 @@ defmodule Sipper.CallFlow do
 
   @spec resolve_and_send(t(), lookup() | nil) ::
           {:ok, t()} | {:error, Error.t()} | {:stopped | :uncertain, CallCancellation.cause()}
-  defp resolve_and_send(%{candidates: []} = state, nil), do: send_invite(state)
+  defp resolve_and_send(%{discovery: %{candidates: []}} = state, nil), do: send_invite(state)
 
   defp resolve_and_send(state, nil) do
     {deadline, _} = state.deadlines.limit
-    select_route(state, state.candidates, deadline)
+    select_route(state, state.discovery.candidates, deadline)
   end
 
   defp resolve_and_send(state, lookup) do
@@ -328,6 +334,9 @@ defmodule Sipper.CallFlow do
       :owner_down ->
         {:stopped, :owner_down}
 
+      {:call_deadline, :ring} ->
+        {:stopped, :ring_timeout}
+
       {:call_deadline, :setup} ->
         {:stopped, :setup_timeout}
 
@@ -346,7 +355,7 @@ defmodule Sipper.CallFlow do
   defp dispatch_route(state, result, deadline) do
     cond do
       not Endpoint.commit_allowed?(System.monotonic_time(:millisecond), deadline) ->
-        {:stopped, :setup_timeout}
+        {:stopped, elem(state.deadlines.limit, 1)}
 
       not Process.alive?(state.owner) ->
         {:stopped, :owner_down}
@@ -358,7 +367,8 @@ defmodule Sipper.CallFlow do
         with {:ok, endpoint, routes} <- result do
           Process.demonitor(state.monitors.endpoint, [:flush])
           state = put_in(state.monitors.endpoint, Process.monitor(endpoint))
-          send_invite(%{state | endpoint: endpoint, candidates: routes})
+          state = put_in(state.discovery.candidates, routes)
+          send_invite(%{state | endpoint: endpoint})
         end
     end
   end
@@ -527,7 +537,9 @@ defmodule Sipper.CallFlow do
   @spec reserve_answer(t(), answer_entry(), {binary(), binary()}) :: {:reply, result(), t()}
   defp reserve_answer(state, %{prack: n} = answer, prepared) do
     request = prack_request(answer.prack_dialog, n, prepared)
-    fits = not Map.has_key?(answer, :fallback) and Endpoint.prack_fits?(state.endpoint, request)
+
+    fits =
+      not Map.has_key?(answer, :fallback) and Endpoint.prack_fits?(answer.prack_endpoint, request)
 
     cond do
       not Endpoint.commit_allowed?(System.monotonic_time(:millisecond), answer.deadline) ->
@@ -809,11 +821,7 @@ defmodule Sipper.CallFlow do
         else
           state = release_losers(state)
 
-          %{
-            state
-            | early: %{},
-              pending: Map.reject(state.pending, fn {_, op} -> op.kind == :prack end)
-          }
+          %{state | early: %{}}
         end
 
       {:noreply, %{state | invite: request, invite_cseq: cseq}}
@@ -1075,7 +1083,7 @@ defmodule Sipper.CallFlow do
   @spec send_invite_request(t(), binary() | nil, binary(), keyword()) ::
           {:ok, t()} | {:error, Error.t()} | {:stopped | :uncertain, CallCancellation.cause()}
   defp send_invite_request(state, body, content_type, extra) do
-    destination = state.candidates |> List.first() |> candidate_destination()
+    destination = state.discovery.candidates |> List.first() |> candidate_destination()
     deadline = invite_write_deadline(state)
 
     request_opts =
@@ -1100,18 +1108,32 @@ defmodule Sipper.CallFlow do
         retry_window: state.opts[:retry_window],
         managed_dialog: true,
         headers: reliable_headers(state) ++ timer_headers(state)
-      ] ++ extra
+      ] ++ extra ++ invite_identity(state)
 
     result = submit_invite(state, request_opts)
 
-    if advance_dial?(result, match?([_, _ | _], state.candidates)) do
-      case select_route(state, tl(state.candidates), deadline) do
+    if advance_dial?(result, match?([_, _ | _], state.discovery.candidates)) do
+      case select_route(state, tl(state.discovery.candidates), deadline) do
         {:error, %Error{kind: :no_route}} -> invite_result(state, result, deadline)
         next -> next
       end
     else
       invite_result(state, result, deadline)
     end
+  end
+
+  # RFC 3263 §4.3. Rebuild the request without the former peer's
+  # authorization fields. The endpoint allocates a fresh Via branch.
+  @spec invite_identity(t()) :: keyword()
+  defp invite_identity(%{invite: nil}), do: []
+
+  defp invite_identity(state) do
+    [
+      call_id: Message.call_id(state.invite),
+      from_tag: Message.from_tag(state.invite),
+      cseq: state.invite_cseq,
+      auth_progress: state.discovery.auth_progress
+    ]
   end
 
   # RFC 3263 §4.3. Only a definite failure before the write gate
@@ -1146,7 +1168,7 @@ defmodule Sipper.CallFlow do
 
     case result do
       {:error, _} when is_integer(deadline) and now >= deadline ->
-        {:stopped, :setup_timeout}
+        {:stopped, elem(state.deadlines.limit, 1)}
 
       {:stopped, cause} ->
         {:stopped, cause}
@@ -1156,7 +1178,7 @@ defmodule Sipper.CallFlow do
           kind: :invite,
           seen_response?: false,
           exchange: make_ref(),
-          candidates: state.candidates
+          candidates: state.discovery.candidates
         }
 
         {:ok,
@@ -1181,7 +1203,7 @@ defmodule Sipper.CallFlow do
           submission()
   defp submit_invite(state, opts) do
     transport =
-      case state.candidates do
+      case state.discovery.candidates do
         [%{transport: transport} | _] -> transport
         _ -> if state.tls_reference, do: :tls, else: :udp
       end
@@ -1230,6 +1252,9 @@ defmodule Sipper.CallFlow do
 
       :owner_down ->
         withdraw(state, gate, :owner_down)
+
+      {:call_deadline, :ring} ->
+        withdraw(state, gate, :ring_timeout)
 
       {:call_deadline, :setup} ->
         withdraw(state, gate, :setup_timeout)
@@ -1309,6 +1334,9 @@ defmodule Sipper.CallFlow do
       :owner_down ->
         {:stopped, :owner_down}
 
+      {:call_deadline, :ring} ->
+        {:stopped, :ring_timeout}
+
       {:call_deadline, :setup} ->
         {:stopped, :setup_timeout}
 
@@ -1352,14 +1380,14 @@ defmodule Sipper.CallFlow do
   @spec send_in_dialog(t(), Message.t(), map()) :: {:ok, t()} | {:error, Error.t()}
   defp send_in_dialog(state, request, pending) do
     case Endpoint.request_message(
-           state.endpoint,
+           pending[:endpoint] || state.endpoint,
            request,
            dialog_target: pending[:dialog_target],
            destination: pending[:destination],
            commit_before: pending[:write_deadline] || pending[:cutoff],
            accept_ref: pending[:cutoff] && state.stop_ref,
            invite_generation: pending[:generation],
-           accepting_invite: pending[:cutoff] && {state.invite_ref, pending.generation},
+           accepting_invite: pending[:cutoff] && pending.generation,
            tls_reference: pending[:tls_reference] || state.tls_reference,
            notify_request: true
          ) do
@@ -1456,6 +1484,49 @@ defmodule Sipper.CallFlow do
   def retry_cleanup(:retry_write, _), do: :final_acked
   def retry_cleanup(:challenge_ack, error), do: {:unconfirmed, error}
 
+  @doc false
+  @spec attempt_cleanup(cleanup() | nil, cleanup()) :: cleanup()
+  def attempt_cleanup({:unconfirmed, _} = first, _), do: first
+  def attempt_cleanup(_, last), do: last
+
+  @doc false
+  @spec advance_transport?(term(), phase()) :: boolean()
+  def advance_transport?(:send_failed, _), do: false
+  def advance_transport?(:retry_write, _), do: false
+  def advance_transport?(:challenge_ack, _), do: false
+  def advance_transport?(_, :calling), do: true
+  def advance_transport?(_, _), do: false
+
+  @spec retry_invite(t(), reference(), Error.t(), cleanup()) :: t()
+  defp retry_invite(state, ref, error, cleanup) do
+    old = state |> release_losers() |> drop_pending(ref)
+    prior = attempt_cleanup(old.discovery.previous_cleanup, cleanup)
+
+    case old.discovery.candidates do
+      [_, _ | _] ->
+        old =
+          if match?({:unconfirmed, _}, cleanup), do: report_private_failure(old, error), else: old
+
+        old = put_in(old.discovery.previous_cleanup, prior)
+        next = %{old | early: %{}}
+        continue_invite(next, error, prior)
+
+      _ ->
+        finish(old, challenge_cause(old, error), prior)
+    end
+  end
+
+  @spec continue_invite(t(), Error.t(), cleanup()) :: t()
+  defp continue_invite(state, last, cleanup) do
+    case select_route(state, tl(state.discovery.candidates), invite_write_deadline(state)) do
+      {:ok, next} -> next
+      {:error, %Error{kind: :no_route}} -> finish(state, challenge_cause(state, last), cleanup)
+      {:error, error} -> finish(state, challenge_cause(state, error), cleanup)
+      {:stopped, cause} -> finish(state, cause, cleanup)
+      {:uncertain, cause} -> finish(state, cause, {:unconfirmed, Error.new(:transport, :invite)})
+    end
+  end
+
   @spec handle_transaction(reference(), map(), term(), t()) :: {:noreply, t()}
   defp handle_transaction(ref, %{kind: kind} = pending, {:response, %{status: status}}, state)
        when kind in [:invite, :bye, :fork_bye] and status in [401, 407] do
@@ -1546,6 +1617,45 @@ defmodule Sipper.CallFlow do
     {:noreply, finish(state, cause, {:unconfirmed, Error.new(:transport, :invite)}, ref)}
   end
 
+  defp handle_transaction(ref, %{kind: :invite}, {:transport_error, reason}, state) do
+    error = Error.new(:transport, :invite)
+    cleanup = {:unconfirmed, error}
+
+    if advance_transport?(reason, state.phase) do
+      {:noreply, retry_invite(state, ref, error, cleanup)}
+    else
+      {:noreply, finish(release_losers(state), {:failed, error}, cleanup, ref)}
+    end
+  end
+
+  defp handle_transaction(_, %{kind: :invite}, {:invite_auth, attempts, counts}, state) do
+    {:noreply, put_in(state.discovery.auth_progress, {attempts, counts})}
+  end
+
+  defp handle_transaction(ref, %{kind: :invite}, {:response, %{status: 503} = response}, state) do
+    delay = Sipper.Retry.delay_seconds(Message.get_all(response, "Retry-After"))
+
+    if delay && state.discovery.candidates != [],
+      do:
+        send(
+          state.account,
+          {:call_suppression, state.call.ref, self(), hd(state.discovery.candidates), delay}
+        )
+
+    error = Error.new(:sip_final, :invite, status: 503, retry_after: delay)
+    {:noreply, retry_invite(state, ref, error, :final_acked)}
+  end
+
+  defp handle_transaction(
+         ref,
+         %{kind: :invite, seen_response?: false},
+         {:timeout, :timer_b},
+         state
+       ) do
+    error = Error.new(:timer_b, :invite)
+    {:noreply, retry_invite(state, ref, error, {:unconfirmed, error})}
+  end
+
   defp handle_transaction(ref, %{kind: :invite} = pending, {:response, response}, state) do
     {:noreply, handle_invite_response(ref, pending, response, state)}
   end
@@ -1558,24 +1668,27 @@ defmodule Sipper.CallFlow do
     {:noreply, handle_change_response(ref, pending, response, state)}
   end
 
-  defp handle_transaction(ref, %{kind: :prack, generation: generation}, _, state)
-       when generation != state.invite_cseq, do: {:noreply, drop_pending(state, ref)}
-
   defp handle_transaction(_ref, %{kind: :prack}, {:response, %{status: status}}, state)
        when status < 200, do: {:noreply, state}
 
   defp handle_transaction(ref, %{kind: :prack}, {:response, %{status: status}}, state)
-       when status < 300, do: {:noreply, drop_pending(state, ref)}
+       when status < 300, do: {:noreply, arm_retirement(drop_pending(state, ref))}
 
-  defp handle_transaction(ref, %{kind: :prack, leg: leg}, result, state) do
+  defp handle_transaction(ref, %{kind: :prack, leg: leg, generation: generation}, result, state) do
     opts =
       case result do
         {:response, response} -> [status: response.status]
         _ -> []
       end
 
-    {:noreply,
-     prack_failed(drop_pending(state, ref), leg, Error.new(:prack_failed, :prack, opts))}
+    error = Error.new(:prack_failed, :prack, opts)
+    state = drop_pending(state, ref)
+
+    if OfferAnswer.current_invite?({state.invite_ref, state.invite_cseq}, generation) do
+      {:noreply, prack_failed(state, leg, error)}
+    else
+      {:noreply, state |> report_private_failure(error) |> arm_retirement()}
+    end
   end
 
   defp handle_transaction(ref, %{kind: :refer} = pending, {:response, response}, state) do
@@ -1864,6 +1977,7 @@ defmodule Sipper.CallFlow do
       deadline: deadline,
       prack: rseq,
       prack_dialog: dialog,
+      prack_endpoint: state.endpoint,
       timer: Process.send_after(self(), {:answer_timeout, exchange}, deadline, abs: true)
     }
 
@@ -1907,7 +2021,19 @@ defmodule Sipper.CallFlow do
   defp send_prack(state, response, leg, rseq) do
     dialog = carry_sequence(state, early_dialog(state, state.invite, response))
 
-    result = write_prack(state, dialog, rseq, nil, nil)
+    result =
+      write_prack(
+        state,
+        %{
+          prack_dialog: dialog,
+          prack: rseq,
+          ref: state.invite_ref,
+          prack_endpoint: state.endpoint
+        },
+        nil,
+        nil
+      )
+
     now = System.monotonic_time(:millisecond)
 
     case {state.deadlines.limit, result} do
@@ -1928,39 +2054,48 @@ defmodule Sipper.CallFlow do
     end
   end
 
-  @spec write_prack(t(), Dialog.t(), pos_integer(), {binary(), binary()} | nil, integer() | nil) ::
+  @typep prack_source :: %{
+           required(:prack_dialog) => Dialog.t(),
+           required(:prack) => pos_integer(),
+           required(:ref) => reference(),
+           required(:prack_endpoint) => pid(),
+           optional(atom()) => term()
+         }
+  @spec write_prack(t(), prack_source(), {binary(), binary()} | nil, integer() | nil) ::
           {:ok, t()} | {:error, Error.t()}
-  defp write_prack(state, dialog, rseq, body, cutoff) do
+  defp write_prack(state, source, body, cutoff) do
     deadline = cutoff || invite_write_deadline(state)
 
-    case SecureRoute.resolve(dialog, state.opts[:tls_route], false, deadline) do
-      {:ok, routed, route} -> submit_prack(state, routed, rseq, body, cutoff, route)
+    case SecureRoute.resolve(source.prack_dialog, state.opts[:tls_route], false, deadline) do
+      {:ok, routed, route} -> submit_prack(state, source, routed, body, cutoff, route)
       {:error, reason} -> {:error, Error.new(reason, :prack)}
     end
   end
 
   @spec submit_prack(
           t(),
+          prack_source(),
           Dialog.t(),
-          pos_integer(),
           {binary(), binary()} | nil,
           integer() | nil,
           keyword()
         ) ::
           {:ok, t()} | {:error, Error.t()}
-  defp submit_prack(state, dialog, rseq, body, cutoff, route) do
-    request = prack_request(dialog, rseq, body)
+  defp submit_prack(state, source, dialog, body, cutoff, route) do
+    request = prack_request(dialog, source.prack, body)
     leg = dialog.remote_tag
-    current = OfferAnswer.current_invite?(state.invite_cseq, dialog.invite_cseq)
+    generation = {source.ref, dialog.invite_cseq}
+    current = OfferAnswer.current_invite?({state.invite_ref, state.invite_cseq}, generation)
 
     pending = %{
       kind: :prack,
       leg: leg,
-      rseq: rseq,
+      rseq: source.prack,
+      endpoint: source.prack_endpoint,
       destination: route[:destination],
       tls_reference: route[:tls_reference],
       dialog_target: unless(route[:destination], do: Dialog.routing(dialog).destination),
-      generation: dialog.invite_cseq,
+      generation: generation,
       write_deadline: cutoff || invite_write_deadline(state),
       cutoff: cutoff
     }
@@ -1984,16 +2119,19 @@ defmodule Sipper.CallFlow do
   defp decide_prack(state, answer, body, decline?) do
     cutoff = unless decline?, do: answer.deadline - state.opts[:t1]
 
-    case write_prack(state, answer.prack_dialog, answer.prack, body, cutoff) do
+    case write_prack(state, answer, body, cutoff) do
       {:ok, state} ->
         Process.cancel_timer(answer.timer)
         leg = Message.to_tag(answer.response)
         decision = if decline?, do: :declined, else: {:answered, body}
 
         state =
-          if OfferAnswer.current_invite?(state.invite_cseq, answer.prack_dialog.invite_cseq),
-            do: put_in(state.early[leg][:prack_answer], decision),
-            else: state
+          if OfferAnswer.current_invite?(
+               {state.invite_ref, state.invite_cseq},
+               {answer.ref, answer.prack_dialog.invite_cseq}
+             ),
+             do: put_in(state.early[leg][:prack_answer], decision),
+             else: state
 
         state = %{state | answers: Map.delete(state.answers, answer.exchange)}
         state = after_prack(state, answer, decision, body) |> resume_bye(answer)
@@ -2404,7 +2542,7 @@ defmodule Sipper.CallFlow do
 
   @spec cleanup_options(t()) :: keyword()
   defp cleanup_options(state) do
-    destination = state.candidates |> List.first() |> candidate_destination()
+    destination = state.discovery.candidates |> List.first() |> candidate_destination()
 
     [
       authorized_hop: {state.opts[:route_service], destination},
@@ -3327,9 +3465,13 @@ defmodule Sipper.CallFlow do
 
   @spec arm_retirement(t()) :: t()
   defp arm_retirement(state) do
-    pending_bye? = Enum.any?(state.pending, fn {_, op} -> op.kind == :fork_bye end)
+    pending_private? =
+      Enum.any?(state.pending, fn {_, op} ->
+        op.kind == :fork_bye or
+          (op.kind == :prack and op.generation != {state.invite_ref, state.invite_cseq})
+      end)
 
-    outstanding? = pending_bye? or map_size(state.answers) > 0
+    outstanding? = pending_private? or map_size(state.answers) > 0
 
     if retirement_action(state.phase, state.invite_window, outstanding?) == :retire,
       do: send(self(), :retire)
@@ -3372,6 +3514,12 @@ defmodule Sipper.CallFlow do
 
     cause = state.cancel_cause || cause
     state = emit_ending(state, cause)
+
+    cleanup =
+      if state.dialog,
+        do: cleanup,
+        else: attempt_cleanup(state.discovery.previous_cleanup, cleanup)
+
     state = emit(state, {:ended, cause, cleanup_result(state.ending.ack_result, cleanup)})
     state = %{state | phase: :ended, answers: Map.new(private)}
     state = arm_retirement(state)

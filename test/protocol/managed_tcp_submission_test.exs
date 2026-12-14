@@ -25,6 +25,39 @@ defmodule Sipper.Protocol.ManagedTCPSubmissionTest do
     }
   end
 
+  @tag :invite_retry
+  test "a stream lost after ringing advances and keeps the first cleanup uncertain", ctx do
+    {ip, port} = ctx.destination
+    {:ok, listener} = :gen_tcp.listen(0, [:binary, active: false, ip: ip])
+    {:ok, first} = :inet.port(listener)
+    {:ok, ua} = two_routes(ip, first, port)
+    target = "sip:601@voice.example.test;transport=tcp"
+    {:ok, call} = Sipper.call(ua, target, offer: "local", setup_timeout: 3000)
+    {:ok, primary} = :gen_tcp.accept(listener, 1000)
+    {:ok, raw} = :gen_tcp.recv(primary, 0, 1000)
+    invite = Message.parse!(raw)
+
+    ringing =
+      Message.response(invite, 180, "Ringing")
+      |> Message.put_first("To", Message.get(invite, "To") <> ";tag=a")
+
+    :ok = :gen_tcp.send(primary, Message.encode(ringing))
+    assert_receive {:sipper_call, ^call, {:progress, "a", 180}}, 500
+    :ok = :gen_tcp.close(primary)
+    assert {:ok, backup} = :gen_tcp.accept(ctx.listener, 1000)
+    {:ok, raw} = :gen_tcp.recv(backup, 0, 1000)
+    second = Message.parse!(raw)
+    assert Message.call_id(second) == Message.call_id(invite)
+    assert Message.cseq(second) == Message.cseq(invite)
+    refute Message.top_via_branch(invite) == Message.top_via_branch(second)
+    :ok = :gen_tcp.send(backup, Message.encode(Message.response(second, 486, "Busy")))
+    assert {:ok, "ACK " <> _} = :gen_tcp.recv(backup, 0, 1000)
+
+    assert_receive {:sipper_call, ^call,
+                    {:ended, {:failed, %{status: 486}}, {:unconfirmed, %{kind: :transport}}}},
+                   500
+  end
+
   @tag :invite_dial
   test "a refused TCP dial consumes one destination before sending to the next", ctx do
     {ip, port} = ctx.destination

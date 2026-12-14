@@ -1063,6 +1063,14 @@ defmodule Sipper.Account do
 
   @impl true
   @spec handle_info(term(), t()) :: {:noreply, t()} | {:stop, :normal, t()}
+  def handle_info({:call_suppression, ref, flow, candidate, seconds}, state)
+      when is_integer(seconds) and seconds > 0 do
+    case state.calls[ref] do
+      %{flow: ^flow} -> {:noreply, suppress_failed(state, %{tried: [candidate]}, seconds)}
+      _ -> {:noreply, state}
+    end
+  end
+
   # Serialize eligibility with Retry-After updates from other operations.
   def handle_info({:call_routes, ref, flow, token, routes}, state) do
     case state.calls[ref] do
@@ -1181,7 +1189,7 @@ defmodule Sipper.Account do
   end
 
   def handle_info({:private_failure, ref, flow, stage, kind, status}, state)
-      when stage in [:ack, :bye, :prack] and
+      when stage in [:ack, :bye, :prack, :invite] and
              kind in [
                :ack_failed,
                :tls_handshake,
@@ -1191,7 +1199,8 @@ defmodule Sipper.Account do
                :answer_unavailable,
                :sip_final,
                :transport,
-               :timer_f
+               :timer_f,
+               :timer_b
              ] and
              (is_nil(status) or status in 300..699) do
     case state.calls[ref] do

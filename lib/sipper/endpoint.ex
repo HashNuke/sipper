@@ -1838,20 +1838,20 @@ defmodule Sipper.Endpoint do
 
   # RFC 3262 §4. A successful PRACK uses the early route. A late
   # PRACK must never replace the confirmed dialog's selected connection.
-  @spec bind_early_request(t(), map(), non_neg_integer() | nil) :: t()
+  @spec bind_early_request(t(), map(), {reference(), non_neg_integer()} | nil) :: t()
   defp bind_early_request(
          %{transport: :tls} = state,
          %{request: %{method: "PRACK"} = request, notify_request?: true} = record,
          generation
        )
-       when is_integer(generation) do
+       when is_tuple(generation) do
     id = {Message.call_id(request), Message.from_tag(request), Message.to_tag(request)}
 
     with false <- Map.has_key?(state.dialogs, id),
          %{branch: branch} <- state.managed_dialogs[id],
-         %{request: invite} <- state.transactions[{branch, "INVITE"}],
+         %{request: invite, ref: ref} <- state.transactions[{branch, "INVITE"}],
          {current, "INVITE"} <- Message.cseq(invite),
-         true <- Sipper.OfferAnswer.current_invite?(current, generation) do
+         true <- Sipper.OfferAnswer.current_invite?({ref, current}, generation) do
       bind_existing(state, id, record.connection)
     else
       _ -> state
@@ -2436,13 +2436,13 @@ defmodule Sipper.Endpoint do
          %{status: status} = response,
          [{:deliver, _}, {:send_ack, _}] = effects
        )
-       when status in [401, 407] do
+       when status in [401, 407, 503] do
     case acknowledge_challenge(state, record, effects) do
       :ok ->
         state = start_challenge_timer(state, key, record)
         record = Map.fetch!(state.by_ref, record.ref)
 
-        if record[:ring_seen] && record.auth && record.auth.retry_window do
+        if status != 503 && record[:ring_seen] && record.auth && record.auth.retry_window do
           wait_for_ring(state, record)
         else
           finish_response(state, key, record, response, [{:deliver, response}])
@@ -2899,6 +2899,15 @@ defmodule Sipper.Endpoint do
   end
 
   @spec notify_signed(map()) :: :ok
+  defp notify_signed(%{managed_invite?: true} = record) do
+    send(
+      record.pid,
+      {:sipper, record.ref, {:invite_auth, record.auth.attempts, record.auth.counts}}
+    )
+
+    :ok
+  end
+
   defp notify_signed(%{options_deadline: nil}), do: :ok
 
   defp notify_signed(record) do
