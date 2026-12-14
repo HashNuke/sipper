@@ -3,6 +3,13 @@ defmodule Sipper.Laws.UpdateTest do
   use Lynx.Case
 
   laws "UPDATE admission and exclusion" do
+    law(replaced_hop_discards_answer(answer),
+      ensures: Sipper.Endpoint.resolved_hop(false, answer) == nil,
+      proof: ~LEAN"""
+      simp [«replaced_hop_discards_answer:ensures/1», Elixir.Sipper.Endpoint.«resolved_hop/2»]
+      """
+    )
+
     law(older_target_stays_retired(current, stale),
       ensures: Sipper.Update.commit_target(false, current, stale) == current,
       proof: ~LEAN"""

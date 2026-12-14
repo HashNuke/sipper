@@ -30,9 +30,9 @@ defmodule Sipper.Endpoint do
            resolver: Sipper.Discovery.resolver() | nil,
            jobs: %{
              optional(lookup_key()) =>
-               {pid(), reference(), continuation(), pid(), integer() | nil}
+               {pid(), reference(), continuation(), pid(), integer() | nil, URI.t()}
            },
-           answer: resolution() | nil
+           answer: {URI.t(), resolution()} | nil
          }
   @opaque t :: %__MODULE__{
             managed_dialogs: %{optional(dialog_id()) => managed_dialog()},
@@ -1088,7 +1088,7 @@ defmodule Sipper.Endpoint do
 
   def handle_info({{:dialog_dns, key}, monitor, :process, pid, reason}, state) do
     case state.routing.jobs[key] do
-      {^pid, ^monitor, continuation, caller, deadline} ->
+      {^pid, ^monitor, continuation, caller, deadline, _} ->
         answer =
           case reason do
             {:resolved, result} -> result
@@ -2869,6 +2869,7 @@ defmodule Sipper.Endpoint do
           record = state.transactions[key]
           ack_key = Sipper.Ack.key(success)
           count = Sipper.Ack.with_duplicate(record.deferred_acks[ack_key])
+          state = accept_invite_target(state, record, success, ack_key)
           original = record.failed_offers[ack_key] || success
           {state, record} = acknowledge_offer(state, record, original, count)
           store_invite(state, record)
@@ -2923,24 +2924,7 @@ defmodule Sipper.Endpoint do
          [{:deliver, _}] = effects
        )
        when status in 200..299 do
-    id = {Message.call_id(request), Message.from_tag(request), Message.to_tag(request)}
-
-    state =
-      case {state.managed_dialogs[id], state.dialogs[id]} do
-        {%{flow: ^pid}, %Dialog{} = dialog} ->
-          target =
-            Sipper.OfferAnswer.refresh_target(
-              dialog.remote_target,
-              Dialog.remote_target(response),
-              SecureRoute.refresh_contact?(response)
-            )
-
-          put_in(state.dialogs[id].remote_target, target)
-
-        _ ->
-          state
-      end
-
+    state = accept_response_target(state, request, response, pid)
     apply_client_effects(state, key, record, effects)
   end
 
@@ -2951,6 +2935,37 @@ defmodule Sipper.Endpoint do
 
       :no_retry ->
         apply_client_effects(state, key, record, effects)
+    end
+  end
+
+  # RFC 6141 §§4.7–4.8. Commit at receipt once. The ACK can wait for
+  # routing while another accepted request changes the target again.
+  @spec accept_invite_target(t(), map(), Message.t(), Sipper.Ack.key()) :: t()
+  defp accept_invite_target(state, record, response, key) do
+    if record[:reinvite] && !Map.has_key?(record.deferred_acks, key) do
+      accept_response_target(state, record.request, response, record.pid)
+    else
+      state
+    end
+  end
+
+  @spec accept_response_target(t(), Message.t(), Message.t(), pid()) :: t()
+  defp accept_response_target(state, request, response, pid) do
+    id = {Message.call_id(request), Message.from_tag(request), Message.to_tag(request)}
+
+    case {state.managed_dialogs[id], state.dialogs[id]} do
+      {%{flow: ^pid}, %Dialog{} = dialog} ->
+        target =
+          Sipper.OfferAnswer.refresh_target(
+            dialog.remote_target,
+            Dialog.remote_target(response),
+            SecureRoute.refresh_contact?(response)
+          )
+
+        put_in(state.dialogs[id].remote_target, target)
+
+      _ ->
+        state
     end
   end
 
@@ -3144,12 +3159,6 @@ defmodule Sipper.Endpoint do
             do: %{
               previous
               | invite_cseq: dialog.invite_cseq,
-                remote_target:
-                  Sipper.OfferAnswer.refresh_target(
-                    previous.remote_target,
-                    dialog.remote_target,
-                    SecureRoute.refresh_contact?(response)
-                  ),
                 route_set: routes
             },
             else: %{dialog | route_set: routes}
@@ -3204,7 +3213,11 @@ defmodule Sipper.Endpoint do
 
       {:error, reason} ->
         reason =
-          SecureRoute.ack_error(state.transport, match?({:ok, _}, state.routing.answer), reason)
+          SecureRoute.ack_error(
+            state.transport,
+            match?({_, {:ok, _}}, state.routing.answer),
+            reason
+          )
 
         failure = SecureRoute.ack_failure(is_map(record.tls_route), reason)
 
@@ -4774,9 +4787,22 @@ defmodule Sipper.Endpoint do
     end
   end
 
-  @spec learned_destination(resolution() | nil, URI.t(), integer() | nil) ::
+  # RFC 3263 §4. A resumed operation can now address a different
+  # service. Neither success nor failure applies to the replacement.
+  @doc false
+  @spec resolved_hop(boolean(), resolution()) :: resolution() | nil
+  def resolved_hop(false, _), do: nil
+  def resolved_hop(true, result), do: result
+
+  @spec learned_destination({URI.t(), resolution()} | nil, URI.t(), integer() | nil) ::
           resolution() | {:error, lookup()}
-  defp learned_destination(answer, uri, deadline) do
+  defp learned_destination(receipt, uri, deadline) do
+    answer =
+      case receipt do
+        nil -> nil
+        {requested, result} -> resolved_hop(requested == uri, result)
+      end
+
     if commit_allowed?(System.monotonic_time(:millisecond), deadline),
       do: answer || {:error, {:discover, uri, deadline}},
       else: {:error, :expired_exchange}
@@ -4808,7 +4834,7 @@ defmodule Sipper.Endpoint do
       )
 
     spawn(fn -> guard_worker(pid, caller, endpoint) end)
-    put_in(state.routing.jobs[key], {pid, monitor, continuation, caller, deadline})
+    put_in(state.routing.jobs[key], {pid, monitor, continuation, caller, deadline, uri})
   end
 
   @spec lookup_result(t(), lookup_key(), continuation(), pid(), integer() | nil, resolution()) ::
@@ -4836,17 +4862,22 @@ defmodule Sipper.Endpoint do
 
   @spec deliver_lookup(t(), lookup_key(), continuation(), resolution()) :: t()
   defp deliver_lookup(state, key, continuation, answer) do
-    state = update_in(state.routing.jobs, &Map.delete(&1, key))
-    next = resume_lookup(put_in(state.routing.answer, answer), key, continuation)
+    {{_, _, _, _, _, uri}, state} = pop_in(state.routing.jobs[key])
+    next = resume_lookup(put_in(state.routing.answer, {uri, answer}), key, continuation)
     put_in(next.routing.answer, nil)
   end
 
   @spec resume_lookup(t(), lookup_key(), continuation()) :: t()
   defp resume_lookup(state, _, {:reply, {caller, _} = from, command}) do
     if Process.alive?(caller) do
-      {:reply, result, next} = handle_call(command, from, state)
-      GenServer.reply(from, result)
-      next
+      case handle_call(command, from, state) do
+        {:reply, result, next} ->
+          GenServer.reply(from, result)
+          next
+
+        {:noreply, next} ->
+          next
+      end
     else
       state
     end

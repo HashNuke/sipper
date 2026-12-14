@@ -8,7 +8,35 @@ defmodule Sipper.Protocol.EarlySessionUpdatesTest do
   setup context do
     {:ok, s} = :gen_udp.open(0, [:binary, ip: @ip, active: false])
     {:ok, port} = :inet.port(s)
-    {:ok, ua} = Sipper.start_link(account: [aor: "sip:caller@127.0.0.1", next_hop: {@ip, port}])
+
+    {:ok, ua} =
+      if context[:dns_change] do
+        owner = self()
+
+        resolver = fn
+          "first.example.test", :a ->
+            send(owner, {:waiting, self()})
+
+            receive do
+              :release -> {:ok, [%{type: :a, address: @ip, ttl: 1}]}
+            end
+
+          "new.example.test", :a ->
+            send(owner, :resolved_new)
+            {:ok, [%{type: :a, address: @ip, ttl: 1}]}
+
+          _, _ ->
+            {:error, :nodata}
+        end
+
+        Sipper.Account.start_link(
+          [account: [aor: "sip:caller@127.0.0.1", routing: :rfc3263, transport: :udp]],
+          resolver
+        )
+      else
+        Sipper.start_link(account: [aor: "sip:caller@127.0.0.1", next_hop: {@ip, port}])
+      end
+
     target = "sip:callee@127.0.0.1:#{port}"
 
     opts =
@@ -603,6 +631,75 @@ defmodule Sipper.Protocol.EarlySessionUpdatesTest do
     wire(ctx, incoming(ctx, n, :none))
     assert %{status: 200} = packet(ctx)
     :ok
+  end
+
+  for operation <- [:update, :reinvite, :bye, :ack, :contact_ack] do
+    @tag dns_change: operation
+    test "a refresh replaces the lookup for #{operation} already in flight",
+         %{dns_change: operation} = ctx do
+      {:ok, second} = :gen_udp.open(0, [:binary, ip: @ip, active: false])
+      {:ok, p} = :inet.port(second)
+      old = "sip:a@first.example.test:#{elem(:inet.port(ctx.s), 1)}"
+      target = "sip:b@new.example.test:#{p}"
+      unless operation in [:ack, :contact_ack], do: remote_target(ctx, 1, old)
+      command = begin_pending(ctx, operation, old)
+      assert_receive {:waiting, worker}, 500
+      remote_target(ctx, 2, target)
+      send(worker, :release)
+      assert_receive :resolved_new, 800
+      req = packet(%{ctx | s: second})
+      assert req.request_uri == target
+      assert {:error, :timeout} = :gen_udp.recv(ctx.s, 0, 50)
+      finish_pending(ctx, operation, command, req, second, target)
+    end
+  end
+
+  @spec remote_target(map(), pos_integer(), binary()) :: :ok
+  defp remote_target(ctx, n, target) do
+    wire(ctx, Message.put_first(incoming(ctx, n, :none), "Contact", "<#{target}>"))
+    assert %{status: 200} = packet(ctx)
+    :ok
+  end
+
+  @spec begin_pending(map(), atom(), binary()) :: term()
+  defp begin_pending(ctx, :bye, _), do: Sipper.hangup(ctx.call)
+
+  defp begin_pending(ctx, op, _) when op in [:update, :reinvite] do
+    action = if op == :update, do: {:update, "a", [offer: :none]}, else: {:reoffer, "local"}
+    :gen_server.send_request(ctx.call.flow, {:command, ctx.call, action})
+  end
+
+  defp begin_pending(ctx, op, old) do
+    {:ok, x} = Sipper.reoffer(ctx.call, "local")
+    req = packet(ctx)
+    headers = if op == :ack, do: [], else: [{"Contact", "<#{old}>"}]
+    if op == :ack, do: remote_target(ctx, 1, old)
+
+    final =
+      Message.response(req, 200, "OK", headers) |> Message.set_body("answer", "application/sdp")
+
+    wire(ctx, final)
+    {x, final}
+  end
+
+  @spec finish_pending(map(), atom(), term(), Message.t(), port(), binary()) :: term()
+  defp finish_pending(ctx, op, {x, final}, req, second, target) when op in [:ack, :contact_ack] do
+    assert req.method == "ACK"
+    assert_receive {:sipper_call, _, {:change, "a", ^x, :committed}}, 500
+    wire(ctx, final)
+    assert ^req = packet(%{ctx | s: second})
+    :ok = Sipper.hangup(ctx.call)
+    assert %{method: "BYE", request_uri: ^target} = bye = packet(%{ctx | s: second})
+    wire(%{ctx | s: second}, Message.response(bye, 200, "OK"))
+  end
+
+  defp finish_pending(ctx, op, command, req, second, _) do
+    if op != :bye, do: assert({:reply, {:ok, _}} = :gen_server.receive_response(command, 1000))
+
+    wire(
+      %{ctx | s: second},
+      Message.response(req, 200, "OK") |> Message.set_body("answer", "application/sdp")
+    )
   end
 
   @spec incoming(map(), pos_integer(), :none | binary()) :: Message.t()
