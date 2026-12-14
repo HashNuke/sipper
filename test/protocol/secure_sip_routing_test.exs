@@ -26,6 +26,12 @@ defmodule Sipper.Protocol.SecureSipRoutingTest do
           response = invite_response(req, ctx[:contact])
 
           cond do
+            ctx[:cancel] ->
+              Process.put(:original_invite, req)
+
+              Message.response(req, 180, "Ringing")
+              |> Message.put_first("To", Message.get(req, "To") <> ";tag=early")
+
             ctx[:refused] ->
               rejected =
                 invite_response(req, "sips:callee@other.example.test")
@@ -46,6 +52,15 @@ defmodule Sipper.Protocol.SecureSipRoutingTest do
             true ->
               response
           end
+
+        "CANCEL" ->
+          inv = Process.get(:original_invite)
+
+          terminated =
+            Message.response(inv, 487, "Request Terminated")
+            |> Message.put_first("To", Message.get(inv, "To") <> ";tag=early")
+
+          [Message.response(req, 200, "OK"), terminated]
 
         "BYE" ->
           ok = Message.response(req, 200, "OK")
@@ -97,6 +112,27 @@ defmodule Sipper.Protocol.SecureSipRoutingTest do
     Message.response(req, 200, "OK", headers)
     |> Message.put_first("To", Message.get(req, "To") <> ";tag=answered")
     |> Message.set_body("answer", "application/sdp")
+  end
+
+  @tag cancel: true
+  test "CANCEL and transaction ACK use the live verified INVITE connection", ctx do
+    {:ok, ua} = Sipper.start_link(account: ctx.account, advertised: @advertised)
+    {:ok, call} = Sipper.call(ua, "sips:601@voice.example.test", offer: "local")
+    assert_receive {:wire, %{method: "INVITE"} = inv}, 1500
+    assert_receive {:sipper_call, ^call, {:progress, "early", 180}}, 1000
+    assert :ok = Sipper.hangup(call)
+    assert_receive {:wire, %{method: "CANCEL"} = cancel}, 1000
+    assert_receive {:wire, %{method: "ACK"} = ack}, 1000
+
+    for request <- [cancel, ack] do
+      assert Message.get(request, "Via") == Message.get(inv, "Via")
+      assert request.request_uri == inv.request_uri
+      assert Message.call_id(request) == Message.call_id(inv)
+    end
+
+    assert_receive {:sipper_call, ^call, {:ended, :local, :cancelled}}
+    assert TLSPeer.connections(ctx.peer) == 1
+    assert :ok = Sipper.close(ua)
   end
 
   @tag recovery: true, contact: "sips:callee@voice.example.test", refused: true

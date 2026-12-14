@@ -101,6 +101,53 @@ defmodule Sipper.Protocol.TLSTransportIntegrationTest do
     assert TLSPeer.sni(peer) == "voice.example.test"
   end
 
+  for mode <- ["cancel", "call"] do
+    @tag openssl_dialog: mode
+    test "independent TLS peer validates managed #{mode} signaling", ctx do
+      {peer, port} =
+        start_python_peer(ctx.cert, ctx.key, ["1", "3", "prime256v1", ctx.openssl_dialog])
+
+      {:ok, ua} =
+        Sipper.start_link(
+          account: tls_account(%{port: port}, ctx.ca),
+          advertised: {"ua.example.test", 5091}
+        )
+
+      {:ok, call} = Sipper.call(ua, "sips:601@voice.example.test", offer: "local")
+
+      methods =
+        if ctx.openssl_dialog == "cancel" do
+          assert_receive {:sipper_call, ^call, {:progress, "py-peer", 180}}, 2000
+          assert :ok = Sipper.hangup(call)
+          assert_receive {:sipper_call, ^call, {:ended, :local, :cancelled}}, 2000
+          ["INVITE", "CANCEL", "ACK"]
+        else
+          assert_receive {:sipper_call, ^call,
+                          {:answer, "py-peer", _, :final, {"application/sdp", "answer"}}},
+                         2000
+
+          assert_receive {:sipper_call, ^call, {:connected, "py-peer"}}
+          assert :ok = Sipper.hangup(call)
+          assert_receive {:sipper_call, ^call, {:ended, :local, {:bye, :confirmed, _}}}, 2000
+          :ok = Sipper.TestInviteTimers.expire_accepted(ua)
+          ["INVITE", "ACK", "BYE"]
+        end
+
+      output = collect_peer_output(peer, "")
+      assert output =~ "SNI voice.example.test"
+      assert output =~ "PROTOCOL TLSv1.3"
+      assert output =~ "CONNECTIONS 1"
+
+      assert for(
+               ["METHOD", method] <-
+                 Regex.scan(~r/^(METHOD) (\w+)$/m, output, capture: :all_but_first),
+               do: method
+             ) == methods
+
+      assert :ok = Sipper.close(ua)
+    end
+  end
+
   test "an independent Python/OpenSSL TLS peer negotiates TLS 1.3", %{
     cert: cert,
     key: key,

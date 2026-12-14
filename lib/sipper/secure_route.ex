@@ -36,6 +36,11 @@ defmodule Sipper.SecureRoute do
   def candidate?(true, _), do: false
   def candidate?(false, eligible), do: eligible
 
+  # RFC 3261 §9.1. CANCEL uses the original verified INVITE hop.
+  @spec cancel_reference(boolean(), binary()) :: {:ok, binary()} | {:error, :no_connection}
+  def cancel_reference(true, service), do: {:ok, service}
+  def cancel_reference(false, _), do: {:error, :no_connection}
+
   @spec matching_connection?(boolean(), boolean()) :: boolean()
   def matching_connection?(false, _live), do: false
   def matching_connection?(true, live), do: live

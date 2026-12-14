@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Minimal independent TLS SIP peer for Sipper acceptance tests.
 
-Usage: tls_sip_peer.py CERT KEY PORT [CONNECTIONS] [REQUESTS_PER_CONNECTION] [CURVE]
+Usage: tls_sip_peer.py CERT KEY PORT [CONNECTIONS] [REQUESTS_PER_CONNECTION] [CURVE] [MODE]
 Prints PORT and READY, then SNI/PROTOCOL/EARLY per connection, then BYTES, REQUESTS and
-CONNECTIONS. Answers each request with 200 OK and exits after the configured
+CONNECTIONS. Supports OPTIONS, INVITE with ACK and BYE, or CANCEL crossing a 487. Exits after the configured
 number of connections.
 """
 import re
@@ -15,6 +15,7 @@ cert, key, port = sys.argv[1], sys.argv[2], int(sys.argv[3])
 connections = int(sys.argv[4]) if len(sys.argv) > 4 else 1
 per_connection = int(sys.argv[5]) if len(sys.argv) > 5 else 2
 
+mode = sys.argv[7] if len(sys.argv) > 7 else "options"
 context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
 context.minimum_version = ssl.TLSVersion.TLSv1_3
 context.maximum_version = ssl.TLSVersion.TLSv1_3
@@ -92,6 +93,27 @@ for _ in range(connections):
                 name, value = line.split(b":", 1)
                 headers[name.strip().lower()] = value.strip()
 
+        method, target, _version = message.split(b"\r\n", 1)[0].split()
+        total_requests += 1
+        if mode != "options":
+            print("METHOD", method.decode("ascii"), flush=True)
+            assert headers[b"via"].startswith(b"SIP/2.0/TLS ")
+            assert headers[b"cseq"].endswith(b" " + method)
+            if method == b"INVITE":
+                invite = headers
+                assert target == b"sips:601@voice.example.test"
+                assert headers[b"contact"] == b"<sips:600@ua.example.test:5091>"
+            else:
+                assert headers[b"call-id"] == invite[b"call-id"]
+                if mode == "cancel":
+                    assert headers[b"via"] == invite[b"via"]
+                    assert target == b"sips:601@voice.example.test"
+                else:
+                    assert target == b"sips:callee@voice.example.test"
+                    assert headers[b"via"] != invite[b"via"]
+            if method == b"ACK":
+                continue
+
         response = b"SIP/2.0 200 OK\r\n"
         for name in (b"Via", b"From", b"To", b"Call-ID", b"CSeq"):
             value = headers.get(name.lower())
@@ -100,9 +122,17 @@ for _ in range(connections):
             if name.lower() == b"to" and b"tag=" not in value.lower():
                 value += b";tag=py-peer"
             response += name + b": " + value + b"\r\n"
-        response += b"Content-Length: 0\r\n\r\n"
+        if method == b"INVITE" and mode == "call":
+            response += b"Contact: <sips:callee@voice.example.test>\r\n"
+            response += b"Content-Type: application/sdp\r\nContent-Length: 6\r\n\r\nanswer"
+        else:
+            response += b"Content-Length: 0\r\n\r\n"
+        if mode == "cancel" and method == b"INVITE":
+            final = response.replace(b"200 OK", b"487 Request Terminated", 1)
+            response = response.replace(b"200 OK", b"180 Ringing", 1)
+        elif mode == "cancel" and method == b"CANCEL":
+            response += final
         tls.sendall(response)
-        total_requests += 1
 
 # Leave every session available for reuse until all names have been tried.
 for tls in sessions:

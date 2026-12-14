@@ -1095,20 +1095,30 @@ defmodule Sipper.Endpoint do
 
   @spec cancel_record(t(), map()) :: {term(), t()}
   defp cancel_record(state, record) do
-    case cancellable(record) do
-      :ok ->
-        cancel = Transaction.cancel_for(record.request)
-        {reply, state} = do_request_message(state, cancel, [], record.pid, record.destination)
+    with :ok <- cancellable(record),
+         {:ok, opts} <- cancel_options(state, record) do
+      cancel = Transaction.cancel_for(record.request)
+      {reply, state} = do_request_message(state, cancel, opts, record.pid, record.destination)
 
-        case reply do
-          {:ok, cancel_ref} -> {reply, mark_cancel_sent(state, record, cancel_ref)}
-          _ -> {reply, state}
-        end
-
-      {:error, reason} ->
-        {{:error, reason}, state}
+      case reply do
+        {:ok, cancel_ref} -> {reply, mark_cancel_sent(state, record, cancel_ref)}
+        _ -> {reply, state}
+      end
+    else
+      {:error, reason} -> {{:error, reason}, state}
     end
   end
+
+  @spec cancel_options(t(), map()) :: {:ok, keyword()} | {:error, :no_connection}
+  defp cancel_options(%{transport: :tls} = state, record) do
+    {_, {service, _}} = record.conn_key
+    live = delivery_allowed?(state, record, record.connection)
+
+    with {:ok, name} <- SecureRoute.cancel_reference(live, service),
+         do: {:ok, [tls_reference: name]}
+  end
+
+  defp cancel_options(_, _), do: {:ok, []}
 
   @spec request_message(t(), Sipper.Message.t(), keyword(), pid()) ::
           {{:ok, reference()} | {:error, term()}, t()}
@@ -3129,7 +3139,7 @@ defmodule Sipper.Endpoint do
          {{_ip, _port} = destination, reference},
          message
        ) do
-    socket = Map.get(state.conns, {destination, reference}) || Map.get(state.inbound, destination)
+    socket = Map.get(state.conns, {destination, reference})
 
     case socket do
       nil -> {:error, :no_connection}

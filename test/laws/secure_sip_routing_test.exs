@@ -94,6 +94,20 @@ defmodule Sipper.Laws.SecureSipRoutingTest do
   end
 
   laws "TLS transaction delivery" do
+    law(cancel_retains_reference(service),
+      ensures: SecureRoute.cancel_reference(true, service) == {:ok, service},
+      proof: ~LEAN"""
+      simp [«cancel_retains_reference:ensures/1», Elixir.Sipper.SecureRoute.«cancel_reference/2»]
+      """
+    )
+
+    law(cancel_requires_original_connection(service),
+      ensures: SecureRoute.cancel_reference(false, service) == {:error, :no_connection},
+      proof: ~LEAN"""
+      simp [«cancel_requires_original_connection:ensures/1», Elixir.Sipper.SecureRoute.«cancel_reference/2»]
+      """
+    )
+
     law(other_socket_rejected(live),
       ensures: SecureRoute.matching_connection?(false, live) == false,
       proof: ~LEAN"""
