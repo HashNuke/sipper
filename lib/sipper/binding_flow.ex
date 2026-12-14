@@ -24,6 +24,7 @@ defmodule Sipper.BindingFlow do
           generation: reference(),
           expiry_timer: reference() | nil,
           renew_timer: reference() | nil,
+          socket: Sipper.StreamProbe.socket() | nil,
           interval: pos_integer() | nil,
           recovery: reference() | nil,
           failures: non_neg_integer()
@@ -293,8 +294,8 @@ defmodule Sipper.BindingFlow do
   end
 
   @spec start_probe(t(), flow()) :: :ok
-  defp start_probe(%{outbound: policy, transport: :udp} = state, flow) when policy != nil do
-    Endpoint.monitor_udp(flow.endpoint, %{
+  defp start_probe(%{outbound: policy} = state, flow) when policy != nil do
+    spec = %{
       owner: self(),
       guard: state.stop_ref,
       generation: flow.physical,
@@ -302,7 +303,11 @@ defmodule Sipper.BindingFlow do
       peer: flow.destination,
       interval: flow.interval,
       expires: flow.expires_at
-    })
+    }
+
+    if state.transport == :udp,
+      do: Endpoint.monitor_udp(flow.endpoint, spec),
+      else: Endpoint.monitor_stream(flow.endpoint, flow.socket, spec)
   end
 
   defp start_probe(_, _), do: :ok
@@ -449,6 +454,7 @@ defmodule Sipper.BindingFlow do
         expires_at: nil,
         grant: nil,
         generation: make_ref(),
+        socket: nil,
         interval: nil,
         recovery: nil,
         failures: 0
@@ -475,6 +481,7 @@ defmodule Sipper.BindingFlow do
             expires_at: nil,
             grant: nil,
             generation: make_ref(),
+            socket: nil,
             interval: nil,
             recovery: nil,
             failures: 0
@@ -584,6 +591,10 @@ defmodule Sipper.BindingFlow do
   @spec handle_event(reference(), map(), term(), t()) :: t()
   defp handle_event(ref, _pending, {:register_attempts, attempts}, state),
     do: put_in(state.pending[ref].attempts, attempts)
+
+  defp handle_event(ref, _pending, {:register_stream, socket}, state) do
+    put_in(state.pending[ref][:socket], socket)
+  end
 
   defp handle_event(ref, pending, {:register_sent, seq, sent}, state) do
     flow = Enum.find(state.flows, &(&1.id == pending.flow_id))
@@ -788,7 +799,13 @@ defmodule Sipper.BindingFlow do
         uncertain_grant(state, flow, error)
 
       {:grant, expires} ->
-        negotiated_grant(state, flow, response, pending.sent_at + expires * 1000, expires)
+        negotiated_grant(
+          state,
+          %{flow | socket: pending[:socket]},
+          response,
+          pending.sent_at + expires * 1000,
+          expires
+        )
     end
   end
 

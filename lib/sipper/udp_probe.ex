@@ -78,7 +78,7 @@ defmodule Sipper.UdpProbe do
   def draw(high), do: :rand.uniform(high + 1) - 1
 
   @spec active?(spec()) :: boolean()
-  defp active?(spec),
+  def active?(spec),
     do: :atomics.get(spec.guard, 1) == 0 and now() < spec.expires and Process.alive?(spec.owner)
 
   @spec tick(t(), :gen_udp.socket(), key(), reference()) :: t()

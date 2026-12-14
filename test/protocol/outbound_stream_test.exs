@@ -1,0 +1,221 @@
+defmodule Sipper.Protocol.OutboundStreamTest do
+  use ExUnit.Case, async: false
+  alias Sipper.Test.TLSPeer
+  @ip {127, 0, 0, 1}
+  @instance "urn:uuid:0b7c9f5e-1a2b-4c3d-8e9f-0123456789ab"
+  @type socket :: :gen_tcp.socket() | :ssl.sslsocket()
+  @type stream :: {:gen_tcp | :ssl, socket()}
+
+  @spec tcp() :: {pid(), Sipper.Binding.t(), :gen_tcp.socket(), stream()}
+  defp tcp do
+    {:ok, l} = :gen_tcp.listen(0, [:binary, active: false, ip: @ip])
+    {:ok, port} = :inet.port(l)
+    service = "sip:127.0.0.1:#{port}"
+    policy = [instance: @instance, flows: [{1, service}], mode: :required]
+
+    {:ok, ua} =
+      Sipper.start_link(
+        account: [aor: "sip:600@127.0.0.1", registrar: service, transport: :tcp, outbound: policy]
+      )
+
+    {:ok, b} = Sipper.register(ua)
+    {:ok, s} = :gen_tcp.accept(l, 1000)
+    {ua, b, l, {:gen_tcp, s}}
+  end
+
+  # Independent edge. Read a zero-body REGISTER directly from the stream.
+  @spec grant(stream(), binary(), binary()) :: binary()
+  defp grant({mod, s}, seq, acc \\ "") do
+    {:ok, data} = mod.recv(s, 0, 1500)
+    raw = acc <> data
+
+    if String.ends_with?(raw, "\r\n\r\n") do
+      assert String.starts_with?(raw, "REGISTER ")
+      assert raw =~ "CSeq: #{seq} REGISTER\r\n"
+      fields = String.split(raw, "\r\n")
+
+      copied = copy_fields(fields)
+      assert Enum.at(copied, 5) =~ "reg-id=1"
+
+      :ok =
+        mod.send(s, [
+          "SIP/2.0 200 OK\r\n",
+          Enum.join(copied, "\r\n"),
+          "\r\nRequire: outbound\r\nFlow-Timer: 1\r\nContent-Length: 0\r\n\r\n"
+        ])
+
+      Enum.at(copied, 3)
+    else
+      grant({mod, s}, seq, raw)
+    end
+  end
+
+  @spec copy_fields([binary()]) :: [binary()]
+  defp copy_fields(fields) do
+    for name <- ["Via", "From", "To", "Call-ID", "CSeq", "Contact", "Expires"] do
+      field = Enum.find(fields, &String.starts_with?(&1, name <> ": "))
+      if name == "To", do: field <> ";tag=edge", else: field
+    end
+  end
+
+  test "a fragmented pong and a coalesced SIP message keep the original flow" do
+    {ua, b, _, {:gen_tcp, s} = stream} = tcp()
+    grant(stream, "1")
+    assert_receive {:sipper_registration, ^b, {:flow, 1, g, :up}}, 500
+    assert {:ok, "\r\n\r\n"} = :gen_tcp.recv(s, 4, 1500)
+    :ok = :gen_tcp.send(s, "\r")
+    Process.sleep(25)
+    :ok = :gen_tcp.send(s, "\nSIP/2.0 200 OK\r\nContent-Length: 0\r\n\r\n")
+    assert {:ok, "\r\n\r\n"} = :gen_tcp.recv(s, 4, 1400)
+    :ok = :gen_tcp.send(s, "\r\n")
+    :ok = Sipper.unregister(b)
+    grant(stream, "2")
+    assert_receive {:sipper_registration, ^b, {:flow, 1, ^g, :removed}}, 500
+    assert_receive {:sipper_registration, ^b, {:ended, :removed}}, 500
+    assert :ok = Sipper.close(ua)
+  end
+
+  test "close replaces the connection and stale close cannot retire the new socket" do
+    {ua, b, l, {:gen_tcp, s} = stream} = tcp()
+    call_id = grant(stream, "1")
+    assert_receive {:sipper_registration, ^b, {:flow, 1, g, :up}}, 500
+    f = hd(:sys.get_state(b.flow).flows)
+    [old] = Map.values(:sys.get_state(f.endpoint).conns)
+    :gen_tcp.close(s)
+    assert_receive {:sipper_registration, ^b, {:flow, 1, ^g, {:down, %{kind: :flow_failed}}}}, 500
+    assert_receive {:sipper_registration, ^b, {:lost, _}}, 500
+    timer = hd(:sys.get_state(b.flow).flows).recovery
+    send(b.flow, {:timeout, timer, {:recover, 1, g}})
+    {:ok, next} = :gen_tcp.accept(l, 1000)
+    assert ^call_id = grant({:gen_tcp, next}, "2")
+    assert_receive {:sipper_registration, ^b, {:flow, 1, new, :up}}, 500
+    refute new == g
+    send(f.endpoint, {:tcp_closed, old})
+    assert {:ok, "\r\n\r\n"} = :gen_tcp.recv(next, 4, 1500)
+    :gen_tcp.send(next, "\r\n")
+    :ok = Sipper.unregister(b)
+    grant({:gen_tcp, next}, "3")
+    assert_receive {:sipper_registration, ^b, {:ended, :removed}}, 500
+    assert :ok = Sipper.close(ua)
+  end
+
+  test "TLS ping and fragmented pong use the verified registration channel" do
+    dir = Path.join(System.tmp_dir!(), "sipper-stream-#{System.unique_integer([:positive])}")
+    on_exit(fn -> File.rm_rf!(dir) end)
+    host = "voice.example.test"
+    {cert, key, ca} = TLSPeer.generate_cert(dir, host, host)
+
+    {:ok, l} =
+      :ssl.listen(0, [
+        :binary,
+        active: false,
+        ip: @ip,
+        certfile: String.to_charlist(cert),
+        keyfile: String.to_charlist(key)
+      ])
+
+    {:ok, {_, port}} = :ssl.sockname(l)
+    policy = [instance: @instance, flows: [{1, "sips:#{host}:#{port}"}], mode: :required]
+
+    config = [
+      aor: "sip:600@#{host}",
+      registrar: "sips:registrar.example.test",
+      transport: :tls,
+      next_hop: {@ip, port},
+      tls: [trust: {:cacertfile, ca}],
+      outbound: policy
+    ]
+
+    {:ok, ua} = Sipper.start_link(account: config, advertised: {"ua.example.test", 5091})
+    {:ok, b} = Sipper.register(ua)
+    {:ok, s} = :ssl.transport_accept(l, 2000)
+    {:ok, s} = :ssl.handshake(s, 2000)
+    grant({:ssl, s}, "1")
+    assert_receive {:sipper_registration, ^b, {:flow, 1, g, :up}}, 500
+    assert {:ok, "\r\n\r\n"} = :ssl.recv(s, 4, 1500)
+    :ok = :ssl.send(s, "\r")
+    :ok = :ssl.send(s, "\n")
+    assert {:ok, "\r\n\r\n"} = :ssl.recv(s, 4, 1500)
+    :ssl.close(s)
+    assert_receive {:sipper_registration, ^b, {:flow, 1, ^g, {:down, _}}}, 500
+    assert_receive {:sipper_registration, ^b, {:lost, _}}, 500
+  end
+
+  for scenario <- [:timeout, :body, :after_message, :too_late] do
+    @tag scenario: scenario
+    test "pong deadline with #{scenario}", ctx do
+      {_, b, _, {:gen_tcp, s} = stream} = tcp()
+      grant(stream, "1")
+      assert_receive {:sipper_registration, ^b, {:flow, 1, g, :up}}, 500
+      assert {:ok, "\r\n\r\n"} = :gen_tcp.recv(s, 4, 1500)
+      ep = hd(:sys.get_state(b.flow).flows).endpoint
+      [socket] = Map.values(:sys.get_state(ep).conns)
+      probe = :sys.get_state(ep).routing.pings[socket]
+      assert Process.read_timer(probe.timer) in 9_000..10_000
+      header = "SIP/2.0 200 OK\r\nContent-Length: 2\r\n\r\n"
+
+      if ctx.scenario != :timeout do
+        send(ep, {:tcp, socket, header <> "\r"})
+      end
+
+      send(ep, {:timeout, probe.timer, {:pong, socket, g}})
+
+      if ctx.scenario != :timeout do
+        refute_receive {:sipper_registration, ^b, {:lost, _}}, 80
+
+        suffix =
+          case ctx.scenario do
+            :after_message -> "\r\n"
+            :too_late -> header <> "xx\r\n"
+            :body -> ""
+          end
+
+        send(ep, {:tcp, socket, "\n" <> suffix})
+      end
+
+      if ctx.scenario == :after_message do
+        assert {:ok, "\r\n\r\n"} = :gen_tcp.recv(s, 4, 1500)
+      else
+        assert_receive {:sipper_registration, ^b, {:flow, 1, ^g, {:down, _}}}, 500
+        assert_receive {:sipper_registration, ^b, {:lost, _}}, 500
+        assert {:error, :closed} = :gen_tcp.recv(s, 0, 500)
+      end
+    end
+  end
+
+  for reason <- [:preexisting, :malformed, :late] do
+    @tag reason: reason, stream_extra: true
+    test "a #{reason} fragment cannot satisfy the outstanding ping", ctx do
+      {_, b, _, {:gen_tcp, s} = stream} = tcp()
+      grant(stream, "1")
+      assert_receive {:sipper_registration, ^b, {:flow, 1, g, :up}}, 500
+      ep = hd(:sys.get_state(b.flow).flows).endpoint
+      [socket] = Map.values(:sys.get_state(ep).conns)
+      if ctx.reason == :preexisting, do: send(ep, {:tcp, socket, "\r"})
+      assert {:ok, "\r\n\r\n"} = :gen_tcp.recv(s, 4, 1500)
+      probe = :sys.get_state(ep).routing.pings[socket]
+      timeout = {:timeout, probe.timer, {:pong, socket, g}}
+
+      case ctx.reason do
+        :malformed ->
+          send(ep, {:tcp, socket, "SIP/2.0 200 OK\r\nContent-Length:"})
+          send(ep, timeout)
+          send(ep, {:tcp, socket, " invalid\r\n\r\n"})
+
+        :preexisting ->
+          send(ep, {:tcp, socket, "\n"})
+          send(ep, timeout)
+
+        :late ->
+          :sys.replace_state(ep, fn state ->
+            update_in(state.routing.pings[socket].start, &(&1 - 10_001))
+          end)
+
+          send(ep, {:tcp, socket, "\r\n"})
+      end
+
+      assert_receive {:sipper_registration, ^b, {:lost, _}}, 500
+      assert {:error, :closed} = :gen_tcp.recv(s, 0, 500)
+    end
+  end
+end

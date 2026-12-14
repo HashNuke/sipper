@@ -45,6 +45,13 @@ defmodule Sipper.Outbound do
   def unnegotiated(_, _), do: :unsupported
 
   @doc false
+  # RFC 5626 §4.4.1. Only a SIP message already in progress may finish.
+  @spec pong_deadline(boolean(), boolean()) :: :ignore | :finish | :fail
+  def pong_deadline(false, _), do: :ignore
+  def pong_deadline(true, true), do: :finish
+  def pong_deadline(true, false), do: :fail
+
+  @doc false
   @spec retry_delay(integer(), integer()) :: integer()
   def retry_delay(jitter, minimum), do: if(minimum > jitter, do: minimum, else: jitter)
 

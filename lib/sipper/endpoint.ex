@@ -35,6 +35,7 @@ defmodule Sipper.Endpoint do
   @typep lookup_key :: reference() | {reference(), Sipper.Ack.key()}
   @typep continuation :: {:reply, GenServer.from(), tuple()} | {:offer, Message.t()}
   @typep routing :: %{
+           pings: Sipper.StreamProbe.t(),
            probes: Sipper.UdpProbe.t(),
            tcp_switch: boolean(),
            resolver: Sipper.Discovery.resolver() | nil,
@@ -50,7 +51,14 @@ defmodule Sipper.Endpoint do
           }
 
   defstruct transport: :udp,
-            routing: %{probes: %{}, tcp_switch: false, resolver: nil, jobs: %{}, answer: nil},
+            routing: %{
+              pings: %{},
+              probes: %{},
+              tcp_switch: false,
+              resolver: nil,
+              jobs: %{},
+              answer: nil
+            },
             socket: nil,
             ip: nil,
             advertised: nil,
@@ -145,6 +153,11 @@ defmodule Sipper.Endpoint do
 
   @spec local_ip(GenServer.server()) :: :inet.ip_address()
   def local_ip(endpoint), do: GenServer.call(endpoint, :local_ip)
+
+  @doc false
+  @spec monitor_stream(pid(), Sipper.StreamProbe.socket(), Sipper.UdpProbe.spec()) :: :ok
+  def monitor_stream(endpoint, socket, spec),
+    do: GenServer.cast(endpoint, {:monitor_stream, socket, spec})
 
   @doc false
   @spec monitor_udp(pid(), Sipper.UdpProbe.spec()) :: :ok
@@ -510,6 +523,7 @@ defmodule Sipper.Endpoint do
           t2: Keyword.get(opts, :t2, 4_000),
           t4: Keyword.get(opts, :t4, 5_000),
           routing: %{
+            pings: %{},
             probes: %{},
             resolver: opts[:dialog_resolver],
             jobs: %{},
@@ -545,6 +559,7 @@ defmodule Sipper.Endpoint do
           t2: Keyword.get(opts, :t2, 4_000),
           t4: Keyword.get(opts, :t4, 5_000),
           routing: %{
+            pings: %{},
             probes: %{},
             resolver: opts[:dialog_resolver],
             jobs: %{},
@@ -798,6 +813,7 @@ defmodule Sipper.Endpoint do
           {:prepare_invite, reference(), binary(), keyword(), pid()}
           | {:queue_invite, reference(), binary(), keyword(), pid()}
           | {:abort, reference()}
+          | {:monitor_stream, Sipper.StreamProbe.socket(), Sipper.UdpProbe.spec()}
           | {:monitor_udp, Sipper.UdpProbe.spec()}
           | {:stop_probe, reference()}
           | {:abort_registration, reference()}
@@ -873,15 +889,22 @@ defmodule Sipper.Endpoint do
     end
   end
 
+  def handle_cast({:monitor_stream, socket, spec}, state) do
+    live = socket in Map.values(state.conns)
+    {:noreply, update_in(state.routing.pings, &Sipper.StreamProbe.enable(&1, socket, spec, live))}
+  end
+
   def handle_cast({:monitor_udp, spec}, %{transport: :udp} = state) do
     {:noreply, update_in(state.routing.probes, &Sipper.UdpProbe.enable(&1, spec))}
   end
 
   def handle_cast({:stop_probe, key}, state) do
+    state = update_in(state.routing.pings, &Sipper.StreamProbe.remove(&1, key))
     {:noreply, update_in(state.routing.probes, &Sipper.UdpProbe.remove(&1, key))}
   end
 
   def handle_cast({:abort_registration, guard}, state) do
+    state = update_in(state.routing.pings, &Sipper.StreamProbe.remove(&1, guard))
     state = update_in(state.routing.probes, &Sipper.UdpProbe.remove(&1, guard))
 
     state =
@@ -985,8 +1008,7 @@ defmodule Sipper.Endpoint do
   end
 
   def handle_info({:ssl, socket, data}, state) do
-    buffer = Map.get(state.buffers, socket, "") <> data
-    {:noreply, consume_tcp(state, socket, buffer)}
+    {:noreply, stream_data(state, socket, data)}
   end
 
   def handle_info({:ssl_closed, socket}, state) do
@@ -998,8 +1020,7 @@ defmodule Sipper.Endpoint do
   end
 
   def handle_info({:tcp, socket, data}, state) do
-    buffer = Map.get(state.buffers, socket, "") <> data
-    {:noreply, consume_tcp(state, socket, buffer)}
+    {:noreply, stream_data(state, socket, data)}
   end
 
   def handle_info({:tcp_closed, socket}, state) do
@@ -1008,6 +1029,35 @@ defmodule Sipper.Endpoint do
 
   def handle_info({:tcp_error, socket, reason}, state) do
     {:noreply, fail_tcp_socket(state, socket, reason)}
+  end
+
+  def handle_info({:timeout, timer, {:ping, socket, g}}, state) do
+    pings =
+      Sipper.StreamProbe.tick(
+        state.routing.pings,
+        socket,
+        g,
+        timer,
+        state.buffers[socket] == "\r",
+        fn ->
+          transport_send(state, socket, "\r\n\r\n")
+        end
+      )
+
+    {:noreply, probe_outcome(state, socket, pings)}
+  end
+
+  def handle_info({:timeout, timer, {:pong, socket, g}}, state) do
+    pings =
+      Sipper.StreamProbe.timeout(
+        state.routing.pings,
+        socket,
+        g,
+        timer,
+        Map.get(state.buffers, socket, "")
+      )
+
+    {:noreply, probe_outcome(state, socket, pings)}
   end
 
   def handle_info({:timeout, timer, {:stun, key}}, state) do
@@ -2680,6 +2730,11 @@ defmodule Sipper.Endpoint do
 
     with :ok <- write_request(state, record, message, socket) do
       {seq, _} = Message.cseq(message)
+
+      if record.outbound_binding? and record.connection != nil do
+        send(record.pid, {:sipper, record.ref, {:register_stream, record.connection}})
+      end
+
       send(record.pid, {:sipper, record.ref, {:register_sent, seq, sent}})
       :ok
     end
@@ -5615,8 +5670,17 @@ defmodule Sipper.Endpoint do
     end
   end
 
+  @spec probe_outcome(t(), Sipper.StreamProbe.socket(), Sipper.StreamProbe.t() | :failed) :: t()
+  defp probe_outcome(state, socket, :failed) do
+    close_stream(state.transport, socket)
+    fail_tcp_socket(state, socket, :closed)
+  end
+
+  defp probe_outcome(state, _, pings), do: put_in(state.routing.pings, pings)
+
   @spec fail_tcp_socket(t(), port() | :ssl.sslsocket(), term()) :: t()
   defp fail_tcp_socket(state, socket, reason) do
+    state = update_in(state.routing.pings, &Sipper.StreamProbe.closed(&1, socket))
     if state.stream_registry, do: :ets.delete(state.stream_registry, socket)
 
     destination =
@@ -5652,18 +5716,39 @@ defmodule Sipper.Endpoint do
     end
   end
 
-  @spec consume_tcp(t(), port(), binary()) :: t()
+  @spec stream_data(t(), Sipper.StreamProbe.socket(), binary()) :: t()
+  defp stream_data(state, socket, data) do
+    buffer = Map.get(state.buffers, socket, "")
+
+    case Sipper.StreamProbe.before_read(state.routing.pings, socket, buffer) do
+      :failed -> probe_outcome(state, socket, :failed)
+      pings -> consume_tcp(put_in(state.routing.pings, pings), socket, buffer <> data)
+    end
+  end
+
+  @spec consume_tcp(t(), Sipper.StreamProbe.socket(), binary()) :: t()
+  defp consume_tcp(state, socket, <<"\r\n", rest::binary>>) do
+    state = update_in(state.routing.pings, &Sipper.StreamProbe.pong(&1, socket))
+    consume_tcp(state, socket, rest)
+  end
+
   defp consume_tcp(state, socket, buffer) do
     case Message.parse(buffer, framing: :stream) do
       {:ok, message, rest} ->
         state = consume_tcp_message(state, socket, message)
-        consume_tcp(state, socket, rest)
+
+        if Sipper.StreamProbe.finishing?(state.routing.pings, socket) and
+             not match?(<<"\r\n", _::binary>>, rest),
+           do: probe_outcome(state, socket, :failed),
+           else: consume_tcp(state, socket, rest)
 
       {:incomplete, _needed} ->
         %{state | buffers: Map.put(state.buffers, socket, buffer)}
 
       {:error, _reason} ->
-        %{state | buffers: Map.delete(state.buffers, socket)}
+        if Sipper.StreamProbe.finishing?(state.routing.pings, socket),
+          do: probe_outcome(state, socket, :failed),
+          else: %{state | buffers: Map.delete(state.buffers, socket)}
     end
   end
 

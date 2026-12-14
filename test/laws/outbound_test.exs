@@ -28,6 +28,13 @@ defmodule Sipper.Laws.OutboundTest do
       """
     )
 
+    law(pong_timeout(partial),
+      ensures: Outbound.pong_deadline(false, partial) == :ignore,
+      proof: ~LEAN"""
+      simp [«pong_timeout:ensures/1», Elixir.Sipper.Outbound.«pong_deadline/2»]
+      """
+    )
+
     law(retry_floor(jitter, minimum),
       requires: is_integer(jitter) and is_integer(minimum) and minimum > jitter,
       ensures: Outbound.retry_delay(jitter, minimum) === minimum,
