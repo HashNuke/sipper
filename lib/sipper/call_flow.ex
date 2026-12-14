@@ -808,7 +808,8 @@ defmodule Sipper.CallFlow do
            body: bytes,
            content_type: content_type
          ) do
-      {:ok, %{dialog: dialog}} ->
+      {:ok, %{dialog: dialog} = receipt} ->
+        state = apply_ack_grants(state, dialog.remote_tag, receipt[:peer_grant])
         finish_answer(state, answer, {content_type, bytes}, decline?, dialog)
 
       {:error, :expired_exchange} ->
@@ -816,6 +817,23 @@ defmodule Sipper.CallFlow do
 
       {:error, _reason} ->
         {:reply, {:error, Error.new(:ack_failed, :ack)}, state}
+    end
+  end
+
+  # The endpoint sends each peer grant before replying to the synchronous ACK.
+  # Stop at the token recorded on write so later UPDATEs retain mailbox order.
+  @spec apply_ack_grants(t(), binary(), reference() | nil) :: t()
+  defp apply_ack_grants(state, leg, token) do
+    if Sipper.SessionTimer.pending_grant?(state.early[leg][:peer_grant], token) do
+      receive do
+        {:timer_granted, ^leg, _, _, _, _} = event ->
+          {:noreply, next} = handle_info(event, state)
+          apply_ack_grants(next, leg, token)
+      after
+        0 -> state
+      end
+    else
+      state
     end
   end
 
@@ -3220,7 +3238,8 @@ defmodule Sipper.CallFlow do
         else: {state, mode}
 
     case Endpoint.managed_ack(state.endpoint, ref, response, []) do
-      {:ok, %{dialog: dialog}} ->
+      {:ok, %{dialog: dialog} = receipt} ->
+        state = apply_ack_grants(state, dialog.remote_tag, receipt[:peer_grant])
         dialog = carry_sequence(state, dialog)
 
         case OfferAnswer.prack_final(early, mode) do

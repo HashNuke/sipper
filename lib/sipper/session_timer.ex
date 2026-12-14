@@ -20,6 +20,12 @@ defmodule Sipper.SessionTimer do
     reuse_local_offer: false
   ]
 
+  # RFC 4028 §§7.2 and 9. Order by successful writes, including ties in milliseconds.
+  @spec pending_grant?(reference() | nil, reference() | nil) :: boolean()
+  def pending_grant?(token, token), do: false
+  def pending_grant?(_, nil), do: false
+  def pending_grant?(_, _), do: true
+
   @spec validate(term()) :: :ok | {:error, Error.t()}
   def validate(:disabled), do: :ok
 

@@ -548,7 +548,7 @@ defmodule Sipper.Protocol.EarlySessionUpdatesTest do
     assert {:failed, %{kind: :interval_refused}} = cause
   end
 
-  for scenario <- [:expired, :newer] do
+  for scenario <- [:expired, :newer, :queued] do
     @tag early: true,
          second_hold: true,
          delayed: true,
@@ -587,13 +587,42 @@ defmodule Sipper.Protocol.EarlySessionUpdatesTest do
         assert %{method: "BYE"} = packet(ctx)
       else
         assert_receive {:primary, ^x}, 500
-        wire(ctx, update)
-        assert %{status: 200} = packet(ctx)
-        send(ctx.primary, {:answer, "chosen"})
+
+        if ctx.scenario == :queued do
+          :sys.suspend(ctx.call.flow)
+
+          try do
+            send(ctx.primary, {:answer, "chosen"})
+            wait_answer_command(ctx.call.flow, 100)
+            wire(ctx, update)
+            assert %{status: 200} = packet(ctx)
+          after
+            :sys.resume(ctx.call.flow)
+          end
+        else
+          wire(ctx, update)
+          assert %{status: 200} = packet(ctx)
+          send(ctx.primary, {:answer, "chosen"})
+        end
+
         assert %{method: "ACK", body: "chosen"} = packet(ctx)
         assert_receive {:sipper_call, _, {:session, role, interval, _}}, 500
         assert {role, interval} == {:remote, 120}
       end
+    end
+  end
+
+  @spec wait_answer_command(pid(), non_neg_integer()) :: :ok
+  defp wait_answer_command(_, 0), do: flunk("answer did not queue")
+
+  defp wait_answer_command(flow, left) do
+    {:messages, messages} = Process.info(flow, :messages)
+
+    if Enum.any?(messages, &match?({:"$gen_call", _, {:command, _, {:answer, _, _}}}, &1)) do
+      :ok
+    else
+      Process.sleep(1)
+      wait_answer_command(flow, left - 1)
     end
   end
 

@@ -1950,14 +1950,24 @@ defmodule Sipper.Endpoint do
       opts = Keyword.put(opts, :stop_ref, record[:stop_ref])
 
       case route_ack(state, ack, dialog, opts, key) do
-        {{:ok, _} = result, state} ->
-          {result, install_ack_dialog(state, record, dialog, key)}
+        {{:ok, receipt}, state} ->
+          state = install_ack_dialog(state, record, dialog, key)
+          receipt = ack_grant_receipt(state, record, dialog, receipt)
+          {{:ok, receipt}, state}
 
         other ->
           other
       end
     end
   end
+
+  @spec ack_grant_receipt(t(), map(), Dialog.t(), map()) :: map()
+  defp ack_grant_receipt(state, %{managed_dialog?: true, defer_ack: true}, dialog, receipt) do
+    id = {dialog.call_id, dialog.local_tag, dialog.remote_tag}
+    Map.put(receipt, :peer_grant, state.managed_dialogs[id][:peer_grant])
+  end
+
+  defp ack_grant_receipt(_, _, _, receipt), do: receipt
 
   @doc false
   @spec install_dialog?(boolean(), boolean()) :: boolean()
