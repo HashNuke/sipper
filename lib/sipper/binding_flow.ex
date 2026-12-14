@@ -3,7 +3,7 @@ defmodule Sipper.BindingFlow do
   # One managed registration binding. Owns REGISTER refreshes and the flow set.
 
   use GenServer
-  @before_compile Sipper.Status
+  use Sipper.Status
 
   alias Sipper.{Binding, BindingGrant, Endpoint, Error, Message, Outbound, RegistrationPolicy}
 

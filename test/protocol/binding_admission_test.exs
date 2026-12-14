@@ -84,16 +84,19 @@ defmodule Sipper.Protocol.BindingAdmissionTest do
       ] do
     @tag admission_review: true, registrar: registrar
     test "refuse configured registrar #{inspect(registrar)} even with pinned peer", ctx do
-      {:ok, ua} =
-        Sipper.start_link(
-          account: [
-            aor: "sip:600@127.0.0.1",
-            registrar: ctx.registrar,
-            next_hop: {ctx.peer.ip, ctx.peer.port}
-          ]
-        )
+      config = [
+        aor: "sip:600@127.0.0.1",
+        registrar: ctx.registrar,
+        next_hop: {ctx.peer.ip, ctx.peer.port}
+      ]
 
-      assert {:error, %Error{kind: :invalid_target, stage: :admit}} = Sipper.register(ua)
+      assert {:error, %Error{kind: :invalid_option, stage: :admit}} =
+               Sipper.start_link(account: config)
+
+      assert_raise ArgumentError, "invalid managed account configuration", fn ->
+        Sipper.child_spec(account: config, admin: self())
+      end
+
       refute_receive {:request, _}, 50
     end
   end

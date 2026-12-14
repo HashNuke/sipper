@@ -36,6 +36,44 @@ defmodule Sipper.Status do
     {:__block__, [], definitions}
   end
 
+  @spec __using__(keyword()) :: Macro.t()
+  defmacro __using__(_opts) do
+    quote do
+      @before_compile Sipper.Status
+      @impl true
+      @spec terminate(term(), term()) :: :ok
+      def terminate(_reason, _state), do: Sipper.Status.hide_mailbox()
+    end
+  end
+
+  # OTP proc_lib reports include queued messages separately from the
+  # GenServer report. At finite error_logger depth OTP receives messages
+  # directly. Discard only the queue present when this server terminates.
+  @spec hide_mailbox() :: :ok
+  def hide_mailbox do
+    :erlang.process_flag(:sensitive, true)
+
+    case :error_logger.get_format_depth() do
+      :unlimited ->
+        :ok
+
+      _ ->
+        {:message_queue_len, n} = Process.info(self(), :message_queue_len)
+        discard(n)
+    end
+  end
+
+  @spec discard(non_neg_integer()) :: :ok
+  defp discard(0), do: :ok
+
+  defp discard(n) do
+    receive do
+      _ -> discard(n - 1)
+    after
+      0 -> :ok
+    end
+  end
+
   @spec fail(:error | :exit | :throw, Exception.stacktrace()) :: no_return()
   def fail(kind, trace) do
     frames =

@@ -4,7 +4,7 @@ defmodule Sipper.Account do
   # owner processes and emits typed events from a single sender.
 
   use GenServer
-  @before_compile Sipper.Status
+  use Sipper.Status
 
   alias Sipper.Discovery.DNS
   alias Sipper.TLS.Identity
@@ -159,7 +159,8 @@ defmodule Sipper.Account do
     with true <- Keyword.keyword?(opts),
          true <- mode == :internal or startup_keys?(opts),
          admin when is_pid(admin) and node(admin) == node() <- Keyword.get(opts, :admin, self()),
-         name when is_atom(name) and name not in [true, false] <- Keyword.get(opts, :name),
+         name when is_atom(name) and name not in [true, false, :undefined] <-
+           Keyword.get(opts, :name),
          {:ok, config} <- validate(Keyword.delete(opts, :name), resolver, mode) do
       {:ok, Map.merge(config, %{admin: admin, max_probes: @max_probes})}
     else
@@ -428,6 +429,7 @@ defmodule Sipper.Account do
          {:ok, observer} <- validate_observer(Keyword.get(opts, :observer)),
          {:ok, refer_owner} <- validate_observer(Keyword.get(opts, :refer_owner)),
          {:ok, aor, uri} <- validate_aor(account),
+         :ok <- validate_registration_config(account),
          {:ok, transport} <- validate_transport(account, uri),
          {:ok, routing} <- validate_routing(account),
          {:ok, next_hop} <- validate_next_hop(account),
@@ -538,14 +540,29 @@ defmodule Sipper.Account do
   defp wildcard?({0, 0, 0, 0, 0, 0, 0, 0}), do: true
   defp wildcard?(_ip), do: false
 
+  @spec validate_registration_config(keyword()) :: :ok | {:error, Error.t()}
+  defp validate_registration_config(account) do
+    with :ok <- validate_outbound(account[:outbound]),
+         {:ok, registrar} <- Keyword.fetch(account, :registrar),
+         {:ok, uri} <- parse_registrar(registrar),
+         true <- SecureRoute.valid_parameters?(uri) do
+      :ok
+    else
+      :error -> :ok
+      _ -> {:error, Error.new(:invalid_option, :admit)}
+    end
+  end
+
   @spec validate_aor(keyword()) :: {:ok, binary(), URI.t()} | {:error, Error.t()}
   defp validate_aor(account) do
     aor = Keyword.get(account, :aor)
 
-    case is_binary(aor) && URI.parse(aor) do
+    case is_binary(aor) && Address.raw_route?(aor) && URI.parse(aor) do
       %URI{user: user, host: host} = uri
       when is_binary(user) and user != "" and is_binary(host) and host != "" ->
-        {:ok, aor, uri}
+        if Credential.strict_host?(host),
+          do: {:ok, aor, uri},
+          else: {:error, Error.new(:invalid_option, :admit)}
 
       _other ->
         {:error, Error.new(:invalid_option, :admit, summary: "account aor is required")}
@@ -676,7 +693,9 @@ defmodule Sipper.Account do
   defp validate_credentials(account) do
     credentials = Keyword.get(account, :credentials, [])
 
-    valid? = is_list(credentials) and Enum.all?(credentials, &Credential.valid?/1)
+    valid? =
+      match?(list when is_list(list) and length(list) <= 16, credentials) and
+        Enum.all?(credentials, &Credential.valid?/1)
 
     keys =
       if valid? do
@@ -685,7 +704,7 @@ defmodule Sipper.Account do
         []
       end
 
-    if valid? and length(credentials) <= 16 and length(keys) == length(Enum.uniq(keys)) do
+    if valid? and length(keys) == length(Enum.uniq(keys)) do
       {:ok, credentials}
     else
       {:error,
@@ -700,7 +719,7 @@ defmodule Sipper.Account do
         {:ok, nil}
 
       value ->
-        with true <- is_binary(value),
+        with true <- is_binary(value) and Address.raw_route?(value),
              %URI{password: nil, headers: []} = uri <- URI.parse(value),
              true <- valid_service_host?(Credential.strict_host?(uri.host), uri.user) do
           {:ok, uri}
@@ -877,7 +896,10 @@ defmodule Sipper.Account do
   end
 
   def handle_call({:options, uri, opts, owner, correlation, deadline}, _from, state) do
-    case admit_options(uri, opts, owner, state, correlation, deadline) do
+    admission = admit_options(uri, opts, owner, state, correlation, deadline)
+    Enum.each(probe_work(admission), &send(self(), &1))
+
+    case admission do
       {:ok, probe, state} -> {:reply, {:ok, probe}, state}
       {:error, %Error{} = error, state} -> {:reply, {:error, error}, state}
     end
@@ -1037,15 +1059,22 @@ defmodule Sipper.Account do
 
   @spec probe_options(keyword(), reference()) :: {:ok, keyword()} | {:error, Error.t()}
   defp probe_options(opts, correlation) when is_list(opts) do
-    allowed = [:auth, :timeout_ms]
-    unknown = if Keyword.keyword?(opts), do: Keyword.keys(opts) -- allowed, else: [:bad]
+    if Keyword.keyword?(opts) and Keyword.keys(opts) -- [:auth, :timeout_ms] == [] do
+      checked_probe_options(opts, correlation)
+    else
+      {:error, Error.new(:invalid_option, :admit, correlation: correlation)}
+    end
+  end
+
+  defp probe_options(_opts, correlation),
+    do: {:error, Error.new(:invalid_option, :admit, correlation: correlation)}
+
+  @spec checked_probe_options(keyword(), reference()) :: {:ok, keyword()} | {:error, Error.t()}
+  defp checked_probe_options(opts, correlation) do
     auth = Keyword.get(opts, :auth, :account)
     timeout = Keyword.get(opts, :timeout_ms, 65_000)
 
     cond do
-      not Keyword.keyword?(opts) or unknown != [] ->
-        {:error, Error.new(:invalid_option, :admit, correlation: correlation)}
-
       auth not in [:account, :none] ->
         {:error, Error.new(:invalid_option, :admit, correlation: correlation)}
 
@@ -1057,15 +1086,12 @@ defmodule Sipper.Account do
     end
   end
 
-  defp probe_options(_opts, correlation),
-    do: {:error, Error.new(:invalid_option, :admit, correlation: correlation)}
-
   @spec prepare_options(binary(), keyword(), t(), reference()) ::
           {:ok, {:direct, [map()]} | :resolve} | {:error, Error.t()}
   defp prepare_options(uri, opts, state, correlation) when is_binary(uri) do
-    case URI.parse(uri) do
+    case Address.raw_route?(uri) && URI.parse(uri) do
       %URI{} = parsed -> validate_parsed_options(parsed, uri, opts, state, correlation)
-      nil -> {:error, Error.new(:invalid_target, :admit, correlation: correlation)}
+      _ -> {:error, Error.new(:invalid_target, :admit, correlation: correlation)}
     end
   end
 
@@ -1175,6 +1201,13 @@ defmodule Sipper.Account do
     end)
   end
 
+  @doc false
+  @spec probe_work({:ok, Probe.t(), t()} | {:error, Error.t(), t()}) :: [
+          {:start_probe, reference()}
+        ]
+  def probe_work({:error, _, _}), do: []
+  def probe_work({:ok, probe, _}), do: [{:start_probe, Probe.correlation(probe)}]
+
   @spec admit_options(binary(), keyword(), pid(), t(), reference(), integer()) ::
           {:ok, Probe.t(), t()} | {:error, Error.t(), t()}
   defp admit_options(uri, opts, owner, state, correlation, deadline) do
@@ -1247,7 +1280,6 @@ defmodule Sipper.Account do
     }
 
     state = install_pending(state, correlation, pending)
-    send(self(), {:start_probe, correlation})
     {:ok, probe, state}
   end
 
@@ -1272,18 +1304,27 @@ defmodule Sipper.Account do
       phase: :resolving
     }
 
+    {:ok, probe, install_pending(state, correlation, pending)}
+  end
+
+  @spec start_resolver(t(), reference(), map()) :: t()
+  defp start_resolver(state, correlation, pending) do
     account = self()
-    deadline = pending.deadline
 
     {:ok, task} =
       Task.start(fn ->
-        send(account, {:probe_resolved, correlation, resolve_for_options(uri, state, deadline)})
+        send(
+          account,
+          {:probe_resolved, correlation,
+           resolve_for_options(pending.uri, state, pending.deadline)}
+        )
       end)
 
-    task_monitor = Process.monitor(task)
-    pending = Map.merge(pending, %{task_pid: task, task_monitor: task_monitor})
-    state = install_pending(state, correlation, pending)
-    {:ok, probe, state}
+    update_pending(
+      state,
+      correlation,
+      Map.merge(pending, %{task_pid: task, task_monitor: Process.monitor(task)})
+    )
   end
 
   @doc false
@@ -1389,11 +1430,14 @@ defmodule Sipper.Account do
   end
 
   def handle_info({:start_probe, correlation}, state) do
-    case find_pending(state, correlation) do
-      {:ok, key, pending} ->
-        {:noreply, continue_resolved(state, key, pending, {:ok, pending.candidates})}
+    case Map.get(state.pending, correlation) do
+      %{phase: :resolving} = pending when not is_map_key(pending, :task_pid) ->
+        {:noreply, start_resolver(state, correlation, pending)}
 
-      :error ->
+      %{phase: :sending} = pending ->
+        {:noreply, continue_resolved(state, correlation, pending, {:ok, pending.candidates})}
+
+      _ ->
         {:noreply, state}
     end
   end
@@ -2078,8 +2122,13 @@ defmodule Sipper.Account do
     {:noreply, drop_pending(state, ref)}
   end
 
-  defp handle_event(ref, pending, :auth_unavailable, state) do
-    emit(pending, {:error, Error.new(:auth_unavailable, :authenticate)})
+  defp handle_event(ref, pending, :malformed_response, state) do
+    emit(pending, {:error, Error.new(:malformed_response, :options)})
+    {:noreply, drop_pending(state, ref)}
+  end
+
+  defp handle_event(ref, pending, {:auth_unavailable, status}, state) do
+    emit(pending, {:error, Error.new(:auth_unavailable, :authenticate, status: status)})
     {:noreply, drop_pending(state, ref)}
   end
 

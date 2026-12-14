@@ -2493,6 +2493,163 @@ defmodule Sipper.Protocol.ManagedAccountTest do
     assert_receive {:sipper_options, ^probe, {:error, %Error{kind: :transport}}}, 2_000
   end
 
+  @tag :probe_fix
+  test "malformed option tails and URI octets cannot send or stop an account" do
+    peer = Peer.start(fn _ -> nil end)
+    {:ok, ua} = Sipper.start_link(account: direct_account(peer))
+    Process.unlink(ua)
+
+    for {target, opts, kind} <- [
+          {"sip:test%z@127.0.0.1", [], :invalid_target},
+          {"sip:test@127.0.0.1:+5060", [], :invalid_target},
+          {"sip:test@127.0.0.1", [{:auth, :none} | :bad], :invalid_option}
+        ] do
+      assert {:error, %Error{stage: :admit, kind: ^kind, correlation: id}} =
+               Sipper.options(ua, target, opts)
+
+      assert is_reference(id)
+    end
+
+    assert :ok = Sipper.close(ua)
+    assert [] == Peer.requests(peer)
+  end
+
+  for fault <- ["Call-ID", "CSeq", "signed sequence", "missing To"] do
+    @tag :probe_fix
+    @tag fault: fault
+    test "a matched OPTIONS response rejects #{fault} ambiguity", %{fault: fault} do
+      peer =
+        Peer.start(fn req ->
+          response = Message.response(req, 200, "OK")
+
+          case fault do
+            "missing To" -> Message.delete(response, "To")
+            "signed sequence" -> Message.put(response, "CSeq", "+" <> Message.get(req, "CSeq"))
+            field -> Message.add(response, field, Message.get(req, field))
+          end
+        end)
+
+      {:ok, ua} = Sipper.start_link(account: direct_account(peer))
+      {:ok, probe} = Sipper.options(ua, "sip:test@127.0.0.1")
+
+      assert_receive {:sipper_options, ^probe,
+                      {:error, %Error{kind: :malformed_response, stage: :options}}},
+                     1000
+
+      :ok = Sipper.close(ua)
+    end
+  end
+
+  @tag :probe_fix
+  test "an unrelated OPTIONS response cannot complete a matching branch" do
+    parent = self()
+
+    peer =
+      Peer.start(fn req ->
+        send(parent, {:probe_request, req})
+        nil
+      end)
+
+    {:ok, ua} = Sipper.start_link(account: direct_account(peer))
+    {:ok, probe} = Sipper.options(ua, "sip:test@127.0.0.1")
+    assert_receive {:probe_request, req}, 1000
+    response = Message.response(req, 200, "OK")
+    Peer.send_message(peer, Message.put(response, "Call-ID", "another"))
+    Peer.send_message(peer, Message.put(response, "CSeq", "99 OPTIONS"))
+    Peer.send_message(peer, Message.response(req, 404, "Not Found"))
+
+    assert_receive {:sipper_options, ^probe, {:error, %Error{kind: :sip_final, status: 404}}},
+                   1000
+
+    :ok = Sipper.close(ua)
+  end
+
+  @tag :probe_fix
+  test "a missing proxy signing secret retains 407" do
+    peer =
+      Peer.start(fn req ->
+        Message.response(req, 407, "Challenge", [
+          {"Proxy-Authenticate", ~s(Digest realm="lab", nonce="challenge", qop="auth")}
+        ])
+      end)
+
+    service = "sip:127.0.0.1"
+
+    credential =
+      Sipper.Credential.new!(
+        scope: :proxy,
+        realm: "lab",
+        username: "600",
+        service: service,
+        source: {:env, "SIPPER_MISSING_#{System.unique_integer([:positive])}"}
+      )
+
+    {:ok, ua} =
+      Sipper.start_link(
+        account: direct_account(peer, outbound_proxy: service, credentials: [credential])
+      )
+
+    {:ok, probe} = Sipper.options(ua, "sip:test@127.0.0.1")
+
+    assert_receive {:sipper_options, ^probe,
+                    {:error, %Error{kind: :auth_unavailable, stage: :authenticate, status: 407}}},
+                   1000
+
+    :ok = Sipper.close(ua)
+  end
+
+  @tag :probe_fix
+  test "discovery work starts after the probe reply" do
+    {:ok, ua} = internal_start(aor: "sip:600@127.0.0.1", routing: :rfc3263)
+    session = :trace.session_create(:probe_order, self(), [])
+
+    try do
+      :trace.process(session, ua, true, [:send, :procs])
+      {:ok, probe} = Sipper.options(ua, "sip:600@example.test")
+
+      receive do
+        {:trace, ^ua, :spawn, _, _} -> flunk("resolver spawned before admission reply")
+        {:trace, ^ua, :send, {_, {:ok, ^probe}}, _} -> :ok
+      after
+        1000 -> flunk("missing admission reply")
+      end
+
+      receive do
+        {:trace, ^ua, :spawn, _, _} -> :ok
+      after
+        1000 -> flunk("discovery never started")
+      end
+    after
+      :trace.session_destroy(session)
+      Sipper.close(ua)
+    end
+  end
+
+  @tag :probe_fix
+  test "a late probe result correlates with the timed-out admission exactly once" do
+    ua =
+      spawn(fn ->
+        receive do
+          {:"$gen_call", from, {:options, _, _, owner, id, _}} ->
+            probe = Sipper.Probe.new(self(), make_ref(), id)
+
+            receive do
+              :release ->
+                GenServer.reply(from, {:ok, probe})
+                send(owner, {:sipper_options, probe, {:ok, 200}})
+            end
+        end
+      end)
+
+    assert {:error, %Error{kind: :admission_unknown, correlation: id}} =
+             Sipper.options(ua, "sip:600@example.test")
+
+    send(ua, :release)
+    assert_receive {:sipper_options, probe, {:ok, 200}}
+    assert Sipper.Probe.correlation(probe) == id
+    refute_receive {_, {:ok, ^probe}}
+  end
+
   @tag :account_shape
   test "a supervisor never retains malformed credentials or unknown managed options" do
     account = [aor: "sip:600@127.0.0.1"]
@@ -2502,7 +2659,27 @@ defmodule Sipper.Protocol.ManagedAccountTest do
           [account: account ++ [password: "sensitive-value"]],
           [account: account, password: "sensitive-value"],
           [account: account, admin: self()],
-          [account: account, name: "private-name"]
+          [account: account, name: "private-name"],
+          [account: [aor: "sip:600:secret@127.0.0.1"]],
+          [account: account, name: :undefined],
+          [account: account ++ [outbound: [password: "example"]]],
+          [account: account ++ [registrar: fn -> :bad end]],
+          [
+            account:
+              account ++
+                [
+                  credentials: [
+                    %Sipper.Credential{
+                      scope: :origin,
+                      username: "600",
+                      realm: "lab",
+                      service: "sip:127.0.0.1",
+                      source: {:env, "SECRET"}
+                    }
+                    | :bad
+                  ]
+                ]
+          ]
         ] do
       opts = [admin: self()] ++ invalid
 
@@ -2602,7 +2779,22 @@ defmodule Sipper.Protocol.ManagedAccountTest do
 
       log =
         ExUnit.CaptureLog.capture_log(fn ->
+          :ok = :logger.add_primary_filter(:sipper_crash_test, {&capture_crash/2, self()})
+          on_exit(fn -> :logger.remove_primary_filter(:sipper_crash_test) end)
+          :ok = :sys.suspend(victim)
           GenServer.cast(victim, :unexpected_report_probe)
+
+          send(
+            victim,
+            {:"$gen_call", {self(), make_ref()},
+             {:options, "sip:privaterecipient@127.0.0.1", [], self(), make_ref(), 0}}
+          )
+
+          send(victim, {:offer, "synthetic-private-body"})
+          :ok = :sys.resume(victim)
+          assert_receive {:otp_report, ^victim, report}, 2000
+          refute inspect(report, limit: :infinity) =~ "privaterecipient"
+          refute inspect(report, limit: :infinity) =~ "synthetic-private-body"
           assert_receive {:DOWN, ^monitor, :process, ^ua, _}, 2000
           assert [{^name, replacement, :worker, _}] = Supervisor.which_children(sup)
           assert is_pid(replacement) and replacement != ua
@@ -3505,4 +3697,15 @@ defmodule Sipper.Protocol.ManagedAccountTest do
       end
     end
   end
+
+  @spec capture_crash(map(), pid()) :: :ignore
+  defp capture_crash(
+         %{meta: %{pid: pid}, msg: {:report, %{label: {:proc_lib, :crash}} = report}},
+         owner
+       ) do
+    send(owner, {:otp_report, pid, report})
+    :ignore
+  end
+
+  defp capture_crash(_, _), do: :ignore
 end

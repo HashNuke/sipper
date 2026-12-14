@@ -4,7 +4,7 @@ defmodule Sipper.CallFlow do
   # exchanges and session timer, and emits ordered events to the owner.
 
   use GenServer
-  @before_compile Sipper.Status
+  use Sipper.Status
 
   alias Sipper.{
     Ack,

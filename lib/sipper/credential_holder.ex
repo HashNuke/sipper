@@ -1,7 +1,7 @@
 defmodule Sipper.CredentialHolder do
   @moduledoc false
   use GenServer
-  @before_compile Sipper.Status
+  use Sipper.Status
 
   alias Sipper.{Account, Auth, Credential, Message}
 

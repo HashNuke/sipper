@@ -285,6 +285,29 @@ defmodule Sipper.Integration.AsteriskManagedTest do
     :ok = Sipper.close(ua)
   end
 
+  test "missing signing material preserves the OPTIONS challenge" do
+    env = env()
+
+    config =
+      Keyword.update!(account(env), :credentials, fn [credential] ->
+        [
+          %{
+            credential
+            | source: {:env, "SIPPER_TEST_ABSENT_#{System.unique_integer([:positive])}"}
+          }
+        ]
+      end)
+
+    {:ok, ua} = Sipper.start_link(account: config)
+    {:ok, probe} = Sipper.options(ua, target(env, "600"))
+
+    assert_receive {:sipper_options, ^probe,
+                    {:error, %{kind: :auth_unavailable, stage: :authenticate, status: 401}}},
+                   2000
+
+    :ok = Sipper.close(ua)
+  end
+
   test "standard account refuses the lab-only Digest algorithm for OPTIONS" do
     env = env()
     config = Keyword.delete(account(env), :profile)

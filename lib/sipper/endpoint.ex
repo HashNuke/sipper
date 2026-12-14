@@ -1,7 +1,7 @@
 defmodule Sipper.Endpoint do
   @moduledoc false
   use GenServer
-  @before_compile Sipper.Status
+  use Sipper.Status
 
   alias Sipper.{Dialog, Message, SecureRoute, Subscription, Transaction, URI}
   alias Sipper.{IncomingRefer, Notifier}
@@ -3657,7 +3657,7 @@ defmodule Sipper.Endpoint do
   @spec source_allowed?(t(), map(), integer(), response_source()) :: boolean()
   defp source_allowed?(%{handler: {:managed, _}, transport: transport}, record, status, source)
        when status in [401, 407] or record.outbound_binding? or record.transfer? or
-              record.referral_target or
+              record.referral_target or is_integer(record.options_deadline) or
               is_reference(record.notifier) do
     expected = if transport == :udp, do: record.destination, else: record.connection
     challenge_source?(expected, source)
@@ -3667,22 +3667,14 @@ defmodule Sipper.Endpoint do
 
   @spec handle_response(t(), Sipper.Message.t(), response_source()) :: t()
   defp handle_response(state, response, socket) do
-    if Message.valid_response?(response) do
-      handle_valid_response(state, response, socket)
-    else
-      state
-    end
-  end
-
-  @spec handle_valid_response(t(), Sipper.Message.t(), response_source()) :: t()
-  defp handle_valid_response(state, response, socket) do
     branch = Message.top_via_branch(response)
     {_number, method} = Message.cseq(response) || {nil, nil}
     key = {branch, method}
 
     case Map.fetch(state.transactions, key) do
       {:ok, record} ->
-        if delivery_allowed?(state, record, socket) and
+        if (is_integer(record.options_deadline) or Message.valid_response?(response)) and
+             delivery_allowed?(state, record, socket) and
              source_allowed?(state, record, response.status, socket) do
           handle_matching_response(state, key, record, branch, method, response)
         else
@@ -3706,6 +3698,31 @@ defmodule Sipper.Endpoint do
 
   defp delivery_allowed?(_state, _record, _socket), do: true
 
+  # RFC 3261 §§7.3.1, 17.1.3 and 25.1. Validate singleton grammar
+  # before authentication or transaction delivery on a matched probe.
+  @doc false
+  @spec probe_response(boolean(), boolean()) :: :ignore | :accept | :malformed_response
+  def probe_response(false, _), do: :ignore
+  def probe_response(true, valid), do: if(valid == true, do: :accept, else: :malformed_response)
+
+  @spec response_action(map(), Message.t()) :: :ignore | :accept | :malformed_response
+  defp response_action(%{options_deadline: deadline, request: req} = record, response)
+       when is_integer(deadline) do
+    matched =
+      Transaction.matches_client?(record.tx, response) and
+        Message.call_id(response) in [nil, Message.call_id(req)] and
+        Message.from_tag(response) in [nil, Message.from_tag(req)] and
+        Message.cseq(req) == Message.cseq(response)
+
+    probe_response(matched, same_request?(req, response) and response.status in 100..699)
+  end
+
+  defp response_action(record, response) do
+    if Transaction.matches_client?(record.tx, response) and correlated?(record, response),
+      do: :accept,
+      else: :ignore
+  end
+
   @spec handle_matching_response(
           t(),
           term(),
@@ -3715,18 +3732,24 @@ defmodule Sipper.Endpoint do
           Sipper.Message.t()
         ) :: t()
   defp handle_matching_response(state, key, record, branch, method, response) do
-    if Transaction.matches_client?(record.tx, response) and correlated?(record, response) do
-      {tx, effects} = Transaction.receive_response_at(record.tx, branch, method, response)
+    case response_action(record, response) do
+      :ignore ->
+        state
 
-      state =
-        if same_generation?(state, record),
-          do: track_timer(state, record, response, effects),
-          else: state
+      :malformed_response ->
+        send(record.pid, {:sipper, record.ref, :malformed_response})
+        abort_request(state, record.ref)
 
-      state = track_early_dialog(state, record, response, effects)
-      finish_response(state, key, mark_provisional(record, tx, response), response, effects)
-    else
-      state
+      :accept ->
+        {tx, effects} = Transaction.receive_response_at(record.tx, branch, method, response)
+
+        state =
+          if same_generation?(state, record),
+            do: track_timer(state, record, response, effects),
+            else: state
+
+        state = track_early_dialog(state, record, response, effects)
+        finish_response(state, key, mark_provisional(record, tx, response), response, effects)
     end
   end
 
@@ -4573,7 +4596,13 @@ defmodule Sipper.Endpoint do
         {:retried, apply_client_effects(state, key, record, [{:transport_error, reason}])}
 
       {:error, :auth_unavailable} ->
-        finish_retry(state, key, record, effects, :auth_unavailable)
+        finish_retry(
+          state,
+          key,
+          record,
+          effects,
+          signing_failure(record.options_deadline, response.status)
+        )
 
       {:error, reason}
       when reason in [:auth_rejected, :nonce_count_exhausted, :retry_exhausted] and
@@ -4593,6 +4622,11 @@ defmodule Sipper.Endpoint do
         :no_retry
     end
   end
+
+  @spec signing_failure(integer() | nil, 401 | 407) ::
+          :auth_unavailable | {:auth_unavailable, 401 | 407}
+  defp signing_failure(nil, _), do: :auth_unavailable
+  defp signing_failure(_, status), do: {:auth_unavailable, status}
 
   @spec retain_transaction(map(), term(), map()) :: map()
   defp retain_transaction(records, _, %{tx: %{state: :terminated}}), do: records
@@ -4685,7 +4719,9 @@ defmodule Sipper.Endpoint do
           term(),
           map(),
           [Transaction.effect()],
-          :limit | :auth_unavailable | {:auth_exhausted | :auth_rejected, 401 | 407}
+          :limit
+          | :auth_unavailable
+          | {:auth_exhausted | :auth_rejected | :auth_unavailable, 401 | 407}
         ) :: {:retried, t()}
   defp finish_retry(state, key, record, effects, event) do
     send(record.pid, {:sipper, record.ref, event})

@@ -5,6 +5,32 @@ defmodule Sipper.Laws.AccountTest do
   alias Sipper.Account
   alias Sipper.Credential
 
+  laws "OPTIONS admission work" do
+    law(unrelated_probe(valid),
+      ensures: Sipper.Endpoint.probe_response(false, valid) == :ignore,
+      proof: ~LEAN"""
+      simp [«unrelated_probe:ensures/1», Elixir.Sipper.Endpoint.«probe_response/2»]
+      """
+    )
+
+    law(matched_probe(valid),
+      ensures:
+        Sipper.Endpoint.probe_response(true, valid) ==
+          if(valid == true, do: :accept, else: :malformed_response),
+      proof: ~LEAN"""
+      simp [«matched_probe:ensures/1», Elixir.Sipper.Endpoint.«probe_response/2», Erlang.erlang.«==/2», Lynx.Term.true, Lynx.Term.false]
+      <;> split <;> simp_all
+      """
+    )
+
+    law(rejected_probe(error, state),
+      ensures: Account.probe_work({:error, error, state}) == [],
+      proof: ~LEAN"""
+      simp [«rejected_probe:ensures/2», Elixir.Sipper.Account.«probe_work/1»]
+      """
+    )
+  end
+
   # RFC 5954 §4.2. Parsing an address to a tuple is an OTP boundary tested
   # with alternate spellings. For every parsed host and scheme the key must
   # retain that host and distinguish an omitted port from explicit 5060.
