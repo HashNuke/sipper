@@ -1118,18 +1118,29 @@ defmodule Sipper.CallFlow do
 
   @spec submit_invite(t(), keyword()) ::
           submission()
-  defp submit_invite(%{tls_reference: nil} = state, opts) do
-    ready = Keyword.put(opts, :accept_ref, state.stop_ref)
-    gate = Endpoint.queue_invite(state.endpoint, state.uri, ready)
-    await_submission(state, gate)
+  defp submit_invite(state, opts) do
+    transport =
+      case state.candidates do
+        [%{transport: transport} | _] -> transport
+        _ -> if state.tls_reference, do: :tls, else: :udp
+      end
+
+    if Endpoint.reliable_transport?(transport) do
+      prepare_stream(state, opts)
+    else
+      ready = Keyword.put(opts, :accept_ref, state.stop_ref)
+      gate = Endpoint.queue_invite(state.endpoint, state.uri, ready)
+      await_submission(state, gate)
+    end
   end
 
-  defp submit_invite(state, opts) do
+  @spec prepare_stream(t(), keyword()) :: submission()
+  defp prepare_stream(state, opts) do
     ref = Endpoint.prepare_invite(state.endpoint, state.uri, opts)
 
     case await_connection(state, ref) do
       :ready ->
-        ready = Keyword.merge(opts, tls_ready: true, accept_ref: state.stop_ref)
+        ready = Keyword.merge(opts, stream_ready: true, accept_ref: state.stop_ref)
         gate = Endpoint.queue_invite(state.endpoint, state.uri, ready)
         await_submission(state, gate)
 
@@ -1205,7 +1216,7 @@ defmodule Sipper.CallFlow do
   defp fence_write(state, gate) do
     receive do
       {:writing_invite, ^gate, socket, tcp} ->
-        Endpoint.retire_tls(state.endpoint, socket, tcp)
+        Endpoint.retire_stream(state.endpoint, socket, tcp)
     after
       0 -> :ok
     end
@@ -1219,7 +1230,7 @@ defmodule Sipper.CallFlow do
     account = state.monitors.account
 
     receive do
-      {:sipper, ^ref, :tls_ready} ->
+      {:sipper, ^ref, :stream_ready} ->
         :ready
 
       {:sipper, ^ref, {:tls_error, kind}} ->

@@ -55,7 +55,7 @@ defmodule Sipper.Account do
           session_timer: keyword() | atom(),
           bind: %{
             local_contact: binary(),
-            tls_registry: :ets.tid() | nil,
+            stream_tables: %{pid() => :ets.tid() | nil},
             ip: :inet.ip_address(),
             port: :inet.port_number(),
             advertised: {binary(), :inet.port_number()} | nil,
@@ -280,7 +280,10 @@ defmodule Sipper.Account do
             bind:
               config.bind
               |> Map.put(:local_contact, local_contact(endpoint, config.user))
-              |> Map.put(:tls_registry, Endpoint.tls_registry(endpoints[:tls]))
+              |> Map.put(
+                :stream_tables,
+                Map.new(endpoints, fn {_, pid} -> {pid, Endpoint.stream_registry(pid)} end)
+              )
               |> Map.put(
                 :observer_monitor,
                 config.bind.observer && Process.monitor(config.bind.observer)
@@ -1184,12 +1187,14 @@ defmodule Sipper.Account do
 
   @spec finish_drain(t(), [reference()]) :: {:stop, :normal, t()}
   defp finish_drain(state, refs) do
-    if refs != [], do: Endpoint.close_transports(state.bind.tls_registry)
+    if refs != [],
+      do: Enum.each(Map.values(state.bind.stream_tables), &Endpoint.close_transports/1)
+
     Enum.each(state.calls, fn {_, record} -> Process.exit(record.flow, :kill) end)
 
     shutdown =
       Enum.map(state.endpoints, fn {_, endpoint} ->
-        stop_endpoint(endpoint, state.closing.deadline, state.bind.tls_registry)
+        stop_endpoint(endpoint, state.closing.deadline, state.bind.stream_tables[endpoint])
       end)
 
     result =
@@ -1235,7 +1240,10 @@ defmodule Sipper.Account do
       if record.ended_delivered? and reason == :normal do
         state
       else
-        Endpoint.abort_flow_write(state.bind.tls_registry, state.endpoints[:tls], record.flow)
+        Enum.each(state.bind.stream_tables, fn {endpoint, table} ->
+          Endpoint.abort_flow_write(table, endpoint, record.flow)
+        end)
+
         error = Error.new(:ua_down, :invite)
         relay_call_event(state, ref, {:ended, {:failed, error}, {:unconfirmed, error}})
       end
@@ -1457,14 +1465,14 @@ defmodule Sipper.Account do
     end
   end
 
-  defp handle_event(ref, pending, :tls_ready, state) do
+  defp handle_event(ref, pending, :stream_ready, state) do
     # Resume the same attempt, without a second route event or handshake.
     # Account serialization fences an owner DOWN, close or expired deadline.
     attempt = %{
       probe: pending.probe,
       ordinal: pending.ordinal,
       deadline: pending.deadline,
-      tls_ready: true
+      stream_ready: true
     }
 
     candidates = [hd(pending.tried) | pending.candidates]
@@ -1752,7 +1760,11 @@ defmodule Sipper.Account do
     endpoint = Map.get(state.endpoints, candidate.transport, state.endpoint)
 
     request_opts =
-      [options_deadline: attempt.deadline, options_owner: owner, tls_ready: attempt[:tls_ready]] ++
+      [
+        options_deadline: attempt.deadline,
+        options_owner: owner,
+        stream_ready: attempt[:stream_ready]
+      ] ++
         request_options(candidate, uri, opts, state, credentials)
 
     case request_with_credentials(state, endpoint, uri, request_opts, credentials) do

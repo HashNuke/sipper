@@ -797,11 +797,11 @@ defmodule Sipper.Protocol.SecureSipRoutingTest do
     try do
       wait_for(fn ->
         {:messages, messages} = Process.info(endpoint, :messages)
-        Enum.any?(messages, &(elem(&1, 0) in [:tls_handoff, :tls_dialed]))
+        Enum.any?(messages, &(elem(&1, 0) in [:stream_handoff, :stream_dialed]))
       end)
 
       {:messages, messages} = Process.info(endpoint, :messages)
-      assert {:tls_handoff, _, socket} = Enum.find(messages, &(elem(&1, 0) == :tls_handoff))
+      assert {:stream_handoff, _, socket} = Enum.find(messages, &(elem(&1, 0) == :stream_handoff))
       controller = elem(socket, 2)
       monitor = Process.monitor(controller)
       Process.exit(worker, :kill)
@@ -878,8 +878,8 @@ defmodule Sipper.Protocol.SecureSipRoutingTest do
 
   @spec await_dial(pid()) :: pid()
   defp await_dial(endpoint) do
-    wait_for(fn -> map_size(:sys.get_state(endpoint).tls_dials) == 1 end)
-    [dial] = Map.values(:sys.get_state(endpoint).tls_dials)
+    wait_for(fn -> map_size(:sys.get_state(endpoint).stream_dials) == 1 end)
+    [dial] = Map.values(:sys.get_state(endpoint).stream_dials)
     dial.worker
   end
 
