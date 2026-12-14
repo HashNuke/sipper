@@ -39,6 +39,15 @@ defmodule Sipper.Protocol.BindingTLSTest do
   end
 
   for {name, extra, advertised, kind} <- [
+        {:unsafe_registrar, [registrar: "sips:voice.example.test;transport=udp"], nil,
+         :secure_route_required},
+        {:unsafe_proxy, [outbound_proxy: "sips:voice.example.test;transport=udp"], nil,
+         :secure_route_required},
+        {:unsafe_proxy_and_bad_transport,
+         [
+           registrar: "sip:voice.example.test;transport=udp",
+           outbound_proxy: "sips:voice.example.test;transport=udp"
+         ], @advertised, :secure_route_required},
         {:no_contact, [], nil, :invalid_option},
         {:literal, [registrar: "sips:127.0.0.1"], @advertised, :secure_route_required},
         {:downgrade, [aor: "sips:600@voice.example.test", registrar: "sip:voice.example.test"],

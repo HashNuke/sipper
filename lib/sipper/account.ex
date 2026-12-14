@@ -2863,6 +2863,7 @@ defmodule Sipper.Account do
          :ok <- validate_outbound(outbound),
          {:ok, uri} <- parse_registrar(registrar),
          {:ok, opts} <- bind_reference(registrar, opts, state),
+         :ok <- registration_security(uri, state, outbound),
          {:ok, opts} <- registration_identity(state, uri, opts),
          {:ok, destinations} <- registration_hops(state, uri, outbound) do
       if map_size(state.bindings) == 0 do
@@ -2995,11 +2996,15 @@ defmodule Sipper.Account do
   @spec registration_hops(t(), URI.t(), keyword() | nil) ::
           {:ok, registration_routes()} | {:error, Error.t()}
   defp registration_hops(state, uri, outbound) do
-    with :ok <- registration_transport(uri, state, outbound) do
+    with :ok <- validate_route_service(uri, state),
+         :ok <- registration_policy(false, SecureRoute.supports_hop?(uri, state.transport)) do
       case outbound && outbound[:flows] do
         [_ | _] = flows -> registration_edges(state, flows)
         _ -> registrar_destination(state, uri)
       end
+    else
+      :invalid_option -> {:error, Error.new(:invalid_option, :admit)}
+      {:error, _} = failure -> failure
     end
   end
 
@@ -3010,22 +3015,29 @@ defmodule Sipper.Account do
   def registration_policy(false, false), do: :invalid_option
   def registration_policy(false, true), do: :ok
 
-  @spec registration_transport(URI.t(), t(), keyword() | nil) :: :ok | {:error, Error.t()}
-  defp registration_transport(uri, state, outbound) do
+  # RFC 5630 §5.1.1.1. Check every service before Contact and hop selection.
+  @doc false
+  @spec refuse_service?(binary(), transport(), boolean()) :: boolean()
+  def refuse_service?("sips", _, true), do: true
+  def refuse_service?("sips", transport, false), do: transport != :tls
+  def refuse_service?(_, _, _), do: false
+
+  @spec registration_security(URI.t(), t(), keyword() | nil) :: :ok | {:error, Error.t()}
+  defp registration_security(uri, state, outbound) do
     edges = for {_, hop} <- outbound[:flows] || [], do: URI.parse(hop)
-    secure = Enum.any?([uri, state.outbound_proxy | edges], &match?(%URI{scheme: "sips"}, &1))
-    refusal = secure_refusal?(secure, state.transport == :tls)
 
-    policy = registration_policy(refusal, SecureRoute.supports_hop?(uri, state.transport))
+    refusal =
+      Enum.any?([uri, state.outbound_proxy | edges], fn
+        %URI{scheme: scheme} = service ->
+          refuse_service?(scheme, state.transport, uri_param(service, "transport") == "udp")
 
-    with false <- policy == :secure_route_required,
-         :ok <- validate_route_service(uri, state),
-         :ok <- policy do
-      :ok
-    else
-      true -> {:error, Error.new(:secure_route_required, :admit)}
-      :invalid_option -> {:error, Error.new(:invalid_option, :admit)}
-      {:error, _} = failure -> failure
+        _ ->
+          false
+      end)
+
+    case registration_policy(refusal, true) do
+      :ok -> :ok
+      kind -> {:error, Error.new(kind, :admit)}
     end
   end
 
