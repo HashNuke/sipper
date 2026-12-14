@@ -59,6 +59,17 @@ defmodule Sipper.Laws.DelayedAnswerTest do
       """
     )
 
+    law(ack_commit_by_deadline(now, deadline),
+      requires: is_integer(now) and is_integer(deadline),
+      ensures: Sipper.Endpoint.commit_allowed?(now, deadline) == now < deadline,
+      proof: ~LEAN"""
+      simp only [«ack_commit_by_deadline:requires/2», Lynx.Term.true, Lynx.Except.andAlso_eq_true] at requires
+      cases now <;> simp [Erlang.erlang.«is_integer/1», Lynx.Term.true, Lynx.Term.false] at requires
+      cases deadline <;> simp [Erlang.erlang.«is_integer/1», Lynx.Term.true, Lynx.Term.false] at requires
+      simp [«ack_commit_by_deadline:ensures/2», Elixir.Sipper.Endpoint.«commit_allowed?/2», Erlang.erlang.«==/2», Erlang.erlang.«</2»]
+      """
+    )
+
     law(earlier_budget(a, b),
       requires: is_integer(a) and is_integer(b),
       ensures: CallFlow.earlier(a, b) == if(a < b, do: a, else: b),

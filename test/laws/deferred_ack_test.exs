@@ -16,6 +16,16 @@ defmodule Sipper.Laws.DeferredAckTest do
       """
     )
 
+    law(repeated_failure(count),
+      requires: is_integer(count) and count > 0,
+      ensures: Ack.with_duplicate({:pending, count}) == count + 1,
+      proof: ~LEAN"""
+      simp only [«repeated_failure:requires/1», Lynx.Term.true, Lynx.Except.andAlso_eq_true] at requires
+      cases count <;> simp [Erlang.erlang.«is_integer/1», Lynx.Term.true, Lynx.Term.false] at requires
+      simp [«repeated_failure:ensures/1», Elixir.Sipper.Ack.«with_duplicate/1»]
+      """
+    )
+
     law(replay_failed_writes(ack, destination, count),
       requires: is_integer(count) and count > 0,
       ensures: Ack.replay_count({ack, destination}, {:pending, count}) == count,

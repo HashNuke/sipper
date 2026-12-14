@@ -2209,6 +2209,7 @@ defmodule Sipper.Account do
           ring_timeout: Keyword.get(opts, :ring_timeout, :infinity),
           setup_timer: nil,
           ring_timer: nil,
+          limit: nil,
           ring_started?: false
         },
         tls_reference: state.tls_reference,

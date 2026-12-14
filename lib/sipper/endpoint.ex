@@ -1057,17 +1057,22 @@ defmodule Sipper.Endpoint do
   defp route_ack(state, ack, dialog, opts, key) do
     route_target = Dialog.routing(dialog).destination
 
-    case resolve_uri(state, route_target) do
-      {:ok, destination} ->
-        case ensure_transport(state, destination, opts) do
-          {:ok, state} -> send_built_ack(state, destination, ack, dialog, key)
-          {:error, reason} -> {{:error, reason}, state}
-        end
-
-      {:error, reason} ->
-        {{:error, reason}, state}
+    with {:ok, destination} <- resolve_uri(state, route_target),
+         {:ok, state} <- ensure_transport(state, destination, opts) do
+      if commit_allowed?(System.monotonic_time(:millisecond), opts[:commit_before]) do
+        send_built_ack(state, destination, ack, dialog, key)
+      else
+        {{:error, :expired_exchange}, state}
+      end
+    else
+      {:error, reason} -> {{:error, reason}, state}
     end
   end
+
+  @doc false
+  @spec commit_allowed?(integer(), integer() | nil) :: boolean()
+  def commit_allowed?(_, nil), do: true
+  def commit_allowed?(now, deadline), do: now < deadline
 
   @spec send_built_ack(
           t(),
@@ -1563,8 +1568,10 @@ defmodule Sipper.Endpoint do
           acknowledge_offer(state, record, success)
 
         {:replay, ack, destination} ->
-          send_datagram(state, destination, ack)
-          state
+          ack_key = Sipper.Ack.key(response)
+          count = Sipper.Ack.with_duplicate(record.deferred_acks[ack_key])
+          updated = replay_pending(state, record, ack_key, {ack, destination}, count)
+          apply_client_effects(state, key, updated, [])
       end
     end
   end
@@ -1600,8 +1607,7 @@ defmodule Sipper.Endpoint do
         put_in(record.deferred_acks[key], {:pending, count})
 
       {:replay, ack, destination} ->
-        {:pending, owed} = pending || {:pending, 0}
-        replay_pending(state, record, key, {ack, destination}, owed + 1)
+        replay_pending(state, record, key, {ack, destination}, Sipper.Ack.with_duplicate(pending))
     end
   end
 
@@ -1669,7 +1675,7 @@ defmodule Sipper.Endpoint do
   @spec finish_replays(t(), map()) :: map()
   defp finish_replays(
          state,
-         %{managed_dialog?: true, defer_ack: true, tx: %{state: :terminated}} = record
+         %{managed_dialog?: true, tx: %{state: :terminated}} = record
        ) do
     Enum.reduce(Map.keys(record.deferred_acks), record, &finish_replay(state, &2, &1))
   end
@@ -1925,6 +1931,17 @@ defmodule Sipper.Endpoint do
 
   defp run_client_effect(state, record, {:send_ack, ack}) do
     send_datagram(state, record.conn_key || record.destination, ack)
+  end
+
+  defp run_client_effect(
+         _state,
+         %{managed_dialog?: true, tx: %{kind: :client_invite}} = record,
+         {:deliver, %{status: 180} = message}
+       ) do
+    send(
+      record.pid,
+      {:sipper, record.ref, {:ringing, message, System.monotonic_time(:millisecond)}}
+    )
   end
 
   defp run_client_effect(_state, record, {:deliver, message}) do

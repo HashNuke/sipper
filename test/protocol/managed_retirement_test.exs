@@ -9,7 +9,13 @@ defmodule Sipper.Protocol.ManagedRetirementTest do
   setup do
     {:ok, socket} = :gen_udp.open(0, [:binary, active: false, ip: @ip])
     {:ok, port} = :inet.port(socket)
-    {:ok, ua} = Sipper.start_link(account: [aor: "sip:600@127.0.0.1", next_hop: {@ip, port}])
+
+    {:ok, ua} =
+      Sipper.start_link(
+        observer: self(),
+        account: [aor: "sip:600@127.0.0.1", next_hop: {@ip, port}]
+      )
+
     {:ok, call} = Sipper.call(ua, "sip:600@127.0.0.1", offer: "local-offer")
     {:ok, {@ip, source, raw}} = :gen_udp.recv(socket, 0, 1_000)
     invite = Message.parse!(raw, framing: :datagram)
@@ -44,6 +50,36 @@ defmodule Sipper.Protocol.ManagedRetirementTest do
     send(ep, {:timer, key, :m})
     refute Map.has_key?(:sys.get_state(ep).transactions, key)
     :ok
+  end
+
+  for restored <- [true, false] do
+    @restored restored
+    test "local offer losing fork replays twice at M with recovery #{@restored}", ctx do
+      {watch, ep, key} = confirm(ctx)
+      end_winner(ctx)
+      second = success(ctx.peer, ctx.invite, "b")
+      send_packet(ctx.peer, second)
+      {_, raw} = expect_packet(ctx.peer, "ACK", "b")
+      accept_bye(ctx.peer, "b")
+      ack_key = Sipper.Ack.key(second)
+      {msg, _} = cached = :sys.get_state(ep).acks[ack_key]
+      :sys.replace_state(ep, &put_in(&1.acks[ack_key], {msg, {@ip, 0}}))
+      send_packet(ctx.peer, second)
+      send_packet(ctx.peer, second)
+      assert_quiet(ctx.peer)
+      if @restored, do: :sys.replace_state(ep, &put_in(&1.acks[ack_key], cached))
+      expire(ep, key)
+
+      if @restored do
+        assert {_, ^raw} = expect_packet(ctx.peer, "ACK", "b")
+        assert {_, ^raw} = expect_packet(ctx.peer, "ACK", "b")
+      else
+        assert_receive {:sipper_account, _, {:cleanup_failed, _, %{kind: :ack_failed}}}, 500
+      end
+
+      assert_receive {:DOWN, ^watch, _, _, :normal}, 500
+      assert_quiet(ctx.peer)
+    end
   end
 
   test "end before M retains the flow until endpoint M, then retires", ctx do

@@ -97,6 +97,26 @@ defmodule Sipper.Integration.AsteriskDeferredAckTest do
     assert :ok = Sipper.close(c.ua)
   end
 
+  @tag timers: [answer_timeout: 1500]
+  test "600 cannot commit a primary stalled inside the endpoint past cutoff", c do
+    send(c.fallback, {:reserve, c.call, c.exchange})
+    assert_receive {:reserved, {:ok, :reserved}}, 500
+    ep = :sys.get_state(c.ua).endpoint
+    :ok = :sys.suspend(ep)
+
+    try do
+      send(c.responder, {:answer, c.call, c.exchange})
+      Process.sleep(1150)
+    after
+      :sys.resume(ep)
+    end
+
+    assert_receive {:answer_result, {:error, %{kind: :expired_exchange}}}, 500
+    assert_receive {:sipper_call, _, {:ended, :media_failed, {:bye, :confirmed, _}}}, 2000
+    :ok = Sipper.TestInviteTimers.expire_accepted(c.ua)
+    assert :ok = Sipper.close(c.ua)
+  end
+
   @tag separate_owner: true
   test "600 owner death while answering consumes the reserved decline and confirms BYE", c do
     send(c.fallback, {:reserve, c.call, c.exchange})

@@ -81,6 +81,7 @@ defmodule Sipper.CallFlow do
             ring_timeout: pos_integer() | :infinity,
             setup_timer: reference() | nil,
             ring_timer: reference() | nil,
+            limit: {integer(), :setup_timeout | :ring_timeout} | nil,
             ring_started?: boolean()
           }
         }
@@ -120,6 +121,7 @@ defmodule Sipper.CallFlow do
               ring_timeout: :infinity,
               setup_timer: nil,
               ring_timer: nil,
+              limit: nil,
               ring_started?: false
             }
 
@@ -184,8 +186,13 @@ defmodule Sipper.CallFlow do
 
   defp schedule_setup(%{deadlines: %{setup_timeout: timeout}} = state)
        when is_integer(timeout) do
-    timer = Process.send_after(self(), {:call_deadline, :setup}, timeout)
-    %{state | deadlines: %{state.deadlines | setup_timer: timer}}
+    deadline = System.monotonic_time(:millisecond) + timeout
+    timer = Process.send_after(self(), {:call_deadline, :setup}, deadline, abs: true)
+
+    %{
+      state
+      | deadlines: %{state.deadlines | limit: {deadline, :setup_timeout}, setup_timer: timer}
+    }
   end
 
   @impl true
@@ -364,6 +371,16 @@ defmodule Sipper.CallFlow do
           body: bytes
         )
 
+    if Endpoint.commit_allowed?(System.monotonic_time(:millisecond), answer.deadline) do
+      retain_reserve(state, answer, prepared, fits)
+    else
+      {:reply, {:error, Error.new(:expired_exchange, :negotiate)}, state}
+    end
+  end
+
+  @spec retain_reserve(t(), answer_entry(), {binary(), binary()}, boolean()) ::
+          {:reply, result(), t()}
+  defp retain_reserve(state, answer, prepared, fits) do
     case reserve_action(Map.has_key?(answer, :fallback), fits) do
       :too_large ->
         {:reply, {:error, Error.new(:ack_failed, :ack)}, state}
@@ -394,12 +411,19 @@ defmodule Sipper.CallFlow do
   @spec prepared_answer(t(), answer_entry(), {binary(), binary()}, boolean()) ::
           {:reply, result(), t()}
   defp prepared_answer(state, answer, {content_type, bytes}, decline?) do
+    deadline =
+      if answer.mode == :candidate, do: answer.deadline - state.opts[:t1], else: answer.deadline
+
     case Endpoint.ack(state.endpoint, state.invite_ref, answer.response,
+           commit_before: deadline,
            body: bytes,
            content_type: content_type
          ) do
       {:ok, %{dialog: dialog}} ->
         finish_answer(state, answer, {content_type, bytes}, decline?, dialog)
+
+      {:error, :expired_exchange} ->
+        expired_primary(state, answer)
 
       {:error, _reason} ->
         {:reply, {:error, Error.new(:ack_failed, :ack)}, state}
@@ -594,6 +618,11 @@ defmodule Sipper.CallFlow do
   def handle_info({:sipper, ref, :invite_expired}, %{invite_ref: ref} = state)
       when is_reference(ref) do
     {:noreply, arm_retirement(%{state | invite_window: :closed})}
+  end
+
+  def handle_info({:sipper, ref, {:ringing, response, received}}, %{invite_ref: ref} = state) do
+    state = if state.phase == :calling, do: maybe_start_ring(state, received), else: state
+    handle_info({:sipper, ref, {:response, response}}, state)
   end
 
   def handle_info({:sipper, ref, event}, state) do
@@ -989,7 +1018,6 @@ defmodule Sipper.CallFlow do
   @spec handle_provisional(reference(), map(), Message.t(), t()) :: t()
   defp handle_provisional(ref, pending, response, state) do
     state = %{state | seen_provisional?: true}
-    state = maybe_start_ring(state, response)
     leg = Message.to_tag(response)
     state = emit(state, {:progress, leg, response.status})
 
@@ -1050,22 +1078,24 @@ defmodule Sipper.CallFlow do
     end
   end
 
-  @spec maybe_start_ring(t(), Message.t()) :: t()
-  defp maybe_start_ring(%{deadlines: %{ring_started?: true}} = state, _response), do: state
+  @spec maybe_start_ring(t(), integer()) :: t()
+  defp maybe_start_ring(%{deadlines: %{ring_started?: true}} = state, _), do: state
+  defp maybe_start_ring(%{deadlines: %{ring_timeout: :infinity}} = state, _), do: state
 
-  defp maybe_start_ring(%{deadlines: %{ring_timeout: :infinity}} = state, _response), do: state
+  defp maybe_start_ring(state, received) do
+    deadline = received + state.deadlines.ring_timeout
+    timer = Process.send_after(self(), {:call_deadline, :ring}, deadline, abs: true)
 
-  defp maybe_start_ring(state, response) do
-    if response.status == 180 do
-      timer = Process.send_after(self(), {:call_deadline, :ring}, state.deadlines.ring_timeout)
+    limit =
+      case state.deadlines.limit do
+        {setup, _} when setup <= deadline -> state.deadlines.limit
+        _ -> {deadline, :ring_timeout}
+      end
 
-      %{
-        state
-        | deadlines: %{state.deadlines | ring_started?: true, ring_timer: timer}
-      }
-    else
+    %{
       state
-    end
+      | deadlines: %{state.deadlines | limit: limit, ring_started?: true, ring_timer: timer}
+    }
   end
 
   @doc false
@@ -1137,8 +1167,32 @@ defmodule Sipper.CallFlow do
   defp notify_answerer(_pid, _call, _event), do: :ok
 
   @spec handle_invite_success(reference(), Message.t(), invite_ack(), t()) :: t()
-  defp handle_invite_success(ref, response, {:deferred, received}, %{offer: :delayed} = state),
-    do: deferred_offer(ref, response, received, state)
+  defp handle_invite_success(
+         ref,
+         response,
+         {:deferred, received} = receipt,
+         %{offer: :delayed} = state
+       ) do
+    now = System.monotonic_time(:millisecond)
+
+    case state.deadlines.limit do
+      {deadline, cause} when deadline <= now and state.phase == :answering ->
+        late_success(end_answer(state, cause), ref, response, receipt)
+
+      {deadline, cause} when deadline <= now ->
+        state = state |> cancel_deadlines() |> emit_ending(cause) |> drop_pending(ref)
+
+        cancelled_success(
+          %{state | phase: :ending, cancel_cause: cause},
+          response,
+          receipt,
+          cause
+        )
+
+      _ ->
+        deferred_offer(ref, response, received, state)
+    end
+  end
 
   defp handle_invite_success(ref, response, ack, state) do
     case ack do
@@ -1941,7 +1995,7 @@ defmodule Sipper.CallFlow do
   defp cancel_deadlines(state) do
     if state.deadlines.setup_timer, do: Process.cancel_timer(state.deadlines.setup_timer)
     if state.deadlines.ring_timer, do: Process.cancel_timer(state.deadlines.ring_timer)
-    %{state | deadlines: %{state.deadlines | setup_timer: nil, ring_timer: nil}}
+    %{state | deadlines: %{state.deadlines | limit: nil, setup_timer: nil, ring_timer: nil}}
   end
 
   # RFC 3261 §13.2.2.4. New forks remain possible through the initial
@@ -1989,15 +2043,9 @@ defmodule Sipper.CallFlow do
     limit = earlier(31_500, 63 * state.opts[:t1])
     bound = received + earlier(limit, Keyword.get(state.opts, :answer_timeout, @answer_timeout))
 
-    if mode == :candidate do
-      now = System.monotonic_time(:millisecond)
-
-      Enum.reduce([state.deadlines.setup_timer, state.deadlines.ring_timer], bound, fn
-        nil, acc -> acc
-        timer, acc -> earlier(acc, now + (Process.read_timer(timer) || 0))
-      end)
-    else
-      bound
+    case {mode, state.deadlines.limit} do
+      {:candidate, {deadline, _}} -> earlier(bound, deadline)
+      _ -> bound
     end
   end
 

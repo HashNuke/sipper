@@ -24,6 +24,11 @@ defmodule Sipper.Ack do
   def fresh_allowed?(true, nil), do: false
   def fresh_allowed?(_, _), do: true
 
+  @doc false
+  @spec with_duplicate(pending()) :: pos_integer()
+  def with_duplicate(nil), do: 1
+  def with_duplicate({:pending, count}), do: count + 1
+
   # A cached decision may still owe wire writes after a transport error.
   @doc false
   @spec replay_count(Sipper.AckFields.cached(), pending()) :: non_neg_integer()

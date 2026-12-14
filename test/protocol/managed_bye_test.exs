@@ -443,6 +443,71 @@ defmodule Sipper.Protocol.ManagedByeTest do
     respond(c, bye(c), 200)
   end
 
+  for kind <- [:ring_timeout, :setup_timeout] do
+    @kind kind
+    @tag timers: [{kind, 350}]
+    test "a 200 queued beyond #{@kind} goes directly to the private fallback", %{peer: c} do
+      ep = :sys.get_state(c.ua).endpoint
+      :ok = :sys.suspend(c.call.flow)
+
+      try do
+        if @kind == :ring_timeout do
+          progress =
+            Message.response(c.inv, 180, "Ringing")
+            |> Message.put_first("To", Message.get(c.inv, "To") <> ";tag=a")
+
+          :ok = :gen_udp.send(c.s, @ip, c.src, Message.encode(progress))
+        end
+
+        success(c, "a", "offer")
+        assert_receipt(ep, {Message.top_via_branch(c.inv), "INVITE"}, 50)
+        Process.sleep(440)
+      after
+        :sys.resume(c.call.flow)
+      end
+
+      assert_receive {_, {:sipper_fallback, _, {:decline_needed, "a", x, _, deadline}}}, 500
+      assert deadline - System.monotonic_time(:millisecond) > 350
+      assert {:ok, :declined} = reply(c, c.f, x, {:decline, "private"})
+      assert {"ACK", "private"} = wire(c, 300)
+      respond(c, bye(c), 200)
+      assert_receive {:sipper_call, _, {:ended, @kind, {:bye, :confirmed, _}}}, 500
+      refute_received {_, {:sipper_call, _, {:offer, _, _, _, _, _}}}
+    end
+  end
+
+  for actor <- [:primary, :fallback] do
+    @actor actor
+    @tag timers: [answer_timeout: 850]
+    test "endpoint stalled past expiry cannot commit #{@actor}", %{peer: c} do
+      x = offer(c)
+      ep = :sys.get_state(c.ua).endpoint
+
+      if @actor == :primary,
+        do: assert({:ok, :reserved} = reply(c, c.f, x, {:decline, "reserve"}))
+
+      :ok = :sys.suspend(ep)
+
+      try do
+        if @actor == :primary do
+          send(c.r, {:reply, c.ua, c.call, x, "accept"})
+        else
+          send(c.f, {:reply, c.ua, c.call, x, {:decline, "late"}})
+        end
+
+        Process.sleep(950)
+      after
+        :sys.resume(ep)
+      end
+
+      assert_receive {:out, {:error, %{kind: :expired_exchange}}}, 500
+      expected = if @actor == :primary, do: "reserve", else: ""
+      assert {"ACK", ^expected} = wire(c, 500)
+      respond(c, bye(c), 200)
+      refute_receive {:sipper_call, _, {:connected, _}}, 100
+    end
+  end
+
   @tag auth: true
   test "old Timer D preserves the challenged retry's early sequence", %{peer: c} do
     key = {Message.top_via_branch(c.inv), "INVITE"}
