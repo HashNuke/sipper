@@ -54,6 +54,7 @@ defmodule Sipper.Protocol.RegistrationServiceRoutesTest do
     assert Message.get_all(req, "Route") == routes
     refute Message.get(req, "Path")
     assert "outbound" in Message.get_all(req, "Supported")
+    assert "path" in Message.get_all(req, "Supported")
     :ok = :gen_udp.send(ctx.s, @ip, port, Message.encode(Message.response(req, 200, "OK")))
     assert_receive {:sipper_options, ^p, {:ok, 200}}, 500
     port
@@ -112,6 +113,7 @@ defmodule Sipper.Protocol.RegistrationServiceRoutesTest do
   end
 
   for invalid <- [
+        "<sip:one.test;lr;method=INVITE>",
         "<sip:one.test>",
         "<sips:one.test;lr>",
         "<sip:one.test;lr;transport=tcp>",

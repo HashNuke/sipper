@@ -7,6 +7,20 @@ defmodule Sipper.Laws.OutboundTest do
   # Input domain: integer reg-ids and flow generations. Expected result: only
   # 1..2^31-1 are valid, and only the matching generation applies a disconnect.
   laws "outbound flow decisions" do
+    law(secure_preload(scheme),
+      ensures: Outbound.route_scheme(true, scheme) == "sips",
+      proof: ~LEAN"""
+      simp [«secure_preload:ensures/1», Elixir.Sipper.Outbound.«route_scheme/2»]
+      """
+    )
+
+    law(preserve_preload(scheme),
+      ensures: Outbound.route_scheme(false, scheme) === scheme,
+      proof: ~LEAN"""
+      simp [«preserve_preload:ensures/1», Elixir.Sipper.Outbound.«route_scheme/2», Erlang.erlang.«=:=/2»]
+      """
+    )
+
     law(retransmit_on_original_socket(live),
       ensures: Outbound.write?(:retransmit, live, true) == true,
       proof: ~LEAN"""

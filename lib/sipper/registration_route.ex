@@ -31,18 +31,38 @@ defmodule Sipper.RegistrationRoute do
     with true <- Address.route_entry?(entry),
          %Address{uri: %URI{} = uri} <- Address.parse(entry),
          true <- Credential.strict_host?(uri.host) and SecureRoute.supports_hop?(uri, transport),
-         true <- uri.scheme == "sips" == (transport == :tls) do
+         true <- uri.scheme == "sip" or transport == :tls do
       names = Enum.map(uri.params, fn {name, _} -> Message.ascii_downcase(name) end)
-      "lr" in names and "ttl" not in names and not Enum.any?(names, &String.contains?(&1, "%"))
+
+      "lr" in names and "method" not in names and "ttl" not in names and
+        not Enum.any?(names, &String.contains?(&1, "%"))
     else
       _ -> false
     end
   end
 
-  @spec initial_headers(t() | nil, boolean()) :: [{binary(), binary()}]
-  def initial_headers(_, false), do: []
-  def initial_headers(nil, true), do: [{"Supported", "outbound"}]
-  def initial_headers(route, true), do: [{"Supported", "outbound"} | route.headers]
+  @spec initial_headers(t() | nil, boolean(), binary()) :: [{binary(), binary()}]
+  def initial_headers(_, false, _), do: []
+
+  def initial_headers(route, true, target) do
+    supported = [{"Supported", "outbound"}, {"Supported", "path"}]
+    secure = match?(%URI{scheme: "sips"}, URI.parse(target))
+    rows = if route, do: route.headers, else: []
+
+    supported ++
+      Enum.map(rows, fn {name, row} ->
+        {name, row |> Address.split_list() |> Enum.map_join(",", &convert(&1, secure))}
+      end)
+  end
+
+  # Only the scheme inside name-addr changes. Keep quoted display names,
+  # URI parameters and header parameters byte-for-byte.
+  @spec convert(binary(), boolean()) :: binary()
+  defp convert(entry, secure) do
+    {display, uri, suffix} = Address.angle_brackets(entry)
+    [scheme, rest] = :binary.split(uri, ":")
+    display <> "<" <> Outbound.route_scheme(secure, scheme) <> ":" <> rest <> ">" <> suffix
+  end
 
   @spec live?(t()) :: boolean()
   def live?(route) do

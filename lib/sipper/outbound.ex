@@ -31,6 +31,11 @@ defmodule Sipper.Outbound do
   def write?(:retransmit, _, true), do: true
   def write?(:new, live, true), do: live
 
+  # RFC 5630 §5.1.1. The Request-URI determines route conversion.
+  @spec route_scheme(boolean(), binary()) :: binary()
+  def route_scheme(true, _), do: "sips"
+  def route_scheme(false, scheme), do: scheme
+
   @max_reg_id 2_147_483_647
   @default_max_time 1_800
   @default_all_failed_base 30

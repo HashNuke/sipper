@@ -99,7 +99,8 @@ defmodule Sipper.Protocol.OutboundStreamTest do
     assert :ok = Sipper.close(ua)
   end
 
-  test "TLS ping and fragmented pong use the verified registration channel" do
+  @spec tls_edge() :: {pid(), Sipper.Binding.t(), :ssl.sslsocket(), binary()}
+  defp tls_edge do
     dir = Path.join(System.tmp_dir!(), "sipper-stream-#{System.unique_integer([:positive])}")
     on_exit(fn -> File.rm_rf!(dir) end)
     host = "voice.example.test"
@@ -130,6 +131,35 @@ defmodule Sipper.Protocol.OutboundStreamTest do
     {:ok, b} = Sipper.register(ua)
     {:ok, s} = :ssl.transport_accept(l, 2000)
     {:ok, s} = :ssl.handshake(s, 2000)
+    {ua, b, s, host}
+  end
+
+  for scheme <- ["sip", "sips"] do
+    @tag service_tls: true, scheme: scheme
+    test "preserve compatible Service-Route rows on TLS for #{scheme}", %{scheme: scheme} do
+      {ua, b, s, host} = tls_edge()
+      {:ok, register} = :ssl.recv(s, 0, 1500)
+      fields = register |> String.split("\r\n") |> copy_fields()
+      route = ~s("<sip:label>" <sip:one.test;lr>;x=1, <sips:two.test;lr>)
+
+      :ok =
+        :ssl.send(s, [
+          "SIP/2.0 200 OK\r\n",
+          Enum.join(fields, "\r\n"),
+          "\r\nRequire: outbound\r\nService-Route: ",
+          route,
+          "\r\nContent-Length: 0\r\n\r\n"
+        ])
+
+      assert_receive {:sipper_registration, ^b, {:registered, _}}, 500
+      assert {:ok, _} = Sipper.options(ua, "#{scheme}:peer@#{host}")
+      assert {:ok, <<"OPTIONS ", _::binary>> = raw} = :ssl.recv(s, 0, 1000)
+      assert raw =~ ~s(Route: "<sip:label>" <#{scheme}:one.test;lr>;x=1, <sips:two.test;lr>)
+    end
+  end
+
+  test "TLS ping and fragmented pong use the verified registration channel" do
+    {_, b, s, _} = tls_edge()
     grant({:ssl, s}, "1")
     assert_receive {:sipper_registration, ^b, {:flow, 1, g, :up}}, 500
     assert {:ok, "\r\n\r\n"} = :ssl.recv(s, 4, 1500)

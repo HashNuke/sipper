@@ -1585,7 +1585,7 @@ defmodule Sipper.CallFlow do
         reliable_policy: state.reliable,
         managed_dialog: true,
         headers:
-          Sipper.RegistrationRoute.initial_headers(route, enabled) ++
+          Sipper.RegistrationRoute.initial_headers(route, enabled, state.uri) ++
             reliable_headers(state) ++
             Sipper.SessionTimer.initial(state.session_timer, state.discovery.min_retry)
       ] ++ extra ++ invite_identity(state)

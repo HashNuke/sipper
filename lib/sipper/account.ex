@@ -2017,7 +2017,7 @@ defmodule Sipper.Account do
     request_opts =
       [
         registered_route: route,
-        headers: Sipper.RegistrationRoute.initial_headers(route, not is_nil(state.outbound)),
+        headers: Sipper.RegistrationRoute.initial_headers(route, not is_nil(state.outbound), uri),
         options_deadline: attempt.deadline,
         options_owner: owner,
         stream_ready: attempt[:stream_ready]
