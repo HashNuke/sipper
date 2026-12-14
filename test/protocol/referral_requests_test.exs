@@ -89,4 +89,43 @@ defmodule Sipper.Protocol.ReferralRequestsTest do
       refute Referral.matches?(Message.put(good, "Event", event), 1)
     end
   end
+
+  for value <- ["Refer;id=1", "REFER"] do
+    @tag event: value
+    test "package matching preserves #{value} case", ctx do
+      msg = notification("terminated", "SIP/2.0 200 OK\r\n")
+      refute Referral.matches?(Message.put(msg, "Event", ctx.event), 1)
+    end
+  end
+
+  for {name, bytes} <- [
+        second: "OK\r\nSIP/2.0 486 Busy\r\n",
+        partial: "OK\r\nX-Note: incomplete",
+        call_id: "OK\r\nCall-ID: this is invalid\r\n",
+        body: "OK\r\n\r\nundeclared",
+        size: "OK\r\nContent-Type: text/plain\r\nContent-Length: 1\r\n\r\nxx",
+        via: "OK\r\nVia: SIP/2.0/UDP ;branch=z9hG4bK29342a\r\n",
+        tags: "OK\r\nFrom: <sip:a@example.test>;tag=a;tag=b\r\n",
+        empty: "OK\r\nTo: <>;tag=a\r\n",
+        reason: <<255, 13, 10>>,
+        escape: "%GZ\r\n"
+      ] do
+    @tag invalid_fragment: bytes
+    test "reject invalid fragment #{name}", ctx do
+      msg = notification("terminated", "SIP/2.0 200 " <> ctx.invalid_fragment)
+      assert Referral.evidence(msg) == :invalid_notify
+    end
+  end
+
+  @tag :valid_fragment
+  test "accept case-insensitive SIP version, optional headers and declared binary bodies" do
+    for extra <- [
+          "",
+          "Call-ID: value@host\r\nX-Note: hi\r\n more\r\n",
+          "Content-Type: application/octet-stream\r\nContent-Length: 2\r\n\r\n" <> <<255, 0>>
+        ] do
+      msg = notification("terminated", "sip/2.0 200 OK%20yes\r\n" <> extra)
+      assert Referral.evidence(msg) == {:ok, :terminated, 200, nil}
+    end
+  end
 end

@@ -37,7 +37,7 @@ defmodule Sipper.Referral do
           {normalize(key), List.first(Enum.map(rest, &Message.trim_ows/1))}
         end
 
-      {normalize(token), params}
+      {Message.trim_ows(token), params}
     else
       :error
     end
@@ -52,10 +52,10 @@ defmodule Sipper.Referral do
     with [state] <- Message.get_all(request, "Subscription-State"),
          {token, fields} <- parameters(state),
          true <- Enum.all?(fields, &valid_field?/1),
-         {kind, seconds} <- subscription({token, fields}),
+         {kind, seconds} <- subscription({normalize(token), fields}),
          [mime] <- Message.get_all(request, "Content-Type"),
          true <- sipfrag?(mime),
-         status when is_integer(status) <- status(request.body),
+         status when is_integer(status) <- Sipper.Sipfrag.status(request.body),
          true <- outcome(kind, status) != :invalid_notify do
       {:ok, kind, status, seconds}
     else
@@ -68,7 +68,7 @@ defmodule Sipper.Referral do
   defp sipfrag?(mime) do
     with true <- CallContentType.valid?(mime),
          {type, params} <- parameters(mime),
-         true <- Regex.match?(~r/\Amessage[ \t]*\/[ \t]*sipfrag\z/, type) do
+         true <- Regex.match?(~r/\Amessage[ \t]*\/[ \t]*sipfrag\z/i, type) do
       Enum.all?(params, fn
         {"version", value} -> value in ["2.0", ~s("2.0")]
         _ -> true
@@ -99,14 +99,4 @@ defmodule Sipper.Referral do
   end
 
   defp subscription(_), do: :error
-
-  @spec status(binary()) :: 100..699 | nil
-  defp status(body) when byte_size(body) <= 4096 do
-    case Regex.run(~r/\ASIP\/2\.0 ([1-6][0-9]{2}) [^\x00-\x08\x0A-\x1F\x7F]*\r\n/, body) do
-      [_, digits] -> String.to_integer(digits)
-      _ -> nil
-    end
-  end
-
-  defp status(_), do: nil
 end
