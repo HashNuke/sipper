@@ -152,7 +152,7 @@ defmodule Sipper.BindingFlow do
         uri: uri,
         destination: Map.fetch!(state.destinations, id),
         call_id: "#{unique_id()}@#{host(state.aor)}",
-        cseq: 1,
+        cseq: 0,
         state: :new,
         expires_at: nil,
         grant: nil,
@@ -168,7 +168,7 @@ defmodule Sipper.BindingFlow do
             uri: state.registrar,
             destination: Map.fetch!(state.destinations, 1),
             call_id: "#{unique_id()}@#{host(state.aor)}",
-            cseq: 1,
+            cseq: 0,
             state: :new,
             expires_at: nil,
             grant: nil,
@@ -199,15 +199,15 @@ defmodule Sipper.BindingFlow do
 
   @spec refresh_flow(t(), flow()) :: t()
   defp refresh_flow(state, flow) do
-    case send_register(state, %{flow | cseq: flow.cseq + 1}, state.expires) do
+    case send_register(state, flow, state.expires) do
       {:ok, state, _ref} -> state
       {:error, error, state} -> mark_failed(state, flow, error)
     end
   end
 
-  @spec send_register(t(), flow(), non_neg_integer()) ::
+  @spec send_register(t(), flow(), non_neg_integer(), 0..2) ::
           {:ok, t(), reference()} | {:error, Error.t(), t()}
-  defp send_register(state, flow, expires) do
+  defp send_register(state, flow, expires, retries \\ 0) do
     contact = contact(state)
     identity = if state.outbound, do: {state.outbound[:instance], flow.id}
     headers = supported_headers(state) ++ [{"Expires", Integer.to_string(expires)}]
@@ -218,7 +218,8 @@ defmodule Sipper.BindingFlow do
         from_uri: state.aor,
         to_uri: state.aor,
         call_id: flow.call_id,
-        cseq: flow.cseq,
+        cseq: flow.cseq + 1,
+        notify_request: true,
         user: state.user,
         credentials: state.credentials,
         auth_profile: state.auth_profile,
@@ -236,7 +237,8 @@ defmodule Sipper.BindingFlow do
           expires: expires,
           contact: contact,
           identity: identity,
-          sent_at: now()
+          sent_at: nil,
+          retries: retries
         }
 
         {:ok, %{state | pending: Map.put(state.pending, ref, pending)}, ref}
@@ -261,6 +263,12 @@ defmodule Sipper.BindingFlow do
   end
 
   @spec handle_event(reference(), map(), term(), t()) :: t()
+  defp handle_event(ref, pending, {:register_sent, seq, sent}, state) do
+    flow = Enum.find(state.flows, &(&1.id == pending.flow_id))
+    state = put_in(state.pending[ref].sent_at, sent)
+    %{state | flows: replace_flow(state.flows, %{flow | cseq: seq})}
+  end
+
   defp handle_event(ref, pending, {:response, response}, state) do
     if RegistrationPolicy.provisional?(response.status) do
       state
@@ -289,8 +297,15 @@ defmodule Sipper.BindingFlow do
       response.status in 200..299 ->
         handle_success(state, flow, response, pending)
 
+      pending.expires == 0 ->
+        emit(
+          state,
+          {:ended,
+           {:removal_unconfirmed, Error.new(:sip_final, :remove, status: response.status)}}
+        )
+
       response.status == 423 ->
-        retry_min_expires(state, flow, response)
+        retry_min_expires(state, flow, response, pending)
 
       response.status == 439 and state.outbound != nil and state.outbound[:mode] == :required ->
         emit(state, {:ended, {:failed, Error.new(:outbound_required, :register, status: 439)}})
@@ -321,7 +336,7 @@ defmodule Sipper.BindingFlow do
         flow = %{
           flow
           | state: :registered,
-            expires_at: now() + expires * 1_000,
+            expires_at: pending.sent_at + expires * 1_000,
             grant: expires,
             failures: 0,
             generation: make_ref()
@@ -342,26 +357,19 @@ defmodule Sipper.BindingFlow do
     state
   end
 
-  @spec retry_min_expires(t(), flow() | nil, Message.t()) :: t()
-  defp retry_min_expires(state, nil, _response), do: state
+  @spec retry_min_expires(t(), flow(), Message.t(), map()) :: t()
+  defp retry_min_expires(state, flow, response, pending) do
+    minimum = BindingGrant.seconds(Message.get_all(response, "Min-Expires"))
 
-  defp retry_min_expires(state, flow, response) do
-    case min_expires(response) do
-      nil ->
-        emit(state, {:ended, {:failed, Error.new(:invalid_expiry, :register, status: 423)}})
-        state
-
-      minimum when flow.failures < 2 ->
-        flow = %{flow | failures: flow.failures + 1, cseq: flow.cseq + 1}
-
-        case send_register(state, flow, max(minimum, state.expires)) do
-          {:ok, state, _ref} -> %{state | flows: replace_flow(state.flows, flow)}
+    case RegistrationPolicy.retry(pending.expires, minimum, pending.retries) do
+      {:retry, expires} ->
+        case send_register(state, flow, expires, pending.retries + 1) do
+          {:ok, state, _} -> state
           {:error, error, state} -> mark_failed(state, flow, error)
         end
 
-      _minimum ->
-        emit(state, {:ended, {:failed, Error.new(:invalid_expiry, :register, status: 423)}})
-        state
+      :error ->
+        mark_failed(state, flow, Error.new(:invalid_expiry, :register, status: 423))
     end
   end
 
@@ -410,21 +418,6 @@ defmodule Sipper.BindingFlow do
     }
   end
 
-  @spec min_expires(Message.t()) :: pos_integer() | nil
-  defp min_expires(response) do
-    response |> Message.get("Min-Expires") |> parse_positive()
-  end
-
-  @spec parse_positive(binary() | nil) :: pos_integer() | nil
-  defp parse_positive(nil), do: nil
-
-  defp parse_positive(value) do
-    case Integer.parse(String.trim(value)) do
-      {number, ""} when number > 0 -> number
-      _other -> nil
-    end
-  end
-
   @spec replace_flow([flow()], flow()) :: [flow()]
   defp replace_flow(flows, flow) do
     Enum.map(flows, fn existing -> if existing.id == flow.id, do: flow, else: existing end)
@@ -438,9 +431,6 @@ defmodule Sipper.BindingFlow do
 
   @spec drop_pending(t(), reference()) :: t()
   defp drop_pending(state, ref), do: %{state | pending: Map.delete(state.pending, ref)}
-
-  @spec now() :: integer()
-  defp now, do: System.monotonic_time(:millisecond)
 
   @spec unique_id() :: binary()
   defp unique_id, do: Base.encode16(:crypto.strong_rand_bytes(8), case: :lower)

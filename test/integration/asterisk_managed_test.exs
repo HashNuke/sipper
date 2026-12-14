@@ -514,6 +514,35 @@ defmodule Sipper.Integration.AsteriskManagedTest do
     :ok = Sipper.close(ua)
   end
 
+  test "managed REGISTER advances through authenticated refresh and targeted removal" do
+    env = env()
+    {:ok, ua} = Sipper.start_link(account: account(env))
+    {:ok, b} = Sipper.register(ua)
+    assert_receive {:sipper_registration, ^b, {:registered, initial}}, 5000
+    :ok = Sipper.refresh(b)
+    assert_receive {:sipper_registration, ^b, refresh}, 5000
+    :ok = Sipper.unregister(b)
+    assert_receive {:sipper_registration, ^b, {:ended, removal}}, 5000
+    endpoint = :sys.get_state(ua).endpoint
+
+    requests =
+      for {_, %{request: %{method: "REGISTER"} = req}} <- :sys.get_state(endpoint).transactions do
+        {seq, _} = Sipper.Message.cseq(req)
+
+        {seq, Sipper.Message.call_id(req), Sipper.Message.top_via_branch(req),
+         Sipper.Message.get(req, "Contact")}
+      end
+
+    assert :ok = Sipper.close(ua)
+    assert Enum.sort(Enum.map(requests, &elem(&1, 0))) == Enum.to_list(1..6)
+    assert length(Enum.uniq_by(requests, &elem(&1, 1))) == 1
+    assert length(Enum.uniq_by(requests, &elem(&1, 2))) == 6
+    assert length(Enum.uniq_by(requests, &elem(&1, 3))) == 1
+    assert {:refreshed, info} = refresh
+    assert info.generation == initial.generation + 1
+    assert removal == :removed
+  end
+
   test "managed registration grants and removes a contact" do
     env = env()
     {:ok, ua} = Sipper.start_link(account: account(env))

@@ -1933,7 +1933,7 @@ defmodule Sipper.Endpoint do
          Sipper.Call.may_send?(opts[:accept_ref], :accept) and
          current_acceptance?(state, opts[:accepting_invite]) and
          claim_write(opts[:write_gate], Map.put(record, :write_guard, opts[:write_guard]), state) do
-      case write_request(state, record, message, socket) do
+      case write_new_request(state, record, message, socket) do
         {:error, _} when message.method == "PRACK" and record.notify_request? ->
           {:error, :prack_write}
 
@@ -1964,6 +1964,8 @@ defmodule Sipper.Endpoint do
   defp probe_active?(ref), do: :atomics.get(ref, 1) == 0
 
   @spec notify_retry(pid(), reference(), Message.t()) :: :ok
+  defp notify_retry(_, _, %{method: "REGISTER"}), do: :ok
+
   defp notify_retry(pid, ref, %{method: "BYE"}) do
     send(pid, {:bye_retried, ref})
     :ok
@@ -2034,6 +2036,27 @@ defmodule Sipper.Endpoint do
 
   # Recheck at the write boundary after queueing, connection setup or
   # signing. Timer E and Digest retries must use the original cutoff too.
+  # RFC 3261 §10.2. Report committed initial and authenticated sends
+  # without copying their Authorization fields or advancing on retransmission.
+  @spec write_new_request(t(), map(), Message.t(), port() | nil) :: :ok | {:error, term()}
+  defp write_new_request(
+         state,
+         %{notify_request?: true} = record,
+         %{method: "REGISTER"} = message,
+         socket
+       ) do
+    sent = System.monotonic_time(:millisecond)
+
+    with :ok <- write_request(state, record, message, socket) do
+      {seq, _} = Message.cseq(message)
+      send(record.pid, {:sipper, record.ref, {:register_sent, seq, sent}})
+      :ok
+    end
+  end
+
+  defp write_new_request(state, record, message, socket),
+    do: write_request(state, record, message, socket)
+
   @spec write_request(t(), map(), Message.t(), port() | nil) :: :ok | {:error, term()}
   defp write_request(state, record, message, socket) do
     with :ok <- check_write(record.options_deadline),
@@ -2871,7 +2894,7 @@ defmodule Sipper.Endpoint do
     with :ok <- acknowledge_challenge(state, record, effects),
          true <- Sipper.Call.may_send?(record[:stop_ref], :retry),
          deadline = retry_deadline(record.auth),
-         result = write_request(state, %{record | options_deadline: deadline}, request, nil),
+         result = write_new_request(state, %{record | options_deadline: deadline}, request, nil),
          false <- result == {:error, :options_deadline} do
       retry_result(result)
     else

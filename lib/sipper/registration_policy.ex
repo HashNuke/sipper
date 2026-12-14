@@ -43,6 +43,16 @@ defmodule Sipper.RegistrationPolicy do
   def binding_expiry(global_expires, nil), do: global_expires
   def binding_expiry(_global_expires, contact_expires), do: contact_expires
 
+  @doc false
+  @spec retry(non_neg_integer(), integer() | nil | :invalid_expiry, 0..2) ::
+          {:retry, pos_integer()} | :error
+  def retry(_, _, 2), do: :error
+
+  def retry(current, minimum, _) when is_integer(minimum) and minimum <= 4_294_967_295,
+    do: next_expiry(current, minimum, current)
+
+  def retry(_, _, _), do: :error
+
   @doc "Registration lifecycle state after a final 200."
   @spec state(integer()) :: :active | :inactive
   def state(0), do: :inactive
