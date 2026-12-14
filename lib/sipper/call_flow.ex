@@ -1596,6 +1596,9 @@ defmodule Sipper.CallFlow do
     routes = retry_routes(result, state.discovery.candidates)
 
     case routes do
+      :reselect ->
+        select_route(state, state.discovery.candidates, deadline)
+
       [] ->
         invite_result(state, result, deadline)
 
@@ -1607,11 +1610,11 @@ defmodule Sipper.CallFlow do
     end
   end
 
-  @spec retry_routes(submission(), [map()]) :: [map()]
+  @spec retry_routes(submission(), [map()]) :: [map()] | :reselect
   # An unsent request has no transaction identity to retire. Recheck the
   # same candidate against the current registration within the setup budget.
-  defp retry_routes({:error, :flow_lost}, routes), do: routes
-  defp retry_routes({:error, {:dial, :flow_lost}}, routes), do: routes
+  defp retry_routes({:error, :flow_lost}, _), do: :reselect
+  defp retry_routes({:error, {:dial, :flow_lost}}, _), do: :reselect
   defp retry_routes(_, []), do: []
 
   defp retry_routes({:error, :limit}, [_ | rest]),

@@ -495,4 +495,57 @@ defmodule Sipper.Protocol.RegistrationServiceRoutesTest do
     refute Sipper.RegistrationRoute.live?(snapshot)
     assert ^port = probe(ctx, rows)
   end
+
+  @tag :suppression
+  test "an unwritten INVITE reports suppression when renewal forces reselection", ctx do
+    {port, reg} = receive_request(ctx, "REGISTER")
+    {:ok, probe} = Sipper.options(ctx.ua, ctx.target)
+    {ordinary, options} = receive_request(ctx, "OPTIONS")
+    b = ctx.b
+
+    grant_request = fn request ->
+      headers = [
+        {"Contact", Message.get(request, "Contact")},
+        {"Expires", "120"},
+        {"Require", "outbound"}
+      ]
+
+      :ok =
+        :gen_udp.send(
+          ctx.s,
+          @ip,
+          port,
+          Message.encode(Message.response(request, 200, "OK", headers))
+        )
+    end
+
+    grant_request.(reg)
+    assert_receive {:sipper_registration, ^b, {:registered, _}}, 500
+    renew(ctx)
+    {^port, req} = receive_request(ctx, "REGISTER")
+    [f] = :sys.get_state(b.flow).flows
+    :sys.suspend(b.flow)
+
+    call =
+      try do
+        grant_request.(req)
+        await_queued(b.flow, :response, 100)
+        :sys.suspend(f.endpoint)
+        {:ok, call} = Sipper.call(ctx.ua, ctx.target, offer: "local")
+        await_queued(f.endpoint, :queue_invite, 100)
+        :sys.resume(b.flow)
+        assert_receive {:sipper_registration, ^b, {:refreshed, _}}, 500
+        busy = Message.response(options, 503, "Busy", [{"Retry-After", "60"}])
+        :ok = :gen_udp.send(ctx.s, @ip, ordinary, Message.encode(busy))
+        assert_receive {:sipper_options, ^probe, {:error, %{status: 503}}}, 500
+        call
+      after
+        :sys.resume(b.flow)
+        :sys.resume(f.endpoint)
+      end
+
+    assert_receive {:sipper_call, ^call,
+                    {:ended, {:failed, %{kind: :no_route, retry_after: 60}}, :no_request}},
+                   500
+  end
 end
