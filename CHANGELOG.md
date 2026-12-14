@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- Opt in to incoming INVITEs from one pinned loopback UDP peer. Ring or decline
+  invitations with bounded dispatch, expiry and cancellation.
+
 ## 0.1.0 - 2026-12-14
 
 ### Added

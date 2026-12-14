@@ -781,26 +781,31 @@ defmodule Sipper.Message do
   end
 
   @doc "Parses the top Via value into its transport, host, port and parameters."
+  # RFC 3261 §§20.42 and 25.1. SLASH and COLON permit surrounding
+  # whitespace. Only an absent port has the default value.
+  @via ~r{\ASIP[ \t]*/[ \t]*2\.0[ \t]*/[ \t]*([^ \t/]+)[ \t]+(\[[^\] \t]+\]|[^: \t\[\]]+)(?:[ \t]*:[ \t]*([0-9]+))?[ \t]*\z}i
   @spec parse_via(binary()) :: map() | nil
   def parse_via(value) do
     {main, params} = parameters(value)
 
-    case String.split(main, ~r/[ \t]+/, parts: 2) do
-      ["SIP/2.0" <> "/" <> transport, sent_by] ->
-        {host, port} = split_host_port(sent_by, 5060)
-
-        %{
-          transport: String.upcase(transport),
-          host: host,
-          port: port,
-          sent_by: sent_by,
-          params: Map.new(params, fn {name, value} -> {String.downcase(name), value} end)
-        }
-
-      _ ->
-        nil
+    with [transport, host | suffix] <- Regex.run(@via, main, capture: :all_but_first),
+         port when is_integer(port) <- via_port(suffix) do
+      %{
+        transport: String.upcase(transport),
+        host:
+          host |> String.trim_leading("[") |> String.trim_trailing("]") |> String.downcase(:ascii),
+        port: port,
+        sent_by: Enum.join([host | suffix], ":"),
+        params: Map.new(params, fn {name, value} -> {String.downcase(name), value} end)
+      }
+    else
+      _ -> nil
     end
   end
+
+  @spec via_port([binary()]) :: 1..65_535 | nil
+  defp via_port([]), do: 5060
+  defp via_port([port]), do: port_string(port, nil)
 
   @doc "Splits a host or host:port value, understanding bracketed IPv6."
   @spec split_host_port(binary(), integer() | nil) :: {binary(), integer() | nil}

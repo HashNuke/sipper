@@ -118,13 +118,46 @@ defmodule Sipper.Trunk do
   @spec match_cancel(map() | nil, Message.t(), non_neg_integer()) ::
           :matched | :invalid | :ordinary
   defp match_cancel(%{trunk_ref: _, request: invite}, req, n) do
-    if Endpoint.remote_sequence(invite) == {:ok, n} and req.request_uri == invite.request_uri and
-         Enum.all?(["From", "To", "Call-ID"], &(Message.get(req, &1) == Message.get(invite, &1))),
+    if Endpoint.remote_sequence(invite) == {:ok, n} and
+         same_uri?(req.request_uri, invite.request_uri) and
+         Message.call_id(req) == Message.call_id(invite) and
+         Enum.all?(["From", "To"], &party?(Message.get(req, &1), Message.get(invite, &1))),
        do: :matched,
        else: :invalid
   end
 
   defp match_cancel(_, _, _), do: :ordinary
+
+  # RFC 3261 §§19.1.4, 20.20 and 20.39. Display names, brackets
+  # and extension parameters present on only one side do not identify a party.
+  @spec party?(binary(), binary()) :: boolean()
+  defp party?(a, b) do
+    with %Address{} = left <- Address.parse(a), %Address{} = right <- Address.parse(b) do
+      same_party?(
+        same_uri?(Address.uri_string(left), Address.uri_string(right)),
+        Message.address_tags(a) == Message.address_tags(b),
+        compatible?(left.params, right.params)
+      )
+    else
+      _ -> false
+    end
+  end
+
+  @spec same_party?(boolean(), boolean(), boolean()) :: boolean()
+  def same_party?(_, false, _), do: false
+  def same_party?(true, true, true), do: true
+  def same_party?(_, _, _), do: false
+
+  @spec same_uri?(binary(), binary()) :: boolean()
+  defp same_uri?(a, b), do: a == b or Sipper.BindingGrant.matches?(a, b)
+
+  @typep params :: [{binary(), binary() | nil}]
+  @spec compatible?(params(), params()) :: boolean()
+  defp compatible?(left, right) do
+    fold = fn {k, v} -> {String.downcase(k, :ascii), v && String.downcase(v, :ascii)} end
+    shared = Map.new(right, fold)
+    Enum.all?(Map.new(left, fold), fn {k, v} -> Map.get(shared, k, v) == v end)
+  end
 
   @spec original(Endpoint.t(), Message.t()) :: map() | nil
   defp original(state, req) do

@@ -65,7 +65,8 @@ defmodule Sipper do
   is the existing UDP port. The pending limit defaults to 16 and the
   monotonic decision timeout to 15,000 ms.
   """
-  @spec listen(pid(), pid(), Invitation.peer(), keyword()) :: Sipper.Trunk.listen_result()
+  @spec listen(pid(), pid(), Invitation.peer(), keyword()) ::
+          {:ok, 1..65_535} | {:error, Error.t()}
   def listen(ua, dispatcher, peer, opts \\ []) when is_pid(ua) do
     cond do
       node(ua) != node() -> {:error, Error.new(:invalid_option, :admit)}

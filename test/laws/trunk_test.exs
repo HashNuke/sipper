@@ -20,6 +20,14 @@ defmodule Sipper.Laws.TrunkTest do
       """
     )
 
+    law(tag_mismatch(uri),
+      requires: uri in [true, false],
+      ensures: Trunk.same_party?(uri, false, true) == false,
+      proof: ~LEAN"""
+      simp [«tag_mismatch:ensures/1», Elixir.Sipper.Trunk.«same_party?/3»]
+      """
+    )
+
     law(bound_source(same),
       requires: same in [true, false],
       ensures: Trunk.authorized?(true, same) == same,

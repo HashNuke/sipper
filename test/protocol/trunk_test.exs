@@ -228,6 +228,54 @@ defmodule Sipper.Protocol.TrunkTest do
     assert ^final = packet(c, 487)
   end
 
+  test "equivalent identities cancel without relying on raw formatting", c do
+    req = invite(c)
+    i = admission(c, req)
+    cancel = method(req, "CANCEL")
+    wire(c, Message.put(cancel, "From", "<sip:caller@example.test>;tag=different"))
+    assert {:error, :timeout} = :gen_udp.recv(c.s, 0, 50)
+
+    wire(
+      c,
+      cancel
+      |> Message.put("From", "Alice <sip:caller@EXAMPLE.test>; tag=caller")
+      |> Message.put("To", "sip:600@127.0.0.1")
+    )
+
+    packet(c, 200)
+    packet(c, 487)
+    assert_receive {:sipper_invitation, ^i, {:ended, :cancelled, :final_sent}}
+  end
+
+  for separator <- ["protocol", "port"] do
+    @tag separator: separator
+    test "Via whitespace around #{separator} separators preserves CANCEL identity", c do
+      req = invite(c)
+      via = Message.get(req, "Via")
+
+      spaced =
+        case c.separator do
+          "protocol" -> String.replace(via, "SIP/2.0/UDP", "SIP / 2.0 / UDP")
+          "port" -> String.replace(via, ":", " : ")
+        end
+
+      admission(c, Message.put(req, "Via", spaced))
+      wire(c, method(req, "CANCEL"))
+      packet(c, 200)
+      packet(c, 487)
+    end
+  end
+
+  test "explicit malformed Via port never defaults to 5060", c do
+    req = invite(c)
+    via = Message.get(req, "Via")
+
+    for port <- ["bad", "", "0", "65536"] do
+      wire(c, Message.put(req, "Via", String.replace(via, ":#{c.p}", ":" <> port)))
+      assert {:error, :timeout} = :gen_udp.recv(c.s, 0, 40)
+    end
+  end
+
   test "invalid CANCEL envelopes cannot consume the branch", c do
     req = invite(c)
     i = admission(c, req)
