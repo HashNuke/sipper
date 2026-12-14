@@ -3,6 +3,13 @@ defmodule Sipper.Laws.SessionTimerTest do
   use Lynx.Case
 
   laws "RFC 4028 session interval" do
+    law(single_glare_retry(room),
+      ensures: Sipper.SessionTimer.retry_glare?(true, room) == false,
+      proof: ~LEAN"""
+      simp [«single_glare_retry:ensures/1», Elixir.Sipper.SessionTimer.«retry_glare?/2»]
+      """
+    )
+
     law(selected_progress(status),
       requires: status === 100 or status === 199,
       ensures: Sipper.SessionTimer.selected_result?(status) == true,

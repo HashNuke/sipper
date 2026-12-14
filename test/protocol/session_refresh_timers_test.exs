@@ -1204,6 +1204,100 @@ defmodule Sipper.Protocol.SessionRefreshTimersTest do
     end
   end
 
+  for method <- ["INVITE", "UPDATE"] do
+    @tag automatic_glare: true, method: method
+    test "automatic #{method} retries glare once within the same grant", ctx do
+      {_, src, first, _} = automatic(ctx, ctx.method)
+      start = System.monotonic_time(:millisecond)
+      wire(ctx, src, Message.response(first, 491, "Pending"))
+      if ctx.method == "INVITE", do: assert({%{method: "ACK"}, _} = packet(ctx))
+      assert {:ok, {@ip, _, raw}} = :gen_udp.recv(ctx.s, 0, 4800)
+      retry = Message.parse!(raw)
+      assert retry.method == ctx.method
+      assert (System.monotonic_time(:millisecond) - start) in 2100..4750
+      assert first.body == retry.body
+      wire(ctx, src, Message.response(retry, 491, "Pending"))
+      if ctx.method == "INVITE", do: assert({%{method: "ACK"}, _} = packet(ctx))
+      assert {%{method: "BYE"}, _} = packet(ctx)
+    end
+  end
+
+  @spec automatic(map(), binary()) ::
+          {Sipper.Call.t(), :inet.port_number(), Message.t(), Message.t()}
+  defp automatic(ctx, method) do
+    {:ok, call} =
+      Sipper.call(ctx.ua, ctx.uri,
+        offer: "approved",
+        update: method == "UPDATE",
+        session_timer: [interval: 120, reuse_local_offer: true]
+      )
+
+    {inv, src} = packet(ctx)
+
+    wire(
+      ctx,
+      src,
+      success(ctx, inv, [{"Allow", "INVITE, UPDATE"}, {"Session-Expires", "120;refresher=uac"}])
+    )
+
+    assert {%{method: "ACK"}, _} = packet(ctx)
+    assert_receive {:sipper_call, ^call, {:session, :local, 120, _}}, 500
+    Sipper.TestSessionClock.advance(call, 60_000)
+    assert {%{method: ^method} = req, _} = packet(ctx)
+    {call, src, req, inv}
+  end
+
+  @tag :automatic_glare
+  test "a deferred automatic re-INVITE preserves its preview exchange", ctx do
+    {call, src, first, inv} = automatic(ctx, "INVITE")
+
+    wire(
+      ctx,
+      src,
+      Message.response(first, 183, "Progress") |> Message.set_body("preview", "application/sdp")
+    )
+
+    assert_receive {:sipper_call, ^call, {:answer, "a", exchange, :preview, _}}, 500
+    req = incoming(ctx, inv, src, 1, [])
+    :sys.suspend(call.flow)
+
+    try do
+      reject_interval(ctx, src, first, 150)
+
+      wire(
+        ctx,
+        src,
+        %{req | method: "INVITE"}
+        |> Message.put_first("CSeq", "1 INVITE")
+        |> Message.set_body("offer", "application/sdp")
+      )
+
+      assert {%{status: 100}, _} = packet(ctx)
+    after
+      :sys.resume(call.flow)
+    end
+
+    assert_receive {:sipper_call, ^call, {:offer, "a", x, _, _, _}}, 500
+    :ok = Sipper.reject(call, x, :unacceptable)
+    assert {%{status: 488}, _} = packet(ctx)
+    wire(ctx, src, %{req | method: "ACK"} |> Message.put_first("CSeq", "1 ACK"))
+
+    assert {%{method: "INVITE"} = retry, _} = packet(ctx)
+
+    wire(
+      ctx,
+      src,
+      Message.response(retry, 200, "OK", [
+        {"Contact", "<#{ctx.uri}>"},
+        {"Session-Expires", "150;refresher=uas"}
+      ])
+      |> Message.set_body("preview", "application/sdp")
+    )
+
+    assert {%{method: "ACK"}, _} = packet(ctx)
+    assert_receive {:sipper_call, ^call, {:answer_confirmed, "a", ^exchange, :final}}, 500
+  end
+
   @tag :defer_budget
   test "a 422 retry waiting for a peer ACK retains its budget", ctx do
     {call, inv, src} = established(ctx, [{"Session-Expires", "120;refresher=uac"}])

@@ -458,6 +458,20 @@ defmodule Sipper.Protocol.EarlySessionUpdatesTest do
     :ok
   end
 
+  @tag early: true, automatic_glare: true, extra: [session_timer: [interval: 180]]
+  test "early automatic refresh retries glare once", ctx do
+    activate_timer(ctx, "uac")
+    Sipper.TestSessionClock.advance_early(ctx.call, "a", 60_000)
+    assert %{method: "UPDATE"} = first = packet(ctx)
+    start = System.monotonic_time(:millisecond)
+    wire(ctx, Message.response(first, 491, "Pending"))
+    assert {:ok, {@ip, _, raw}} = :gen_udp.recv(ctx.s, 0, 4800)
+    assert %{method: "UPDATE"} = retry = Message.parse!(raw)
+    assert (System.monotonic_time(:millisecond) - start) in 2100..4750
+    wire(ctx, Message.response(retry, 491, "Pending"))
+    wait_early(ctx, :lost, 100)
+  end
+
   for status <- [405, 501], grant <- [:off, :remote] do
     @tag early: true,
          second_hold: true,
@@ -608,10 +622,26 @@ defmodule Sipper.Protocol.EarlySessionUpdatesTest do
     Process.sleep(:infinity)
   end
 
-  for first <- [:initial, :expiry] do
-    @tag early: true, third_hold: true, first: first, extra: [session_timer: [interval: 180]]
-    test "first failure between initial refusal and expiry is #{first}", ctx do
+  for first <- [:initial, :expiry], cutoff <- [:m, :setup, :ring] do
+    @tag early: true,
+         third_hold: true,
+         first: first,
+         cutoff: cutoff,
+         extra: [
+           session_timer: [interval: 180],
+           setup_timeout: if(cutoff == :setup, do: 750, else: 6000),
+           ring_timeout: if(cutoff == :ring, do: 650, else: :infinity)
+         ]
+    test "first failure between initial refusal and expiry at #{cutoff} is #{first}", ctx do
       activate_timer(ctx, "uas")
+
+      if ctx.cutoff == :ring do
+        wire(
+          ctx,
+          Message.response(ctx.inv, 180, "Ringing", [{"Contact", "<#{ctx.target}>"}])
+          |> Message.put_first("To", Message.get(ctx.inv, "To") <> ";tag=a")
+        )
+      end
 
       expire = fn ->
         Sipper.TestSessionClock.advance_early(ctx.call, "a", 88_000)
@@ -635,8 +665,8 @@ defmodule Sipper.Protocol.EarlySessionUpdatesTest do
       assert %{method: "ACK"} = packet(ctx)
       assert %{method: "BYE"} = bye = packet(ctx)
       wire(ctx, Message.response(bye, 200, "OK"))
-      :ok = Sipper.TestInviteTimers.expire_accepted(ctx.ua)
-      assert_receive {:sipper_call, _, {:ended, cause, _}}, 500
+      if ctx.cutoff == :m, do: Sipper.TestInviteTimers.expire_accepted(ctx.ua)
+      assert_receive {:sipper_call, _, {:ended, cause, _}}, 1500
 
       if ctx.first == :initial,
         do: assert({:failed, %{kind: :interval_refused}} = cause),

@@ -64,6 +64,12 @@ defmodule Sipper.CallFlow do
            exchange: reference(),
            deadline: integer()
          }
+  @type retry_context :: %{
+          optional(:exchange) => Sipper.Exchange.t(),
+          optional(:seen) => MapSet.t(integer()),
+          optional(:stage) => OfferAnswer.stage(),
+          optional(:description) => OfferAnswer.description()
+        }
   @type session :: %{
           interval: pos_integer(),
           role: session_role(),
@@ -71,6 +77,8 @@ defmodule Sipper.CallFlow do
           generation: reference(),
           clock: (-> integer()),
           retry_count: 0..2,
+          glare_retried: boolean(),
+          retry_context: retry_context(),
           auth_attempts: non_neg_integer(),
           rejected: MapSet.t({Sipper.Auth.scope(), binary()}),
           fallback: boolean(),
@@ -3086,7 +3094,13 @@ defmodule Sipper.CallFlow do
   defp after_prack(state, _, _, _), do: state
 
   @spec expiry_cause(t(), :setup_timeout | :ring_timeout) :: bye_cause()
-  defp expiry_cause(state, deadline) do
+  defp expiry_cause(%{phase: :calling, invite_window: :open} = state, deadline),
+    do: first_timer_failure(state) || setup_expiry(state, deadline)
+
+  defp expiry_cause(state, deadline), do: setup_expiry(state, deadline)
+
+  @spec setup_expiry(t(), :setup_timeout | :ring_timeout) :: bye_cause()
+  defp setup_expiry(state, deadline) do
     gap =
       Enum.any?(state.early, fn {_, entry} -> entry[:gap] != nil and entry[:cleanup] == nil end)
 
@@ -3979,6 +3993,27 @@ defmodule Sipper.CallFlow do
     end
   end
 
+  defp early_result(
+         state,
+         ref,
+         %{early_refresh: _, leg: leg} = pending,
+         {:response, %{status: 491}}
+       ) do
+    session = state.early[leg].session
+    wait = Enum.random(210..400) * 10
+    state = drop_pending(state, ref)
+    guard = System.monotonic_time(:millisecond) + wait
+    state = put_in(state.early[leg][:glare_until], guard)
+
+    if glare_retry?(session, pending, wait) do
+      state
+      |> put_in([Access.key(:early), leg, :session], remember_glare(session, pending))
+      |> arm_early(leg, :refresh, wait)
+    else
+      retire_timer_leg(state, leg)
+    end
+  end
+
   defp early_result(state, ref, pending, {:response, %{status: 491}}) do
     guard = System.monotonic_time(:millisecond) + Enum.random(210..400) * 10
     state = put_in(state.early[pending.leg][:glare_until], guard)
@@ -4191,7 +4226,16 @@ defmodule Sipper.CallFlow do
       |> Map.put(:timer_retries, count)
 
     current = drop_pending(state, ref)
-    current = if pending[:refresh], do: put_in(current.session.retry_count, count), else: current
+
+    current =
+      if pending[:refresh] do
+        update_in(
+          current.session,
+          &%{&1 | retry_count: count, retry_context: retry_context(pending)}
+        )
+      else
+        current
+      end
 
     result =
       case pending.kind do
@@ -4434,6 +4478,16 @@ defmodule Sipper.CallFlow do
     fallback_refresh(drop_pending(state, ref), status, operation)
   end
 
+  defp refresh_event(state, ref, %{refresh: token} = pending, {:response, %{status: 491}}, _) do
+    state = drop_pending(state, ref)
+
+    if state.phase == :confirmed and state.session != nil and state.session.generation == token do
+      retry_glare(state, pending)
+    else
+      state
+    end
+  end
+
   defp refresh_event(state, ref, pending, {:response, response}, current) do
     case Sipper.SessionTimer.refresh_result(current, response.status) do
       :ignore ->
@@ -4458,6 +4512,43 @@ defmodule Sipper.CallFlow do
 
   defp refresh_event(state, ref, _, _, false), do: drop_pending(state, ref)
   defp refresh_event(state, ref, _, _, true), do: refresh_failed(drop_pending(state, ref))
+
+  # RFC 3311 §5.3 and RFC 3261 §14.1. The local UA owns the Call-ID.
+  @spec retry_glare(t(), map()) :: t()
+  defp retry_glare(state, pending) do
+    wait = Enum.random(210..400) * 10
+    state = put_in(state.deadlines.glare_until, System.monotonic_time(:millisecond) + wait)
+
+    if glare_retry?(state.session, pending, wait) do
+      arm_session(%{state | session: remember_glare(state.session, pending)}, :refresh, wait)
+    else
+      refresh_failed(state)
+    end
+  end
+
+  @spec glare_retry?(session(), map(), pos_integer()) :: boolean()
+  defp glare_retry?(session, pending, wait) do
+    room =
+      session.clock.() + wait < session.expires_at and
+        System.monotonic_time(:millisecond) + wait < pending.write_deadline
+
+    Sipper.SessionTimer.retry_glare?(session.glare_retried, room)
+  end
+
+  @spec retry_context(map()) :: retry_context()
+  defp retry_context(pending), do: Map.take(pending, [:exchange, :seen, :stage, :description])
+
+  @spec remember_glare(session(), map()) :: session()
+  defp remember_glare(session, pending) do
+    %{
+      session
+      | glare_retried: true,
+        retry_context: retry_context(pending),
+        retry_count: pending[:timer_retries] || 0,
+        auth_attempts: pending[:auth_attempts] || 0,
+        rejected: pending[:rejected] || MapSet.new()
+    }
+  end
 
   @spec replace_refresh(t(), reference(), map(), Message.t()) :: t()
   defp replace_refresh(state, ref, pending, response) do
@@ -4924,7 +5015,15 @@ defmodule Sipper.CallFlow do
   defp send_early_refresh(state, leg, session) do
     {:known, dialog} = state.early[leg].route
     limit = min(invite_write_deadline(state) || session.expires_at, session.expires_at)
-    operation = %{early_refresh: session.generation, write_deadline: limit}
+
+    operation =
+      Map.merge(session.retry_context, %{
+        early_refresh: session.generation,
+        write_deadline: limit,
+        timer_retries: session.retry_count,
+        auth_attempts: session.auth_attempts,
+        rejected: session.rejected
+      })
 
     case send_update(state, :none, carry_sequence(state, dialog), operation) do
       {:reply, {:ok, _}, next} ->
@@ -4985,6 +5084,8 @@ defmodule Sipper.CallFlow do
       generation: make_ref(),
       clock: &session_now/0,
       retry_count: 0,
+      glare_retried: false,
+      retry_context: %{},
       auth_attempts: 0,
       rejected: MapSet.new(),
       fallback: false,
@@ -5052,6 +5153,8 @@ defmodule Sipper.CallFlow do
       auth_attempts: state.session.auth_attempts,
       rejected: state.session.rejected
     }
+
+    operation = Map.merge(operation, state.session.retry_context)
 
     if state.allow_update and state.opts[:update] == true and not state.session.fallback do
       send_update(state, :none, state.dialog, operation) |> refresh_submission()
