@@ -53,11 +53,14 @@ defmodule Sipper.Client do
           response: Message.t(),
           offer_answer: Sipper.OfferAnswer.t()
         }
-  @type dial_failure ::
+  @type ack_failure ::
           atom()
+          | {:transport_error | :tls_handshake | :tls_identity | :learned_transport, term()}
+  @type dial_failure ::
+          ack_failure()
+          | {:discover, Sipper.URI.t(), nil}
           | {:response, Message.t()}
-          | {:transport_error | :unexpected | :tls_handshake | :tls_identity | :learned_transport,
-             term()}
+          | {:unexpected, term()}
           | {:timeout, dial_timeout()}
           | {:missing_answer | :missing_offer | :invalid_offer | :no_pending_offer,
              negotiation_failure()}
@@ -65,6 +68,7 @@ defmodule Sipper.Client do
           {:ok, dial_success()} | {:needs_answer, pending_answer()} | {:error, dial_failure()}
   @type error ::
           dial_failure()
+          | {:response, {:timeout, atom()}}
           | {:contact_not_registered, Message.t()}
           | {:authentication_challenge, Message.t()}
           | {:timeout, atom()}
@@ -167,7 +171,7 @@ defmodule Sipper.Client do
 
   @doc "Builds and sends the ACK for a dialog-establishing 2xx response."
   @spec ack(t(), reference(), Sipper.Message.t(), keyword()) ::
-          {:ok, map()} | {:error, atom() | {:transport_error, term()}}
+          {:ok, map()} | {:error, ack_failure()}
   def ack(client, invite_ref, response, opts \\ []) do
     Endpoint.ack(client, invite_ref, response, opts)
   end
@@ -737,7 +741,7 @@ defmodule Sipper.Client do
   The SDP bytes are placed in the ACK unchanged. See `t:answer_success/0`.
   """
   @spec answer(t(), reference(), Sipper.Message.t(), binary(), keyword()) ::
-          {:ok, answer_success()} | {:error, atom() | {:transport_error, term()}}
+          {:ok, answer_success()} | {:error, ack_failure()}
   def answer(client, ref, response, sdp, opts \\ []) do
     with {:ok, dialog} <- dialog(client, ref, response),
          {:ok, %{ack: ack}} <-

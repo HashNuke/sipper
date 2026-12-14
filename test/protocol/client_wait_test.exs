@@ -79,6 +79,21 @@ defmodule Sipper.Protocol.ClientWaitTest do
     end
   end
 
+  test "dial discovery and silent registrar expiry keep their original failure shapes" do
+    {:ok, client} =
+      Client.start_link(ip: @ip, dialog_resolver: fn _, _ -> {:error, :nxdomain} end)
+
+    assert {:error, {:discover, %Sipper.URI{}, nil}} =
+             Client.dial(client, "sip:600@lab.invalid", body: "abc")
+
+    {:ok, socket} = :gen_udp.open(0, [:binary, active: false, ip: @ip])
+    {:ok, port} = :inet.port(socket)
+    {:ok, registrar} = Client.start_link(ip: @ip, t1: 10)
+
+    assert {:error, {:response, {:timeout, :timer_f}}} =
+             Client.register(registrar, registrar: "sip:127.0.0.1:#{port}", timeout: 2000)
+  end
+
   test "the raw client publishes named result types for callers" do
     {:ok, types} = Code.Typespec.fetch_types(Client)
 
@@ -89,6 +104,7 @@ defmodule Sipper.Protocol.ClientWaitTest do
           :dial_success,
           :pending_answer,
           :dial_failure,
+          :ack_failure,
           :answer_success
         ] do
       assert Enum.any?(types, &match?({:type, {^name, _, []}}, &1)), "missing #{name}()"

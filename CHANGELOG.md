@@ -6,7 +6,7 @@
 
 - Use `Sipper.Client.await_response/2` to distinguish a local wait timeout from
   transaction expiry. The existing raw waits keep their original results.
-- Inspect named result types for raw dialing and delayed answers.
+- Inspect named result types for raw dialing, ACK failures and delayed answers.
 - Opt in to incoming INVITEs from one pinned loopback UDP peer. Ring or decline
   invitations with bounded dispatch, expiry and cancellation.
 - Assign an incoming call to one owner and supply an opaque SDP answer.
