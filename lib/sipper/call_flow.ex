@@ -2056,6 +2056,17 @@ defmodule Sipper.CallFlow do
         highest = get_in(state.early, [leg, :gap]) || 0
         put_in(state.early[leg][:gap], max(n, highest))
 
+      n when is_integer(n) and state.reliable == :disabled ->
+        # RFC 3262 §4, errata 4601–4602. The peer violated negotiation
+        # but still needs PRACK. Only a fallback may answer on this leg.
+        state
+        |> Map.put(:phase, :ending)
+        |> remember_route(leg, response)
+        |> reliable_progress(response, leg, n)
+        |> begin_cancel(
+          {:failed, Error.new(:reliable_required, :invite, status: response.status)}
+        )
+
       :incompatible ->
         begin_cancel(
           state,
@@ -2067,9 +2078,7 @@ defmodule Sipper.CallFlow do
 
       reliability ->
         state =
-          if response.status == 180 and state.phase == :calling,
-            do: maybe_start_ring(state, pending.received),
-            else: state
+          progress_timer(state, response.status, pending)
 
         state =
           state
@@ -2081,6 +2090,12 @@ defmodule Sipper.CallFlow do
         update_pending(state, ref, %{pending | seen_response?: true})
     end
   end
+
+  @spec progress_timer(t(), integer(), map()) :: t()
+  defp progress_timer(%{phase: :calling} = state, 180, pending),
+    do: maybe_start_ring(state, pending.received)
+
+  defp progress_timer(state, _, _), do: state
 
   @spec progress_answer(t(), binary() | nil, Message.t(), :preview | pos_integer()) :: t()
   defp progress_answer(state, leg, response, reliability) do
@@ -2118,7 +2133,7 @@ defmodule Sipper.CallFlow do
 
   defp reliability(state, response, leg) do
     case OfferAnswer.provisional(state.reliable, rel_option?(response, "Require")) do
-      :reliable -> reliable_sequence(state, response, leg)
+      mode when mode in [:reliable, :unsolicited] -> reliable_sequence(state, response, leg)
       action -> action
     end
   end
@@ -2126,7 +2141,7 @@ defmodule Sipper.CallFlow do
   @spec reliable_sequence(t(), Message.t(), binary() | nil) ::
           :discard | {:gap, pos_integer()} | pos_integer()
   defp reliable_sequence(state, response, leg) do
-    with true <- state.reliable != :disabled and is_binary(leg),
+    with true <- is_binary(leg),
          false <- get_in(state.early, [leg, :prack_answer]) == :waiting,
          [value] <- Message.get_all(response, "RSeq"),
          digits = String.trim_leading(value, "0"),

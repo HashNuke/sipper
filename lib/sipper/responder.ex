@@ -11,6 +11,35 @@ defmodule Sipper.Responder do
     * 408 is never sent on the wire; local timeout stays local.
   """
 
+  alias Sipper.Message
+
+  @type dialog_id :: {binary(), binary(), binary()}
+  @type receipt :: {dialog_id(), {pos_integer(), non_neg_integer(), binary()}}
+
+  # RFC 3262 §§3 and 7.2. Method and tags are case-sensitive.
+  @doc false
+  @spec prack_status(receipt() | nil, receipt() | nil) :: 200 | 481
+  def prack_status(nil, _), do: 481
+  def prack_status(expected, received), do: if(expected === received, do: 200, else: 481)
+
+  # RFC 3262 §10 and RFC 3261 §25.1. Bound significant digits before conversion.
+  @rack ~r/\A0*([0-9]{1,10})[ \t]+0*([0-9]{1,10})[ \t]+([a-zA-Z0-9.!%*_+`'~-]+)\z/
+  @doc false
+  @spec receipt(Sipper.Message.t()) :: receipt() | nil
+  def receipt(request) do
+    with [value] <- Message.get_all(request, "RAck"),
+         [r, c, method] <- Regex.run(@rack, value, capture: :all_but_first),
+         {rseq, ""} when rseq in 1..4_294_967_295 <- Integer.parse(r),
+         {seq, ""} when seq in 0..2_147_483_647 <- Integer.parse(c),
+         id when is_binary(id) <- Message.call_id(request),
+         local when is_binary(local) <- Message.to_tag(request),
+         remote when is_binary(remote) <- Message.from_tag(request) do
+      {{id, local, remote}, {rseq, seq, method}}
+    else
+      _ -> nil
+    end
+  end
+
   @doc "Only 100 Trying is a legal provisional response to a non-INVITE."
   @spec provisional_allowed?(integer()) :: boolean()
   def provisional_allowed?(status), do: status == 100

@@ -56,9 +56,10 @@ defmodule Sipper.OfferAnswer do
 
   # RFC 3262 §§3–5. The 100 Trying exception precedes negotiation.
   @doc false
-  @spec provisional(Sipper.CallFlow.reliable(), boolean()) :: :incompatible | :preview | :reliable
+  @spec provisional(Sipper.CallFlow.reliable(), boolean()) ::
+          :incompatible | :preview | :reliable | :unsolicited
   def provisional(:required, required), do: if(required, do: :reliable, else: :incompatible)
-  def provisional(:disabled, required), do: if(required, do: :incompatible, else: :preview)
+  def provisional(:disabled, required), do: if(required, do: :unsolicited, else: :preview)
   def provisional(:supported, required), do: if(required, do: :reliable, else: :preview)
 
   # RFC 3261 §8.1.3.5. Dropping a mandatory extension on retry

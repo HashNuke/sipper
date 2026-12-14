@@ -5,6 +5,15 @@ defmodule Sipper.Laws.AnswerStageTest do
 
   # RFC 6337 §3.1.1. Phase and opaque body presence per dialog.
   laws "initial answer delivery" do
+    law(wrong_receipt(expected, received),
+      requires: expected !== received,
+      ensures: Sipper.Responder.prack_status(expected, received) == 481,
+      proof: ~LEAN"""
+      simp [«wrong_receipt:requires/2»,«wrong_receipt:ensures/2»,Elixir.Sipper.Responder.«prack_status/2»,Erlang.erlang.«=/=/2», Erlang.erlang.«=:=/2», Lynx.Term.true] at *
+      split <;> simp_all
+      """
+    )
+
     law(expired_prack_defers_reserve(reserved),
       ensures: OfferAnswer.inline_reserve?(true, reserved) == false,
       proof: ~LEAN"""
@@ -133,7 +142,7 @@ defmodule Sipper.Laws.AnswerStageTest do
     law(disabled_progress(reliable),
       ensures:
         OfferAnswer.provisional(:disabled, reliable) ==
-          if(reliable, do: :incompatible, else: :preview),
+          if(reliable, do: :unsolicited, else: :preview),
       proof: ~LEAN"""
       simp [«disabled_progress:ensures/1», Elixir.Sipper.OfferAnswer.«provisional/2»]
       split <;> simp_all

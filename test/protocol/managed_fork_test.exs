@@ -714,6 +714,13 @@ defmodule Sipper.Protocol.ManagedForkTest do
       msg = if @policy == :required, do: progress(ctx, "a", 180), else: reliable(ctx, "a", "1")
       send_packet(ctx.peer, msg)
       assert_receive {:sipper_call, _, {:ending, {:failed, %{kind: :reliable_required}}}}, 500
+
+      if @policy == :disabled do
+        {prack, _} = expect_packet(ctx.peer, "PRACK", "a")
+        assert Message.get(prack, "RAck") == "1 1 INVITE"
+        send_packet(ctx.peer, Message.response(prack, 200, "OK"))
+      end
+
       {cancel, _} = expect_packet(ctx.peer, "CANCEL", nil)
       send_packet(ctx.peer, Message.response(cancel, 200, "OK"))
 

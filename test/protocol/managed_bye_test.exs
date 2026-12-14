@@ -1669,6 +1669,25 @@ defmodule Sipper.Protocol.ManagedByeTest do
     :gen_udp.send(c.s, @ip, c.src, Message.encode(m))
   end
 
+  @tag :unsolicited
+  test "a disabled delayed call still declines an unsolicited reliable offer privately", %{
+    peer: c
+  } do
+    provisional(c, "a", 15)
+    f = c.f
+    assert_receive {^f, {:sipper_fallback, _, {:decline_needed, "a", x, _, _}}}, 500
+    assert_receive {:sipper_call, _, {:ending, {:failed, %{kind: :reliable_required}}}}, 500
+    cancel = receive_request(c, "CANCEL")
+    respond(c, cancel, 200)
+    assert {:ok, :declined} = reply(c, f, x, {:decline, "decline"})
+    prack = receive_request(c, "PRACK")
+    assert prack.body == "decline"
+    assert Message.get(prack, "RAck") == "15 1 INVITE"
+    respond(c, prack, 200)
+    r = c.r
+    refute_receive {^r, {:sipper_call, _, {:offer, _, _, _, _, _}}}, 50
+  end
+
   @spec early_offer(peer(), binary()) :: reference()
   defp early_offer(c, leg), do: early_offer(c, leg, "sip")
 
