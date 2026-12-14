@@ -438,8 +438,10 @@ defmodule Sipper.CallFlow do
 
       {:"$gen_call", from, {:command, _, {:answer, key, _}} = command}
       when is_map_key(state.answers, key) ->
-        state = private_command(state, command, from)
-        await_setup(state, stage, token, monitor)
+        case private_command(state, command, from) do
+          {:continue, next} -> await_setup(next, stage, token, monitor)
+          {:stop, stopped} -> lost_setup(stopped, stage, token)
+        end
 
       {:answer_timeout, key} when is_map_key(state.answers, key) ->
         await_setup(private_timeout(state, key), stage, token, monitor)
@@ -470,16 +472,19 @@ defmodule Sipper.CallFlow do
     end
   end
 
-  @spec private_command(t(), {:command, Call.t(), command()}, GenServer.from()) :: t()
+  # Leave the endpoint DOWN in the mailbox for the normal callback.
+  # The nested receive must still fence any queued candidate write.
+  @spec private_command(t(), {:command, Call.t(), command()}, GenServer.from()) ::
+          {:continue | :stop, t()}
   defp private_command(state, command, from) do
     case execute_command(command, from, state) do
       {:reply, result, next} ->
         GenServer.reply(from, result)
-        next
+        {:continue, next}
 
-      {:stop, :normal, result, _} ->
+      {:stop, :normal, result, stopped} ->
         GenServer.reply(from, result)
-        exit(:normal)
+        {:stop, stopped}
     end
   end
 
@@ -1964,7 +1969,14 @@ defmodule Sipper.CallFlow do
 
       {:"$gen_call", from, {:command, _, {:answer, key, _}} = command}
       when remaining > 0 and is_map_key(state.answers, key) ->
-        await_write(private_command(state, command, from), gate, cause, deadline)
+        case private_command(state, command, from) do
+          {:continue, next} ->
+            await_write(next, gate, cause, deadline)
+
+          {:stop, stopped} ->
+            fence_write(stopped, gate)
+            {stopped, {:uncertain, cause}}
+        end
 
       {:answer_timeout, key} when remaining > 0 and is_map_key(state.answers, key) ->
         await_write(private_timeout(state, key), gate, cause, deadline)

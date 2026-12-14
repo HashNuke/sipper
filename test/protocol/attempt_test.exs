@@ -530,6 +530,110 @@ defmodule Sipper.Protocol.AttemptTest do
     end
   end
 
+  test "private PRACK answer during failover loses its reply and retires normally" do
+    {:ok, s} = :gen_udp.open(0, [:binary, ip: @ip, active: false])
+    {:ok, p} = :inet.port(s)
+    {:ok, backup} = :gen_udp.open(0, [:binary, ip: @ip, active: false])
+    {:ok, p2} = :inet.port(backup)
+    resolver = two_candidate_resolver([%{port: p}, %{port: p2}])
+
+    {:ok, ua} =
+      Sipper.Account.start_link(
+        [account: [aor: "sip:600@voice.example.test", routing: :rfc3263]],
+        resolver
+      )
+
+    ep = :sys.get_state(ua).endpoint
+    uri = "sip:601@voice.example.test"
+    parent = self()
+
+    fallback =
+      spawn(fn ->
+        receive do
+          {:sipper_fallback, call, {:decline_needed, _, key, _, _}} ->
+            send(parent, :offer_received)
+
+            receive do
+              :go ->
+                send(parent, {:answer_result, Sipper.answer(call, key, {:decline, "decline"})})
+            end
+        end
+
+        Process.sleep(:infinity)
+      end)
+
+    responder = spawn(fn -> Process.sleep(:infinity) end)
+
+    on_exit(fn ->
+      Process.exit(responder, :kill)
+      Process.exit(fallback, :kill)
+    end)
+
+    attempt = Sipper.prepare_call(ua)
+
+    {:ok, call} =
+      Sipper.submit_call(
+        attempt,
+        uri,
+        [offer: :delayed, reliable: :supported, responder: responder, fallback: fallback],
+        1000
+      )
+
+    flow_mon = Process.monitor(call.flow)
+    {:ok, {@ip, port, raw}} = :gen_udp.recv(s, 0, 1000)
+    req = Message.parse!(raw)
+
+    early =
+      req
+      |> Message.response(183, "Progress", [
+        {"Contact", "<sip:a@127.0.0.1:#{p}>"},
+        {"Require", "100rel"},
+        {"RSeq", "15"}
+      ])
+      |> Message.put("To", Message.get(req, "To") <> ";tag=one")
+      |> Message.set_body("offer", "application/sdp")
+
+    :ok = :gen_udp.send(s, @ip, port, Message.encode(early))
+    assert_receive :offer_received, 500
+    Process.unlink(ua)
+    :ok = :sys.suspend(ua)
+
+    final =
+      req
+      |> Message.response(503, "Busy")
+      |> Message.put("To", Message.get(req, "To") <> ";tag=one")
+
+    :ok = :gen_udp.send(s, @ip, port, Message.encode(final))
+    assert {:ok, {@ip, ^port, "ACK " <> _}} = :gen_udp.recv(s, 0, 500)
+
+    assert Enum.any?(1..100, fn _ ->
+             Process.sleep(2)
+             {:messages, msgs} = Process.info(ua, :messages)
+             Enum.any?(msgs, &match?({:call_routes, _, _, _, _}, &1))
+           end)
+
+    :ok = :sys.suspend(ep)
+    send(fallback, :go)
+
+    :sys.replace_state(ep, fn state ->
+      receive do
+        {:"$gen_call", from, {:request_message, %{method: "PRACK"}, _, _} = command} ->
+          {:reply, {:ok, _}, next} = Sipper.Endpoint.handle_call(command, from, state)
+          next
+      after
+        1000 -> raise "no PRACK command"
+      end
+    end)
+
+    assert {:ok, {@ip, ^port, raw_prack}} = :gen_udp.recv(s, 0, 500)
+    assert %{method: "PRACK", body: "decline"} = Message.parse!(raw_prack)
+    Process.exit(ua, :kill)
+    assert_receive {:answer_result, result}, 500
+    assert {:error, %Error{kind: :admission_unknown, stage: :negotiate}} = result
+    assert_receive {:DOWN, ^flow_mon, :process, _, reason}, 500
+    assert reason == :normal
+  end
+
   @spec two_candidate_resolver([%{port: :inet.port_number()}]) :: Sipper.Discovery.resolver()
   defp two_candidate_resolver(peers) do
     srv =
