@@ -18,6 +18,11 @@ defmodule Sipper.SecureRoute do
   def ack_failure(true, reason), do: {:blocked, failure(reason, :ack_failed)}
   def ack_failure(false, _), do: :error
 
+  @spec recoverable?(Sipper.Error.stage(), Sipper.Error.kind()) :: boolean()
+  def recoverable?(:ack, _), do: true
+  def recoverable?(:bye, kind), do: kind == :drain_incomplete
+  def recoverable?(_, _), do: false
+
   @spec recovered?(boolean(), boolean()) :: boolean()
   def recovered?(false, _), do: false
   def recovered?(true, done), do: done

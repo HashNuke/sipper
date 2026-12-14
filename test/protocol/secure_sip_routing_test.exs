@@ -63,7 +63,7 @@ defmodule Sipper.Protocol.SecureSipRoutingTest do
           [Message.response(req, 200, "OK"), terminated]
 
         "BYE" ->
-          ok = Message.response(req, 200, "OK")
+          ok = if ctx[:mixed] != true, do: Message.response(req, 200, "OK")
 
           if ctx[:crossed] do
             inv = Process.get(:original_invite)
@@ -112,6 +112,53 @@ defmodule Sipper.Protocol.SecureSipRoutingTest do
     Message.response(req, 200, "OK", headers)
     |> Message.put_first("To", Message.get(req, "To") <> ";tag=answered")
     |> Message.set_body("answer", "application/sdp")
+  end
+
+  for {missing, first} <- [{"a", true}, {"a", false}, {"z", true}, {"z", false}] do
+    @tag mixed: true, contact: :absent, missing: missing, first: first
+    test "mixed recovery with unanswered leg #{missing} and corrected leg first #{first}", ctx do
+      {:ok, ua} = Sipper.start_link(account: ctx.account, advertised: @advertised)
+      {:ok, call} = Sipper.call(ua, "sips:601@voice.example.test", offer: "local")
+      assert_receive {:wire, %{method: "INVITE"} = inv}, 1500
+      await_accepted(ua)
+      corrected = invite_response(inv, "sips:callee@voice.example.test")
+
+      empty =
+        corrected
+        |> Message.put_first("To", Message.get(inv, "To") <> ";tag=" <> ctx.missing)
+        |> Message.set_body("")
+        |> Message.delete("Content-Type")
+
+      TLSPeer.respond(ctx.peer, empty)
+      assert_receive {:wire, %{method: "BYE"} = missing_bye}, 1000
+      assert Message.to_tag(missing_bye) == ctx.missing
+      :ok = Sipper.hangup(call)
+      assert_receive {:sipper_call, ^call, {:ending, :local}}
+      assert_receive {:sipper_call, ^call, {:ended, :local, {:unconfirmed, _}}}
+
+      task =
+        Task.async(fn ->
+          wait_for(fn -> :sys.get_state(ua).closing != nil end)
+          TLSPeer.respond(ctx.peer, corrected)
+          wait_for(fn -> Enum.count(TLSPeer.requests(ctx.peer), &(&1.method == "BYE")) == 2 end)
+          byes = TLSPeer.requests(ctx.peer) |> Enum.filter(&(&1.method == "BYE"))
+
+          ordered =
+            Enum.sort_by(
+              byes,
+              &(Message.to_tag(&1) == "answered"),
+              if(ctx.first, do: :desc, else: :asc)
+            )
+
+          for bye <- ordered, do: TLSPeer.respond(ctx.peer, Message.response(bye, 200, "OK"))
+          :ok = Sipper.TestInviteTimers.expire_accepted(ua)
+        end)
+
+      result = Sipper.close(ua, 2000)
+      Task.await(task)
+      assert result == :ok
+      refute_received {:sipper_call, ^call, _}
+    end
   end
 
   @tag cancel: true

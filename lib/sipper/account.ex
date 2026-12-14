@@ -1102,8 +1102,9 @@ defmodule Sipper.Account do
   # Recovery is private. Never reissue or overwrite the owner's terminal event.
   def handle_info({:ack_recovered, ref, flow}, state) do
     case state.calls[ref] do
-      %{flow: ^flow, cleanup: {:unconfirmed, %Error{stage: :ack}}} ->
-        {:noreply, put_in(state.calls[ref].ack_recovered?, true)}
+      %{flow: ^flow, cleanup: {:unconfirmed, %Error{stage: stage, kind: kind}}} ->
+        recovered = Sipper.SecureRoute.recoverable?(stage, kind)
+        {:noreply, put_in(state.calls[ref].ack_recovered?, recovered)}
 
       _ ->
         {:noreply, state}

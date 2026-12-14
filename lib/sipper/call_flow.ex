@@ -1995,8 +1995,8 @@ defmodule Sipper.CallFlow do
     state
   end
 
-  defp recovered_leg(%{phase: :ended, dialog: nil} = state, leg) do
-    blocked = get_in(state.early, [leg, :blocked_ack]) != nil
+  defp recovered_leg(%{phase: :ended, dialog: nil} = state, _leg) do
+    blocked = blocked_error(state) != nil
     done = match?({:bye, _, _}, no_winner_cleanup(state))
 
     if SecureRoute.recovered?(blocked, done) do

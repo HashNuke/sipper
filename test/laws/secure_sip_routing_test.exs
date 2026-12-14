@@ -5,6 +5,20 @@ defmodule Sipper.Laws.SecureSipRoutingTest do
   alias Sipper.SecureRoute
 
   laws "private secure fork recovery" do
+    law(pending_private_bye_can_recover(kind),
+      ensures: SecureRoute.recoverable?(:bye, kind) == (kind == :drain_incomplete),
+      proof: ~LEAN"""
+      simp [«pending_private_bye_can_recover:ensures/1», Elixir.Sipper.SecureRoute.«recoverable?/2», Erlang.erlang.«==/2», Lynx.Term.true, Lynx.Term.false]
+      """
+    )
+
+    law(unconfirmed_ack_can_recover(kind),
+      ensures: SecureRoute.recoverable?(:ack, kind) == true,
+      proof: ~LEAN"""
+      simp [«unconfirmed_ack_can_recover:ensures/1», Elixir.Sipper.SecureRoute.«recoverable?/2»]
+      """
+    )
+
     law(unusable_route_is_not_frozen(response),
       ensures: SecureRoute.retry_source(:secure_route_required, response) == nil,
       proof: ~LEAN"""
