@@ -815,10 +815,17 @@ defmodule Sipper.Message do
   end
 
   @doc false
-  @spec address_tags(binary()) :: [binary() | nil]
+  # RFC 3261 §25.1. A tag is a token, never a generic quoted-string.
+  @spec address_tags(binary()) :: [binary() | {:invalid, binary()}]
   def address_tags(value) do
-    {_, params} = parameters(Sipper.Address.parameter_source(value))
-    for {key, tag} <- params, String.downcase(key) == "tag", do: tag
+    [_address | params] = split_unquoted(Sipper.Address.parameter_source(value), ?;)
+
+    for param <- params,
+        [name | rest] = :binary.split(param, "="),
+        String.downcase(String.trim(name)) == "tag" do
+      raw = String.trim(List.first(rest, ""))
+      if Regex.match?(~r/\A[a-zA-Z0-9.!%*_+\x60'~-]+\z/, raw), do: raw, else: {:invalid, raw}
+    end
   end
 
   @spec address_header_parameter(binary() | nil, binary()) :: binary() | nil
@@ -826,7 +833,7 @@ defmodule Sipper.Message do
 
   defp address_header_parameter(value, "tag") do
     case address_tags(value) do
-      [tag] -> tag
+      [tag] when is_binary(tag) -> tag
       _ -> nil
     end
   end

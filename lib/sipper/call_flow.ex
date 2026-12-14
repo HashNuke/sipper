@@ -1107,7 +1107,12 @@ defmodule Sipper.CallFlow do
         state
 
       reliability ->
-        state = state |> note_progress(leg, response, reliability) |> notify_call_id(response)
+        state =
+          state
+          |> remember_route(leg, response)
+          |> note_progress(leg, response, reliability)
+          |> notify_call_id(response)
+
         state = progress_answer(state, leg, response, reliability)
         update_pending(state, ref, %{pending | seen_response?: true})
     end
@@ -1164,6 +1169,18 @@ defmodule Sipper.CallFlow do
     end
   end
 
+  # RFC 3261 §13.2.2.1. Early routing survives suppressed progress during CANCEL.
+  @spec remember_route(t(), binary() | nil, Message.t()) :: t()
+  defp remember_route(state, leg, response) do
+    if leg != nil and response.status != 100 and Message.get(response, "Contact") != nil do
+      entry = state.early[leg] || %{exchange: make_ref()}
+      dialog = early_dialog(state, state.invite, response)
+      put_in(state.early[leg], Map.put(entry, :route, {:known, dialog}))
+    else
+      state
+    end
+  end
+
   @spec note_progress(t(), binary() | nil, Message.t(), :preview | pos_integer()) :: t()
   defp note_progress(state, leg, response, reliability) do
     entry = state.early[leg] || %{exchange: make_ref()}
@@ -1173,14 +1190,6 @@ defmodule Sipper.CallFlow do
     if reliability == :preview and seen == key do
       state
     else
-      entry =
-        if leg != nil and key != 100 and Message.get(response, "Contact") != nil do
-          dialog = early_dialog(state, state.invite, response)
-          Map.put(entry, :route, {:known, dialog})
-        else
-          entry
-        end
-
       entry = Map.put(entry, :progress, key)
       emit(put_in(state.early[leg], entry), {:progress, leg, response.status})
     end
@@ -2200,8 +2209,9 @@ defmodule Sipper.CallFlow do
 
     state =
       case reliability(state, response, leg) do
-        n when is_integer(n) -> send_prack(state, response, leg, n)
-        _ -> state
+        :discard -> state
+        :preview -> remember_route(state, leg, response)
+        n -> state |> remember_route(leg, response) |> send_prack(response, leg, n)
       end
 
     continue_cancel(state)

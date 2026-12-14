@@ -44,9 +44,9 @@ defmodule Sipper.OfferAnswer do
 
   # RFC 3261 §§7.3.1, 13.2.2.1 and 15.1.1.
   @doc false
-  @spec valid_tags?([binary() | nil]) :: boolean()
+  @spec valid_tags?([binary() | {:invalid, binary()}]) :: boolean()
   def valid_tags?([]), do: true
-  def valid_tags?([nil]), do: false
+  def valid_tags?([{:invalid, _}]), do: false
   def valid_tags?([""]), do: false
   def valid_tags?([_]), do: true
   def valid_tags?(_), do: false
@@ -74,6 +74,7 @@ defmodule Sipper.OfferAnswer do
   def combine_cleanup({:failed, _} = failure, _), do: failure
   def combine_cleanup(_, {:failed, _} = failure), do: failure
   def combine_cleanup({:unconfirmed, _} = pending, _), do: pending
+  def combine_cleanup({:bye, _, :retried}, {:bye, outcome, _}), do: {:bye, outcome, :retried}
   def combine_cleanup(_, latest), do: latest
 
   # RFC 3262 §4 and RFC 3261 §13.2.2.4. Final responses may cross

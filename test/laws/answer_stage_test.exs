@@ -35,6 +35,22 @@ defmodule Sipper.Laws.AnswerStageTest do
       """
     )
 
+    law(retried_survives(left, right),
+      ensures:
+        OfferAnswer.combine_cleanup({:bye, left, :retried}, {:bye, right, :unchallenged}) ==
+          {:bye, right, :retried},
+      proof: ~LEAN"""
+      simp [«retried_survives:ensures/2», Elixir.Sipper.OfferAnswer.«combine_cleanup/2»]
+      """
+    )
+
+    law(bad_token(tag),
+      ensures: OfferAnswer.valid_tags?([{:invalid, tag}]) == false,
+      proof: ~LEAN"""
+      simp [«bad_token:ensures/1», Elixir.Sipper.OfferAnswer.«valid_tags?/1»]
+      """
+    )
+
     law(ambiguous_tags(first, second, rest),
       ensures: OfferAnswer.valid_tags?([first, second | rest]) == false,
       proof: ~LEAN"""

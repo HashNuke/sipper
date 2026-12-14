@@ -167,6 +167,67 @@ defmodule Sipper.Protocol.ManagedForkTest do
     assert_receive {:sipper_call, _, {:connected, "a"}}
   end
 
+  for invalid <- [~s("a;tag=b"), ~s("a"bad), "a b", "a,b", "a/b"] do
+    @invalid invalid
+    @tag reliable: :supported
+    test "reject non-token tag #{inspect(invalid)} before PRACK", ctx do
+      to = Message.get(ctx.invite, "To") <> ";tag=" <> @invalid
+      send_packet(ctx.peer, reliable(ctx, "a", "1") |> Message.put_first("To", to))
+      assert_quiet(ctx.peer)
+      refute_received {:sipper_call, _, _}
+    end
+  end
+
+  @tag reliable: :supported
+  test "a cancelled early dialog retains the first proxy across reliable progress", ctx do
+    {:ok, s} = :gen_udp.open(0, [:binary, active: false, ip: @ip])
+    {:ok, port} = :inet.port(s)
+    proxy = {s, port, elem(ctx.peer, 2)}
+    route = "<sip:127.0.0.1:#{port};lr>"
+    assert :ok = Sipper.hangup(ctx.call)
+    assert_receive {:sipper_call, _, {:ending, :local}}
+    send_packet(ctx.peer, progress(ctx, "a", 180) |> Message.add("Record-Route", route))
+    {cancel, _} = expect_packet(ctx.peer, "CANCEL", nil)
+    send_packet(ctx.peer, Message.response(cancel, 200, "OK"))
+    send_packet(ctx.peer, reliable(ctx, "a", "1"))
+    {prack, _} = expect_packet(proxy, "PRACK", "a")
+    assert Message.get(prack, "Route") == route
+    refute_received {:sipper_call, _, {:progress, _, _}}
+  end
+
+  for challenged <- ["a", "b"] do
+    @challenged challenged
+    @tag :authenticate
+    test "no winner retains the Digest retry on leg #{challenged}", ctx do
+      for leg <- ["a", "b"] do
+        send_packet(ctx.peer, success(ctx.peer, ctx.invite, leg) |> Message.set_body(""))
+        expect_packet(ctx.peer, "ACK", leg)
+        {bye, _} = expect_packet(ctx.peer, "BYE", leg)
+
+        final =
+          if leg == @challenged do
+            send_packet(
+              ctx.peer,
+              Message.response(bye, 401, "Unauthorized")
+              |> Message.add("WWW-Authenticate", ~s(Digest realm="lab", nonce="abc", qop="auth"))
+            )
+
+            {signed, _} = expect_packet(ctx.peer, "BYE", leg)
+            assert Message.get(signed, "Authorization")
+            signed
+          else
+            bye
+          end
+
+        send_packet(ctx.peer, Message.response(final, 200, "OK"))
+      end
+
+      assert_quiet(ctx.peer)
+      :ok = Sipper.TestInviteTimers.expire_accepted(ctx.ua)
+      assert_receive {:sipper_call, _, {:ended, _, {:bye, :confirmed, :retried}}}
+    end
+  end
+
   @spec reliable(map(), binary(), binary()) :: Message.t()
   defp reliable(ctx, tag, seq) do
     progress(ctx, tag, 183) |> Message.add("Require", "100rel") |> Message.add("RSeq", seq)
@@ -441,6 +502,7 @@ defmodule Sipper.Protocol.ManagedForkTest do
     assert_receive {:sipper_call, _, {:connected, "a"}}
 
     for {header, value, status} <- [
+          {"To", ~s(<sip:a@127.0.0.1>;tag="a"bad), 481},
           {"To", "<sip:a@127.0.0.1>;tag=a;tag=b", 481},
           {"CSeq", "9 PRACK", 481},
           {"From", "<sip:b@127.0.0.1>;tag=foreign", 481},
