@@ -428,6 +428,77 @@ defmodule Sipper.Protocol.ManagedByeTest do
     refute_receive {:sipper_account, _, {:cleanup_failed, _, _}}, 300
   end
 
+  test "an empty ACK retry retains the first failure inside the worker and at the owner", %{
+    peer: c
+  } do
+    x = offer(c)
+    interrupt_write(c, fn -> send(c.call.flow, {:answer_timeout, x}) end)
+    assert_receive {:sipper_call, _, {:ending, {:failed, %{kind: :answer_unavailable}} = cause}}
+    assert {"ACK", ""} = wire(c, 700)
+    respond(c, bye(c), 200)
+
+    assert_receive {:sipper_call, _,
+                    {:ended, ^cause, {:unconfirmed, %{kind: :answer_unavailable}}}}
+
+    assert ^cause = :sys.get_state(c.call.flow).cancel_cause
+  end
+
+  test "a missing offer still retries every accepted receipt", %{peer: c} do
+    :ok = :sys.suspend(c.call.flow)
+    success(c, "a", "")
+    ep = :sys.get_state(c.ua).endpoint
+    key = {Message.top_via_branch(c.inv), "INVITE"}
+    assert_receipt(ep, key, 100)
+    interrupt_write(c, fn -> :sys.resume(c.call.flow) end)
+    success(c, "a", "")
+    assert {"ACK", ""} = wire(c, 700)
+    assert {"ACK", ""} = wire(c, 300)
+    respond(c, bye(c), 200)
+
+    assert_receive {:sipper_call, _,
+                    {:ended, {:failed, %{kind: :missing_offer}}, {:bye, :confirmed, _}}},
+                   500
+  end
+
+  @spec assert_receipt(pid(), {binary(), binary()}, non_neg_integer()) :: :ok
+  defp assert_receipt(ep, key, left) do
+    if map_size(:sys.get_state(ep).transactions[key].deferred_acks) > 0 do
+      :ok
+    else
+      assert left > 0
+      Process.sleep(5)
+      assert_receipt(ep, key, left - 1)
+    end
+  end
+
+  test "a permanently unsendable private ACK still reports missing answer once", %{peer: c} do
+    select_a(c, offer(c))
+    y = second(c)
+
+    :sys.replace_state(
+      c.call.flow,
+      &put_in(&1.answers[y].deadline, System.monotonic_time(:millisecond))
+    )
+
+    interrupt_write(c, fn -> send(c.call.flow, {:answer_timeout, y}) end)
+    assert_receive {:sipper_account, _, {:cleanup_failed, _, %{kind: :answer_unavailable}}}, 500
+    refute_receive {:sipper_account, _, {:cleanup_failed, _, %{kind: :answer_unavailable}}}, 100
+  end
+
+  test "a refused private BYE is reported without ending the winner", %{peer: c} do
+    select_a(c, offer(c))
+    req = decline_b(c, second(c))
+    :ok = :gen_udp.send(c.s, @ip, c.src, Message.encode(Message.response(req, 403, "Forbidden")))
+    ref = c.call.ref
+
+    assert_receive {:sipper_account, _,
+                    {:cleanup_failed, ^ref, %{stage: :bye, kind: :sip_final, status: 403}}},
+                   500
+
+    refute_receive {:sipper_call, _, {:ending, _}}, 100
+    end_a(c)
+  end
+
   @spec interrupt_write(peer(), (-> term())) :: :ok
   defp interrupt_write(c, action) do
     ep = :sys.get_state(c.ua).endpoint

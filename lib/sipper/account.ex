@@ -1047,15 +1047,18 @@ defmodule Sipper.Account do
     end
   end
 
-  def handle_info({:private_failure, ref, flow, :ack, kind}, state)
-      when kind in [:ack_failed, :answer_unavailable] do
+  def handle_info({:private_failure, ref, flow, stage, kind, status}, state)
+      when stage in [:ack, :bye] and
+             kind in [:ack_failed, :answer_unavailable, :sip_final, :transport, :timer_f] and
+             (is_nil(status) or status in 300..699) do
     case state.calls[ref] do
       %{flow: ^flow} ->
         if state.bind.observer,
           do:
             send(
               state.bind.observer,
-              {:sipper_account, self(), {:cleanup_failed, ref, Error.new(kind, :ack)}}
+              {:sipper_account, self(),
+               {:cleanup_failed, ref, Error.new(kind, stage, status: status)}}
             )
 
         {:noreply, put_in(state.calls[ref].private_failure, kind)}

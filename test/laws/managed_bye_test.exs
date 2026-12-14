@@ -7,6 +7,25 @@ defmodule Sipper.Laws.ManagedByeTest do
   # RFC 3261 §§13.2.2.4, 17.1.2.2. The two cleanup arguments are opaque
   # to this selection. Production supplies a typed error and a disposition.
   laws "managed BYE disposition" do
+    law(refusal_is_private_failure(status),
+      requires: is_integer(status) and status >= 300 and status < 481,
+      ensures: CallFlow.private_bye_failure?(status),
+      proof: ~LEAN"""
+      simp only [«refusal_is_private_failure:requires/1», Lynx.Term.true,
+        Lynx.Except.andAlso_eq_true] at requires
+      cases status <;> simp [Erlang.erlang.«is_integer/1», Lynx.Term.true, Lynx.Term.false] at requires
+      simp [«refusal_is_private_failure:ensures/1», Elixir.Sipper.CallFlow.«private_bye_failure?/1»]
+      split <;> first | omega | simp_all
+      """
+    )
+
+    law(retry_retains_cause(cause),
+      ensures: CallFlow.retry_cause({:cancelled, cause}) == cause,
+      proof: ~LEAN"""
+      simp [«retry_retains_cause:ensures/1», Elixir.Sipper.CallFlow.«retry_cause/1»]
+      """
+    )
+
     law(retry_uses_chosen_decline(mime, bytes),
       ensures: CallFlow.decline_options({mime, bytes}) == [content_type: mime, body: bytes],
       proof: ~LEAN"""
