@@ -64,20 +64,18 @@ defmodule Sipper.Protocol.BindingPeerTest do
         account: [aor: "sip:600@127.0.0.1", transport: :tcp, registrar: "sip:127.0.0.1:#{port}"]
       )
 
-    {:ok, b} = Sipper.register(ua, refresh: :auto)
-    {:ok, socket} = :gen_tcp.accept(listener, 1000)
-    initial = read(socket, "")
-    send_grant(socket, initial, "5")
-    assert_receive {:sipper_registration, ^b, {:registered, first}}, 500
-    refresh = read(socket, "")
-    assert Message.cseq(refresh) == {2, "REGISTER"}
     endpoint = :sys.get_state(ua).endpoint
-    flow = b.flow
     trace = :trace.session_create(__MODULE__, self(), [])
 
-    next =
+    {b, next, initial} =
       try do
-        assert 1 = :trace.function(trace, {:gen_tcp, :connect, 4}, true, [])
+        assert 1 =
+                 :trace.function(
+                   trace,
+                   {:gen_tcp, :connect, 4},
+                   [{:_, [], [{:return_trace}]}],
+                   []
+                 )
 
         assert 1 =
                  :trace.process(trace, endpoint, true, [
@@ -86,6 +84,14 @@ defmodule Sipper.Protocol.BindingPeerTest do
                    :monotonic_timestamp
                  ])
 
+        {:ok, b} = Sipper.register(ua, refresh: :auto)
+        {socket, _} = accept_dial(listener, port, 1000)
+        initial = read(socket, "")
+        send_grant(socket, initial, "5")
+        assert_receive {:sipper_registration, ^b, {:registered, first}}, 500
+        refresh = read(socket, "")
+        assert Message.cseq(refresh) == {2, "REGISTER"}
+        flow = b.flow
         assert 1 = :trace.process(trace, flow, true, [:send, :monotonic_timestamp])
         :gen_tcp.close(socket)
 
@@ -98,17 +104,14 @@ defmodule Sipper.Protocol.BindingPeerTest do
                         ^ua, failed},
                        500
 
-        {:ok, next} = :gen_tcp.accept(listener, 1450)
-
-        assert_receive {:trace_ts, _, :call, {:gen_tcp, :connect, [@ip, ^port, _, _]}, dialed},
-                       500
+        {next, dialed} = accept_dial(listener, port, 1450)
 
         elapsed =
           System.convert_time_unit(dialed, :native, :millisecond) -
             System.convert_time_unit(failed, :native, :millisecond)
 
         assert elapsed in 1000..1450
-        next
+        {b, next, initial}
       after
         :trace.session_destroy(trace)
       end
@@ -125,6 +128,38 @@ defmodule Sipper.Protocol.BindingPeerTest do
     assert :ok = Sipper.close(ua, 500)
     :gen_tcp.close(next)
     :gen_tcp.close(listener)
+  end
+
+  # Only parse the socket paired with the endpoint's first dial. A second
+  # loopback client can connect to the ephemeral listener during backoff.
+  @spec accept_dial(:gen_tcp.socket(), :inet.port_number(), pos_integer()) ::
+          {:gen_tcp.socket(), integer()}
+  defp accept_dial(listener, port, timeout) do
+    assert_receive {:trace_ts, worker, :call, {:gen_tcp, :connect, [@ip, ^port, _, _]}, dialed},
+                   timeout
+
+    assert_receive {:trace_ts, ^worker, :return_from, {:gen_tcp, :connect, 4}, {:ok, client}, _},
+                   500
+
+    {:ok, source} = :inet.sockname(client)
+    {accept_source(listener, source, System.monotonic_time(:millisecond) + 500), dialed}
+  end
+
+  @spec accept_source(:gen_tcp.socket(), {:inet.ip_address(), :inet.port_number()}, integer()) ::
+          :gen_tcp.socket()
+  defp accept_source(listener, source, deadline) do
+    remaining = deadline - System.monotonic_time(:millisecond)
+    assert remaining > 0
+    {:ok, socket} = :gen_tcp.accept(listener, remaining)
+
+    case :inet.peername(socket) do
+      {:ok, ^source} ->
+        socket
+
+      {:ok, _other} ->
+        :ok = :gen_tcp.close(socket)
+        accept_source(listener, source, deadline)
+    end
   end
 
   @spec read(:gen_tcp.socket(), binary()) :: Message.t()
