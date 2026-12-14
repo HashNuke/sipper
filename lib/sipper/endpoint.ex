@@ -1860,6 +1860,7 @@ defmodule Sipper.Endpoint do
       registration_guard: opts[:registration_guard],
       stop_ref: opts[:stop_ref],
       managed_invite?: Keyword.get(opts, :managed_invite, false),
+      reinvite: opts[:reinvite],
       tls_route: opts[:tls_route],
       authorized_hop: {opts[:route_service], destination},
       managed_dialog?: Keyword.get(opts, :managed_dialog, false),
@@ -2471,6 +2472,14 @@ defmodule Sipper.Endpoint do
   end
 
   @spec correlated?(map(), Message.t()) :: boolean()
+  defp correlated?(%{reinvite: %Dialog{} = dialog, request: request}, response) do
+    Sipper.OfferAnswer.same_prack?(
+      same_request?(request, response),
+      dialog.remote_tag,
+      Message.to_tag(response)
+    )
+  end
+
   defp correlated?(%{managed_dialog?: true, request: %{method: "INVITE"} = invite}, response),
     do: same_request?(invite, response)
 
@@ -2596,7 +2605,10 @@ defmodule Sipper.Endpoint do
       apply_client_effects(state, key, record, [])
     else
       state = apply_client_effects(state, key, record, [])
-      offered? = record.managed_invite? and record.request.body != ""
+
+      offered? =
+        (record.managed_invite? or record[:reinvite] != nil) and record.request.body != ""
+
       cached = Sipper.Ack.cached(state.acks, response)
 
       case Sipper.Ack.receipt(offered?, cached, response) do
@@ -2836,6 +2848,25 @@ defmodule Sipper.Endpoint do
     case valid_ack(record, response) do
       :ok ->
         dialog = Dialog.from_response(record.request, response)
+        previous = record[:reinvite]
+
+        routes =
+          Sipper.OfferAnswer.ack_routes(
+            previous != nil,
+            (previous && previous.route_set) || [],
+            dialog.route_set
+          )
+
+        dialog =
+          if previous,
+            do: %{
+              previous
+              | invite_cseq: dialog.invite_cseq,
+                remote_target: dialog.remote_target,
+                route_set: routes
+            },
+            else: %{dialog | route_set: routes}
+
         build_and_send_ack(state, record, dialog, response, [], Sipper.Ack.key(response))
 
       {:error, :missing_contact} when is_map(record.tls_route) ->

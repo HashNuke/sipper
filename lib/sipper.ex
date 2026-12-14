@@ -115,7 +115,13 @@ defmodule Sipper do
   def hangup(ua, call), do: Account.hangup(ua, call)
 
   @doc "Sends a re-INVITE with an application offer on a confirmed call."
-  @spec reoffer(ua(), Call.t(), binary()) :: {:ok, reference()} | {:error, Error.t()}
+  @spec reoffer(Call.t(), Sipper.Exchange.body()) ::
+          {:ok, Sipper.Exchange.t()} | {:error, Error.t()}
+  def reoffer(%Call{account: ua} = call, body), do: reoffer(ua, call, body)
+
+  @doc "Sends a re-INVITE after checking that the account owns the call."
+  @spec reoffer(ua(), Call.t(), Sipper.Exchange.body()) ::
+          {:ok, Sipper.Exchange.t()} | {:error, Error.t()}
   def reoffer(ua, call, body), do: Account.reoffer(ua, call, body)
 
   @doc "Sends an in-dialog UPDATE with an offer or no body."

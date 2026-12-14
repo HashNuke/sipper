@@ -127,6 +127,7 @@ defmodule Sipper.CallFlow do
             setup_timer: reference() | nil,
             ring_timer: reference() | nil,
             limit: {integer(), :setup_timeout | :ring_timeout} | nil,
+            glare_until: integer() | nil,
             ring_started?: boolean()
           }
         }
@@ -167,6 +168,7 @@ defmodule Sipper.CallFlow do
               setup_timer: nil,
               ring_timer: nil,
               limit: nil,
+              glare_until: nil,
               ring_started?: false
             }
 
@@ -176,7 +178,7 @@ defmodule Sipper.CallFlow do
   end
 
   @type command ::
-          {:reoffer, binary()}
+          {:reoffer, Sipper.Exchange.body()}
           | {:update, term(), keyword()}
           | {:refer, binary()}
           | {:answer, reference(), term()}
@@ -782,21 +784,14 @@ defmodule Sipper.CallFlow do
   defp dispatch({:reject, _exchange, _reason}, state),
     do: {:reply, {:error, Error.new(:unsupported, :negotiate)}, state}
 
-  defp dispatch({:reoffer, body}, %{phase: :confirmed} = state)
-       when is_binary(body) and body != "" do
-    if busy?(state) do
-      {:reply, {:error, Error.new(:busy, :negotiate)}, state}
+  defp dispatch({:reoffer, body}, %{phase: :confirmed} = state) do
+    with false <- busy?(state) or glare_wait?(state.deadlines.glare_until),
+         {mime, bytes} when is_binary(bytes) and bytes != "" <- CallContentType.offer(body, nil),
+         true <- CallContentType.valid?(mime) do
+      submit_change(state, {mime, bytes})
     else
-      exchange = make_ref()
-
-      request =
-        Dialog.request(state.dialog, "INVITE", body: body, content_type: "application/sdp")
-        |> Message.add("Contact", "<#{state.opts[:contact]}>")
-
-      case send_in_dialog(state, request, %{kind: :reinvite, exchange: exchange, body: body}) do
-        {:ok, state} -> {:reply, {:ok, exchange}, state}
-        {:error, error} -> {:reply, {:error, error}, state}
-      end
+      true -> {:reply, {:error, Error.new(:busy, :negotiate)}, state}
+      _ -> {:reply, {:error, Error.new(:invalid_option, :negotiate)}, state}
     end
   end
 
@@ -1477,30 +1472,84 @@ defmodule Sipper.CallFlow do
     [{"Supported", "timer"}, {"Session-Expires", value}]
   end
 
+  @spec glare_wait?(integer() | nil) :: boolean()
+  defp glare_wait?(nil), do: false
+
+  defp glare_wait?(deadline),
+    do: OfferAnswer.glare_wait?(System.monotonic_time(:millisecond), deadline)
+
+  @spec submit_change(t(), OfferAnswer.description()) :: {:reply, result(), t()}
+  defp submit_change(state, body) do
+    case SecureRoute.resolve(state.dialog, state.opts[:tls_route], false, nil) do
+      {:ok, dialog, route} -> submit_routed_change(state, dialog, body, route)
+      {:error, kind} -> {:reply, {:error, Error.new(kind, :negotiate)}, state}
+    end
+  end
+
+  @spec submit_routed_change(t(), Dialog.t(), OfferAnswer.description(), keyword()) ::
+          {:reply, result(), t()}
+  defp submit_routed_change(state, dialog, {mime, bytes} = body, route) do
+    exchange = Sipper.Exchange.new()
+
+    request =
+      Dialog.request(dialog, "INVITE", body: bytes, content_type: mime)
+      |> Message.add("Contact", "<#{state.opts[:contact]}>")
+
+    pending = %{
+      kind: :reinvite,
+      exchange: exchange,
+      body: body,
+      stage: :none,
+      reinvite: dialog,
+      tls_route: state.opts[:tls_route],
+      tls_reference: route[:tls_reference],
+      destination: route[:destination],
+      dialog_target: unless(route[:destination], do: Dialog.routing(dialog).destination),
+      prack_hop: cleanup_options(state)[:authorized_hop]
+    }
+
+    case send_in_dialog(state, request, pending) do
+      {:ok, next} -> {:reply, {:ok, exchange}, %{next | dialog: Dialog.advance(next.dialog)}}
+      {:error, error} -> {:reply, {:error, error}, state}
+    end
+  end
+
   @spec send_in_dialog(t(), Message.t(), map()) :: {:ok, t()} | {:error, Error.t()}
   defp send_in_dialog(state, request, pending) do
-    case Endpoint.request_message(
-           pending[:endpoint] || state.endpoint,
-           request,
-           dialog_target: pending[:dialog_target],
-           prack_hop: pending[:prack_hop],
-           destination: pending[:destination],
-           commit_before: pending[:write_deadline] || pending[:cutoff],
-           accept_ref: pending[:cutoff] && state.stop_ref,
-           invite_generation: pending[:generation],
-           accepting_invite: pending[:cutoff] && pending.generation,
-           tls_reference: pending[:tls_reference] || state.tls_reference,
-           notify_request: true
-         ) do
+    endpoint = pending[:endpoint] || state.endpoint
+
+    case Endpoint.request_message(endpoint, request, dialog_options(state, pending)) do
       {:ok, ref} ->
         {:ok, %{state | pending: Map.put(state.pending, ref, pending)}}
 
       {:error, :expired_exchange} ->
         {:error, Error.new(:expired_exchange, :negotiate)}
 
+      {:error, reason} when reason in [:limit, :message_limit] ->
+        {:error, Error.new(:limit, stage(pending.kind))}
+
       {:error, reason} ->
         {:error, Error.new(SecureRoute.failure(reason, :transport), stage(pending.kind))}
     end
+  end
+
+  @spec dialog_options(t(), map()) :: keyword()
+  defp dialog_options(state, pending) do
+    [
+      reinvite: pending[:reinvite],
+      managed_dialog: pending.kind == :reinvite,
+      tls_route: pending[:tls_route],
+      route_service: state.opts[:route_service],
+      dialog_target: pending[:dialog_target],
+      prack_hop: pending[:prack_hop],
+      destination: pending[:destination],
+      commit_before: pending[:write_deadline] || pending[:cutoff],
+      accept_ref: pending[:cutoff] && state.stop_ref,
+      invite_generation: pending[:generation],
+      accepting_invite: pending[:cutoff] && pending.generation,
+      tls_reference: pending[:tls_reference] || state.tls_reference,
+      notify_request: true
+    ]
   end
 
   @spec stage(atom()) :: Error.stage()
@@ -1788,6 +1837,25 @@ defmodule Sipper.CallFlow do
     {:noreply, handle_invite_response(ref, pending, response, state)}
   end
 
+  defp handle_transaction(
+         ref,
+         %{kind: :reinvite} = pending,
+         {:invite_ack, response, {:ok, dialog}},
+         state
+       ) do
+    {:noreply, acknowledged_change(state, ref, pending, response, dialog)}
+  end
+
+  defp handle_transaction(ref, %{kind: :reinvite} = pending, {:invite_ack, _, _}, state) do
+    error = Error.new(:ack_failed, :ack)
+    next = commit_failure(state, pending, error, ref)
+    {:noreply, finish(next, {:failed, error}, {:unconfirmed, error})}
+  end
+
+  defp handle_transaction(ref, %{kind: :reinvite} = pending, {:provisional, response, _}, state) do
+    {:noreply, handle_change_response(ref, pending, response, state)}
+  end
+
   defp handle_transaction(ref, %{kind: :reinvite} = pending, {:response, response}, state) do
     {:noreply, handle_change_response(ref, pending, response, state)}
   end
@@ -1833,6 +1901,12 @@ defmodule Sipper.CallFlow do
 
   defp handle_transaction(ref, %{kind: :refresh} = pending, {:response, response}, state) do
     {:noreply, handle_refresh_response(ref, pending, response, state)}
+  end
+
+  defp handle_transaction(ref, %{kind: :reinvite} = pending, {:timeout, reason}, state) do
+    error = Error.new(timer_kind(reason), :negotiate)
+    next = commit_failure(state, pending, error, ref)
+    {:noreply, finish(next, {:failed, error}, {:unconfirmed, error})}
   end
 
   defp handle_transaction(ref, pending, {:timeout, reason}, state) do
@@ -2744,6 +2818,29 @@ defmodule Sipper.CallFlow do
   end
 
   @spec handle_change_response(reference(), map(), Message.t(), t()) :: t()
+  defp handle_change_response(
+         ref,
+         %{kind: :reinvite} = pending,
+         %{status: status} = response,
+         state
+       )
+       when status < 200 do
+    description = OfferAnswer.description(response)
+
+    if OfferAnswer.delivery(pending.stage, :preview, description != nil) == :deliver do
+      state = put_in(state.pending[ref].stage, :preview)
+      emit(state, {:answer, state.dialog.remote_tag, pending.exchange, :preview, description})
+    else
+      state
+    end
+  end
+
+  defp handle_change_response(ref, %{kind: :reinvite} = pending, %{status: 491}, state) do
+    wait_ms = Enum.random(210..400) * 10
+    state = put_in(state.deadlines.glare_until, System.monotonic_time(:millisecond) + wait_ms)
+    commit_failure(state, pending, Error.new(:glare, :negotiate, status: 491), ref)
+  end
+
   defp handle_change_response(ref, pending, response, state) do
     cond do
       response.status in 200..299 ->
@@ -2759,35 +2856,39 @@ defmodule Sipper.CallFlow do
     end
   end
 
-  @spec handle_change_success(reference(), map(), Message.t(), t()) :: t()
-  defp handle_change_success(ref, %{kind: :reinvite} = pending, response, state) do
-    case Endpoint.ack(state.endpoint, ref, response, []) do
-      {:ok, %{dialog: dialog}} ->
-        target = Dialog.remote_target(response)
-        changed? = target != nil and state.dialog.remote_target != target
-        dialog = %{dialog | remote_target: target || dialog.remote_target}
+  @spec acknowledged_change(t(), reference(), map(), Message.t(), Dialog.t()) :: t()
+  defp acknowledged_change(state, ref, pending, response, dialog) do
+    answer = OfferAnswer.description(response)
+    leg = state.dialog.remote_tag
 
-        state = %{
+    case OfferAnswer.delivery(pending.stage, :final, answer != nil) do
+      :missing ->
+        error = Error.new(:missing_answer, :negotiate)
+
+        next =
           state
-          | dialog: dialog,
-            committed: {content_type(state.committed), pending.body}
-        }
+          |> apply_change(pending, :missing, dialog.remote_target)
+          |> commit_failure(pending, error, ref)
 
-        state = emit(state, {:change, Message.to_tag(response), pending.exchange, :committed})
-        state = maybe_emit_target(state, changed?, Message.to_tag(response))
-        renew_session(state)
-        drop_pending(state, ref)
+        {:noreply, next} = send_bye(next, {:failed, error})
+        next
 
-      {:error, _reason} ->
-        commit_failure(
-          state,
-          pending,
-          Error.new(:ack_failed, :ack, summary: "ACK failed"),
-          ref
-        )
+      delivery ->
+        event =
+          if delivery == :confirm,
+            do: {:answer_confirmed, leg, pending.exchange, :final},
+            else: {:answer, leg, pending.exchange, :final, answer}
+
+        state
+        |> emit(event)
+        |> apply_change(pending, :answered, dialog.remote_target)
+        |> emit({:change, leg, pending.exchange, :committed})
+        |> renew_session()
+        |> drop_pending(ref)
     end
   end
 
+  @spec handle_change_success(reference(), map(), Message.t(), t()) :: t()
   defp handle_change_success(ref, %{kind: :update} = pending, response, state) do
     target = Dialog.remote_target(response)
     changed? = target != nil and state.dialog.remote_target != target
@@ -2814,7 +2915,30 @@ defmodule Sipper.CallFlow do
     drop_pending(state, ref)
   end
 
+  @spec apply_change(t(), map(), OfferAnswer.change_result(), binary() | nil) :: t()
+  defp apply_change(state, pending, result, contact) do
+    old = state.dialog.remote_target
+    {session, target} = OfferAnswer.change(result, state.committed, pending.body, old, contact)
+    dialog = %{state.dialog | remote_target: target}
+
+    maybe_emit_target(
+      %{state | dialog: dialog, committed: session},
+      target != old,
+      dialog.remote_tag
+    )
+  end
+
   @spec commit_failure(t(), map(), Error.t(), reference()) :: t()
+  defp commit_failure(state, %{kind: :reinvite} = pending, error, ref) do
+    next =
+      state
+      |> apply_change(pending, :rejected, nil)
+      |> emit({:change, state.dialog.remote_tag, pending.exchange, {:failed, error}})
+      |> drop_pending(ref)
+
+    if error.status in [408, 481], do: finish(next, {:failed, error}, :final_acked), else: next
+  end
+
   defp commit_failure(state, pending, error, ref) do
     state = emit(state, {:change, nil, pending.exchange, {:failed, error}})
     drop_pending(state, ref)

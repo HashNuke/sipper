@@ -188,6 +188,27 @@ defmodule Sipper.OfferAnswer do
   @type phase :: :preview | :reliable | :final
   @type description :: {binary(), binary()}
 
+  # RFC 3261 §14.1. The application renews intent after the guard expires.
+  @doc false
+  @spec glare_wait?(integer(), integer()) :: boolean()
+  def glare_wait?(now, deadline), do: now < deadline
+
+  # RFC 3261 §12.2.1.2. A re-INVITE cannot replace the route set.
+  @doc false
+  @spec ack_routes(boolean(), [binary()], [binary()]) :: [binary()]
+  def ack_routes(true, original, _), do: original
+  def ack_routes(false, _, learned), do: learned
+
+  # RFC 6141 §§3.3–3.5 and 4.7. An unreliable preview does not execute
+  # the proposed change. An unanswered success still refreshes the target.
+  @type change_result :: :answered | :rejected | :missing
+  @doc false
+  @spec change(change_result(), description() | nil, description(), binary(), binary() | nil) ::
+          {description() | nil, binary() | nil}
+  def change(:rejected, old, _, target, _), do: {old, target}
+  def change(:missing, old, _, _, contact), do: {old, contact}
+  def change(:answered, _, offered, _, contact), do: {offered, contact}
+
   # RFC 6337 §3.1.1. A later body never replaces the first. Keep
   # only a mismatch flag even if the original bytes reappear later.
   @doc false

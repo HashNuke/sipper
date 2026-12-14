@@ -4,6 +4,46 @@ defmodule Sipper.Laws.OfferAnswerTest do
 
   alias Sipper.OfferAnswer
 
+  laws "re-INVITE session and target commitment" do
+    law(glare_window(now, deadline),
+      requires: is_integer(now) and is_integer(deadline),
+      ensures: OfferAnswer.glare_wait?(now, deadline) == now < deadline,
+      proof: ~LEAN"""
+      cases now <;> simp [«glare_window:requires/2», Erlang.erlang.«is_integer/1», Lynx.Except.andAlso, Lynx.Term.true, Lynx.Term.false] at requires
+      cases deadline <;> simp at requires
+      simp [«glare_window:ensures/2», Elixir.Sipper.OfferAnswer.«glare_wait?/2»]
+      """
+    )
+
+    law(retain_dialog_routes(routes, replacement),
+      ensures: OfferAnswer.ack_routes(true, routes, replacement) == routes,
+      proof: ~LEAN"""
+      simp [«retain_dialog_routes:ensures/2», Elixir.Sipper.OfferAnswer.«ack_routes/3»]
+      """
+    )
+
+    law(rejected_change(old, offered, target, contact),
+      ensures: OfferAnswer.change(:rejected, old, offered, target, contact) == {old, target},
+      proof: ~LEAN"""
+      simp [«rejected_change:ensures/4», Elixir.Sipper.OfferAnswer.«change/5»]
+      """
+    )
+
+    law(unanswered_success(old, offered, target, contact),
+      ensures: OfferAnswer.change(:missing, old, offered, target, contact) == {old, contact},
+      proof: ~LEAN"""
+      simp [«unanswered_success:ensures/4», Elixir.Sipper.OfferAnswer.«change/5»]
+      """
+    )
+
+    law(answered_success(old, offered, target, contact),
+      ensures: OfferAnswer.change(:answered, old, offered, target, contact) == {offered, contact},
+      proof: ~LEAN"""
+      simp [«answered_success:ensures/4», Elixir.Sipper.OfferAnswer.«change/5»]
+      """
+    )
+  end
+
   laws "offer answer exchange matching" do
     law(keep_mismatch(changed),
       ensures: OfferAnswer.copy_mismatch?(true, changed) == true,

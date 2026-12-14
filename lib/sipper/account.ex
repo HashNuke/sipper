@@ -208,8 +208,8 @@ defmodule Sipper.Account do
     :exit, _ -> {:error, Error.new(:admission_unknown, :bye)}
   end
 
-  @spec reoffer(GenServer.server(), Call.t(), binary()) ::
-          {:ok, reference()} | {:error, Error.t()}
+  @spec reoffer(GenServer.server(), Call.t(), Sipper.Exchange.body()) ::
+          {:ok, Sipper.Exchange.t()} | {:error, Error.t()}
   def reoffer(account, call, body), do: CallFlow.command(account, call, {:reoffer, body})
 
   @spec update(GenServer.server(), Call.t(), term(), keyword()) ::
@@ -2629,6 +2629,7 @@ defmodule Sipper.Account do
           setup_timer: nil,
           ring_timer: nil,
           limit: nil,
+          glare_until: nil,
           ring_started?: false
         },
         tls_reference: opts[:tls_reference],
