@@ -1834,6 +1834,28 @@ defmodule Sipper.Protocol.ManagedByeTest do
     :ok = :gen_udp.send(c.s, @ip, c.src, Message.encode(msg))
   end
 
+  @tag :copy_correction
+  test "a delayed winner without early progress can confirm a changed preview", %{peer: c} do
+    select_a(c, offer(c))
+    {:ok, x} = Sipper.reoffer(c.call, "second")
+    {:ok, {_, _, raw}} = :gen_udp.recv(c.s, 0, 500)
+    inv = Message.parse!(raw, framing: :datagram)
+
+    for {status, body} <- [{183, "early"}, {200, "later"}] do
+      msg =
+        Message.response(inv, status, "Response", [{"Contact", "<sip:a@127.0.0.1:#{c.port}>"}])
+        |> Message.set_body(body, "application/sdp")
+
+      :ok = :gen_udp.send(c.s, @ip, c.src, Message.encode(msg))
+    end
+
+    assert {"ACK", ""} = wire(c, 500)
+    assert_receive {:sipper_call, _, {:answer_confirmed, "a", ^x, :final}}, 500
+    assert_receive {:sipper_call, _, {:change, "a", ^x, :committed}}, 500
+    assert :sys.get_state(c.call.flow).early["a"].last_mismatch == x
+    end_a(c)
+  end
+
   @spec second(peer()) :: reference()
   defp second(%{f: f} = c) do
     success(c, "b", "second")

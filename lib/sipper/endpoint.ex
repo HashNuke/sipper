@@ -2885,7 +2885,7 @@ defmodule Sipper.Endpoint do
                   Sipper.OfferAnswer.refresh_target(
                     previous.remote_target,
                     dialog.remote_target,
-                    SecureRoute.single_contact?(response)
+                    SecureRoute.refresh_contact?(response)
                   ),
                 route_set: routes
             },

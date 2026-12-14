@@ -2886,7 +2886,10 @@ defmodule Sipper.CallFlow do
   @spec record_difference(t(), map(), OfferAnswer.description() | nil) :: t()
   defp record_difference(state, pending, copy) do
     if answer_mismatch?(pending, copy),
-      do: put_in(state.early[state.dialog.remote_tag][:last_mismatch], pending.exchange),
+      do:
+        update_in(state.early[state.dialog.remote_tag], fn entry ->
+          Map.put(entry || %{exchange: pending.exchange}, :last_mismatch, pending.exchange)
+        end),
       else: state
   end
 

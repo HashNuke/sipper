@@ -264,6 +264,18 @@ defmodule Sipper.Protocol.ReinviteAndTargetRefreshTest do
     end
   end
 
+  @tag :copy_correction
+  test "invalid escape cannot redirect a refresh", %{call: call} = ctx do
+    {:ok, x} = Sipper.reoffer(call, "another")
+    {inv, _, _} = recv(ctx.peer, "INVITE")
+    {other, port} = listener()
+    reply(ctx.peer, ctx.port, success(inv, "sip:bad%ZZ@127.0.0.1:#{port}"))
+    assert {:error, :timeout} = :gen_udp.recv(other, 0, 100)
+    recv(ctx.peer, "ACK")
+    assert_receive {:sipper_call, ^call, {:change, _, ^x, :committed}}, 500
+    finish(ctx, ctx.peer, 3)
+  end
+
   for contacts <- [[], ["<sip:a@127.0.0.1:9>", "<sip:b@127.0.0.1:10>"]] do
     @tag contacts: contacts
     test "retain target with #{length(contacts)} Contacts",

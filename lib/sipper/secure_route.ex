@@ -189,6 +189,19 @@ defmodule Sipper.SecureRoute do
 
   def resolve(dialog, policy, signed, _), do: plan(dialog, policy, signed)
 
+  # RFC 3261 §25.1. Validate the original URI before serialization.
+  @spec refresh_contact?(Message.t()) :: boolean()
+  def refresh_contact?(response) do
+    with true <- single_contact?(response),
+         value = Message.get(response, "Contact"),
+         %Address{uri: %URI{} = uri} <- Address.parse(value) do
+      Address.raw_route?(uri.raw) and Credential.strict_host?(uri.host) and
+        valid_parameters?(uri) and (is_nil(uri.port) or uri.port in 1..65_535)
+    else
+      _ -> false
+    end
+  end
+
   @spec single_contact?(Message.t()) :: boolean()
   def single_contact?(response) do
     case Message.get_all(response, "Contact") do
