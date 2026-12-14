@@ -17,6 +17,23 @@ defmodule Sipper.SIPp.RaceTest do
                   |> String.replace("1 1 IN", "1 3 IN")
                   |> String.replace("40000", "40010")
 
+  @tag :trunk_identity
+  test "a fixed trunk identity survives INVITE, ACK and BYE at the peer" do
+    port = free_port()
+    peer = start_sipp("uas_trunk_identity.xml", port)
+
+    {:ok, ua} =
+      Sipper.start_link(account: [aor: "sip:601@127.0.0.1", next_hop: {{127, 0, 0, 1}, port}])
+
+    {:ok, call} = Sipper.call(ua, "sip:600@127.0.0.1:#{port}", offer: @cancel_offer)
+    assert_receive {:sipper_call, ^call, {:connected, "trunk"}}, 1500
+    :ok = Sipper.hangup(call)
+    assert_receive {:sipper_call, ^call, {:ended, :local, {:bye, :confirmed, _}}}, 2000
+    assert {0, _} = wait_sipp(peer, 2000)
+    :ok = Sipper.TestInviteTimers.expire_accepted(ua)
+    assert :ok = Sipper.close(ua)
+  end
+
   @tag :timer_retry
   test "SIPp sees ACK before initial and in-dialog 422 retries and switches refresher" do
     port = free_port()
