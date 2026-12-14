@@ -51,43 +51,50 @@ to `:busy`, 603 to `:declined`, 408 and setup or ringing expiry to
 ## Incoming
 
 Install the listener once from the administrator. The dispatcher can be
-the same process. Use a direct loopback peer, pinned by address and port.
+a dedicated incoming process. This loop handles only incoming calls. Use a
+direct loopback peer, pinned by address and port.
 The reported From is unverified. The application decides whom to admit.
 
 ```elixir
+alias TrunkExample.{Dispatcher, Owner}
+dispatcher = Dispatcher.new(account)
 {:ok, local_port} = Sipper.listen(account, self(), {{127, 0, 0, 1}, peer_port})
 
+# One iteration of the administrator's receive loop
+monitor = dispatcher.monitor
 receive do
   {:sipper_incoming, invitation, meta} ->
     case DynamicSupervisor.start_child(supervisor,
-           {TrunkExample.Owner, {account, self(), {:incoming, invitation, meta}}}) do
-      {:ok, child} ->
-        TrunkExample.Owner.assign(owners, invitation, child)
-
-      {:error, _} ->
-        {Sipper.decline(invitation, :busy), owners}
+           {Owner, {account, self(), {:incoming, invitation, meta}}}) do
+      {:ok, child} -> Dispatcher.assign(dispatcher, invitation, child)
+      {:error, _} -> Dispatcher.decline(dispatcher, invitation)
     end
 
-  {:sipper_invitation, invitation, {:ended, reason, cleanup}} ->
-    remaining = TrunkExample.Owner.retire(owners, invitation)
-    {{:settled, reason, cleanup}, remaining}
+  {:sipper_invitation, _, _} = event -> Dispatcher.handle(dispatcher, event)
+  {:trunk, ref, _} = report when is_map_key(dispatcher.owners, ref) ->
+    Dispatcher.handle(dispatcher, report)
+  {:trunk, _, _} -> {[], dispatcher} # retired incoming reference
+  {:DOWN, ^monitor, :process, _, _} = down -> Dispatcher.handle(dispatcher, down)
 end
 ```
 
-Initialize `owners` to `%{}` and carry the second element of each result
-into the next receive. Assignment records the PID by `meta.attempt`.
-Keep it even on `:admission_unknown`. The dispatcher handles terminal
-events until assignment. A definite rejection retires the child silently.
-A delayed account relay can deliver assignment after the local deadline,
-so the child waits for ordered events or account loss.
+Carry the second element into the next receive. Route outbound reports
+separately by their prepared reference. Discard reports for retired
+references. Assignment records the PID by `meta.attempt`, including on
+`:admission_unknown`. A definite rejection retires the child silently.
+The child waits for ordered events or account loss even if the relay
+delivers assignment after the local deadline.
 
-When the owner reports `{:trunk, ref, {:reserve, {type, bytes}}}`, reserve
-application resources before calling
-`TrunkExample.Owner.accept(Map.fetch!(owners, ref), answer)`. Only the
-matching ACK produces `:connected`. Remove the entry on settlement.
-The administrator should also monitor the account before listening and
-settle any unassigned attempts as unconfirmed on account loss. A command
-to a retired PID returns `:stale_handle`. Never replay an uncertain command.
+Only apply reports returned by [Dispatcher.handle/2](lib/dispatcher.ex).
+It correlates dispatcher and owner events, releases once and removes the
+reference on settlement. If the account monitor fires first, it settles
+all remaining attempts with unconfirmed cleanup. A delayed child report
+cannot re-open a retired attempt.
+
+On `{:trunk, ref, {:reserve, {type, bytes}}}`, reserve application
+resources before calling `Owner.accept(Map.fetch!(dispatcher.owners, ref), answer)`.
+Only the matching ACK produces `:connected`. A command to a retired PID
+returns `:stale_handle`. Never replay an uncertain command.
 
 ## Cleanup
 

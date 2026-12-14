@@ -1,7 +1,7 @@
 defmodule TrunkExample.OwnerTest do
   use ExUnit.Case, async: true
   alias Sipper.Message
-  alias TrunkExample.Owner
+  alias TrunkExample.{Dispatcher, Owner}
 
   @ip {127, 0, 0, 1}
   setup do
@@ -197,6 +197,71 @@ defmodule TrunkExample.OwnerTest do
     assert_receive {:trunk, ^ref, {:reserve, _}}, 500
     assert :ok = Owner.accept(owner, "answer")
     assert {_, %{status: 200, body: "answer"}} = packet(c)
+  end
+
+  for stalled <- [:account, :child] do
+    @tag stalled: stalled
+    test "account loss settles once with a stalled #{stalled} during assignment", c do
+      dispatcher = Dispatcher.new(c.ua)
+      {_, _, invitation, ref, owner} = incoming(c, 3000)
+      monitor = Process.monitor(owner)
+      suspended = if c.stalled == :account, do: c.ua, else: owner
+      :sys.suspend(suspended)
+      assert {:ok, dispatcher} = Dispatcher.assign(dispatcher, invitation, owner)
+
+      if c.stalled == :child do
+        assert Enum.any?(1..100, fn _ ->
+                 Process.sleep(2)
+                 {:messages, messages} = Process.info(owner, :messages)
+                 {:sipper_invitation, invitation, :assigned} in messages
+               end)
+      end
+
+      Process.exit(c.ua, :kill)
+      ua = c.ua
+      assert_receive {:DOWN, _, :process, ^ua, _} = down, 500
+
+      assert {[
+                {:trunk, ^ref, {:release, :account_lost}},
+                {:trunk, ^ref, {:settled, :account_lost, :unconfirmed}}
+              ], retired} =
+               Dispatcher.handle(dispatcher, down)
+
+      if c.stalled == :child, do: :sys.resume(owner)
+      assert_receive {:DOWN, ^monitor, :process, ^owner, :normal}, 500
+
+      if c.stalled == :child do
+        for _ <- 1..3 do
+          assert_receive {:trunk, ^ref, _} = late, 500
+          assert {[], ^retired} = Dispatcher.handle(retired, late)
+        end
+      end
+
+      assert {[], ^retired} = Dispatcher.handle(retired, down)
+    end
+  end
+
+  test "a dispatcher terminal event retains correlation and wins before account loss", c do
+    dispatcher = Dispatcher.new(c.ua)
+    {target, request, invitation, ref, owner} = incoming(c, 3000)
+    cancel(c, target, request)
+
+    assert {{:error, %Sipper.Error{kind: :stale_handle}}, dispatcher} =
+             Dispatcher.assign(dispatcher, invitation, owner)
+
+    assert_receive {:sipper_invitation, ^invitation, {:ending, :cancelled}} = ending
+
+    assert {[{:trunk, ^ref, {:release, :cancelled}}], dispatcher} =
+             Dispatcher.handle(dispatcher, ending)
+
+    assert_receive {:sipper_invitation, ^invitation, {:ended, :cancelled, :final_sent}} = terminal
+
+    assert {[{:trunk, ^ref, {:settled, :cancelled, :final_sent}}], retired} =
+             Dispatcher.handle(dispatcher, terminal)
+
+    Process.exit(c.ua, :kill)
+    assert_receive {:DOWN, _, :process, _, _} = down
+    assert {[], ^retired} = Dispatcher.handle(retired, down)
   end
 
   @spec cancel(map(), :inet.port_number(), Message.t()) :: :ok

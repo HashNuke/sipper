@@ -19,6 +19,7 @@
 
 ### Fixed
 
+- Settle each incoming example attempt once across assignment and account loss.
 - Report uncertain delivery when the account disappears after dispatching
   a PRACK, re-INVITE or UPDATE answer.
 - Preserve supervised owner correlation on uncertain assignment and return
