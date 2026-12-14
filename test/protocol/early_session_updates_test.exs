@@ -16,6 +16,7 @@ defmodule Sipper.Protocol.EarlySessionUpdatesTest do
         do: [],
         else: [update: true, answer_timeout: context[:timeout_ms] || 5000]
 
+    opts = if context[:early], do: [reliable: :supported] ++ opts, else: opts
     assert {:ok, call} = Sipper.call(ua, target, [offer: "initial"] ++ opts)
     {:ok, {@ip, src, raw}} = :gen_udp.recv(s, 0, 1000)
     inv = Message.parse!(raw)
@@ -29,10 +30,146 @@ defmodule Sipper.Protocol.EarlySessionUpdatesTest do
       |> Message.put_first("To", Message.get(inv, "To") <> ";tag=a")
       |> Message.set_body("answer", "application/sdp")
 
-    wire(ctx, final)
+    unless context[:early] do
+      wire(ctx, final)
+      assert %{method: "ACK"} = packet(ctx)
+      assert_receive {:sipper_call, ^call, {:connected, "a"}}, 500
+    end
+
+    Map.put(ctx, :final, final)
+  end
+
+  @tag :early
+  test "only a completed reliable exchange with UPDATE permission opens the early leg", ctx do
+    assert {:error, %Error{kind: :update_disallowed}} = Sipper.update(ctx.call, "a", offer: :none)
+    a = progress(ctx, "a")
+    assert {:error, %Error{kind: :busy}} = Sipper.update(ctx.call, "a", offer: "change")
+    wire(ctx, Message.response(a, 200, "OK"))
+    wait_pracks(ctx, 100)
+    b = progress(ctx, "b", false)
+    wire(ctx, Message.response(b, 200, "OK"))
+    wait_pracks(ctx, 100)
+    assert {:error, %Error{kind: :update_disallowed}} = Sipper.update(ctx.call, "b", offer: :none)
+    {:ok, x} = Sipper.update(ctx.call, "a", offer: {@mime, @bytes})
+    assert %{method: "UPDATE", body: @bytes} = update = packet(ctx)
+    assert Message.cseq(update) == {3, "UPDATE"}
+    assert {:error, %Error{kind: :busy}} = Sipper.update(ctx.call, "a", offer: :none)
+    changed = String.replace(ctx.target, "callee", "changed")
+
+    wire(
+      ctx,
+      Message.response(update, 200, "OK", [{"Contact", "<#{changed}>"}])
+      |> Message.set_body("accepted", "application/sdp")
+    )
+
+    assert_receive {:sipper_call, _, {:answer, "a", ^x, :final, {"application/sdp", "accepted"}}},
+                   500
+
+    assert_receive {:sipper_call, _, {:target_changed, "a", 1}}, 500
+    assert_receive {:sipper_call, _, {:change, "a", ^x, :committed}}, 500
+    {:ok, y} = Sipper.update(ctx.call, "a", offer: :none)
+    assert %{method: "UPDATE", request_uri: ^changed} = refresh = packet(ctx)
+    assert Message.cseq(refresh) == {4, "UPDATE"}
+    wire(ctx, Message.response(refresh, 488, "Refused"))
+    assert_receive {:sipper_call, _, {:change, "a", ^y, {:failed, %Error{status: 488}}}}, 500
+    wire(ctx, Message.put_first(ctx.final, "Contact", "<#{changed}>"))
     assert %{method: "ACK"} = packet(ctx)
-    assert_receive {:sipper_call, ^call, {:connected, "a"}}, 500
-    ctx
+    assert_receive {:sipper_call, _, {:connected, "a"}}, 500
+    assert :sys.get_state(ctx.call.flow).committed == {@mime, @bytes}
+    :ok = Sipper.hangup(ctx.call)
+    assert %{method: "BYE", request_uri: ^changed} = bye = packet(ctx)
+    assert Message.cseq(bye) == {5, "BYE"}
+    wire(ctx, Message.response(bye, 200, "OK"))
+  end
+
+  for outcome <- [408, 481, :timeout, :missing, 491, :late] do
+    @tag early: true, outcome: outcome
+    test "early UPDATE #{outcome} leaves the sibling independent", ctx do
+      for leg <- ["a", "b"] do
+        prack = progress(ctx, leg)
+        wire(ctx, Message.response(prack, 200, "OK"))
+      end
+
+      wait_pracks(ctx, 100)
+      {:ok, x} = Sipper.update(ctx.call, "a", offer: "new")
+      req = packet(ctx)
+      assert Message.cseq(req) == {3, "UPDATE"}
+
+      if ctx.outcome != :late do
+        fail_update(ctx, req, ctx.outcome)
+        assert_receive {:sipper_call, _, {:change, "a", ^x, {:failed, _}}}, 500
+      end
+
+      {:ok, y} = Sipper.update(ctx.call, "b", offer: :none)
+      b = packet(ctx)
+      assert Message.to_tag(b) == "b"
+      assert Message.cseq(b) == {3, "UPDATE"}
+      wire(ctx, Message.response(b, 200, "OK"))
+      assert_receive {:sipper_call, _, {:change, "b", ^y, :committed}}, 500
+
+      if ctx.outcome not in [:late, 491] do
+        wire(ctx, ctx.final)
+        assert %{method: "ACK"} = packet(ctx)
+        assert %{method: "BYE"} = bye = packet(ctx)
+        assert Message.cseq(bye) == {4, "BYE"}
+        wire(ctx, Message.response(bye, 200, "OK"))
+      end
+
+      wire(ctx, Message.put_first(ctx.final, "To", Message.get(ctx.inv, "To") <> ";tag=b"))
+      assert %{method: "ACK"} = packet(ctx)
+      assert_receive {:sipper_call, _, {:connected, "b"}}, 500
+
+      if ctx.outcome == :late do
+        fail_update(ctx, req, 481)
+        assert_receive {:sipper_call, _, {:change, "a", ^x, {:failed, _}}}, 500
+      end
+
+      assert :sys.get_state(ctx.call.flow).committed == {"application/sdp", "initial"}
+      :ok = Sipper.hangup(ctx.call)
+      assert %{method: "BYE"} = bye = packet(ctx)
+      assert Message.to_tag(bye) == "b"
+      assert Message.cseq(bye) == {4, "BYE"}
+      wire(ctx, Message.response(bye, 200, "OK"))
+    end
+  end
+
+  @spec fail_update(map(), Message.t(), :timeout | :missing | integer()) :: term()
+  defp fail_update(ctx, req, :timeout),
+    do:
+      send(:sys.get_state(ctx.ua).endpoint, {:timer, {Message.top_via_branch(req), "UPDATE"}, :f})
+
+  defp fail_update(ctx, req, :missing), do: wire(ctx, Message.response(req, 200, "OK"))
+  defp fail_update(ctx, req, status), do: wire(ctx, Message.response(req, status, "Failure"))
+
+  @spec progress(map(), binary(), boolean()) :: Message.t()
+  defp progress(ctx, leg, allowed \\ true) do
+    allow = if allowed, do: "INVITE, UPDATE", else: "INVITE"
+
+    provisional =
+      Message.response(ctx.inv, 183, "Progress", [
+        {"Contact", "<#{ctx.target}>"},
+        {"Require", "100rel"},
+        {"RSeq", "1"},
+        {"Allow", allow}
+      ])
+      |> Message.put_first("To", Message.get(ctx.inv, "To") <> ";tag=" <> leg)
+      |> Message.set_body("answer", "application/sdp")
+
+    wire(ctx, provisional)
+    assert %{method: "PRACK"} = prack = packet(ctx)
+    assert_receive {:sipper_call, _, {:answer, ^leg, _, :reliable, _}}, 500
+    prack
+  end
+
+  @spec wait_pracks(map(), non_neg_integer()) :: :ok
+  defp wait_pracks(ctx, left) do
+    if Enum.any?(:sys.get_state(ctx.call.flow).pending, fn {_, op} -> op.kind == :prack end) do
+      assert left > 0
+      Process.sleep(5)
+      wait_pracks(ctx, left - 1)
+    else
+      :ok
+    end
   end
 
   @tag :disabled

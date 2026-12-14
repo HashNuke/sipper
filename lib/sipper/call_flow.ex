@@ -87,6 +87,11 @@ defmodule Sipper.CallFlow do
            optional(:sdp_due) => pos_integer(),
            optional(:premature) => true,
            optional(:private_ack) => {reference() | :waiting, Message.t()},
+           optional(:allow_update) => boolean(),
+           optional(:changed_body) => OfferAnswer.description(),
+           optional(:target_generation) => non_neg_integer(),
+           optional(:glare_until) => integer(),
+           optional(:lost) => true,
            optional(:local_cseq) => pos_integer()
          }
 
@@ -890,6 +895,18 @@ defmodule Sipper.CallFlow do
     {:reply, {:error, Error.new(:invalid_target, :negotiate)}, state}
   end
 
+  defp dispatch({:update, leg, opts}, %{phase: :calling} = state) do
+    with %{route: {:known, dialog}} = entry <- state.early[leg],
+         :ok <- early_admission(state, leg, entry),
+         {:ok, body} <- Sipper.Update.offer(opts) do
+      send_update(state, body, carry_sequence(state, dialog))
+    else
+      :error -> {:reply, {:error, Error.new(:invalid_option, :update)}, state}
+      :busy -> {:reply, {:error, Error.new(:busy, :update)}, state}
+      _ -> {:reply, {:error, Error.new(:update_disallowed, :update)}, state}
+    end
+  end
+
   defp dispatch({:update, _leg, _opts}, %{phase: phase} = state)
        when phase != :confirmed do
     {:reply, {:error, Error.new(:update_disallowed, :update)}, state}
@@ -901,7 +918,7 @@ defmodule Sipper.CallFlow do
 
     with :ok <- Sipper.Update.admit(enabled, leg, state.dialog.remote_tag, busy),
          {:ok, body} <- Sipper.Update.offer(opts) do
-      send_update(state, body)
+      send_update(state, body, state.dialog)
     else
       :error -> {:reply, {:error, Error.new(:invalid_option, :update)}, state}
       kind -> {:reply, {:error, Error.new(kind, :update)}, state}
@@ -1741,6 +1758,7 @@ defmodule Sipper.CallFlow do
       accept_ref:
         if(pending[:cutoff] || pending.kind in [:update, :reinvite], do: state.stop_ref),
       invite_generation: pending[:generation],
+      early_generation: pending[:early_generation],
       accepting_invite:
         pending[:cutoff] && {pending.generation, pending.leg, private_finals(state)},
       tls_reference: pending[:tls_reference] || state.tls_reference,
@@ -1764,11 +1782,31 @@ defmodule Sipper.CallFlow do
   defp stage(:bye), do: :bye
   defp stage(_other), do: :invite
 
-  @spec send_update(t(), Sipper.Update.offer()) :: {:reply, result(), t()}
-  defp send_update(state, body) do
+  @spec early_admission(t(), binary(), early_leg()) :: Sipper.Update.admission()
+  defp early_admission(state, leg, entry) do
+    enabled = state.opts[:update] == true and entry[:allow_update] == true
+    available = entry[:stage] == :complete or match?({:answered, _}, entry[:prack_answer])
+
+    eligible =
+      enabled and available and is_nil(entry[:lost]) and is_nil(entry[:cleanup]) and
+        is_nil(entry[:premature])
+
+    Sipper.Update.early(eligible, early_locked?(state, leg, entry))
+  end
+
+  @spec early_locked?(t(), binary(), early_leg()) :: boolean()
+  defp early_locked?(state, leg, entry) do
+    outstanding =
+      Enum.any?(state.pending, fn {_, op} -> op.kind in [:prack, :update] and op.leg == leg end)
+
+    outstanding or entry[:gap] != nil or glare_wait?(entry[:glare_until])
+  end
+
+  @spec send_update(t(), Sipper.Update.offer(), Dialog.t()) :: {:reply, result(), t()}
+  defp send_update(state, body, original) do
     exchange = Sipper.Exchange.new()
 
-    case SecureRoute.resolve(state.dialog, state.opts[:tls_route], false, nil) do
+    case SecureRoute.resolve(original, state.opts[:tls_route], false, nil) do
       {:ok, dialog, route} ->
         opts = if body == :none, do: [], else: decline_options(body)
 
@@ -1778,6 +1816,8 @@ defmodule Sipper.CallFlow do
 
         pending = %{
           kind: :update,
+          early_generation:
+            if(state.phase == :calling, do: {state.invite_ref, state.invite_cseq}),
           update_dialog: dialog,
           exchange: exchange,
           body: body,
@@ -1790,8 +1830,20 @@ defmodule Sipper.CallFlow do
         }
 
         case send_in_dialog(state, request, pending) do
-          {:ok, next} -> {:reply, {:ok, exchange}, %{next | dialog: Dialog.advance(next.dialog)}}
-          {:error, error} -> {:reply, {:error, error}, state}
+          {:ok, next} when state.phase == :calling ->
+            advanced =
+              put_in(
+                next.early[dialog.remote_tag][:local_cseq],
+                Dialog.advance(dialog).local_cseq
+              )
+
+            {:reply, {:ok, exchange}, advanced}
+
+          {:ok, next} ->
+            {:reply, {:ok, exchange}, %{next | dialog: Dialog.advance(next.dialog)}}
+
+          {:error, error} ->
+            {:reply, {:error, error}, state}
         end
 
       {:error, kind} ->
@@ -1804,7 +1856,8 @@ defmodule Sipper.CallFlow do
 
   defp busy?(state) do
     Enum.any?(state.pending, fn {_ref, pending} ->
-      pending.kind in [:invite, :reinvite, :update]
+      pending.kind in [:invite, :reinvite] or
+        (pending.kind == :update and pending.leg == state.dialog.remote_tag)
     end)
   end
 
@@ -2048,6 +2101,21 @@ defmodule Sipper.CallFlow do
   defp handle_transaction(ref, %{kind: kind}, _, %{phase: phase} = state)
        when kind in [:reinvite, :update] and phase in [:ending, :ended],
        do: {:noreply, drop_pending(state, ref)}
+
+  defp handle_transaction(
+         ref,
+         %{kind: :update, early_generation: {_, _} = gen, leg: leg} = pending,
+         result,
+         state
+       )
+       when state.dialog == nil or state.dialog.remote_tag != leg or
+              gen != {state.invite_ref, state.invite_cseq} do
+    if gen == {state.invite_ref, state.invite_cseq} and state.early[leg] != nil do
+      {:noreply, early_result(state, ref, pending, result)}
+    else
+      {:noreply, drop_pending(state, ref)}
+    end
+  end
 
   defp handle_transaction(ref, %{kind: kind} = pending, {:transport_error, _}, state)
        when kind in [:reinvite, :update] do
@@ -2358,7 +2426,14 @@ defmodule Sipper.CallFlow do
 
     # RFC 3262 §4 orders received responses independently of PRACK transport.
     entry = state.early[leg] || %{exchange: make_ref()}
-    admitted = Map.merge(entry, %{rseq: rseq, gap: OfferAnswer.remaining_gap(entry[:gap], rseq)})
+
+    admitted =
+      Map.merge(entry, %{
+        allow_update: Sipper.Update.supported?(response),
+        rseq: rseq,
+        gap: OfferAnswer.remaining_gap(entry[:gap], rseq)
+      })
+
     admitted = if description, do: Map.put(admitted, :sdp_due, rseq), else: admitted
     state = put_in(state.early[leg], admitted)
 
@@ -2704,7 +2779,8 @@ defmodule Sipper.CallFlow do
   # RFC 6337 §3.1.2. The final cannot introduce another offer on this leg.
   @spec early_final(t(), reference(), Message.t(), OfferAnswer.early_answer()) :: t()
   defp early_final(state, ref, response, early) do
-    mode = final_mode(state, ref, early, Message.to_tag(response))
+    leg = Message.to_tag(response)
+    mode = if state.early[leg][:lost], do: :loser, else: final_mode(state, ref, early, leg)
 
     case Endpoint.managed_ack(state.endpoint, ref, response, []) do
       {:ok, %{dialog: dialog}} ->
@@ -2722,6 +2798,7 @@ defmodule Sipper.CallFlow do
                 committed: body,
                 allow_update: Sipper.Update.supported?(response)
             }
+            |> select_commitment(dialog.remote_tag, body)
             |> release_previews(dialog.remote_tag)
             |> emit({:connected, dialog.remote_tag})
             |> start_session(response)
@@ -2970,6 +3047,12 @@ defmodule Sipper.CallFlow do
     end
   end
 
+  @spec disqualified?(t(), binary()) :: boolean()
+  defp disqualified?(state, leg) do
+    state.early[leg][:lost] == true or
+      (state.early[leg][:premature] == true and premature_mode(state, leg) == :loser)
+  end
+
   @spec eligible_success(reference(), Message.t(), invite_ack(), t()) :: t()
   defp eligible_success(ref, response, {:deferred, received}, state),
     do: deferred_offer(ref, response, received, state)
@@ -2982,7 +3065,7 @@ defmodule Sipper.CallFlow do
     other = state.invite_window == :open
 
     {result, state} =
-      if get_in(state.early, [leg, :premature]) && premature_mode(state, leg) == :loser do
+      if disqualified?(state, leg) do
         {:missing, state}
       else
         case stage_answer(state, leg, :final, response) do
@@ -3022,6 +3105,7 @@ defmodule Sipper.CallFlow do
         }
 
         state
+        |> select_commitment(leg, state.offer)
         |> release_previews(leg)
         |> emit({:connected, leg})
         |> notify_call_id(response)
@@ -3305,6 +3389,98 @@ defmodule Sipper.CallFlow do
       {:error, reason} ->
         {:reply, {:error, Error.new(reason, :negotiate)}, state}
     end
+  end
+
+  @spec early_result(t(), reference(), map(), term()) :: t()
+  defp early_result(state, _, _, {:response, %{status: status}}) when status < 200, do: state
+
+  defp early_result(state, ref, pending, {:response, %{status: status} = response})
+       when status < 300 do
+    answer = OfferAnswer.description(response)
+    state = refresh_early(state, pending.leg, response)
+
+    cond do
+      pending.body == :none ->
+        complete_early(state, ref, pending)
+
+      answer == nil ->
+        fail_early(state, ref, pending, Error.new(:missing_answer, :update))
+
+      true ->
+        state = put_in(state.early[pending.leg][:changed_body], pending.body)
+
+        state
+        |> emit({:answer, pending.leg, pending.exchange, :final, answer})
+        |> complete_early(ref, pending)
+    end
+  end
+
+  defp early_result(state, ref, pending, {:response, %{status: 491}}) do
+    guard = System.monotonic_time(:millisecond) + Enum.random(210..400) * 10
+    state = put_in(state.early[pending.leg][:glare_until], guard)
+    fail_early(state, ref, pending, Error.new(:glare, :update, status: 491))
+  end
+
+  defp early_result(state, ref, pending, {:response, %{status: status}}),
+    do: fail_early(state, ref, pending, Error.new(:change_rejected, :update, status: status))
+
+  defp early_result(state, ref, pending, {:timeout, reason}),
+    do: fail_early(state, ref, pending, Error.new(timer_kind(reason), :update))
+
+  defp early_result(state, ref, pending, _),
+    do: fail_early(state, ref, pending, Error.new(:transport, :update))
+
+  @spec refresh_early(t(), binary(), Message.t()) :: t()
+  defp refresh_early(state, leg, message) do
+    {:known, dialog} = state.early[leg].route
+    old = dialog.remote_target
+
+    target =
+      OfferAnswer.refresh_target(
+        old,
+        Dialog.remote_target(message),
+        SecureRoute.refresh_contact?(message)
+      )
+
+    if target == old do
+      state
+    else
+      generation = Map.get(state.early[leg], :target_generation, 0) + 1
+
+      entry =
+        Map.merge(state.early[leg], %{
+          route: {:known, %{dialog | remote_target: target}},
+          target_generation: generation
+        })
+
+      emit(put_in(state.early[leg], entry), {:target_changed, leg, generation})
+    end
+  end
+
+  @spec complete_early(t(), reference(), map()) :: t()
+  defp complete_early(state, ref, pending),
+    do: emit(drop_pending(state, ref), {:change, pending.leg, pending.exchange, :committed})
+
+  @spec fail_early(t(), reference(), map(), Error.t()) :: t()
+  defp fail_early(state, ref, pending, error) do
+    state =
+      if Sipper.Update.disqualify?(error.kind, error.status),
+        do: put_in(state.early[pending.leg][:lost], true),
+        else: state
+
+    emit(drop_pending(state, ref), {:change, pending.leg, pending.exchange, {:failed, error}})
+  end
+
+  @spec select_commitment(t(), binary(), OfferAnswer.description()) :: t()
+  defp select_commitment(state, leg, initial) do
+    entry = state.early[leg] || %{}
+    state = put_in(state.deadlines.glare_until, entry[:glare_until])
+
+    %{
+      state
+      | committed: entry[:changed_body] || initial,
+        target_generation: entry[:target_generation] || 0
+    }
   end
 
   @spec handle_change_response(reference(), map(), Message.t(), t()) :: t()

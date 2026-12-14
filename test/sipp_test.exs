@@ -458,6 +458,40 @@ defmodule Sipper.SIPp.RaceTest do
     :ok = Sipper.close(ua)
   end
 
+  @tag :early_update
+  test "SIPp answers early UPDATE, rejects a refresh and checks the next BYE target" do
+    port = free_port()
+    peer = start_sipp("uas_early_update.xml", port)
+
+    {:ok, ua} =
+      Sipper.start_link(account: [aor: "sip:601@127.0.0.1", next_hop: {{127, 0, 0, 1}, port}])
+
+    {:ok, call} =
+      Sipper.call(ua, "sip:600@127.0.0.1:#{port}",
+        offer: @cancel_offer,
+        update: true,
+        reliable: :supported
+      )
+
+    assert_receive {:sipper_call, ^call, {:progress, "peer", 180}}, 1500
+    {:ok, x} = Sipper.update(call, "peer", offer: @cancel_offer)
+
+    assert_receive {:sipper_call, ^call,
+                    {:answer, "peer", ^x, :final, {"application/sdp", body}}},
+                   1500
+
+    assert body =~ "40002"
+    assert_receive {:sipper_call, ^call, {:change, "peer", ^x, :committed}}, 1000
+    {:ok, y} = Sipper.update(call, "peer", offer: :none)
+    assert_receive {:sipper_call, ^call, {:change, "peer", ^y, {:failed, %{status: 488}}}}, 1500
+    assert_receive {:sipper_call, ^call, {:connected, "peer"}}, 1500
+    :ok = Sipper.hangup(call)
+    assert_receive {:sipper_call, ^call, {:ended, :local, {:bye, :confirmed, _}}}, 2000
+    assert {0, _} = wait_sipp(peer, 2000)
+    :ok = Sipper.TestInviteTimers.expire_accepted(ua)
+    :ok = Sipper.close(ua)
+  end
+
   @spec start_sipp(binary(), :inet.port_number(), [binary()]) :: port()
   defp start_sipp(scenario, port, extra \\ []) do
     sipp = System.find_executable("sipp") || flunk("sipp is not installed")

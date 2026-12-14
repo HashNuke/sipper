@@ -21,6 +21,18 @@ defmodule Sipper.Update do
   def admit(true, leg, leg, false), do: :ok
   def admit(true, _, _, _), do: :update_disallowed
 
+  # RFC 3311 §5.1 and RFC 6337 §4.3. An early offer waits for
+  # completion of the reliable exchange and all corresponding PRACKs.
+  @spec early(boolean(), boolean()) :: admission()
+  def early(false, _), do: :update_disallowed
+  def early(true, true), do: :busy
+  def early(true, false), do: :ok
+
+  @spec disqualify?(Sipper.Error.kind(), integer() | nil) :: boolean()
+  def disqualify?(:change_rejected, status), do: status == 408 or status == 481
+  def disqualify?(:glare, _), do: false
+  def disqualify?(_, _), do: true
+
   @type lock :: :incoming_update | :outgoing_update | :incoming_invite | :outgoing_invite | :idle
   # RFC 3311 §5.2. A bodyless UPDATE may overlap the INVITE exchange.
   @spec incoming(lock(), boolean()) :: 491 | 500 | :offer | :refresh

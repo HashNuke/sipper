@@ -17,6 +17,22 @@ defmodule Sipper.Laws.UpdateTest do
       """
     )
 
+    law(no_initial_exchange(locked),
+      ensures: Sipper.Update.early(false, locked) == :update_disallowed,
+      proof: ~LEAN"""
+      simp [«no_initial_exchange:ensures/1», Elixir.Sipper.Update.«early/2»]
+      """
+    )
+
+    law(dialog_loss_is_local(status),
+      ensures:
+        Sipper.Update.disqualify?(:change_rejected, status) == (status == 408 or status == 481),
+      proof: ~LEAN"""
+      simp [«dialog_loss_is_local:ensures/1», Elixir.Sipper.Update.«disqualify?/2», Lynx.Except.orElse, Erlang.erlang.«==/2», Lynx.Term.true, Lynx.Term.false]
+      all_goals split <;> simp_all
+      """
+    )
+
     law(incoming_update_excludes_update(body),
       ensures: Sipper.Update.incoming(:incoming_update, body) == 500,
       proof: ~LEAN"""

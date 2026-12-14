@@ -2211,6 +2211,22 @@ defmodule Sipper.Endpoint do
 
   defp bind_existing(state, _, _), do: state
 
+  @spec current_dialog_write?(t(), keyword()) :: boolean()
+  defp current_dialog_write?(state, opts) do
+    current_early?(state, opts[:early_generation]) and
+      current_acceptance?(state, opts[:accepting_invite])
+  end
+
+  @spec current_early?(t(), nil | {reference(), pos_integer()}) :: boolean()
+  defp current_early?(_, nil), do: true
+
+  defp current_early?(state, {ref, n}) do
+    case state.by_ref[ref] do
+      %{tx: %{state: :proceeding}, request: request} -> Message.cseq(request) == {n, "INVITE"}
+      _ -> false
+    end
+  end
+
   @spec current_acceptance?(
           t(),
           nil | {{reference(), pos_integer()}, binary(), MapSet.t(binary())}
@@ -2261,7 +2277,7 @@ defmodule Sipper.Endpoint do
   defp initial_write(state, record, message, socket, opts) do
     if commit_allowed?(System.monotonic_time(:millisecond), opts[:commit_before]) and
          Sipper.Call.may_send?(opts[:accept_ref], :accept) and
-         current_acceptance?(state, opts[:accepting_invite]) and
+         current_dialog_write?(state, opts) and
          claim_registration(opts[:registration_gate]) and
          claim_write(opts[:write_gate], Map.put(record, :write_guard, opts[:write_guard]), state) do
       case write_new_request(state, record, message, socket) do
