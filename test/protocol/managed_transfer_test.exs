@@ -827,22 +827,24 @@ defmodule Sipper.Protocol.ManagedTransferTest do
     assert Sipper.TestUDPTrace.sent_at(endpoint, repeat) > first
     final(ctx, req, 200)
     assert_receive {:sipper_transfer, ^t, :accepted}, 500
-    check_notify(ctx, req, notify(ctx, req, 1, 200), 200)
+    check_notify(ctx, notify(ctx, req, 1, 200), 200, req)
     assert_receive {:sipper_transfer, ^t, {:ended, :succeeded}}, 500
     fresh = rotate(ctx)
     Process.sleep(620)
     late = notify(ctx, req, 2, 200)
-    response = check_notify(ctx, req, late, 481)
+    response = check_notify(ctx, late, 481)
     Process.sleep(780)
     wire(ctx.s, fresh, late)
     assert {:error, :timeout} = :gen_udp.recv(ctx.s, 0, 50)
-    assert check_notify(ctx, req, late, 481) == response
+    assert check_notify(ctx, late, 481) == response
   end
 
-  @spec check_notify(map(), Message.t(), Message.t(), pos_integer()) :: Message.t()
-  defp check_notify(ctx, refer, notification, status) do
+  # Only the first response can race a queued retransmission. Both late
+  # 481 checks must consume the very next packet on the original port.
+  @spec check_notify(map(), Message.t(), pos_integer(), Message.t() | nil) :: Message.t()
+  defp check_notify(ctx, notification, status, queued_refer \\ nil) do
     wire(ctx.s, ctx.src, notification)
-    response = notify_reply(ctx, refer, System.monotonic_time(:millisecond) + 1000)
+    response = notify_reply(ctx, queued_refer, System.monotonic_time(:millisecond) + 1000)
     assert response.status == status
     assert Message.cseq(response) == Message.cseq(notification)
     assert Message.call_id(response) == Message.call_id(notification)
@@ -850,7 +852,7 @@ defmodule Sipper.Protocol.ManagedTransferTest do
     response
   end
 
-  @spec notify_reply(map(), Message.t(), integer()) :: Message.t()
+  @spec notify_reply(map(), Message.t() | nil, integer()) :: Message.t()
   defp notify_reply(ctx, refer, deadline) do
     remaining = deadline - System.monotonic_time(:millisecond)
     assert remaining > 0
