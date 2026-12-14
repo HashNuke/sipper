@@ -3080,7 +3080,10 @@ defmodule Sipper.Account do
 
   @spec registration_security(URI.t(), t(), keyword() | nil) :: :ok | {:error, Error.t()}
   defp registration_security(uri, state, outbound) do
-    edges = for {_, hop} <- outbound[:flows] || [], do: URI.parse(hop)
+    edges =
+      for {_, hop} <- outbound[:flows] || [],
+          %URI{} = edge <- [URI.parse(hop)],
+          do: edge_parameters(edge)
 
     refusal =
       Enum.any?([uri, state.outbound_proxy | edges], fn

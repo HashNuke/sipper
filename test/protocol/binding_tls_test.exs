@@ -92,6 +92,28 @@ defmodule Sipper.Protocol.BindingTLSTest do
     end
   end
 
+  for issue <- [:missing, :transport] do
+    @tag edge3: true, issue: issue
+    test "escaped UDP on a secure edge outranks #{issue}", ctx do
+      policy = [
+        instance: "urn:uuid:0b7c9f5e-1a2b-4c3d-8e9f-0123456789ab",
+        mode: :required,
+        flows: [{1, "sips:voice.example.test:#{ctx.peer.port};%74ransport=%75dp"}]
+      ]
+
+      {registrar, contact} =
+        if ctx.issue == :missing,
+          do: {"sips:voice.example.test", nil},
+          else: {"sip:voice.example.test;transport=udp", @advertised}
+
+      config = Keyword.merge(ctx.config, registrar: registrar, outbound: policy)
+      {:ok, ua} = Sipper.start_link(account: config, advertised: contact)
+      assert {:error, %Error{stage: :admit, kind: :secure_route_required}} = Sipper.register(ua)
+      assert TLSPeer.connections(ctx.peer) == 0
+      :ok = Sipper.close(ua)
+    end
+  end
+
   @tag :edge2
   test "raw TLS edge bytes are rejected before reference parsing", ctx do
     policy = [
