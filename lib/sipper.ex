@@ -136,8 +136,16 @@ defmodule Sipper do
           {:ok, Sipper.Exchange.t()} | {:error, Error.t()}
   def update(ua, call, leg, opts), do: Account.update(ua, call, leg, opts)
 
-  @doc "Sends an in-dialog REFER with an implicit refer subscription."
+  @doc "Requests a blind transfer on a participating call. Acceptance and action outcome arrive separately."
+  @spec refer(Call.t(), binary()) :: {:ok, Sipper.Transfer.t()} | {:error, Error.t()}
+  def refer(%Call{} = call, target), do: refer(call, target, [])
+
+  @doc "Requests blind transfer with an empty options list, or sends a legacy account-first REFER."
+  @spec refer(Call.t(), binary(), keyword()) :: {:ok, Sipper.Transfer.t()} | {:error, Error.t()}
   @spec refer(ua(), Call.t(), binary()) :: {:ok, reference()} | {:error, Error.t()}
+  def refer(%Call{} = call, target, opts),
+    do: Sipper.CallFlow.command(call.account, call, {:transfer, target, opts})
+
   def refer(ua, call, target), do: Account.refer(ua, call, target)
 
   @doc "Starts a managed registration binding."
@@ -161,7 +169,9 @@ defmodule Sipper do
   def refresh(ua, binding), do: Account.refresh(ua, binding)
 
   @doc "Monitors the exact account process."
-  @spec monitor(ua() | Call.t() | Probe.t() | Binding.t()) :: reference() | nil
+  @spec monitor(ua() | Call.t() | Probe.t() | Binding.t() | Sipper.Transfer.t()) ::
+          reference() | nil
+  def monitor(%Sipper.Transfer{account: pid}), do: Process.monitor(pid)
   def monitor(%Binding{account: pid}), do: Process.monitor(pid)
   def monitor(%Call{account: pid}), do: Process.monitor(pid)
   def monitor(ua), do: Account.monitor(ua)

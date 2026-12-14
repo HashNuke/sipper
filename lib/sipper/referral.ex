@@ -15,6 +15,10 @@ defmodule Sipper.Referral do
   def outcome(_, status) when status < 200, do: :progress
   def outcome(_, _), do: :invalid_notify
 
+  @spec release(boolean(), [Sipper.Transfer.event()]) :: [Sipper.Transfer.event()]
+  def release(false, _), do: []
+  def release(true, events), do: events
+
   @spec matches?(Message.t(), non_neg_integer()) :: boolean()
   def matches?(request, sequence) do
     with [value] <- Message.get_all(request, "Event"),

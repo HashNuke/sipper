@@ -2,7 +2,7 @@ defmodule Sipper.Endpoint do
   @moduledoc false
   use GenServer
 
-  alias Sipper.{Dialog, Message, SecureRoute, Transaction, URI}
+  alias Sipper.{Dialog, Message, SecureRoute, Subscription, Transaction, URI}
   alias Sipper.TLS.Verify
   alias Sipper.Transport.UDP, as: UDPTransport
 
@@ -37,6 +37,7 @@ defmodule Sipper.Endpoint do
   @typep lookup_key :: reference() | {reference(), Sipper.Ack.key()}
   @typep continuation :: {:reply, GenServer.from(), tuple()} | {:offer, Message.t()}
   @typep routing :: %{
+           subscriptions: %{reference() => Subscription.t()},
            pings: Sipper.StreamProbe.t(),
            probes: Sipper.UdpProbe.t(),
            udp_dialogs: Sipper.UdpDialogs.t(),
@@ -55,6 +56,7 @@ defmodule Sipper.Endpoint do
 
   defstruct transport: :udp,
             routing: %{
+              subscriptions: %{},
               pings: %{},
               probes: %{},
               udp_dialogs: %{},
@@ -555,6 +557,7 @@ defmodule Sipper.Endpoint do
           t2: Keyword.get(opts, :t2, 4_000),
           t4: Keyword.get(opts, :t4, 5_000),
           routing: %{
+            subscriptions: %{},
             pings: %{},
             probes: %{},
             udp_dialogs: %{},
@@ -592,6 +595,7 @@ defmodule Sipper.Endpoint do
           t2: Keyword.get(opts, :t2, 4_000),
           t4: Keyword.get(opts, :t4, 5_000),
           routing: %{
+            subscriptions: %{},
             pings: %{},
             probes: %{},
             udp_dialogs: %{},
@@ -859,7 +863,11 @@ defmodule Sipper.Endpoint do
 
   @impl true
   @spec handle_cast(
-          {:prepare_invite, reference(), binary(), keyword(), pid()}
+          {:transfer, Sipper.Transfer.t(), reference(), pid(), reference(),
+           Sipper.TransferRoute.t()}
+          | {:retire_transfer, reference()}
+          | {:drain_transfer, Sipper.Transfer.t(), reference()}
+          | {:prepare_invite, reference(), binary(), keyword(), pid()}
           | {:queue_invite, reference(), binary(), keyword(), pid()}
           | {:withdraw_register, reference(), pid()}
           | {:abort, reference()}
@@ -871,6 +879,22 @@ defmodule Sipper.Endpoint do
           | {:submit_options, reference(), binary(), keyword(), pid()},
           t()
         ) :: {:noreply, t()}
+  def handle_cast({:transfer, handle, channel, owner, gate, plan}, state) do
+    id = state.id_source.() <> "@sipper"
+    tag = state.id_source.()
+    now = System.monotonic_time(:millisecond)
+    sub = Subscription.start(handle, channel, owner, gate, plan, {id, tag}, now, state.t1)
+    {:noreply, submit_transfer(state, sub)}
+  end
+
+  def handle_cast({:drain_transfer, handle, channel}, state) do
+    next = retire_transfer(state, channel)
+    send(handle.account, {:transfer_retired, handle.ref, channel})
+    {:noreply, next}
+  end
+
+  def handle_cast({:retire_transfer, ref}, state), do: {:noreply, retire_transfer(state, ref)}
+
   def handle_cast({:queue_invite, gate, target, opts, flow}, state) do
     opts = Keyword.put(opts, :write_gate, gate)
     {:reply, result, next} = submit_request(state, "INVITE", target, opts, flow)
@@ -1059,6 +1083,83 @@ defmodule Sipper.Endpoint do
       {:reply, {:error, reason}, next} ->
         send(flow, {:sipper, ref, {:transport_error, reason}})
         {:noreply, next}
+    end
+  end
+
+  @spec submit_transfer(t(), Subscription.t()) :: t()
+  defp submit_transfer(state, sub) do
+    plan = sub.plan
+    route = plan.route
+
+    opts = [
+      from_tag: sub.tag,
+      call_id: sub.id,
+      contact: plan.local,
+      from_uri: plan.dialog.local_uri,
+      destination: route.destination,
+      registered_route: route,
+      tls_reference: route.reference,
+      transfer_ref: sub.channel,
+      options_owner: sub.owner,
+      headers: Sipper.TransferRoute.headers(plan)
+    ]
+
+    state = put_in(state.routing.subscriptions[sub.channel], sub)
+
+    cond do
+      not transfer_live?(sub) ->
+        advance_transfer(state, {sub, [Subscription.failure(:no_gruu, :refer)]})
+
+      route.transport == :tls and
+          state.conns[conn_key(state, route.destination, opts)] != route.socket ->
+        advance_transfer(state, {sub, [Subscription.failure(:transport, :refer)]})
+
+      true ->
+        case submit_request(state, "REFER", plan.remote, opts, self()) do
+          {:reply, {:ok, _}, next} ->
+            advance_transfer(next, {sub, []})
+
+          {:reply, {:error, _}, next} ->
+            advance_transfer(next, {sub, [Subscription.failure(:transport, :refer)]})
+        end
+    end
+  end
+
+  @spec transfer_live?(Subscription.t()) :: boolean()
+  defp transfer_live?(sub) do
+    :atomics.get(sub.gate, 1) == 0 and Process.alive?(sub.owner) and
+      Sipper.Gruu.contact(sub.plan.route, sub.plan.secure) == sub.plan.local
+  end
+
+  @spec advance_transfer(t(), {Subscription.t(), [Sipper.Transfer.event()]}) :: t()
+  defp advance_transfer(state, {sub, events}) do
+    ref = sub.channel
+
+    for event <- events,
+        do: send(sub.handle.account, {:transfer_event, sub.handle.ref, sub.channel, event})
+
+    if match?({:ended, _}, List.last(events)) do
+      retire_transfer(state, ref)
+    else
+      if sub.timer, do: Process.cancel_timer(sub.timer)
+
+      timer =
+        unless sub.terminal,
+          do: :erlang.start_timer(sub.deadline, self(), {:subscription, ref}, abs: true)
+
+      put_in(state.routing.subscriptions[ref], %{sub | timer: timer})
+    end
+  end
+
+  @spec retire_transfer(t(), reference()) :: t()
+  defp retire_transfer(state, ref) do
+    case Map.pop(state.routing.subscriptions, ref) do
+      {nil, _} ->
+        state
+
+      {sub, remaining} ->
+        if sub.timer, do: Process.cancel_timer(sub.timer)
+        abort_request(put_in(state.routing.subscriptions, remaining), ref)
     end
   end
 
@@ -1372,6 +1473,23 @@ defmodule Sipper.Endpoint do
           send(dial.account, {:sipper, ref, dial_failure(state.transport)})
           {:noreply, next}
         end
+    end
+  end
+
+  def handle_info({:sipper, ref, event}, state) do
+    case state.routing.subscriptions[ref] do
+      nil -> {:noreply, state}
+      sub -> {:noreply, advance_transfer(state, Subscription.result(sub, event))}
+    end
+  end
+
+  def handle_info({:timeout, timer, {:subscription, ref}}, state) do
+    case state.routing.subscriptions[ref] do
+      %{timer: ^timer} = sub ->
+        {:noreply, advance_transfer(state, Subscription.expire(sub))}
+
+      _ ->
+        {:noreply, state}
     end
   end
 
@@ -2381,6 +2499,10 @@ defmodule Sipper.Endpoint do
   @spec reliable_transport?(:udp | :tcp | :tls) :: boolean()
   def reliable_transport?(transport), do: transport != :udp
 
+  @spec request_reference(keyword()) :: reference()
+  defp request_reference(opts),
+    do: opts[:transfer_ref] || opts[:probe_ref] || opts[:register_ref] || make_ref()
+
   @spec do_request_after_size(t(), Sipper.Message.t(), binary(), keyword(), pid(), tuple()) ::
           {{:ok, reference()} | {:error, term()}, t()}
   defp do_request_after_size(state, message, encoded, opts, pid, destination) do
@@ -2398,7 +2520,7 @@ defmodule Sipper.Endpoint do
 
     tx = Transaction.client(message, client_opts)
 
-    ref = opts[:probe_ref] || opts[:register_ref] || make_ref()
+    ref = request_reference(opts)
     key = {Message.top_via_branch(message), message.method}
     connection_key = conn_key(state, destination, opts)
 
@@ -2439,6 +2561,7 @@ defmodule Sipper.Endpoint do
       identity: opts[:identity],
       original_socket: udp_socket(state, message) || state.socket,
       outbound_binding?: opts[:outbound_identity] != nil,
+      transfer?: opts[:transfer_ref] != nil,
       stop_ref: opts[:stop_ref],
       managed_invite?: Keyword.get(opts, :managed_invite, false),
       session_timer: opts[:session_timer] || :disabled,
@@ -2979,7 +3102,10 @@ defmodule Sipper.Endpoint do
           :new | :retransmit
         ) :: :ok | {:error, term()}
   defp write_request(state, record, message, socket, kind \\ :new) do
-    with :ok <- check_write(record.options_deadline),
+    with true <-
+           record[:transfer?] != true or
+             :atomics.get(state.routing.subscriptions[record.ref].gate, 1) == 0,
+         :ok <- check_write(record.options_deadline),
          :ok <- check_association(state, record, socket, kind),
          true <- registration_open?(record, kind),
          true <- probe_active?(record[:probe_ref]),
@@ -3191,7 +3317,7 @@ defmodule Sipper.Endpoint do
 
   @spec source_allowed?(t(), map(), integer(), response_source()) :: boolean()
   defp source_allowed?(%{handler: {:managed, _}, transport: transport}, record, status, source)
-       when status in [401, 407] or record.outbound_binding? do
+       when status in [401, 407] or record.outbound_binding? or record.transfer? do
     expected = if transport == :udp, do: record.destination, else: record.connection
     challenge_source?(expected, source)
   end
@@ -3293,6 +3419,11 @@ defmodule Sipper.Endpoint do
   defp track_timer(state, _, _, _), do: state
 
   @spec correlated?(map(), Message.t()) :: boolean()
+  defp correlated?(%{transfer?: true, request: request}, response) do
+    same_request?(request, response) and
+      (response.status < 200 or is_binary(Message.to_tag(response)))
+  end
+
   defp correlated?(%{outbound_binding?: true, request: request}, response) do
     same_request?(request, response) and
       Enum.all?(["From", "To"], fn field ->
@@ -4653,10 +4784,30 @@ defmodule Sipper.Endpoint do
 
   @spec incoming_action(t(), Message.t(), request_source(), {:ok, term(), map()} | :error) ::
           :ignore | :reject | :deliver
-  defp incoming_action(_, _, {:tls, _} = source, {:ok, _, record}),
+  # Reject a different peer before it can create or replay a transaction.
+  defp incoming_action(
+         %{handler: {:managed, _}} = state,
+         %{method: "NOTIFY"} = req,
+         source,
+         match
+       ) do
+    id = Message.call_id(req)
+
+    case Enum.find(state.routing.subscriptions, fn {_, s} -> s.id == id end) do
+      nil -> transaction_source(state, req, source, match)
+      {_, sub} -> if Subscription.source?(sub, source), do: :deliver, else: :reject
+    end
+  end
+
+  defp incoming_action(state, req, source, match),
+    do: transaction_source(state, req, source, match)
+
+  @spec transaction_source(t(), Message.t(), request_source(), {:ok, term(), map()} | :error) ::
+          :ignore | :reject | :deliver
+  defp transaction_source(_, _, {:tls, _} = source, {:ok, _, record}),
     do: SecureRoute.incoming(true, source == record.source)
 
-  defp incoming_action(state, request, {:tls, socket}, :error) do
+  defp transaction_source(state, request, {:tls, socket}, :error) do
     id = {Message.call_id(request), Message.to_tag(request), Message.from_tag(request)}
 
     case state.managed_dialogs[id] do
@@ -4665,7 +4816,7 @@ defmodule Sipper.Endpoint do
     end
   end
 
-  defp incoming_action(_, _, _, _), do: :deliver
+  defp transaction_source(_, _, _, _), do: :deliver
 
   @spec deliver_request(
           t(),
@@ -5203,14 +5354,8 @@ defmodule Sipper.Endpoint do
           tags -> respond_unsupported(state, request, key, tags)
         end
 
-      :error when elem(state.handler, 0) == :managed and request.method == "UPDATE" ->
-        dialog_response(state, key, request, 481)
-
       :error when elem(state.handler, 0) == :managed ->
-        case SecureRoute.unmatched(request.method, Message.to_tag(request) != nil) do
-          :reject -> dialog_response(state, key, request, 481)
-          :deliver -> dispatch_handler(state, event)
-        end
+        unmatched_managed(state, event)
 
       :error ->
         dispatch_handler(state, event)
@@ -5263,6 +5408,35 @@ defmodule Sipper.Endpoint do
       :unmatched -> dialog_response(state, key, request, 481)
       :error -> dialog_response(state, key, request, 400)
       true -> dialog_response(state, key, request, 500)
+    end
+  end
+
+  @spec unmatched_managed(t(), {:request, Message.t(), term()}) :: t()
+  defp unmatched_managed(state, {:request, %{method: "NOTIFY"} = request, key}),
+    do: transfer_notify(state, request, key)
+
+  defp unmatched_managed(state, {:request, %{method: "UPDATE"} = request, key}),
+    do: dialog_response(state, key, request, 481)
+
+  defp unmatched_managed(state, {:request, request, key} = event) do
+    case SecureRoute.unmatched(request.method, Message.to_tag(request) != nil) do
+      :reject -> dialog_response(state, key, request, 481)
+      :deliver -> dispatch_handler(state, event)
+    end
+  end
+
+  @spec transfer_notify(t(), Message.t(), term()) :: t()
+  defp transfer_notify(state, request, key) do
+    record = state.servers[key]
+    id = Message.call_id(request)
+
+    with {_, sub} <- Enum.find(state.routing.subscriptions, fn {_, s} -> s.id == id end),
+         true <- Subscription.matches?(sub, request, record.source),
+         {:ok, n} <- remote_sequence(request) do
+      {code, step} = Subscription.notify(sub, request, n, record.started_at)
+      state |> dialog_response(key, request, code) |> advance_transfer(step)
+    else
+      _ -> dialog_response(state, key, request, 481)
     end
   end
 

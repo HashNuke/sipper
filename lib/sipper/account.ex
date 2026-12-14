@@ -54,6 +54,7 @@ defmodule Sipper.Account do
           closing: false | %{from: GenServer.from(), deadline: integer(), failed: [reference()]},
           pending: %{reference() => map()},
           calls: %{reference() => map()},
+          transfers: %{reference() => map()},
           session_timer: Sipper.SessionTimer.config(),
           bind: %{
             retired_failures: [reference()],
@@ -84,7 +85,6 @@ defmodule Sipper.Account do
             transport: :udp,
             tls: [],
             tls_reference: nil,
-            tls_listen: nil,
             t1: 500,
             t2: 4_000,
             t4: 5_000,
@@ -99,6 +99,7 @@ defmodule Sipper.Account do
             closing: false,
             pending: %{},
             calls: %{},
+            transfers: %{},
             bindings: %{},
             registrar: nil,
             outbound: nil,
@@ -736,6 +737,52 @@ defmodule Sipper.Account do
     end
   end
 
+  @doc false
+  @spec transfer(Call.t(), Sipper.Dialog.t(), binary() | nil, pid(), binary()) ::
+          {:ok, Sipper.Transfer.t()} | {:error, Error.t()}
+  def transfer(call, dialog, local, endpoint, target) do
+    GenServer.call(call.account, {:transfer, call, dialog, local, endpoint, target}, 4000)
+  catch
+    :exit, _ -> {:error, Error.new(:admission_unknown, :refer)}
+  end
+
+  @spec reserve_transfer(t(), map(), Sipper.TransferRoute.t()) ::
+          {:reply, {:ok, Sipper.Transfer.t()}, t()}
+  defp reserve_transfer(state, call, plan) do
+    ref = make_ref()
+    handle = %Sipper.Transfer{ref: ref, account: self(), incarnation: state.incarnation}
+    gate = :atomics.new(1, [])
+    channel = make_ref()
+    monitor = Process.monitor(call.owner, tag: {:transfer_owner, ref})
+
+    entry = %{
+      handle: handle,
+      channel: channel,
+      monitor: monitor,
+      owner: call.owner,
+      endpoint: plan.route.endpoint,
+      call: call.call.ref,
+      gate: gate
+    }
+
+    GenServer.cast(plan.route.endpoint, {:transfer, handle, channel, call.owner, gate, plan})
+    {:reply, {:ok, handle}, put_in(state.transfers[ref], entry)}
+  end
+
+  @spec drop_transfer(t(), reference()) :: t()
+  defp drop_transfer(state, ref) do
+    case Map.pop(state.transfers, ref) do
+      {nil, _} ->
+        state
+
+      {entry, remaining} ->
+        Process.demonitor(entry.monitor, [:flush])
+        :atomics.put(entry.gate, 1, 1)
+        GenServer.cast(entry.endpoint, {:retire_transfer, entry.channel})
+        %{state | transfers: remaining}
+    end
+  end
+
   @impl true
   @spec handle_call(term(), GenServer.from(), t()) ::
           {:reply, term(), t()} | {:noreply, t()}
@@ -751,6 +798,20 @@ defmodule Sipper.Account do
     case admit_options(uri, opts, owner, state, correlation, deadline) do
       {:ok, probe, state} -> {:reply, {:ok, probe}, state}
       {:error, %Error{} = error, state} -> {:reply, {:error, error}, state}
+    end
+  end
+
+  def handle_call({:transfer, call, dialog, local, endpoint, target}, {flow, _}, state) do
+    with false <- state.closing != false,
+         %{flow: ^flow, call: ^call, ending_delivered?: false, first_cause: nil} = record <-
+           state.calls[call.ref],
+         false <- Enum.any?(state.transfers, fn {_, t} -> t.call == call.ref end),
+         true <- Process.alive?(record.owner) and map_size(state.transfers) < 128,
+         {:ok, plan} <- Sipper.TransferRoute.select(state, dialog, local, endpoint, target) do
+      reserve_transfer(state, record, plan)
+    else
+      {:error, kind} -> {:reply, {:error, Error.new(kind, :refer)}, state}
+      _ -> {:reply, {:error, Error.new(:refer_denied, :refer)}, state}
     end
   end
 
@@ -833,6 +894,19 @@ defmodule Sipper.Account do
       Enum.reduce(state.pending, state, fn {key, pending}, acc ->
         emit(pending, {:error, Error.new(:closing, :options)})
         drop_pending(acc, key)
+      end)
+
+    state =
+      Enum.reduce(state.transfers, state, fn {ref, entry}, acc ->
+        send(
+          entry.owner,
+          {:sipper_transfer, entry.handle, Sipper.Subscription.failure(:closing, :drain)}
+        )
+
+        Process.demonitor(entry.monitor, [:flush])
+        :atomics.put(entry.gate, 1, 1)
+        GenServer.cast(entry.endpoint, {:drain_transfer, entry.handle, entry.channel})
+        put_in(acc.transfers[ref].monitor, nil)
       end)
 
     state =
@@ -1246,6 +1320,38 @@ defmodule Sipper.Account do
     end
   end
 
+  def handle_info({:transfer_retired, ref, channel}, state) do
+    case state.transfers[ref] do
+      %{channel: ^channel, monitor: nil} ->
+        send(self(), :check_drain)
+        {:noreply, %{state | transfers: Map.delete(state.transfers, ref)}}
+
+      _ ->
+        {:noreply, state}
+    end
+  end
+
+  def handle_info({:transfer_event, ref, channel, event}, %{closing: false} = state) do
+    case state.transfers[ref] do
+      %{channel: ^channel} = entry ->
+        send(entry.owner, {:sipper_transfer, entry.handle, event})
+
+        if match?({:ended, _}, event),
+          do: {:noreply, drop_transfer(state, ref)},
+          else: {:noreply, state}
+
+      _ ->
+        {:noreply, state}
+    end
+  end
+
+  def handle_info({{:transfer_owner, ref}, monitor, :process, _, _}, state) do
+    case state.transfers[ref] do
+      %{monitor: ^monitor} -> {:noreply, drop_transfer(state, ref)}
+      _ -> {:noreply, state}
+    end
+  end
+
   def handle_info({:sipper, ref, event}, state) do
     case Map.fetch(state.pending, ref) do
       :error ->
@@ -1371,7 +1477,10 @@ defmodule Sipper.Account do
   def handle_info(:check_drain, %{closing: %{deadline: deadline}} = state) do
     remaining = deadline - System.monotonic_time(:millisecond)
 
-    case drain_action(Map.keys(state.calls) ++ Map.keys(state.bindings), remaining) do
+    case drain_action(
+           Map.keys(state.calls) ++ Map.keys(state.bindings) ++ Map.keys(state.transfers),
+           remaining
+         ) do
       :wait -> {:noreply, state}
       :done -> finish_drain(state, [])
       {:expired, refs} -> finish_drain(state, refs)

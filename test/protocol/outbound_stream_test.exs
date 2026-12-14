@@ -664,4 +664,78 @@ defmodule Sipper.Protocol.OutboundStreamTest do
              match?({:ok, <<"INVITE ", _::binary>>}, :gen_tcp.recv(s, 0, 200))
            end)
   end
+
+  @tag :transfer_tls
+  test "an independent TLS edge delivers action success before REFER acceptance" do
+    {ua, b, s, host} = tls_edge()
+    {:ok, register} = :ssl.recv(s, 0, 1500)
+    local = "sips:device@#{host};gr=local"
+    remote = "sips:peer@#{host};gr=other"
+
+    fields =
+      register
+      |> String.split("\r\n")
+      |> copy_fields()
+      |> List.update_at(5, &(&1 <> ~s(;pub-gruu="#{local}")))
+
+    :ok =
+      :ssl.send(s, [
+        "SIP/2.0 200 OK\r\n",
+        Enum.join(fields, "\r\n"),
+        "\r\nRequire: outbound\r\nContent-Length: 0\r\n\r\n"
+      ])
+
+    assert_receive {:sipper_registration, ^b, {:registered, _}}, 500
+    assert {:ok, call} = Sipper.call(ua, "sips:peer@#{host}", offer: "local", transfer: true)
+    assert {:ok, <<"INVITE ", _::binary>> = invite} = :ssl.recv(s, 0, 1500)
+    assert invite =~ "Contact: <#{local}>"
+
+    :ok =
+      :ssl.send(s, [
+        "SIP/2.0 200 OK\r\n",
+        transaction_fields(invite),
+        "\r\nContact: <#{remote}>\r\nSupported: gruu, tdialog\r\nContent-Type: application/sdp\r\nContent-Length: 6\r\n\r\nanswer"
+      ])
+
+    assert {:ok, <<"ACK ", _::binary>>} = :ssl.recv(s, 0, 1500)
+    assert_receive {:sipper_call, ^call, {:connected, "edge"}}, 500
+    assert {:error, %{kind: :secure_route_required}} = Sipper.refer(call, "sip:other@#{host}")
+    assert {:ok, t} = Sipper.refer(call, "sips:other@#{host}")
+    assert {:ok, <<"REFER ", _::binary>> = req} = :ssl.recv(s, 0, 1500)
+    assert req =~ "REFER #{remote} SIP/2.0"
+    assert req =~ "Contact: <#{local}>"
+    refute req =~ "Authorization:"
+    [_, from, to, id, _] = String.split(transaction_fields(req), "\r\n")
+    body = "SIP/2.0 200 OK\r\n"
+
+    :ok =
+      :ssl.send(s, [
+        "NOTIFY #{local} SIP/2.0\r\nVia: SIP/2.0/TLS #{host};branch=z9hG4bK-nt1\r\n",
+        String.replace_prefix(to, "To:", "From:"),
+        "\r\n",
+        String.replace_prefix(from, "From:", "To:"),
+        "\r\n",
+        id,
+        "\r\nCSeq: 1 NOTIFY\r\nMax-Forwards: 70\r\nEvent: refer;id=1\r\nSubscription-State: terminated;reason=noresource\r\nContact: <#{remote}>\r\nContent-Type: message/sipfrag\r\nContent-Length: #{byte_size(body)}\r\n\r\n",
+        body
+      ])
+
+    assert {:ok, <<"SIP/2.0 200 ", _::binary>>} = :ssl.recv(s, 0, 1500)
+    refute_received {:sipper_transfer, ^t, _}
+
+    :ok =
+      :ssl.send(s, [
+        "SIP/2.0 200 OK\r\n",
+        transaction_fields(req),
+        "\r\nContent-Length: 0\r\n\r\n"
+      ])
+
+    assert_receive {:sipper_transfer, ^t, :accepted}, 500
+    assert_receive {:sipper_transfer, ^t, {:ended, :succeeded}}, 500
+  end
+
+  @spec transaction_fields(binary()) :: binary()
+  defp transaction_fields(req) do
+    req |> String.split("\r\n") |> copy_fields() |> Enum.take(5) |> Enum.join("\r\n")
+  end
 end

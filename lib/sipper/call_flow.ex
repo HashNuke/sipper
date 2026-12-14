@@ -140,7 +140,7 @@ defmodule Sipper.CallFlow do
             auth_progress: {non_neg_integer(), map()}
           },
           reliable: reliable(),
-          allow_update: boolean(),
+          peer_support: %{tdialog: boolean(), update: boolean()},
           pending: %{reference() => map()},
           early: %{optional(binary() | nil) => early_leg()},
           committed: {binary(), binary()} | nil,
@@ -197,7 +197,7 @@ defmodule Sipper.CallFlow do
               auth_progress: {0, %{}}
             },
             reliable: :disabled,
-            allow_update: false,
+            peer_support: %{tdialog: false, update: false},
             pending: %{},
             early: %{},
             committed: nil,
@@ -236,11 +236,12 @@ defmodule Sipper.CallFlow do
           {:reoffer, Sipper.Exchange.body()}
           | {:update, term(), keyword()}
           | {:refer, binary()}
+          | {:transfer, term(), term()}
           | {:answer, reference(), term()}
           | {:reject, reference(), term()}
   @type answer_result ::
           {:ok, :connected | :answered | :declined | :reserved} | {:error, Error.t()}
-  @type result :: :ok | {:ok, reference()} | answer_result()
+  @type result :: :ok | {:ok, reference() | Sipper.Transfer.t()} | answer_result()
 
   @spec command(GenServer.server(), Call.t(), command()) :: result()
   def command(account, %Call{account: pinned, flow: flow} = call, action)
@@ -266,6 +267,7 @@ defmodule Sipper.CallFlow do
   @spec command_stage(command()) :: :negotiate | :update | :refer
   defp command_stage({:reoffer, _}), do: :negotiate
   defp command_stage({:update, _, _}), do: :update
+  defp command_stage({:transfer, _, _}), do: :refer
   defp command_stage({:refer, _}), do: :refer
   defp command_stage({:answer, _, _}), do: :negotiate
   defp command_stage({:reject, _, _}), do: :negotiate
@@ -860,7 +862,10 @@ defmodule Sipper.CallFlow do
           state
           | dialog: dialog,
             phase: :confirmed,
-            allow_update: Sipper.Update.supported?(answer.response)
+            peer_support: %{
+              tdialog: Sipper.TransferRoute.supported?(answer.response),
+              update: Sipper.Update.supported?(answer.response)
+            }
         }
 
         state =
@@ -976,7 +981,7 @@ defmodule Sipper.CallFlow do
   end
 
   defp dispatch({:update, leg, opts}, state) do
-    enabled = Keyword.get(state.opts, :update, false) and state.allow_update
+    enabled = Keyword.get(state.opts, :update, false) and state.peer_support.update
     busy = busy?(state) or glare_wait?(state.deadlines.glare_until)
 
     with :ok <- Sipper.Update.admit(enabled, leg, state.dialog.remote_tag, busy),
@@ -986,6 +991,33 @@ defmodule Sipper.CallFlow do
       :error -> {:reply, {:error, Error.new(:invalid_option, :update)}, state}
       kind -> {:reply, {:error, Error.new(kind, :update)}, state}
     end
+  end
+
+  defp dispatch({:transfer, target, opts}, state) do
+    result =
+      cond do
+        opts != [] ->
+          {:error, Error.new(:invalid_option, :refer)}
+
+        state.phase != :confirmed or state.opts[:transfer] != true or
+          not state.peer_support.tdialog or
+            state.transfer != nil ->
+          {:error, Error.new(:refer_denied, :refer)}
+
+        not Sipper.TransferRoute.target?(target) ->
+          {:error, Error.new(:invalid_target, :refer)}
+
+        true ->
+          Sipper.Account.transfer(
+            state.call,
+            state.dialog,
+            state.opts[:contact],
+            state.endpoint,
+            target
+          )
+      end
+
+    {:reply, result, state}
   end
 
   defp dispatch({:refer, target}, %{phase: :confirmed} = state)
@@ -3298,7 +3330,10 @@ defmodule Sipper.CallFlow do
               | phase: :confirmed,
                 dialog: dialog,
                 committed: body,
-                allow_update: Sipper.Update.supported?(response)
+                peer_support: %{
+                  tdialog: Sipper.TransferRoute.supported?(response),
+                  update: Sipper.Update.supported?(response)
+                }
             }
             |> select_commitment(dialog.remote_tag, body)
             |> release_previews(dialog.remote_tag)
@@ -3637,7 +3672,10 @@ defmodule Sipper.CallFlow do
           state
           | phase: :confirmed,
             committed: state.offer,
-            allow_update: Sipper.Update.supported?(response)
+            peer_support: %{
+              tdialog: Sipper.TransferRoute.supported?(response),
+              update: Sipper.Update.supported?(response)
+            }
         }
 
         state
@@ -5228,7 +5266,7 @@ defmodule Sipper.CallFlow do
 
     operation = Map.merge(operation, state.session.retry_context)
 
-    if state.allow_update and state.opts[:update] == true and not state.session.fallback do
+    if state.peer_support.update and state.opts[:update] == true and not state.session.fallback do
       send_update(state, :none, state.dialog, operation) |> refresh_submission()
     else
       fallback_refresh(state, :unavailable, operation)
