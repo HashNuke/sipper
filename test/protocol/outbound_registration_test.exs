@@ -6,6 +6,49 @@ defmodule Sipper.Protocol.OutboundRegistrationTest do
 
   @instance "urn:uuid:0b7c9f5e-1a2b-4c3d-8e9f-0123456789ab"
 
+  @tag :edge_identity
+  test "duplicate reg-ids cannot redirect one flow to the other edge" do
+    first = Peer.start(fn _ -> nil end)
+    second = Peer.start(fn _ -> nil end)
+    {:ok, ua} = Sipper.start_link(account: Keyword.delete(account(first), :next_hop))
+    flows = for peer <- [first, second], do: {1, "sip:127.0.0.1:#{peer.port}"}
+
+    assert {:error, %Error{kind: :invalid_option, stage: :admit}} =
+             Sipper.register(ua,
+               refresh: :auto,
+               outbound: [instance: @instance, mode: :required, flows: flows]
+             )
+
+    assert Peer.requests(first) == []
+    assert Peer.requests(second) == []
+    :ok = Sipper.close(ua)
+  end
+
+  for via <- [:proxy, :edge] do
+    @tag :edge_identity
+    @tag via: via
+    test "a TCP registrar through a UDP #{via} fails before publication", %{via: via} do
+      peer = Peer.start(fn _ -> nil end)
+      uri = "sip:127.0.0.1:#{peer.port}"
+      config = [aor: "sip:600@127.0.0.1", registrar: uri <> ";transport=tcp", routing: :rfc3263]
+
+      {config, opts} =
+        case via do
+          :proxy ->
+            {Keyword.put(config, :outbound_proxy, uri), []}
+
+          :edge ->
+            {config,
+             [refresh: :auto, outbound: [instance: @instance, mode: :required, flows: [{1, uri}]]]}
+        end
+
+      {:ok, ua} = Sipper.start_link(account: config)
+      assert {:error, %Error{kind: :invalid_option, stage: :admit}} = Sipper.register(ua, opts)
+      assert Peer.requests(peer) == []
+      :ok = Sipper.close(ua)
+    end
+  end
+
   for option <- [:outbound_proxy, :next_hop] do
     @tag :registration_hop
     @tag option: option

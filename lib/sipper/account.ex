@@ -2645,7 +2645,8 @@ defmodule Sipper.Account do
     with true <- is_binary(registrar),
          %URI{user: nil, password: nil, headers: []} = uri <- URI.parse(registrar),
          :ok <- validate_route_service(uri, state),
-         false <- secure_refusal?(uri.scheme == "sips", state.transport == :tls) do
+         false <- secure_refusal?(uri.scheme == "sips", state.transport == :tls),
+         :ok <- registration_transport(uri, state.transport) do
       case outbound && outbound[:flows] do
         [_ | _] = flows -> registration_edges(state, flows)
         _ -> registrar_destination(state, uri)
@@ -2655,6 +2656,13 @@ defmodule Sipper.Account do
       {:error, _} = failure -> failure
       _ -> {:error, Error.new(:invalid_target, :admit)}
     end
+  end
+
+  @spec registration_transport(URI.t(), :udp | :tcp | :tls) :: :ok | {:error, Error.t()}
+  defp registration_transport(uri, transport) do
+    if SecureRoute.supports_hop?(uri, transport),
+      do: :ok,
+      else: {:error, Error.new(:invalid_option, :admit)}
   end
 
   @spec registrar_destination(t(), URI.t()) :: {:ok, registration_routes()} | {:error, Error.t()}
@@ -2683,8 +2691,11 @@ defmodule Sipper.Account do
           {:ok, registration_routes()} | {:error, Error.t()}
   defp registration_edges(state, flows) do
     Enum.reduce_while(flows, {:ok, %{}}, fn {id, hop}, {:ok, routes} ->
-      case registration_edge(state, hop) do
-        {:ok, socket} -> {:cont, {:ok, Map.put(routes, id, socket)}}
+      with true <- Outbound.admit_reg_id?(id, Map.has_key?(routes, id)),
+           {:ok, socket} <- registration_edge(state, hop) do
+        {:cont, {:ok, Map.put(routes, id, socket)}}
+      else
+        false -> {:halt, {:error, Error.new(:invalid_option, :admit)}}
         {:error, _} = failure -> {:halt, failure}
       end
     end)
@@ -2726,7 +2737,7 @@ defmodule Sipper.Account do
       not Outbound.valid_instance_id?(instance) ->
         {:error, Error.new(:invalid_option, :admit, summary: "invalid outbound instance")}
 
-      not Enum.all?(flows, fn {id, uri} -> Outbound.valid_reg_id?(id) and is_binary(uri) end) ->
+      not is_list(flows) or not Enum.all?(flows, &match?({_, uri} when is_binary(uri), &1)) ->
         {:error, Error.new(:invalid_option, :admit, summary: "invalid outbound flow")}
 
       true ->

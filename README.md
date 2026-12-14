@@ -24,8 +24,8 @@ authentication, retransmissions, dialogs, and when an SDP offer or answer is due
 | SIP feature | Support |
 | --- | --- |
 | OPTIONS and outbound call control | Available. INVITE, ACK, CANCEL, and BYE against a configured peer (RFC 3261). |
-| Registration | Available. REGISTER with explicit refresh and removal (RFC 3261). |
-| SIP Digest | Available. Managed accounts default to SHA-256 and SHA-512-256 families. Asterisk exercises MD5 with explicit `profile: :loopback_lab` on a loopback bind. Proxy challenges and SHA variants have scripted coverage (RFC 7616, RFC 8760). Managed calls resolve credentials for the challenged realm on demand. Asterisk covers disabled authentication and an unrelated unavailable realm. The managed policy review remains open. |
+| Registration | Available. REGISTER with explicit refresh and removal (RFC 3261). Managed registration remains in progress. Asterisk checks a pinned IPv4 hop for a logical IPv6 registrar. Scripted peers check proxy routing, transport mismatches and duplicate Outbound reg-ids. |
+| SIP Digest | Available. Managed accounts default to SHA-256 and SHA-512-256 families. Asterisk exercises MD5 with explicit `profile: :loopback_lab` on a loopback bind. Proxy challenges and SHA variants have scripted coverage (RFC 7616, RFC 8760). Managed calls resolve credentials for the challenged realm on demand. Asterisk covers disabled authentication and an unrelated unavailable realm. Managed INVITE challenges are acknowledged before retry. TLS tests cover duplicate challenges in a single read and disconnect during a pending ringing decision. Wider managed policy review remains open. |
 | SIP transactions | Available in the first client profile. Retransmissions, timeouts, forked responses, and late responses (RFC 3261, RFC 4320, RFC 6026). |
 | UDP and symmetric response routing | Available. Supports `rport` (RFC 3581). |
 | TCP | Managed calls use cancellable TCP setup and track the socket during the INVITE write. Loopback checks withdrawal and a 486 followed by ACK. Broader interoperability verification is open. |

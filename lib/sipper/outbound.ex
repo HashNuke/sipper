@@ -29,6 +29,12 @@ defmodule Sipper.Outbound do
   @spec valid_reg_id?(term()) :: boolean()
   def valid_reg_id?(reg_id), do: is_integer(reg_id) and reg_id in 1..@max_reg_id
 
+  # RFC 5626 §4.2.1. A flow cannot reuse a sibling's reg-id.
+  @doc false
+  @spec admit_reg_id?(term(), boolean()) :: boolean()
+  def admit_reg_id?(_, true), do: false
+  def admit_reg_id?(id, false), do: valid_reg_id?(id)
+
   @doc "True for a persistent UUID URN instance identifier."
   @spec valid_instance_id?(term()) :: boolean()
   def valid_instance_id?(instance) when is_binary(instance) do
