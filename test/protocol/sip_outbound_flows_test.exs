@@ -182,4 +182,231 @@ defmodule Sipper.Protocol.SipOutboundFlowsTest do
       :ok = Sipper.close(ua)
     end
   end
+
+  @ip {127, 0, 0, 1}
+  @type edge :: {:gen_udp.socket(), binary()}
+  @spec edge() :: edge()
+  defp edge do
+    {:ok, s} = :gen_udp.open(0, [:binary, active: false, ip: @ip])
+    {:ok, port} = :inet.port(s)
+    {s, "sip:127.0.0.1:#{port}"}
+  end
+
+  @spec register_edges([edge()], edge(), :required | :preferred) :: {pid(), Sipper.Binding.t()}
+  defp register_edges(edges, {_, registrar}, mode) do
+    flows = for {{_, uri}, id} <- Enum.with_index(edges, 1), do: {id, uri}
+    policy = [instance: @instance, flows: flows, mode: mode]
+
+    {:ok, ua} =
+      Sipper.start_link(
+        account: [aor: "sip:user@127.0.0.1", registrar: registrar, outbound: policy]
+      )
+
+    {:ok, b} = Sipper.register(ua)
+    {ua, b}
+  end
+
+  @type request :: {:gen_udp.socket(), :inet.port_number(), Message.t()}
+  @spec request(edge()) :: request()
+  defp request({s, _}) do
+    assert {:ok, {@ip, src, raw}} = :gen_udp.recv(s, 0, 900)
+    assert %{method: "REGISTER"} = req = Message.parse!(raw)
+    {s, src, req}
+  end
+
+  @spec reply(request(), non_neg_integer(), [{binary(), binary()}]) :: :ok
+  defp reply({s, src, req}, status, headers) do
+    msg = Message.response(req, status, "Response", headers)
+    :ok = :gen_udp.send(s, @ip, src, Message.encode(msg))
+  end
+
+  @spec grant(request(), non_neg_integer(), [{binary(), binary()}]) :: :ok
+  defp grant({_, _, req} = packet, seconds, extra \\ [{"Require", "path, OuTbOuNd"}]) do
+    reply(packet, 200, [
+      {"Contact", Message.get(req, "Contact")},
+      {"Expires", Integer.to_string(seconds)} | extra
+    ])
+  end
+
+  test "per-flow activation precedes the earliest live aggregate and confirmed removal" do
+    a = edge()
+    b = edge()
+    {ua, binding} = register_edges([a, b], a, :required)
+    {_, _, one} = p = request(a)
+    {_, _, two} = q = request(b)
+    refute Message.call_id(one) == Message.call_id(two)
+    assert two.request_uri == elem(a, 1)
+    grant(p, 60)
+    assert_receive {:sipper_registration, ^binding, event}, 500
+    assert {:flow, 1, g1, :up} = event
+    assert is_reference(g1)
+    assert_receive {:sipper_registration, ^binding, {:registered, initial}}, 500
+    grant(q, 120)
+    assert_receive {:sipper_registration, ^binding, {:flow, 2, g2, :up}}, 500
+    assert is_reference(g2) and g2 != g1
+    assert_receive {:sipper_registration, ^binding, {:refreshed, info}}, 500
+    assert info.expires_at_ms == initial.expires_at_ms
+    assert info.generation > initial.generation
+    assert :ok = Sipper.unregister(binding)
+
+    for {edge, g, id} <- [{a, g1, 1}, {b, g2, 2}] do
+      {_, _, remove} = r = request(edge)
+      assert Message.get(remove, "Expires") == "0"
+      reply(r, 200, [])
+      assert_receive {:sipper_registration, ^binding, {:flow, ^id, ^g, :removed}}, 500
+    end
+
+    assert_receive {:sipper_registration, ^binding, {:ended, :removed}}, 500
+    assert :ok = Sipper.close(ua)
+  end
+
+  for mode <- [:required, :preferred], result <- [:unsupported, :rejected] do
+    @tag mode: mode, result: result
+    test "#{mode} settles #{result} before ending or ordinary fallback", ctx do
+      a = edge()
+      registrar = edge()
+      {ua, binding} = register_edges([a], registrar, ctx.mode)
+      {_, _, first} = packet = request(a)
+
+      if ctx.result == :unsupported do
+        grant(packet, 60, [{"Supported", "outbound"}, {"Require", "x-outbound"}])
+        {_, _, zero} = removal = request(a)
+        assert Message.get(zero, "Expires") == "0"
+        assert Message.get(zero, "Contact") == Message.get(first, "Contact")
+        assert Message.call_id(zero) == Message.call_id(first)
+        assert {:error, :timeout} = :gen_udp.recv(elem(registrar, 0), 0, 50)
+        reply(removal, 200, [])
+      else
+        reply(packet, 439, [])
+      end
+
+      if ctx.mode == :required do
+        assert_receive {:sipper_registration, ^binding,
+                        {:ended, {:failed, %Error{kind: :outbound_required}}}},
+                       500
+      else
+        {_, _, ordinary} = reg = request(registrar)
+        refute Message.get(ordinary, "Contact") =~ "reg-id"
+        refute Message.get(ordinary, "Supported")
+        grant(reg, 60, [])
+        assert_receive {:sipper_registration, ^binding, {:registered, _}}, 500
+        assert :ok = Sipper.unregister(binding)
+        reply(request(registrar), 200, [])
+        assert_receive {:sipper_registration, ^binding, {:ended, :removed}}, 500
+      end
+
+      assert :ok = Sipper.close(ua)
+    end
+  end
+
+  test "439 on one edge preserves the sibling still awaiting its first grant" do
+    a = edge()
+    b = edge()
+    {_, binding} = register_edges([a, b], a, :required)
+    reply(request(a), 439, [])
+    refute_receive {:sipper_registration, ^binding, {:ended, _}}, 80
+    grant(request(b), 100)
+    assert_receive {:sipper_registration, ^binding, {:registered, %{expires: 100}}}, 500
+  end
+
+  test "failed cleanup blocks ordinary fallback and leaves drain evidence" do
+    a = edge()
+    registrar = edge()
+    {ua, binding} = register_edges([a], registrar, :preferred)
+    grant(request(a), 60, [])
+    reply(request(a), 500, [])
+    assert_receive {:sipper_registration, ^binding, {:ended, {:removal_unconfirmed, _}}}, 500
+    assert {:error, :timeout} = :gen_udp.recv(elem(registrar, 0), 0, 100)
+    assert {:error, %Error{kind: :drain_incomplete}} = Sipper.close(ua)
+  end
+
+  test "removal during unsupported cleanup cannot start ordinary fallback" do
+    a = edge()
+    registrar = edge()
+    {ua, binding} = register_edges([a], registrar, :preferred)
+    grant(request(a), 60, [])
+    cleanup = request(a)
+    :ok = Sipper.unregister(binding)
+    reply(cleanup, 200, [])
+    assert_receive {:sipper_registration, ^binding, {:ended, :removed}}, 500
+    assert {:error, :timeout} = :gen_udp.recv(elem(registrar, 0), 0, 100)
+    assert :ok = Sipper.close(ua)
+  end
+
+  test "430 cannot authorize ordinary fallback" do
+    a = edge()
+    {_, binding} = register_edges([a], a, :preferred)
+    reply(request(a), 430, [])
+
+    assert_receive {:sipper_registration, ^binding,
+                    {:ended, {:failed, %Error{kind: :sip_final, status: 430}}}},
+                   500
+
+    assert {:error, :timeout} = :gen_udp.recv(elem(a, 0), 0, 100)
+  end
+
+  for field <- ["Call-ID", "CSeq", "From"] do
+    @tag field: field, neg_extra: true
+    test "wrong #{field} does not authorize an outbound grant", ctx do
+      a = edge()
+      {_, binding} = register_edges([a], a, :required)
+      {s, port, req} = p = request(a)
+
+      value =
+        case ctx.field do
+          "CSeq" -> "777 REGISTER"
+          "From" -> "<sip:user@127.0.0.1>;tag=foreign"
+          "Call-ID" -> "foreign"
+        end
+
+      grant({s, port, Message.put_first(req, ctx.field, value)}, 60)
+      refute_receive {:sipper_registration, ^binding, _}, 100
+      grant(p, 120)
+      assert_receive {:sipper_registration, ^binding, {:registered, %{expires: 120}}}, 500
+    end
+  end
+
+  @tag :neg_extra
+  test "an unrelated source does not establish a registered flow" do
+    a = edge()
+    {other, _} = edge()
+    {_, binding} = register_edges([a], a, :required)
+    {_, port, req} = p = request(a)
+    grant({other, port, req}, 60)
+    refute_receive {:sipper_registration, ^binding, _}, 100
+    grant(p, 120)
+    assert_receive {:sipper_registration, ^binding, {:registered, %{expires: 120}}}, 500
+  end
+
+  for order <- [:unsupported, :permanent] do
+    @tag neg_extra: true, order: order
+    test "permanent refusal and 439 settle with #{order} first and no downgrade", ctx do
+      a = edge()
+      b = edge()
+      {_, binding} = register_edges([a, b], a, :preferred)
+      first = request(a)
+      second = request(b)
+      reply(first, if(ctx.order == :unsupported, do: 439, else: 430), [])
+      assert_receive {:sipper_registration, ^binding, {:flow, 1, _, {:down, _}}}, 500
+      reply(second, if(ctx.order == :unsupported, do: 430, else: 439), [])
+
+      assert_receive {:sipper_registration, ^binding, {:ended, {:failed, %Error{status: 430}}}},
+                     500
+    end
+  end
+
+  @tag :neg_extra
+  test "renewal preserves the physical flow without another activation" do
+    a = edge()
+    {_, binding} = register_edges([a], a, :required)
+    grant(request(a), 1)
+    assert_receive {:sipper_registration, ^binding, {:flow, 1, g, :up}}, 500
+    assert_receive {:sipper_registration, ^binding, {:registered, _}}, 500
+    grant(request(a), 60)
+    assert_receive {:sipper_registration, ^binding, event}, 500
+    assert {:refreshed, %{generation: 2}} = event
+    :ok = Sipper.unregister(binding)
+    reply(request(a), 200, [])
+    assert_receive {:sipper_registration, ^binding, {:flow, 1, ^g, :removed}}, 500
+  end
 end

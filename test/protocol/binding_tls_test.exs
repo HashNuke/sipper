@@ -328,11 +328,19 @@ defmodule Sipper.Protocol.BindingTLSTest do
         ])
 
       true ->
-        Message.response(req, 200, "OK", [
-          {"Contact", Message.get(req, "Contact")},
-          {"Expires", expires},
-          {"Record-Route", "<sip:ignore.example.test;lr>"}
-        ])
+        fields = if ctx[:edge_hold], do: [{"Require", "outbound"}], else: []
+
+        Message.response(
+          req,
+          200,
+          "OK",
+          fields ++
+            [
+              {"Contact", Message.get(req, "Contact")},
+              {"Expires", expires},
+              {"Record-Route", "<sip:ignore.example.test;lr>"}
+            ]
+        )
     end
   end
 end

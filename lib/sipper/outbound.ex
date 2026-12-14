@@ -30,6 +30,22 @@ defmodule Sipper.Outbound do
   def same_port?(port, port), do: true
   def same_port?(_, _), do: false
 
+  @doc false
+  @spec unsupported(:preferred | :required, boolean()) :: :wait | :fallback | :fail
+  def unsupported(_, true), do: :wait
+  def unsupported(:preferred, false), do: :fallback
+  def unsupported(:required, false), do: :fail
+
+  # RFC 5626 §4.2.1 requires the option in Require on a successful grant.
+  @doc false
+  @spec negotiated?(Sipper.Message.t()) :: boolean()
+  def negotiated?(response) do
+    response
+    |> Sipper.Message.get_all("Require")
+    |> Enum.flat_map(&String.split(&1, ","))
+    |> Enum.any?(&Regex.match?(~r/\A[ \t]*outbound[ \t]*\z/i, &1))
+  end
+
   # The configured first hop supplies the TLS service name even when pinned.
   @doc false
   @spec edge_route(transport(), boolean(), boolean()) :: :refuse | :literal | :pinned | :resolve

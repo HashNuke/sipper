@@ -2189,6 +2189,7 @@ defmodule Sipper.Endpoint do
       options_owner: opts[:options_owner],
       probe_ref: opts[:probe_ref],
       registration_guard: opts[:registration_guard],
+      outbound_binding?: opts[:outbound_identity] != nil,
       stop_ref: opts[:stop_ref],
       managed_invite?: Keyword.get(opts, :managed_invite, false),
       session_timer: opts[:session_timer] || :disabled,
@@ -2876,7 +2877,7 @@ defmodule Sipper.Endpoint do
 
   @spec source_allowed?(t(), map(), integer(), response_source()) :: boolean()
   defp source_allowed?(%{handler: {:managed, _}, transport: transport}, record, status, source)
-       when status in [401, 407] do
+       when status in [401, 407] or record.outbound_binding? do
     expected = if transport == :udp, do: record.destination, else: record.connection
     challenge_source?(expected, source)
   end
@@ -2978,6 +2979,9 @@ defmodule Sipper.Endpoint do
   defp track_timer(state, _, _, _), do: state
 
   @spec correlated?(map(), Message.t()) :: boolean()
+  defp correlated?(%{outbound_binding?: true, request: request}, response),
+    do: same_request?(request, response)
+
   defp correlated?(%{reinvite: %Dialog{} = dialog, request: request}, response) do
     Sipper.OfferAnswer.same_prack?(
       same_request?(request, response),

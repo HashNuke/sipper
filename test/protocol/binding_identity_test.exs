@@ -51,6 +51,14 @@ defmodule Sipper.Protocol.BindingIdentityTest do
 
       {:ok, b} = Sipper.register(ua, opts)
 
+      if ctx.mode == :outbound and (ctx.operation == :remove or ctx.expected == :active) do
+        assert_receive {:sipper_registration, ^b, {:flow, 1, _, :up}}, 500
+      end
+
+      if ctx.mode == :outbound and ctx.operation == :grant and ctx.expected != :active do
+        assert_receive {:sipper_registration, ^b, {:flow, 1, _, {:down, _}}}, 500
+      end
+
       if ctx.operation == :grant do
         assert_receive {:sipper_registration, ^b, event}, 500
 
@@ -89,6 +97,13 @@ defmodule Sipper.Protocol.BindingIdentityTest do
     assert Message.get(req, "From") =~ "<sip:600@127.0.0.1>;tag="
   end
 
+  @spec negotiated_fields(Message.t(), [{binary(), binary()}]) :: [{binary(), binary()}]
+  defp negotiated_fields(req, fields) do
+    if Message.get(req, "Supported") == "path, outbound",
+      do: [{"Require", "outbound"} | fields],
+      else: fields
+  end
+
   @spec response(Message.t(), atom() | binary() | {:urn, binary()}) :: Message.t()
   defp response(req, change) do
     field = contact(req, change)
@@ -103,7 +118,7 @@ defmodule Sipper.Protocol.BindingIdentityTest do
         do: List.keyreplace(fields, "Expires", 0, {"Expires", "0"}),
         else: fields
 
-    res = Message.response(req, 200, "OK", fields)
+    res = Message.response(req, 200, "OK", negotiated_fields(req, fields))
 
     case change do
       :wrong_aor ->

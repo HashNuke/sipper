@@ -2806,6 +2806,11 @@ defmodule Sipper.Account do
     release_binding(state, record, match?({:removal_unconfirmed, _}, cause))
   end
 
+  defp relay_binding(state, %{phase: :removing} = record, {:flow, _, _, :removed} = event) do
+    send(record.owner, {:sipper_registration, record.binding, event})
+    state
+  end
+
   defp relay_binding(state, %{phase: :removing}, _), do: state
 
   defp relay_binding(state, record, {:expired, pending}) do
@@ -2956,6 +2961,20 @@ defmodule Sipper.Account do
     end
   end
 
+  @spec fallback_route(t(), binary(), keyword() | nil) ::
+          {registration_routes(), binary() | nil} | nil
+  defp fallback_route(_, _, nil), do: nil
+
+  defp fallback_route(state, registrar, outbound) do
+    with :preferred <- outbound[:mode],
+         {:ok, opts} <- bind_reference(registrar, [], state),
+         {:ok, routes} <- registrar_destination(state, URI.parse(registrar)) do
+      {routes, opts[:tls_reference]}
+    else
+      _ -> nil
+    end
+  end
+
   @spec registration_contact(t(), binary()) :: binary()
   defp registration_contact(%{bind: %{advertised: {host, port}}} = state, scheme) do
     URI.to_string(%URI{scheme: scheme, user: state.user, host: host, port: port})
@@ -2992,6 +3011,7 @@ defmodule Sipper.Account do
       proxy_configured: state.outbound_proxy != nil,
       auth_profile: state.bind.profile,
       outbound: outbound,
+      fallback_route: fallback_route(state, registrar, outbound),
       expires: opts[:expires] || 60,
       refresh: opts[:refresh] || :manual,
       tls_reference: opts[:tls_reference]

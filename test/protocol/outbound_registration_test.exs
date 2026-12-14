@@ -209,6 +209,10 @@ defmodule Sipper.Protocol.OutboundRegistrationTest do
         ]
       )
 
+    assert_receive {:sipper_registration, ^b,
+                    {:flow, 1, _, {:down, %Error{kind: :binding_missing}}}},
+                   500
+
     assert_receive {:sipper_registration, ^b, event}, 500
     assert {:ended, {:failed, %Error{kind: :binding_missing}}} = event
   end
@@ -330,9 +334,20 @@ defmodule Sipper.Protocol.OutboundRegistrationTest do
     expires = if Message.get(request, "Expires") == "0", do: 0, else: expires
     contact = Message.get(request, "Contact") || ""
 
-    Message.response(request, status, "", [
-      {"Contact", contact},
-      {"Expires", Integer.to_string(expires)}
-    ])
+    fields =
+      if Message.get(request, "Supported") == "path, outbound",
+        do: [{"Require", "outbound"}],
+        else: []
+
+    Message.response(
+      request,
+      status,
+      "",
+      fields ++
+        [
+          {"Contact", contact},
+          {"Expires", Integer.to_string(expires)}
+        ]
+    )
   end
 end

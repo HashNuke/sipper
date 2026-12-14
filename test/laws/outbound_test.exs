@@ -21,6 +21,13 @@ defmodule Sipper.Laws.OutboundTest do
       """
     )
 
+    law(outstanding_edge(mode),
+      ensures: Outbound.unsupported(mode, true) == :wait,
+      proof: ~LEAN"""
+      simp [«outstanding_edge:ensures/1», Elixir.Sipper.Outbound.«unsupported/2»]
+      """
+    )
+
     law(unapproved_edge(refresh),
       ensures: Outbound.admission(false, refresh) == :reject,
       proof: ~LEAN"""

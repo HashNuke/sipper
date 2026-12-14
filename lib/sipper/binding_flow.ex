@@ -4,7 +4,7 @@ defmodule Sipper.BindingFlow do
 
   use GenServer
 
-  alias Sipper.{Binding, BindingGrant, Endpoint, Error, Message, RegistrationPolicy}
+  alias Sipper.{Binding, BindingGrant, Endpoint, Error, Message, Outbound, RegistrationPolicy}
 
   @type flow :: %{
           id: pos_integer(),
@@ -12,7 +12,11 @@ defmodule Sipper.BindingFlow do
           destination: {:inet.ip_address(), :inet.port_number()},
           call_id: binary(),
           cseq: non_neg_integer(),
-          state: :new | :registered | :failed,
+          state: :new | :registered | :failed | :unsupported,
+          physical: reference(),
+          failure: Error.t() | nil,
+          path: [binary()],
+          service_routes: [binary()],
           expires_at: integer() | nil,
           grant: non_neg_integer() | nil,
           generation: reference(),
@@ -42,6 +46,8 @@ defmodule Sipper.BindingFlow do
           proxy_configured: boolean(),
           auth_profile: :standard | :loopback_lab,
           outbound: keyword() | nil,
+          fallback_route:
+            {%{pos_integer() => {:inet.ip_address(), :inet.port_number()}}, binary() | nil} | nil,
           expires: pos_integer(),
           refresh: :manual | :auto,
           generation: non_neg_integer(),
@@ -70,6 +76,7 @@ defmodule Sipper.BindingFlow do
             proxy_configured: false,
             auth_profile: :standard,
             outbound: nil,
+            fallback_route: nil,
             expires: 60,
             refresh: :manual,
             generation: 0,
@@ -115,7 +122,9 @@ defmodule Sipper.BindingFlow do
   def handle_cast({channel, :unregister}, %{channel: channel, retiring: false} = state) do
     pending =
       Map.reject(state.pending, fn {ref, request} ->
-        withdrawn = :atomics.compare_exchange(request.gate, 1, 0, 2) == :ok
+        withdrawn =
+          request.expires > 0 and :atomics.compare_exchange(request.gate, 1, 0, 2) == :ok
+
         if withdrawn, do: Endpoint.abort_async(state.endpoint, ref)
         withdrawn
       end)
@@ -215,6 +224,9 @@ defmodule Sipper.BindingFlow do
       :wait ->
         state
 
+      :cancel when state.removal_error != nil ->
+        finish_removal(state, nil)
+
       :cancel ->
         emit(state, {:ended, :cancelled})
 
@@ -272,6 +284,10 @@ defmodule Sipper.BindingFlow do
         renew_timer: nil,
         cseq: 0,
         state: :new,
+        physical: make_ref(),
+        failure: nil,
+        path: [],
+        service_routes: [],
         expires_at: nil,
         grant: nil,
         generation: make_ref(),
@@ -290,6 +306,10 @@ defmodule Sipper.BindingFlow do
             renew_timer: nil,
             cseq: 0,
             state: :new,
+            physical: make_ref(),
+            failure: nil,
+            path: [],
+            service_routes: [],
             expires_at: nil,
             grant: nil,
             generation: make_ref(),
@@ -412,6 +432,26 @@ defmodule Sipper.BindingFlow do
     %{state | flows: replace_flow(state.flows, %{flow | cseq: seq})}
   end
 
+  defp handle_event(ref, %{cleanup: true} = pending, event, state) do
+    flow = Enum.find(state.flows, &(&1.id == pending.flow_id))
+
+    case event do
+      {:response, %{status: status}} when status < 200 ->
+        state
+
+      {:response, %{status: status} = response} when status < 300 ->
+        removed =
+          BindingGrant.resolve(response, state.aor, pending.contact, 0, pending.identity) ==
+            :removed
+
+        error = unless removed, do: Error.new(:protocol, :remove)
+        finish_cleanup(drop_pending(state, ref), flow, error)
+
+      _ ->
+        finish_cleanup(drop_pending(state, ref), flow, Error.new(:flow_failed, :remove))
+    end
+  end
+
   defp handle_event(ref, pending, {:response, response}, state) do
     if RegistrationPolicy.provisional?(response.status) do
       state
@@ -515,9 +555,8 @@ defmodule Sipper.BindingFlow do
       response.status == 423 ->
         retry_min_expires(state, flow, response, pending)
 
-      response.status == 439 and state.outbound != nil and state.outbound[:mode] == :required ->
-        emit(state, {:ended, {:failed, Error.new(:outbound_required, :register, status: 439)}})
-        state
+      response.status == 439 and state.outbound != nil ->
+        unsupported_edge(state, flow, 439, flow.grant != nil)
 
       true ->
         delay =
@@ -544,6 +583,7 @@ defmodule Sipper.BindingFlow do
            pending.identity
          ) do
       :removed ->
+        state = flow_event(state, flow, :removed)
         finish_removal(state, nil)
 
       :unconfirmed ->
@@ -560,8 +600,107 @@ defmodule Sipper.BindingFlow do
         uncertain_grant(state, flow, error)
 
       {:grant, expires} ->
-        commit_grant(state, flow, pending.sent_at + expires * 1000, expires)
+        negotiated_grant(state, flow, response, pending.sent_at + expires * 1000, expires)
     end
+  end
+
+  @spec negotiated_grant(t(), flow(), Message.t(), integer(), pos_integer()) :: t()
+  defp negotiated_grant(%{outbound: nil} = state, flow, _, deadline, expires),
+    do: commit_grant(state, flow, deadline, expires)
+
+  defp negotiated_grant(state, flow, response, deadline, expires) do
+    if Outbound.negotiated?(response) do
+      flow = %{
+        flow
+        | path: Message.get_all(response, "Path"),
+          service_routes: Message.get_all(response, "Service-Route")
+      }
+
+      commit_grant(state, flow, deadline, expires)
+    else
+      unsupported_edge(state, flow, response.status, true)
+    end
+  end
+
+  @spec unsupported_edge(t(), flow(), integer(), boolean()) :: t()
+  defp unsupported_edge(state, flow, status, cleanup) do
+    if flow.expiry_timer, do: Process.cancel_timer(flow.expiry_timer)
+    if flow.renew_timer, do: Process.cancel_timer(flow.renew_timer)
+
+    flow = %{
+      flow
+      | state: :unsupported,
+        grant: nil,
+        expires_at: nil,
+        path: [],
+        service_routes: [],
+        generation: make_ref()
+    }
+
+    error = Error.new(:outbound_required, :register, status: status)
+    state = %{state | flows: replace_flow(state.flows, %{flow | failure: error})}
+    state = flow_event(state, flow, {:down, error})
+
+    if cleanup do
+      case send_register(state, flow, 0) do
+        {:ok, next, ref} -> put_in(next.pending[ref][:cleanup], true)
+        {:error, error, next} -> finish_cleanup(next, flow, error)
+      end
+    else
+      settle_edges(state)
+    end
+  end
+
+  @spec finish_cleanup(t(), flow(), Error.t() | nil) :: t()
+  defp finish_cleanup(state, flow, error) do
+    state = %{
+      state
+      | removal_error: state.removal_error || error,
+        possible: MapSet.delete(state.possible, flow.id)
+    }
+
+    state = if error, do: state, else: flow_event(state, flow, :removed)
+
+    cond do
+      state.retiring and Enum.any?(state.flows, &(&1.grant != nil)) -> maybe_remove(state)
+      state.retiring -> finish_removal(state, nil)
+      stopped?(state) -> state
+      true -> settle_edges(state)
+    end
+  end
+
+  @spec settle_edges(t()) :: t()
+  defp settle_edges(state) do
+    waiting =
+      map_size(state.pending) > 0 or Enum.any?(state.flows, &(&1.state in [:registered, :new]))
+
+    failed = Enum.find(state.flows, &(&1.state == :failed))
+
+    case Outbound.unsupported(state.outbound[:mode], waiting) do
+      :wait ->
+        state
+
+      _ when state.removal_error != nil ->
+        finish_removal(state, nil)
+
+      _ when failed != nil ->
+        emit(state, {:ended, {:failed, failed.failure}})
+
+      :fallback ->
+        ordinary_fallback(state)
+
+      :fail ->
+        emit(state, {:ended, {:failed, hd(state.flows).failure}})
+    end
+  end
+
+  @spec ordinary_fallback(t()) :: t()
+  defp ordinary_fallback(%{fallback_route: nil} = state),
+    do: emit(state, {:ended, {:failed, Error.new(:no_route, :register)}})
+
+  defp ordinary_fallback(%{fallback_route: {routes, reference}} = state) do
+    next = %{state | outbound: nil, destinations: routes, tls_reference: reference}
+    register_all(%{next | flows: build_flows(next)})
   end
 
   @spec uncertain_grant(t(), flow(), :protocol | :invalid_expiry) :: t()
@@ -612,6 +751,7 @@ defmodule Sipper.BindingFlow do
   defp activate(state, flow, deadline, expires) do
     if flow.expiry_timer, do: Process.cancel_timer(flow.expiry_timer)
     if flow.renew_timer, do: Process.cancel_timer(flow.renew_timer)
+    state = if flow.state == :registered, do: state, else: flow_event(state, flow, :up)
     generation = make_ref()
 
     timer =
@@ -634,7 +774,13 @@ defmodule Sipper.BindingFlow do
   @spec success(t(), flow()) :: t()
   defp success(state, flow) do
     state = %{state | flows: replace_flow(state.flows, flow), generation: state.generation + 1}
-    info = info(state, flow)
+
+    earliest =
+      state.flows
+      |> Enum.filter(&(&1.state == :registered and &1.expires_at > now()))
+      |> Enum.min_by(& &1.expires_at, fn -> flow end)
+
+    info = info(state, earliest)
 
     event = if state.generation == 1, do: {:registered, info}, else: {:refreshed, info}
     state = emit(state, event)
@@ -661,6 +807,12 @@ defmodule Sipper.BindingFlow do
   end
 
   @spec mark_failed(t(), flow(), Error.t()) :: t()
+  defp mark_failed(%{outbound: policy, generation: 0} = state, flow, error) when policy != nil do
+    flow = %{flow | state: :failed, failures: flow.failures + 1, failure: error}
+    state = %{state | flows: replace_flow(state.flows, flow)}
+    state |> flow_event(flow, {:down, error}) |> settle_edges()
+  end
+
   defp mark_failed(state, flow, error) do
     flow = %{flow | state: :failed, failures: flow.failures + 1}
     state = %{state | flows: replace_flow(state.flows, flow)}
@@ -727,6 +879,10 @@ defmodule Sipper.BindingFlow do
   defp replace_flow(flows, flow) do
     Enum.map(flows, fn existing -> if existing.id == flow.id, do: flow, else: existing end)
   end
+
+  @spec flow_event(t(), flow(), :up | :removed | {:down, Error.t()}) :: t()
+  defp flow_event(%{outbound: nil} = state, _, _), do: state
+  defp flow_event(state, flow, event), do: emit(state, {:flow, flow.id, flow.physical, event})
 
   @spec emit(t(), term()) :: t()
   defp emit(state, event) do
