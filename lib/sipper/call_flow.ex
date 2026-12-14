@@ -428,7 +428,6 @@ defmodule Sipper.CallFlow do
       )
       when is_reference(ref) do
     state = %{state | invite_window: :open}
-    notify_window(state, :open, nil)
 
     cond do
       not Map.has_key?(state.pending, ref) -> {:noreply, late_success(state, ack)}
@@ -509,7 +508,10 @@ defmodule Sipper.CallFlow do
 
   def handle_info(:retire, %{phase: :ended} = state), do: {:stop, :normal, state}
   def handle_info(:retire, state), do: {:noreply, state}
-  def handle_info(:account_close, %{phase: :ended} = state), do: {:stop, :normal, state}
+
+  def handle_info(:account_close, %{phase: phase} = state) when phase in [:ending, :ended],
+    do: {:noreply, state}
+
   def handle_info(:account_close, state), do: {:noreply, close_flow(state)}
 
   def handle_info(
@@ -1479,14 +1481,6 @@ defmodule Sipper.CallFlow do
   @spec retirement_action(phase(), invite_window(), boolean()) :: :keep | :retire
   def retirement_action(:ended, :closed, false), do: :retire
   def retirement_action(_, _, _), do: :keep
-
-  @spec notify_window(t(), :open | :closed, integer() | nil) :: :ok
-  defp notify_window(%{account: account, call: call}, status, deadline) when is_pid(account) do
-    send(account, {:call_window, call.ref, status, deadline})
-    :ok
-  end
-
-  defp notify_window(_state, _status, _deadline), do: :ok
 
   @spec arm_retirement(t()) :: t()
   defp arm_retirement(state) do

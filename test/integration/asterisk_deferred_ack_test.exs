@@ -58,6 +58,7 @@ defmodule Sipper.Integration.AsteriskDeferredAckTest do
 
     assert {:unconfirmed, %{kind: :answer_unavailable, stage: :ack}} = cleanup
     refute_receive {:sipper_call, ^call, {:connected, _}}
+    :ok = Sipper.TestInviteTimers.expire_accepted(ua)
     Sipper.close(ua)
   end
 
@@ -70,6 +71,7 @@ defmodule Sipper.Integration.AsteriskDeferredAckTest do
     assert_receive {:sipper_call, ^call, {:connected, _}}, 3_000
     assert :ok = Sipper.hangup(ua, call)
     assert_receive {:sipper_call, ^call, {:ended, :local, {:bye, :confirmed, _}}}, 5_000
+    :ok = Sipper.TestInviteTimers.expire_accepted(ua)
     assert :ok = Sipper.close(ua)
   end
 
@@ -86,6 +88,7 @@ defmodule Sipper.Integration.AsteriskDeferredAckTest do
                    5_000
 
     refute_receive {:sipper_call, ^call, {:connected, _}}
+    :ok = Sipper.TestInviteTimers.expire_accepted(ua)
     Sipper.close(ua)
   end
 

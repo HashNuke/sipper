@@ -197,6 +197,24 @@ defmodule Sipper.Integration.AsteriskManagedTest do
     assert :ok = Sipper.close(ua)
   end
 
+  test "managed 600 reports the live ACK window past a one-second drain budget" do
+    env = env()
+    {:ok, ua} = Sipper.start_link(account: account(env))
+    {:ok, call} = Sipper.call(ua, target(env, "600"), offer: pcmu_offer(1, 40_000))
+    assert_receive {:sipper_call, ^call, {:connected, _}}, 5_000
+    assert :ok = Sipper.hangup(ua, call)
+    assert_receive {:sipper_call, ^call, {:ending, :local}}, 5_000
+    assert_receive {:sipper_call, ^call, {:ended, :local, {:bye, :confirmed, _}}}, 5_000
+
+    ref = call.ref
+
+    assert {:error, %Sipper.Error{kind: :drain_incomplete, stage: :drain, incomplete: [^ref]}} =
+             Sipper.close(ua, 1_100)
+
+    refute_receive {:sipper_call, ^call, {:ending, _}}
+    refute_receive {:sipper_call, ^call, {:ended, _, _}}
+  end
+
   test "managed 601 ring expiry completes CANCEL and ACKs the 487" do
     env = env()
     {:ok, ua} = Sipper.start_link(account: account(env))
@@ -235,6 +253,7 @@ defmodule Sipper.Integration.AsteriskManagedTest do
     assert_receive {:sipper_call, ^call, {:change, _, ^exchange, :committed}}, 5_000
     assert :ok = Sipper.hangup(ua, call)
     assert_receive {:sipper_call, ^call, {:ended, :local, {:bye, :confirmed, _}}}, 5_000
+    :ok = Sipper.TestInviteTimers.expire_accepted(ua)
     assert :ok = Sipper.close(ua)
     assert :ok = Sipper.close(other)
   end
