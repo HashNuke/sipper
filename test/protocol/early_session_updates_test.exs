@@ -45,6 +45,7 @@ defmodule Sipper.Protocol.EarlySessionUpdatesTest do
         else: [update: true, answer_timeout: context[:timeout_ms] || 5000]
 
     opts = if context[:early], do: [reliable: :supported] ++ opts, else: opts
+    opts = Keyword.merge(opts, context[:extra] || [])
     assert {:ok, call} = Sipper.call(ua, target, [offer: "initial"] ++ opts)
     {:ok, {@ip, src, raw}} = :gen_udp.recv(s, 0, 1000)
     inv = Message.parse!(raw)
@@ -65,6 +66,49 @@ defmodule Sipper.Protocol.EarlySessionUpdatesTest do
     end
 
     Map.put(ctx, :final, final)
+  end
+
+  @tag early: true, hold: true
+  test "a repeated reliable response cannot revive an UPDATE-lost leg", ctx do
+    ready_leg(ctx)
+    {:ok, x} = Sipper.update(ctx.call, "a", offer: :none)
+    fail_update(ctx, packet(ctx), 481)
+    assert_receive {:sipper_call, _, {:change, "a", ^x, {:failed, _}}}, 500
+    wire(ctx, reliable(ctx, "a", true))
+    wire(ctx, incoming(ctx, 1, :none))
+    assert %{status: 481} = packet(ctx)
+  end
+
+  @tag early: true, hold: true
+  test "the local 491 guard leaves a fresh peer offer eligible", ctx do
+    ready_leg(ctx)
+    {:ok, x} = Sipper.update(ctx.call, "a", offer: "local")
+    fail_update(ctx, packet(ctx), 491)
+    assert_receive {:sipper_call, _, {:change, "a", ^x, {:failed, _}}}, 500
+    assert {:error, %Error{kind: :busy}} = Sipper.update(ctx.call, "a", offer: "local")
+    wire(ctx, incoming(ctx, 1, "peer"))
+    assert_receive {:sipper_call, _, {:offer, "a", y, :update_response, _, _}}, 300
+    assert {:ok, :answered} = Sipper.answer(ctx.call, y, "yes")
+    assert %{status: 200} = packet(ctx)
+  end
+
+  @tag early: true, hold: true, extra: [setup_timeout: 550, answer_timeout: 2200]
+  test "confirmation preserves the published early UPDATE decision deadline", ctx do
+    ready_leg(ctx)
+    wire(ctx, incoming(ctx, 1, "peer"))
+    assert_receive {:sipper_call, _, {:offer, "a", _, :update_response, _, deadline}}, 500
+    wire(ctx, ctx.final)
+    assert %{method: "ACK"} = packet(ctx)
+    assert_receive {:sipper_call, _, {:connected, "a"}}, 500
+    assert %{status: 504} = packet(ctx)
+    assert_in_delta System.monotonic_time(:millisecond), deadline, 150
+  end
+
+  @spec ready_leg(map()) :: :ok
+  defp ready_leg(ctx) do
+    prack = progress(ctx, "a")
+    wire(ctx, Message.response(prack, 200, "OK"))
+    wait_pracks(ctx, 100)
   end
 
   @tag early: true, advanced: true
@@ -322,22 +366,25 @@ defmodule Sipper.Protocol.EarlySessionUpdatesTest do
 
   @spec progress(map(), binary(), boolean()) :: Message.t()
   defp progress(ctx, leg, allowed \\ true) do
-    allow = if allowed, do: "INVITE, UPDATE", else: "INVITE"
-
-    provisional =
-      Message.response(ctx.inv, 183, "Progress", [
-        {"Contact", "<#{ctx.target}>"},
-        {"Require", "100rel"},
-        {"RSeq", "1"},
-        {"Allow", allow}
-      ])
-      |> Message.put_first("To", Message.get(ctx.inv, "To") <> ";tag=" <> leg)
-      |> Message.set_body("answer", "application/sdp")
-
+    provisional = reliable(ctx, leg, allowed)
     wire(ctx, provisional)
     assert %{method: "PRACK"} = prack = packet(ctx)
     assert_receive {:sipper_call, _, {:answer, ^leg, _, :reliable, _}}, 500
     prack
+  end
+
+  @spec reliable(map(), binary(), boolean()) :: Message.t()
+  defp reliable(ctx, leg, allowed) do
+    allow = if allowed, do: "INVITE, UPDATE", else: "INVITE"
+
+    Message.response(ctx.inv, 183, "Progress", [
+      {"Contact", "<#{ctx.target}>"},
+      {"Require", "100rel"},
+      {"RSeq", "1"},
+      {"Allow", allow}
+    ])
+    |> Message.put_first("To", Message.get(ctx.inv, "To") <> ";tag=" <> leg)
+    |> Message.set_body("answer", "application/sdp")
   end
 
   @spec wait_pracks(map(), non_neg_integer()) :: :ok
@@ -782,6 +829,31 @@ defmodule Sipper.Protocol.EarlySessionUpdatesTest do
     wire(ctx, incoming(ctx, n, :none))
     assert %{status: 200} = packet(ctx)
     :ok
+  end
+
+  @tag dns_change: :cross, hold2: true
+  test "a peer BYE retires a stalled local BYE without replacing the retained ACK route", ctx do
+    {:ok, second} = :gen_udp.open(0, [:binary, ip: @ip, active: false])
+    {:ok, p} = :inet.port(second)
+    old = "sip:a@first.example.test:#{elem(:inet.port(ctx.s), 1)}"
+    target = "sip:b@127.0.0.1:#{p}"
+    {:ok, _} = Sipper.reoffer(ctx.call, "outgoing")
+    inv = packet(ctx)
+    remote_target(ctx, 1, old)
+    :ok = Sipper.hangup(ctx.call)
+    assert_receive {:waiting, worker}, 500
+    remote_target(ctx, 2, target)
+    request = incoming(ctx, 3, :none) |> Message.put_first("CSeq", "3 BYE")
+    wire(ctx, %{request | method: "BYE"})
+    assert %{status: 200} = packet(ctx)
+    send(worker, :release)
+    final = Message.response(inv, 200, "OK") |> Message.set_body("answer", "application/sdp")
+    wire(ctx, final)
+    assert %{method: "ACK", request_uri: ^target} = ack = packet(%{ctx | s: second})
+    wire(ctx, final)
+    assert ^ack = packet(%{ctx | s: second})
+    assert {:error, :timeout} = :gen_udp.recv(ctx.s, 0, 100)
+    assert_receive {:sipper_call, _, {:ended, :local, :remote_bye}}, 500
   end
 
   for ordering <- [:after_bye, :pending_ack, :without_contact] do

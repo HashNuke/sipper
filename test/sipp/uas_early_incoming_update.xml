@@ -13,6 +13,7 @@
 SIP/2.0 183 Session Progress
 Require: 100rel
 RSeq: 37
+Allow: INVITE, UPDATE, BYE
 [last_Via:]
 [last_From:]
 [last_To:];tag=peer
@@ -87,6 +88,24 @@ m=audio 40004 RTP/AVP 0
 ]]>
   </send>
   <recv response="488" timeout="1500"/>
+  <recv request="UPDATE" timeout="1500">
+    <action>
+      <ereg regexp="UPDATE sip:changed@127[.]0[.]0[.]1:" search_in="msg" check_it="true" assign_to="9"/>
+    </action>
+  </recv>
+  <send>
+    <![CDATA[
+SIP/2.0 200 OK
+[last_Via:]
+[last_From:]
+[last_To:]
+[last_Call-ID:]
+[last_CSeq:]
+Contact: <sip:changed@[local_ip]:[local_port]>
+Content-Length: 0
+
+]]>
+  </send>
   <send>
     <![CDATA[
 SIP/2.0 200 OK
@@ -118,5 +137,5 @@ Content-Length: 0
 
 ]]>
   </send>
-  <Reference variables="3"/>
+  <Reference variables="3,9"/>
 </scenario>

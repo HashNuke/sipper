@@ -1384,6 +1384,60 @@ defmodule Sipper.Protocol.ManagedByeTest do
     assert {"CANCEL", ""} = wire(c, 500)
   end
 
+  @tag timers: [reliable: :supported, update: true], hold: true
+  test "a delayed winner retires its sibling's outstanding UPDATE", %{peer: c} do
+    a = early_offer(c, "a")
+    assert {:ok, :answered} = reply(c, c.r, a, "yes")
+    respond(c, receive_request(c, "PRACK"), 200)
+    :ok = :gen_udp.send(c.s, @ip, c.src, Message.encode(peer_update(c, 1)))
+    assert_receive {_, {:sipper_call, _, {:offer, "a", x, :update_response, _, _}}}, 500
+    success(c, "b", "offer")
+    assert_receive {_, {:sipper_call, _, {:offer, "b", b, :ack, _, _}}}, 500
+    assert {:ok, :connected} = reply(c, c.r, b, "winner")
+    assert {"ACK", "winner"} = wire(c, 500)
+    assert {:error, _} = reply(c, c.r, x, "stale")
+    assert {:ok, {_, _, bytes}} = :gen_udp.recv(c.s, 0, 500)
+    assert Message.parse!(bytes, framing: :datagram).status == 487
+    assert :sys.get_state(c.call.flow).committed == {"application/sdp", "winner"}
+  end
+
+  @tag timers: [reliable: :supported, update: true], hold: true
+  test "a bodyless refresh redirects a PRACK awaiting an answer", %{peer: c} do
+    a = early_offer(c, "a")
+    uri = "sip:new@127.0.0.1:#{c.port}"
+
+    request =
+      peer_update(c, 1)
+      |> Message.put_first("Contact", "<#{uri}>")
+      |> Message.set_body("", "application/sdp")
+
+    request_status(c, request, 200)
+    assert_receive {:sipper_call, _, {:target_changed, "a", 1}}, 500
+    assert {:ok, :answered} = reply(c, c.r, a, "yes")
+    assert receive_request(c, "PRACK").request_uri == uri
+  end
+
+  @tag timers: [reliable: :supported, update: true], hold: true
+  test "an UPDATE crossing a queued PRACK answer observes the lock at receipt", %{peer: c} do
+    a = early_offer(c, "a")
+    :sys.suspend(c.call.flow)
+    send(c.r, {:reply, c.ua, c.call, a, "yes"})
+    Process.sleep(40)
+    :ok = :gen_udp.send(c.s, @ip, c.src, Message.encode(peer_update(c, 1)))
+    Process.sleep(40)
+    :sys.resume(c.call.flow)
+    assert_receive {:out, {:ok, :answered}}, 500
+
+    packets =
+      for _ <- 1..2 do
+        assert {:ok, {_, _, bytes}} = :gen_udp.recv(c.s, 0, 500)
+        Message.parse!(bytes, framing: :datagram)
+      end
+
+    assert %{status: 500} = failure = Enum.find(packets, & &1.status)
+    assert Message.get(failure, "Retry-After")
+  end
+
   @tag timers: [reliable: :supported, update: true], early_in: true
   test "an early incoming UPDATE observes each stage of the delayed PRACK answer", %{peer: c} do
     progress =

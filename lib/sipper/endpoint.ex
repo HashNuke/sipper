@@ -11,6 +11,8 @@ defmodule Sipper.Endpoint do
            allow: binary(),
            contact: binary() | nil,
            update?: boolean(),
+           lost: boolean(),
+           prack: nil | :due | :sent,
            refreshed_at: integer() | nil,
            generation: {reference(), pos_integer()},
            answer_timeout: pos_integer(),
@@ -651,7 +653,11 @@ defmodule Sipper.Endpoint do
   def handle_call({:bye, dialog, opts, pid} = command, from, state) do
     dialog = current_target(state, dialog, pid)
 
-    with {:ok, dialog, route} <-
+    id = {dialog.call_id, dialog.local_tag, dialog.remote_tag}
+
+    with true <-
+           Sipper.Update.send_bye?(opts[:notify_request] == true, Map.has_key?(state.dialogs, id)),
+         {:ok, dialog, route} <-
            SecureRoute.resolve(dialog, opts[:tls_route], false, opts[:commit_before]),
          opts = Keyword.merge(opts, route),
          next = Dialog.routing(dialog).destination,
@@ -662,6 +668,7 @@ defmodule Sipper.Endpoint do
       {reply, state} = send_bye(state, request, opts, pid, destination, dialog)
       {:reply, reply, state}
     else
+      false -> {:reply, {:error, :peer_ended}, state}
       {:error, reason} -> dialog_reply(state, command, from, {:error, reason})
     end
   end
@@ -693,14 +700,21 @@ defmodule Sipper.Endpoint do
     id = {dialog.call_id, dialog.local_tag, dialog.remote_tag}
 
     case state.managed_dialogs[id] do
-      %{flow: ^flow} -> {:reply, :ok, remove_dialog(state, dialog)}
-      _ -> {:reply, :ok, state}
+      %{flow: ^flow} when not is_map_key(state.dialogs, id) ->
+        {:reply, :ok, put_in(state.managed_dialogs[id].lost, true)}
+
+      %{flow: ^flow} ->
+        {:reply, :ok, remove_dialog(state, dialog)}
+
+      _ ->
+        {:reply, :ok, state}
     end
   end
 
   def handle_call({:answer_change, key, response, deadline, stop_ref}, {flow, _}, state) do
     with %{change_flow: ^flow, tx: %{state: phase}} = record when phase in [:trying, :proceeding] <-
            state.servers[key],
+         true <- current_change?(state, record),
          true <- commit_allowed?(System.monotonic_time(:millisecond), deadline) do
       prepared = prepare_response(response, record.request, record.source, record.to_tag)
       {tx, [{:send_response, ^prepared}]} = Transaction.respond(record.tx, prepared)
@@ -999,6 +1013,19 @@ defmodule Sipper.Endpoint do
         {:noreply, state}
 
       :error ->
+        {:noreply, state}
+    end
+  end
+
+  def handle_info({:decision_limit, flow, key, deadline}, state) do
+    case state.servers[key] do
+      %{change_flow: ^flow, decision: timer, decision_at: previous, tx: %{state: phase}}
+      when phase in [:trying, :proceeding] and deadline < previous ->
+        Process.cancel_timer(timer)
+        next = :erlang.start_timer(deadline, self(), {:decision, key}, abs: true)
+        {:noreply, put_in(state.servers[key].decision, next)}
+
+      _ ->
         {:noreply, state}
     end
   end
@@ -1728,7 +1755,12 @@ defmodule Sipper.Endpoint do
   @spec remove_dialog(t(), Sipper.Dialog.t()) :: t()
   defp remove_dialog(state, dialog) do
     key = {dialog.call_id, dialog.local_tag, dialog.remote_tag}
-    state = retain_ack_routes(state, key, state.dialogs[key] || dialog)
+
+    state =
+      case state.dialogs[key] do
+        nil -> state
+        current -> retain_ack_routes(state, key, current)
+      end
 
     %{
       state
@@ -2138,6 +2170,8 @@ defmodule Sipper.Endpoint do
       allow: Message.get(record.request, "Allow") || "OPTIONS",
       contact: Message.get(record.request, "Contact"),
       update?: Sipper.Update.supported?(record.request),
+      lost: false,
+      prack: nil,
       refreshed_at: nil,
       generation: {record.ref, elem(Message.cseq(record.request), 0)},
       answer_timeout: record[:answer_timeout] || 5000,
@@ -2214,7 +2248,7 @@ defmodule Sipper.Endpoint do
 
   @spec bind_early_request(t(), map(), {reference(), non_neg_integer()} | nil) :: t()
   defp bind_early_request(
-         %{transport: :tls} = state,
+         state,
          %{request: %{method: "PRACK"} = request, notify_request?: true} = record,
          generation
        )
@@ -2226,6 +2260,7 @@ defmodule Sipper.Endpoint do
          %{request: invite, ref: ref} <- state.transactions[{branch, "INVITE"}],
          {current, "INVITE"} <- Message.cseq(invite),
          true <- Sipper.OfferAnswer.current_invite?({ref, current}, generation) do
+      state = put_in(state.managed_dialogs[id].prack, :sent)
       bind_existing(state, id, record.connection)
     else
       _ -> state
@@ -2801,6 +2836,17 @@ defmodule Sipper.Endpoint do
     end
   end
 
+  @spec track_offer(managed_dialog(), Message.t(), Message.t()) :: managed_dialog()
+  defp track_offer(%{prack: nil} = binding, %{body: ""}, %{status: status} = response)
+       when status < 200 do
+    if Sipper.OfferAnswer.rel_option?(response, "Require") and
+         Sipper.OfferAnswer.description(response) != nil,
+       do: %{binding | prack: :due},
+       else: binding
+  end
+
+  defp track_offer(binding, _, _), do: binding
+
   @spec admissible_binding?(Message.t()) :: boolean()
   defp admissible_binding?(%{status: status}) when status >= 200, do: true
 
@@ -2827,18 +2873,11 @@ defmodule Sipper.Endpoint do
 
     if Message.to_tag(response) && admissible_binding?(response) &&
          !Sipper.Ack.cached(state.acks, response) do
-      %{
-        state
-        | managed_dialogs:
-            Map.put_new(
-              state.managed_dialogs,
-              id,
-              new_binding(
-                record,
-                match?(%URI{scheme: "sips"}, URI.parse(record.request.request_uri))
-              )
-            )
-      }
+      binding =
+        state.managed_dialogs[id] ||
+          new_binding(record, match?(%URI{scheme: "sips"}, URI.parse(record.request.request_uri)))
+
+      put_in(state.managed_dialogs[id], track_offer(binding, record.request, response))
     else
       state
     end
@@ -4406,7 +4445,7 @@ defmodule Sipper.Endpoint do
   defp notify_handler(state, {:request, request, key} = event) do
     id = {Message.call_id(request), Message.to_tag(request), Message.from_tag(request)}
 
-    case Map.fetch(state.managed_dialogs, id) do
+    case live_binding(state.managed_dialogs[id]) do
       {:ok, %{update?: false, allow: allow}} when request.method == "UPDATE" ->
         allowed_response(state, key, request, 405, allow)
 
@@ -4448,6 +4487,10 @@ defmodule Sipper.Endpoint do
   def sequence_state(_, _), do: :dispatch
 
   @typep dialog_id :: {binary() | nil, binary() | nil, binary() | nil}
+
+  @spec live_binding(managed_dialog() | nil) :: {:ok, managed_dialog()} | :error
+  defp live_binding(%{lost: false} = binding), do: {:ok, binding}
+  defp live_binding(_), do: :error
 
   @spec managed_request(
           t(),
@@ -4638,6 +4681,13 @@ defmodule Sipper.Endpoint do
 
   defp deliver_dialog_request(state, _, event), do: dispatch_handler(state, event)
 
+  @spec current_change?(t(), map()) :: boolean()
+  defp current_change?(state, %{request: request, change_generation: generation}) do
+    id = {Message.call_id(request), Message.to_tag(request), Message.from_tag(request)}
+    owner = state.managed_dialogs[id]
+    Sipper.Update.live_exchange?(owner[:generation] == generation, owner[:lost] == false)
+  end
+
   @spec receive_change(t(), pid(), Message.t(), term(), Sipper.OfferAnswer.description() | nil) ::
           t()
   defp receive_change(state, flow, request, key, offer) do
@@ -4649,11 +4699,11 @@ defmodule Sipper.Endpoint do
     # RFC 3261 §14.2. Classify at receipt, before a stalled worker or
     # a later transaction timer can change the collision response.
 
-    case classify_change(
-           method,
-           change_lock(state, flow, Message.from_tag(request)),
-           offer != nil
-         ) do
+    binding = state.managed_dialogs[id]
+    lock = change_lock(state, flow, Message.from_tag(request))
+    lock = if lock == :idle and binding.prack == :due, do: :incoming_invite, else: lock
+
+    case classify_change(method, lock, offer != nil) do
       :refresh ->
         refresh_dialog(state, key, record, state.managed_dialogs[id].contact)
 
@@ -4664,7 +4714,14 @@ defmodule Sipper.Endpoint do
         timer =
           :erlang.start_timer(record.started_at + timeout, self(), {:decision, key}, abs: true)
 
-        put_in(state.servers[key], Map.put(record, :decision, timer))
+        put_in(
+          state.servers[key],
+          Map.merge(record, %{
+            decision: timer,
+            decision_at: record.started_at + timeout,
+            change_generation: binding.generation
+          })
+        )
 
       status ->
         headers =

@@ -23,6 +23,14 @@ defmodule Sipper.Update do
 
   # RFC 3311 §5.1 and RFC 6337 §4.3. An early offer waits for
   # completion of the reliable exchange and all corresponding PRACKs.
+  @spec live_exchange?(boolean(), boolean()) :: boolean()
+  def live_exchange?(false, _), do: false
+  def live_exchange?(true, selected), do: selected
+
+  @spec send_bye?(boolean(), boolean()) :: boolean()
+  def send_bye?(true, live), do: live
+  def send_bye?(false, _), do: true
+
   @spec occupied?(boolean(), boolean()) :: boolean()
   def occupied?(false, _), do: false
   def occupied?(true, same_leg), do: same_leg

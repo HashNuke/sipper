@@ -55,6 +55,42 @@ defmodule Sipper.Protocol.ManagedForkTest do
     %{peer: {socket, port, source}, ua: ua, call: call, invite: invite}
   end
 
+  @tag authenticate: true, reliable: :supported, extra: [update: true], hold2: true
+  test "an INVITE retry closes pending early inbound decisions", %{peer: {s, port, src}} = ctx do
+    prack = send_early(ctx)
+    send_packet(ctx.peer, Message.response(prack, 200, "OK"))
+
+    req =
+      Message.request("UPDATE", "sip:600@127.0.0.1:#{src}")
+      |> Message.add("Via", "SIP/2.0/UDP 127.0.0.1:#{port};branch=z9hG4bKpeer;rport")
+      |> Message.add("From", Message.get(prack, "To"))
+      |> Message.add("To", Message.get(prack, "From"))
+      |> Message.add("Call-ID", Message.call_id(prack))
+      |> Message.add("CSeq", "1 UPDATE")
+      |> Message.add("Contact", "<#{target(ctx.peer, "a")}>")
+      |> Message.add("Max-Forwards", "70")
+      |> Message.set_body("peer", "application/sdp")
+
+    send_packet(ctx.peer, req)
+    assert_receive {:sipper_call, _, {:offer, "a", x, :update_response, _, _}}, 500
+
+    challenge =
+      Message.response(ctx.invite, 401, "Unauthorized", [
+        {"WWW-Authenticate", ~s(Digest realm="lab", nonce="abc", qop="auth")}
+      ])
+      |> Message.put_first("To", Message.get(ctx.invite, "To") <> ";tag=a")
+
+    send_packet(ctx.peer, challenge)
+    expect_packet(ctx.peer, "ACK", "a")
+    assert {:ok, {_, _, bytes}} = :gen_udp.recv(s, 0, 500)
+    assert Message.cseq(Message.parse!(bytes, framing: :datagram)) == {2, "INVITE"}
+    assert_receive {:sipper_call, _, {:change, "a", ^x, {:failed, %{status: 487}}}}, 500
+    assert {:error, _} = Sipper.answer(ctx.call, x, "stale")
+    assert {:ok, {_, _, bytes}} = :gen_udp.recv(s, 0, 500)
+    assert Message.parse!(bytes, framing: :datagram).status == 487
+    assert Process.alive?(ctx.call.flow)
+  end
+
   for operation <- [:prack, :update, :confirmed, :redirect] do
     @tag authenticate: true, reliable: :supported, extra: [update: true], generation: operation
     test "retired #{operation} cannot affect the replacement INVITE", %{generation: op} = ctx do

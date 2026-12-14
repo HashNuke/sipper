@@ -3,6 +3,20 @@ defmodule Sipper.Laws.UpdateTest do
   use Lynx.Case
 
   laws "UPDATE admission and exclusion" do
+    law(retired_leg_cannot_commit(selected),
+      ensures: Sipper.Update.live_exchange?(false, selected) == false,
+      proof: ~LEAN"""
+      simp [«retired_leg_cannot_commit:ensures/1», Elixir.Sipper.Update.«live_exchange?/2»]
+      """
+    )
+
+    law(managed_bye_requires_live_dialog(live),
+      ensures: Sipper.Update.send_bye?(true, live) == live,
+      proof: ~LEAN"""
+      simp [«managed_bye_requires_live_dialog:ensures/1», Elixir.Sipper.Update.«send_bye?/2»]
+      """
+    )
+
     law(reinvite_never_reopens_a_dialog(reinvite),
       requires: is_boolean(reinvite),
       ensures: Sipper.Endpoint.install_dialog?(reinvite, false) == not reinvite,

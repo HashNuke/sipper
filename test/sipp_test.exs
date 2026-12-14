@@ -92,6 +92,8 @@ defmodule Sipper.SIPp.RaceTest do
     assert_receive {:sipper_call, ^call, {:offer, "peer", y, :update_response, _, _}}, 1500
     assert :ok = Sipper.reject(call, y, :unacceptable)
     assert_receive {:sipper_call, ^call, {:change, "peer", ^y, {:failed, _}}}, 1000
+    assert {:ok, z} = Sipper.update(call, "peer", offer: :none)
+    assert_receive {:sipper_call, ^call, {:change, "peer", ^z, :committed}}, 1000
     assert_receive {:sipper_call, ^call, {:connected, "peer"}}, 1500
     :ok = Sipper.hangup(call)
     assert_receive {:sipper_call, ^call, {:ended, :local, {:bye, :confirmed, _}}}, 2000
