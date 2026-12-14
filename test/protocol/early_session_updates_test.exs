@@ -1027,6 +1027,61 @@ defmodule Sipper.Protocol.EarlySessionUpdatesTest do
     end
   end
 
+  for operation <- [:update, :reinvite, :ack] do
+    @tag dns_change: operation,
+         grant_race: true,
+         extra: [session_timer: [interval: 180, min_se: 100]]
+    test "timer history survives delayed #{operation} resolution",
+         %{dns_change: operation} = ctx do
+      {:ok, second} = :gen_udp.open(0, [:binary, ip: @ip, active: false])
+      {:ok, p} = :inet.port(second)
+      old = "sip:a@first.example.test:#{elem(:inet.port(ctx.s), 1)}"
+      target = "sip:b@new.example.test:#{p}"
+      unless operation == :ack, do: remote_target(ctx, 1, old)
+      command = begin_pending(ctx, operation, old)
+      assert_receive {:waiting, worker}, 500
+
+      refresh =
+        incoming(ctx, 2, :none)
+        |> Message.put_first("Contact", "<#{target}>")
+        |> Message.add("Supported", "timer")
+        |> Message.add("Session-Expires", "250;refresher=uac")
+        |> Message.add("Min-SE", "210")
+
+      wire(ctx, refresh)
+      assert %{status: 200} = packet(ctx)
+      send(worker, :release)
+      assert_receive :resolved_new, 800
+      req = packet(%{ctx | s: second})
+      assert_receive {:sipper_call, _, {:session, :remote, 250, _}}, 500
+
+      if operation == :ack do
+        assert req.method == "ACK"
+        {x, _} = command
+        assert_receive {:sipper_call, _, {:change, "a", ^x, :committed}}, 500
+        assert %{role: :remote, interval: 250} = :sys.get_state(ctx.call.flow).session
+        refute_received {:sipper_call, _, {:session, :disabled}}
+      else
+        assert Message.get(req, "Min-SE") == "210"
+        assert Message.get(req, "Session-Expires") == "250;refresher=uas"
+
+        final =
+          Message.response(req, 200, "OK", [
+            {"Contact", "<#{target}>"},
+            {"Session-Expires", "250;refresher=uas"}
+          ])
+
+        final =
+          if operation == :reinvite,
+            do: Message.set_body(final, "answer", "application/sdp"),
+            else: final
+
+        wire(ctx, final)
+        assert_receive {:sipper_call, _, {:change, "a", _, :committed}}, 1000
+      end
+    end
+  end
+
   for operation <- [:update, :reinvite, :bye, :ack, :contact_ack] do
     @tag dns_change: operation
     test "a refresh replaces the lookup for #{operation} already in flight",

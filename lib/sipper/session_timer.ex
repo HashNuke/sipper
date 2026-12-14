@@ -63,7 +63,7 @@ defmodule Sipper.SessionTimer do
   @spec request_interval(pos_integer(), pos_integer()) :: pos_integer()
   def request_interval(interval, floor), do: if(interval < floor, do: floor, else: interval)
 
-  @spec in_dialog(config(), Sipper.CallFlow.session() | nil, non_neg_integer()) :: [
+  @spec in_dialog(config(), active(), non_neg_integer()) :: [
           {binary(), binary()}
         ]
   def in_dialog(:disabled, _, _), do: []
@@ -71,8 +71,7 @@ defmodule Sipper.SessionTimer do
   def in_dialog(config, session, floor) do
     opts = Keyword.merge(@defaults, config)
     minimum = max(opts[:min_se], floor)
-    current = if session, do: session.interval, else: opts[:interval]
-    role = if session, do: session.role, else: opts[:refresher]
+    {current, role} = if session == :off, do: {opts[:interval], opts[:refresher]}, else: session
 
     suffix =
       case role do
@@ -213,7 +212,13 @@ defmodule Sipper.SessionTimer do
 
   @spec incoming_minimum([binary()]) :: non_neg_integer() | nil
   defp incoming_minimum([]), do: 0
-  defp incoming_minimum(fields), do: seconds(fields)
+
+  defp incoming_minimum(fields) do
+    case seconds(fields) do
+      n when is_integer(n) -> if interval?(n, 90), do: n
+      nil -> nil
+    end
+  end
 
   @spec proposal([binary()]) :: {non_neg_integer() | nil, choice()} | :invalid
   defp proposal([]), do: {nil, :none}

@@ -720,7 +720,8 @@ defmodule Sipper.Endpoint do
     with %{change_flow: ^flow, tx: %{state: phase}} = record when phase in [:trying, :proceeding] <-
            state.servers[key],
          true <- current_change?(state, record),
-         true <- commit_allowed?(System.monotonic_time(:millisecond), deadline) do
+         true <- commit_allowed?(System.monotonic_time(:millisecond), deadline),
+         {:ok, record} <- current_timer(state, record) do
       response = timer_headers(record, response)
       prepared = prepare_response(response, record.request, record.source, record.to_tag)
       {tx, [{:send_response, ^prepared}]} = Transaction.respond(record.tx, prepared)
@@ -742,7 +743,15 @@ defmodule Sipper.Endpoint do
           {:reply, {:error, :transport}, state}
       end
     else
-      _ -> {:reply, {:error, :expired_exchange}, state}
+      {:error, status, headers} ->
+        record = state.servers[key]
+        refusal = Message.response(record.request, status, Message.reason_phrase(status), headers)
+        {_, state} = respond_to_server(state, key, record, refusal)
+        send(flow, {:change_final, key, status})
+        {:reply, {:error, :expired_exchange}, state}
+
+      _ ->
+        {:reply, {:error, :expired_exchange}, state}
     end
   end
 
@@ -2076,7 +2085,22 @@ defmodule Sipper.Endpoint do
     |> ensure_header("User-Agent", state.user_agent)
   end
 
+  @spec add_session_headers(t(), Message.t(), pid()) :: Message.t()
+  defp add_session_headers(state, message, pid) do
+    id = {Message.call_id(message), Message.from_tag(message), Message.to_tag(message)}
+
+    case state.managed_dialogs[id] do
+      %{flow: ^pid, timer: timer} ->
+        headers = Sipper.SessionTimer.in_dialog(timer.config, timer.active, timer.floor)
+        Enum.reduce(headers, message, fn {name, value}, msg -> Message.add(msg, name, value) end)
+
+      _ ->
+        message
+    end
+  end
+
   defp do_request_message(state, message, opts, pid, destination) do
+    message = if opts[:timer_receipt], do: add_session_headers(state, message, pid), else: message
     message = prepare_message(message, state)
     encoded = IO.iodata_to_binary(Message.encode(message))
 
@@ -2194,6 +2218,15 @@ defmodule Sipper.Endpoint do
         state = bind_early_request(state, record, opts[:invite_generation])
         state = remember_referral(state, record)
         notify_initial_invite(record, ref, message)
+
+        if record.timer_receipt? do
+          send(
+            record.pid,
+            {:timer_bounds, ref, Message.get(message, "Min-SE"),
+             Message.get(message, "Session-Expires")}
+          )
+        end
+
         notify_probe_identity(record, message)
 
         state = %{
@@ -2879,10 +2912,14 @@ defmodule Sipper.Endpoint do
 
     case state.managed_dialogs[id] do
       %{flow: ^flow, timer: timer} ->
-        put_in(
-          state.managed_dialogs[id].timer,
-          Sipper.SessionTimer.outgoing(timer, request, response)
-        )
+        next = Sipper.SessionTimer.outgoing(timer, request, response)
+
+        if request.method == "INVITE" and response.status < 300 do
+          grant = Sipper.SessionTimer.grant(timer.config, request, response)
+          send(flow, {:timer_final, record.ref, grant, System.monotonic_time(:millisecond)})
+        end
+
+        put_in(state.managed_dialogs[id].timer, next)
 
       _ ->
         state
@@ -4828,6 +4865,17 @@ defmodule Sipper.Endpoint do
 
   # Only refresh the target after a successful 2xx write. Timer J
   # retains the final for retransmissions without a second callback.
+  @spec current_timer(t(), map()) ::
+          {:ok, map()} | {:error, integer(), Sipper.SessionTimer.headers()}
+  defp current_timer(state, %{request: req} = record) do
+    id = {Message.call_id(req), Message.to_tag(req), Message.from_tag(req)}
+
+    case Sipper.SessionTimer.incoming(state.managed_dialogs[id].timer, req) do
+      {:ok, timer, headers} -> {:ok, %{record | timer_state: timer, timer_headers: headers}}
+      error -> error
+    end
+  end
+
   @spec timer_headers(map(), Message.t()) :: Message.t()
   defp timer_headers(record, response) do
     Enum.reduce(record.timer_headers, response, fn {name, value}, acc ->

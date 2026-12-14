@@ -912,6 +912,62 @@ defmodule Sipper.Protocol.SessionRefreshTimersTest do
     end
   end
 
+  @tag :grant_race
+  test "incoming re-INVITE without timer uses the active grant at answer", ctx do
+    {call, inv, src} = established(ctx, [])
+    req = incoming(ctx, inv, src, 1, [{"Supported", "timer"}])
+
+    req =
+      %{req | method: "INVITE"}
+      |> Message.put_first("CSeq", "1 INVITE")
+      |> Message.set_body("offer", "application/sdp")
+
+    wire(ctx, src, req)
+    assert {%{status: 100}, _} = packet(ctx)
+    assert_receive {:sipper_call, ^call, {:offer, "a", x, _, _, _}}, 500
+
+    wire(
+      ctx,
+      src,
+      incoming(ctx, inv, src, 2, [
+        {"Supported", "timer"},
+        {"Session-Expires", "250;refresher=uac"},
+        {"Min-SE", "210"}
+      ])
+    )
+
+    assert {%{status: 200}, _} = packet(ctx)
+    assert_receive {:sipper_call, ^call, {:session, :remote, 250, _}}, 500
+    assert {:ok, :answered} = Sipper.answer(call, x, "accepted")
+    {response, _} = packet(ctx)
+    assert Message.get(response, "Session-Expires") == "250;refresher=uac"
+    assert_receive {:sipper_call, ^call, {:session, :remote, 250, _}}, 500
+  end
+
+  for minimum <- ["0", "89"], method <- ["UPDATE", "INVITE"] do
+    @tag grant_race: true, minimum: minimum, method: method
+    test "#{method} cannot propose Min-SE #{minimum}", ctx do
+      {_call, inv, src} = established(ctx, [])
+
+      req =
+        incoming(ctx, inv, src, 1, [
+          {"Supported", "timer"},
+          {"Session-Expires", "130"},
+          {"Min-SE", ctx.minimum}
+        ])
+
+      req =
+        %{req | method: ctx.method}
+        |> Message.put_first("CSeq", "1 #{ctx.method}")
+        |> Message.set_body("offer", "application/sdp")
+
+      wire(ctx, src, req)
+      if ctx.method == "INVITE", do: assert({%{status: 100}, _} = packet(ctx))
+      refute_receive {:sipper_call, _, {:offer, _, _, _, _, _}}, 50
+      assert {%{status: 400}, _} = packet(ctx)
+    end
+  end
+
   @spec established(map(), [{binary(), binary()}]) ::
           {Sipper.Call.t(), Message.t(), :inet.port_number()}
   defp established(ctx, fields) do

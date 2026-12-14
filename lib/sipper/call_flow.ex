@@ -1194,6 +1194,30 @@ defmodule Sipper.CallFlow do
     {:noreply, arm_retirement(next)}
   end
 
+  def handle_info({:timer_bounds, ref, minimum, interval}, state)
+      when is_binary(minimum) and is_binary(interval) do
+    case state.pending[ref] do
+      %{timer_request: request} ->
+        updated =
+          request |> Message.put("Min-SE", minimum) |> Message.put("Session-Expires", interval)
+
+        {:noreply, put_in(state.pending[ref].timer_request, updated)}
+
+      _ ->
+        {:noreply, state}
+    end
+  end
+
+  def handle_info({:timer_final, ref, grant, received}, %{phase: :confirmed} = state)
+      when grant != :invalid do
+    case state.pending[ref] do
+      %{kind: :reinvite} -> {:noreply, install_session(state, grant, received)}
+      _ -> {:noreply, state}
+    end
+  end
+
+  def handle_info({:timer_final, _, _, _}, state), do: {:noreply, state}
+
   def handle_info({:sipper, ref, {:received_final, _, received}}, state) do
     case state.pending[ref] do
       %{timer_request: _} = pending ->
@@ -1797,16 +1821,6 @@ defmodule Sipper.CallFlow do
 
   defp timer_request(%{phase: :confirmed} = state, request, %{kind: kind} = pending)
        when kind in [:update, :reinvite] do
-    headers =
-      Sipper.SessionTimer.in_dialog(
-        state.session_timer,
-        state.session,
-        state.early[state.dialog.remote_tag][:session_floor] || 0
-      )
-
-    request =
-      Enum.reduce(headers, request, fn {name, value}, msg -> Message.add(msg, name, value) end)
-
     pending = Map.put_new(pending, :write_deadline, state.session && state.session.expires_at)
     {request, Map.put(pending, :timer_request, request)}
   end
@@ -4038,7 +4052,6 @@ defmodule Sipper.CallFlow do
         |> emit(event)
         |> apply_change(pending, :answered, dialog.remote_target)
         |> emit({:change, leg, pending.exchange, :committed})
-        |> install_session(pending.grant, pending[:received])
         |> drop_pending(ref)
     end
   end
