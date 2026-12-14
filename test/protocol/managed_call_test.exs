@@ -166,6 +166,25 @@ defmodule Sipper.Protocol.ManagedCallTest do
     assert :ok = Sipper.close(ua)
   end
 
+  test "a normal call retires after its Timer M window" do
+    peer = Peer.start(fn request -> handle(request, @offer, :accept) end)
+    remember_contact(peer)
+
+    {:ok, ua} =
+      Sipper.Account.start_link(
+        [account: account(peer), t1: 10],
+        fn _name, _type -> {:error, :nodata} end
+      )
+
+    assert {:ok, call} = Sipper.call(ua, "sip:600@127.0.0.1", offer: @offer)
+    assert_receive {:sipper_call, ^call, {:connected, _}}, 2_000
+    assert :ok = Sipper.hangup(ua, call)
+    assert_receive {:sipper_call, ^call, {:ended, :local, _}}, 2_000
+    assert Process.alive?(call.flow)
+    Process.sleep(800)
+    refute Process.alive?(call.flow)
+  end
+
   test "close reports drain_incomplete when an INVITE final never arrives" do
     peer =
       Peer.start(fn request ->

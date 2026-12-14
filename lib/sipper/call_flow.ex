@@ -46,6 +46,11 @@ defmodule Sipper.CallFlow do
           account_monitor: reference() | nil,
           ending?: boolean(),
           seen_provisional?: boolean(),
+          retirement: %{
+            accepted?: boolean(),
+            t1: pos_integer(),
+            timer: reference() | nil
+          },
           cancel_timer: reference() | nil,
           cancel_cause: CallCancellation.cause() | nil,
           deadlines: %{
@@ -83,6 +88,7 @@ defmodule Sipper.CallFlow do
             account_monitor: nil,
             ending?: false,
             seen_provisional?: false,
+            retirement: %{accepted?: false, t1: 500, timer: nil},
             cancel_timer: nil,
             cancel_cause: nil,
             deadlines: %{
@@ -341,7 +347,8 @@ defmodule Sipper.CallFlow do
   end
 
   def handle_info(:owner_down, state), do: process_loss(:owner, state)
-  def handle_info(:retire, state), do: {:stop, :normal, state}
+  def handle_info(:retire, %{phase: :ended} = state), do: {:stop, :normal, state}
+  def handle_info(:retire, state), do: {:noreply, state}
   def handle_info(:account_close, %{phase: :ended} = state), do: {:stop, :normal, state}
   def handle_info(:account_close, state), do: {:noreply, close_flow(state)}
 
@@ -1177,6 +1184,26 @@ defmodule Sipper.CallFlow do
     %{state | deadlines: %{state.deadlines | setup_timer: nil, ring_timer: nil}}
   end
 
+  @spec arm_retirement(t()) :: t()
+  defp arm_retirement(%{retirement: %{timer: timer}} = state) when timer != nil, do: state
+
+  defp arm_retirement(%{phase: :ended, closing?: true} = state),
+    do: %{state | retirement: %{state.retirement | timer: Process.send_after(self(), :retire, 0)}}
+
+  defp arm_retirement(%{phase: :ended, accepted?: true} = state),
+    do: %{
+      state
+      | retirement: %{
+          state.retirement
+          | timer: Process.send_after(self(), :retire, 64 * state.retirement.t1)
+        }
+    }
+
+  defp arm_retirement(%{phase: :ended} = state),
+    do: %{state | retirement: %{state.retirement | timer: Process.send_after(self(), :retire, 0)}}
+
+  defp arm_retirement(state), do: state
+
   @spec close_flow(t()) :: t()
   defp close_flow(%{phase: :confirmed} = state) do
     {:noreply, state} = send_bye(state, :closing)
@@ -1201,6 +1228,7 @@ defmodule Sipper.CallFlow do
     state = emit_ending(state, cause)
     state = emit(state, {:ended, cause, cleanup})
     state = %{state | phase: :ended}
+    state = arm_retirement(state)
     if ref, do: drop_pending(state, ref), else: state
   end
 
