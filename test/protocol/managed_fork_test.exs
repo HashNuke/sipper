@@ -55,6 +55,95 @@ defmodule Sipper.Protocol.ManagedForkTest do
     %{peer: {socket, port, source}, ua: ua, call: call, invite: invite}
   end
 
+  for operation <- [:prack, :update, :confirmed, :redirect] do
+    @tag authenticate: true, reliable: :supported, extra: [update: true], generation: operation
+    test "retired #{operation} cannot affect the replacement INVITE", %{generation: op} = ctx do
+      old = start_early_change(ctx, op)
+
+      challenge =
+        Message.response(ctx.invite, 401, "Unauthorized", [
+          {"WWW-Authenticate", ~s(Digest realm="lab", nonce="abc", qop="auth")}
+        ])
+        |> Message.put_first("To", Message.get(ctx.invite, "To") <> ";tag=a")
+
+      send_packet(ctx.peer, challenge)
+      expect_packet(ctx.peer, "ACK", "a")
+      {socket, _, _} = ctx.peer
+      assert {:ok, {_, _, bytes}} = :gen_udp.recv(socket, 0, 500)
+      retry = Message.parse!(bytes, framing: :datagram)
+      assert Message.cseq(retry) == {2, "INVITE"}
+      next = %{ctx | invite: retry}
+
+      if op in [:prack, :update] do
+        fresh = send_early(next)
+        send_packet(ctx.peer, Message.response(fresh, 200, "OK"))
+        send_packet(ctx.peer, progress(next, "a", 180))
+        assert_receive {:sipper_call, _, {:progress, "a", 180}}, 500
+      else
+        send_packet(ctx.peer, success(ctx.peer, retry, "a") |> Message.add("Allow", "UPDATE"))
+        expect_packet(ctx.peer, "ACK", "a")
+        assert_receive {:sipper_call, _, {:connected, "a"}}, 500
+      end
+
+      if op == :redirect do
+        {:ok, other} = :gen_udp.open(0, [:binary, ip: @ip, active: false])
+        {:ok, port} = :inet.port(other)
+
+        send_packet(
+          ctx.peer,
+          Message.response(old, 200, "OK", [{"Contact", "<sip:wrong@127.0.0.1:#{port}>"}])
+        )
+
+        Process.sleep(50)
+        :ok = Sipper.hangup(ctx.call)
+        assert {:error, :timeout} = :gen_udp.recv(other, 0, 100)
+        expect_packet(ctx.peer, "BYE", "a")
+      else
+        assert {:ok, _} = Sipper.update(ctx.call, "a", offer: "new")
+        {update, _} = expect_packet(ctx.peer, "UPDATE", "a")
+        assert Message.cseq(update) == {if(op == :confirmed, do: 3, else: 4), "UPDATE"}
+        send_packet(ctx.peer, Message.response(old, 481, "Gone"))
+      end
+    end
+  end
+
+  @tag reliable: :supported, extra: [update: true], generation: :cross
+  test "a PRACK awaiting success keeps the lock through confirmation", ctx do
+    prack = send_early(ctx)
+    send_packet(ctx.peer, success(ctx.peer, ctx.invite, "a") |> Message.add("Allow", "UPDATE"))
+    expect_packet(ctx.peer, "ACK", "a")
+    assert_receive {:sipper_call, _, {:connected, "a"}}, 500
+    assert {:error, %{kind: :busy}} = Sipper.update(ctx.call, "a", offer: "new")
+    assert {:error, %{kind: :busy}} = Sipper.reoffer(ctx.call, "new")
+    send_packet(ctx.peer, Message.response(prack, 200, "OK"))
+  end
+
+  @spec start_early_change(map(), atom()) :: Message.t()
+  defp start_early_change(ctx, :prack), do: send_early(ctx)
+
+  defp start_early_change(ctx, _) do
+    prack = send_early(ctx)
+    send_packet(ctx.peer, Message.response(prack, 200, "OK"))
+    send_packet(ctx.peer, progress(ctx, "a", 180))
+    assert_receive {:sipper_call, _, {:progress, "a", 180}}, 500
+    assert {:ok, _} = Sipper.update(ctx.call, "a", offer: :none)
+    {update, _} = expect_packet(ctx.peer, "UPDATE", "a")
+    update
+  end
+
+  @spec send_early(map()) :: Message.t()
+  defp send_early(ctx) do
+    send_packet(
+      ctx.peer,
+      reliable(ctx, "a", "1")
+      |> Message.add("Allow", "UPDATE")
+      |> Message.set_body("answer-a", "application/sdp")
+    )
+
+    {prack, _} = expect_packet(ctx.peer, "PRACK", "a")
+    prack
+  end
+
   for leg <- ["selected", "private"], changed <- [:route, :target] do
     @tag :signed_ack
     @tag authenticate: true, via_proxy: changed == :route, changed: changed, leg: leg
@@ -491,7 +580,7 @@ defmodule Sipper.Protocol.ManagedForkTest do
   end
 
   @tag reliable: :supported
-  test "a tagged ringing response establishes the early route and target", ctx do
+  test "a reliable answer changes the target but preserves the ringing route set", ctx do
     {:ok, s} = :gen_udp.open(0, [:binary, active: false, ip: @ip])
     {:ok, port} = :inet.port(s)
     proxy = {s, port, elem(ctx.peer, 2)}
@@ -504,7 +593,7 @@ defmodule Sipper.Protocol.ManagedForkTest do
     )
 
     {req, _} = expect_packet(proxy, "PRACK", "a")
-    assert req.request_uri == target(ctx.peer, "a")
+    assert req.request_uri == target(ctx.peer, "other")
     assert Message.get(req, "Route") == route
     assert_quiet(ctx.peer)
   end

@@ -67,6 +67,56 @@ defmodule Sipper.Protocol.EarlySessionUpdatesTest do
     Map.put(ctx, :final, final)
   end
 
+  for where <- [:ringing, :reliable] do
+    @tag early: true, generation: where
+    test "an omitted Allow preserves the #{where} advertisement", ctx do
+      ringing =
+        Message.response(ctx.inv, 180, "Ringing", [{"Contact", "<#{ctx.target}>"}])
+        |> Message.put_first("To", Message.get(ctx.inv, "To") <> ";tag=a")
+
+      if ctx.generation == :ringing do
+        wire(ctx, Message.add(ringing, "Allow", "UPDATE"))
+
+        wire(
+          ctx,
+          %{ringing | status: 183}
+          |> Message.add("Require", "100rel")
+          |> Message.add("RSeq", "1")
+          |> Message.set_body("answer", "application/sdp")
+        )
+      else
+        prack = progress(ctx, "a")
+        wire(ctx, Message.response(prack, 200, "OK"))
+        wire(ctx, ringing |> Message.add("Require", "100rel") |> Message.add("RSeq", "2"))
+      end
+
+      assert %{method: "PRACK"} = prack = packet(ctx)
+      wire(ctx, Message.response(prack, 200, "OK"))
+      wait_pracks(ctx, 100)
+      assert {:ok, _} = Sipper.update(ctx.call, "a", offer: :none)
+      assert %{method: "UPDATE"} = packet(ctx)
+    end
+  end
+
+  @tag early: true, generation: :private
+  test "a private final leaves an early sibling eligible through M", ctx do
+    for leg <- ["a", "b"] do
+      prack = progress(ctx, leg)
+      wire(ctx, Message.response(prack, 200, "OK"))
+    end
+
+    wait_pracks(ctx, 100)
+    {:ok, x} = Sipper.update(ctx.call, "a", offer: :none)
+    fail_update(ctx, packet(ctx), 481)
+    assert_receive {:sipper_call, _, {:change, "a", ^x, {:failed, _}}}, 500
+    wire(ctx, ctx.final)
+    assert %{method: "ACK"} = packet(ctx)
+    assert %{method: "BYE"} = bye = packet(ctx)
+    wire(ctx, Message.response(bye, 200, "OK"))
+    assert {:ok, _} = Sipper.update(ctx.call, "b", offer: :none)
+    assert %{method: "UPDATE"} = packet(ctx)
+  end
+
   @tag early: true, early_in: true
   test "an early offer waits for the PRACK final but a bodyless request refreshes immediately",
        ctx do

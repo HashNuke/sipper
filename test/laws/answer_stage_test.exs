@@ -267,10 +267,17 @@ defmodule Sipper.Laws.AnswerStageTest do
       """
     )
 
-    law(early_route_stable(first, later),
+    law(reliable_target(old, new),
+      ensures: OfferAnswer.early_target(true, old, new) == new,
+      proof: ~LEAN"""
+      simp [«reliable_target:ensures/2», Elixir.Sipper.OfferAnswer.«early_target/3»]
+      """
+    )
+
+    law(early_route_set_stable(first, later),
       ensures: OfferAnswer.early_route({:known, first}, later) == first,
       proof: ~LEAN"""
-      simp [«early_route_stable:ensures/2», Elixir.Sipper.OfferAnswer.«early_route/2»]
+      simp [«early_route_set_stable:ensures/2», Elixir.Sipper.OfferAnswer.«early_route/2»]
       """
     )
 

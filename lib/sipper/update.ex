@@ -23,6 +23,10 @@ defmodule Sipper.Update do
 
   # RFC 3311 §5.1 and RFC 6337 §4.3. An early offer waits for
   # completion of the reliable exchange and all corresponding PRACKs.
+  @spec occupied?(boolean(), boolean()) :: boolean()
+  def occupied?(false, _), do: false
+  def occupied?(true, same_leg), do: same_leg
+
   @spec early(boolean(), boolean()) :: admission()
   def early(false, _), do: :update_disallowed
   def early(true, true), do: :busy

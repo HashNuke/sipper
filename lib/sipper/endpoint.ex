@@ -12,6 +12,7 @@ defmodule Sipper.Endpoint do
            contact: binary() | nil,
            update?: boolean(),
            refreshed_at: integer() | nil,
+           generation: {reference(), pos_integer()},
            answer_timeout: pos_integer(),
            remote_cseq: non_neg_integer() | nil,
            branch: binary() | nil,
@@ -2048,6 +2049,7 @@ defmodule Sipper.Endpoint do
       managed_invite?: Keyword.get(opts, :managed_invite, false),
       answer_timeout: opts[:answer_timeout],
       reinvite: opts[:reinvite],
+      early_generation: opts[:early_generation],
       tls_route: opts[:tls_route],
       authorized_hop: opts[:prack_hop] || {opts[:route_service], destination},
       managed_dialog?: Keyword.get(opts, :managed_dialog, false),
@@ -2107,6 +2109,7 @@ defmodule Sipper.Endpoint do
       contact: Message.get(record.request, "Contact"),
       update?: Sipper.Update.supported?(record.request),
       refreshed_at: nil,
+      generation: {record.ref, elem(Message.cseq(record.request), 0)},
       answer_timeout: record[:answer_timeout] || 5000,
       remote_cseq: nil,
       branch: Message.top_via_branch(record.request),
@@ -2213,18 +2216,36 @@ defmodule Sipper.Endpoint do
 
   @spec current_dialog_write?(t(), keyword()) :: boolean()
   defp current_dialog_write?(state, opts) do
-    current_early?(state, opts[:early_generation]) and
+    current_early?(state, opts[:early_generation], opts) and
       current_acceptance?(state, opts[:accepting_invite])
   end
 
-  @spec current_early?(t(), nil | {reference(), pos_integer()}) :: boolean()
-  defp current_early?(_, nil), do: true
+  @spec current_early?(t(), nil | {reference(), pos_integer()}, keyword()) :: boolean()
+  defp current_early?(_, nil, _), do: true
 
-  defp current_early?(state, {ref, n}) do
+  defp current_early?(state, {ref, n}, opts) do
     case state.by_ref[ref] do
-      %{tx: %{state: :proceeding}, request: request} -> Message.cseq(request) == {n, "INVITE"}
-      _ -> false
+      %{tx: %{state: phase}, request: request} when phase in [:proceeding, :accepted] ->
+        Message.cseq(request) == {n, "INVITE"} and
+          (phase == :proceeding or private_window?(state, request, opts))
+
+      _ ->
+        false
     end
+  end
+
+  @spec private_window?(t(), Message.t(), keyword()) :: boolean()
+  defp private_window?(state, request, opts) do
+    id = Message.call_id(request)
+    tag = Message.from_tag(request)
+    private = opts[:private_finals]
+    # The endpoint can observe a final before the worker classifies it.
+    # Require every received success to belong to an already private leg.
+    Enum.all?(state.acks, fn
+      {{^id, ^tag, leg, _}, _} -> MapSet.member?(private, leg)
+      _ -> true
+    end) and
+      map_size(Map.fetch!(state.by_ref, elem(opts[:early_generation], 0)).deferred_acks) == 0
   end
 
   @spec current_acceptance?(
@@ -2924,7 +2945,11 @@ defmodule Sipper.Endpoint do
          [{:deliver, _}] = effects
        )
        when status in 200..299 do
-    state = accept_response_target(state, request, response, pid)
+    state =
+      if same_generation?(state, record),
+        do: accept_response_target(state, request, response, pid),
+        else: state
+
     apply_client_effects(state, key, record, effects)
   end
 
@@ -2947,6 +2972,15 @@ defmodule Sipper.Endpoint do
     else
       state
     end
+  end
+
+  @spec same_generation?(t(), map()) :: boolean()
+  defp same_generation?(_, %{early_generation: nil}), do: true
+
+  defp same_generation?(state, record) do
+    request = record.request
+    id = {Message.call_id(request), Message.from_tag(request), Message.to_tag(request)}
+    state.managed_dialogs[id][:generation] == record[:early_generation]
   end
 
   @spec accept_response_target(t(), Message.t(), Message.t(), pid()) :: t()
@@ -4459,7 +4493,7 @@ defmodule Sipper.Endpoint do
 
     incoming ||
       Enum.find_value(state.transactions, :idle, fn {_, r} ->
-        outgoing_lock(r, flow, leg)
+        if same_generation?(state, r), do: outgoing_lock(r, flow, leg)
       end)
   end
 

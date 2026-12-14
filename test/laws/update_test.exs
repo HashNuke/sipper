@@ -3,6 +3,20 @@ defmodule Sipper.Laws.UpdateTest do
   use Lynx.Case
 
   laws "UPDATE admission and exclusion" do
+    law(retired_transaction_does_not_lock(same_leg),
+      ensures: Sipper.Update.occupied?(false, same_leg) == false,
+      proof: ~LEAN"""
+      simp [«retired_transaction_does_not_lock:ensures/1», Elixir.Sipper.Update.«occupied?/2»]
+      """
+    )
+
+    law(current_transaction_locks(same_leg),
+      ensures: Sipper.Update.occupied?(true, same_leg) == same_leg,
+      proof: ~LEAN"""
+      simp [«current_transaction_locks:ensures/1», Elixir.Sipper.Update.«occupied?/2»]
+      """
+    )
+
     law(prack_answer_due(complete, locked),
       ensures: Sipper.Update.early_offer(true, complete, locked) == 500,
       proof: ~LEAN"""

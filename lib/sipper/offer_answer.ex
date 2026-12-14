@@ -236,6 +236,11 @@ defmodule Sipper.OfferAnswer do
   def valid_tags?(_), do: false
 
   @doc false
+  @spec early_target(boolean(), binary() | nil, binary() | nil) :: binary() | nil
+  def early_target(true, _, target), do: target
+  def early_target(false, current, _), do: current
+
+  @doc false
   @spec early_route(:new | {:known, Sipper.Dialog.t()}, Sipper.Dialog.t()) :: Sipper.Dialog.t()
   def early_route({:known, first}, _), do: first
   def early_route(:new, current), do: current

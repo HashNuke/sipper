@@ -1774,6 +1774,7 @@ defmodule Sipper.CallFlow do
         if(pending[:cutoff] || pending.kind in [:update, :reinvite], do: state.stop_ref),
       invite_generation: pending[:generation],
       early_generation: pending[:early_generation],
+      private_finals: if(pending[:early_generation], do: private_finals(state)),
       accepting_invite:
         pending[:cutoff] && {pending.generation, pending.leg, private_finals(state)},
       tls_reference: pending[:tls_reference] || state.tls_reference,
@@ -1812,7 +1813,7 @@ defmodule Sipper.CallFlow do
   @spec early_locked?(t(), binary(), early_leg()) :: boolean()
   defp early_locked?(state, leg, entry) do
     outstanding =
-      Enum.any?(state.pending, fn {_, op} -> op.kind in [:prack, :update] and op.leg == leg end)
+      outstanding_change?(state, leg)
 
     outstanding or inbound_pending?(state, leg) or entry[:gap] != nil or
       glare_wait?(entry[:glare_until])
@@ -1872,13 +1873,25 @@ defmodule Sipper.CallFlow do
     do: Enum.any?(state.deadlines.inbound, fn {_, p} -> Message.from_tag(p.request) == leg end)
 
   @spec busy?(t()) :: boolean()
-
   defp busy?(state) do
-    inbound_pending?(state, state.dialog.remote_tag) or
-      Enum.any?(state.pending, fn {_ref, pending} ->
-        pending.kind in [:invite, :reinvite] or
-          (pending.kind == :update and pending.leg == state.dialog.remote_tag)
-      end)
+    leg = state.dialog.remote_tag
+
+    inbound_pending?(state, leg) or outstanding_change?(state, leg) or
+      Enum.any?(state.pending, fn {_, op} -> op.kind in [:invite, :reinvite] end)
+  end
+
+  @spec outstanding_change?(t(), binary()) :: boolean()
+  defp outstanding_change?(state, leg) do
+    current = {state.invite_ref, state.invite_cseq}
+
+    Enum.any?(state.pending, fn
+      {_, %{kind: kind} = op} when kind in [:prack, :update] ->
+        generation = op[:generation] || op[:early_generation] || current
+        Sipper.Update.occupied?(generation == current, op.leg == leg)
+
+      _ ->
+        false
+    end)
   end
 
   # Unconsumed challenges have no matching authority. The holder reports
@@ -2371,6 +2384,12 @@ defmodule Sipper.CallFlow do
     if leg != nil and response.status != 100 and Message.get(response, "Contact") != nil do
       entry = state.early[leg] || %{exchange: make_ref()}
       dialog = early_dialog(state, state.invite, response)
+
+      entry =
+        if Message.get_all(response, "Allow") == [],
+          do: entry,
+          else: Map.put(entry, :allow_update, Sipper.Update.supported?(response))
+
       put_in(state.early[leg], Map.put(entry, :route, {:known, dialog}))
     else
       state
@@ -2447,9 +2466,10 @@ defmodule Sipper.CallFlow do
     # RFC 3262 §4 orders received responses independently of PRACK transport.
     entry = state.early[leg] || %{exchange: make_ref()}
 
+    entry = reliable_target(entry, response)
+
     admitted =
       Map.merge(entry, %{
-        allow_update: Sipper.Update.supported?(response),
         rseq: rseq,
         gap: OfferAnswer.remaining_gap(entry[:gap], rseq)
       })
@@ -2478,6 +2498,22 @@ defmodule Sipper.CallFlow do
           else: state
     end
   end
+
+  # RFC 6141 §§4.7–4.9. Only admitted reliable progress can change
+  # an established early target. Its initial route set remains intact.
+  @spec reliable_target(early_leg(), Message.t()) :: early_leg()
+  defp reliable_target(%{route: {:known, dialog}} = entry, response) do
+    target =
+      OfferAnswer.early_target(
+        SecureRoute.refresh_contact?(response),
+        dialog.remote_target,
+        Dialog.remote_target(response)
+      )
+
+    %{entry | route: {:known, %{dialog | remote_target: target}}}
+  end
+
+  defp reliable_target(entry, _), do: entry
 
   @spec open_prack(t(), Message.t(), binary(), pos_integer(), {binary(), binary()}, Dialog.t()) ::
           t()
