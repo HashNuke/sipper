@@ -1605,6 +1605,9 @@ defmodule Sipper.CallFlow do
 
         {:ok, %{state | pending: Map.put(state.pending, ref, pending)}}
 
+      {:error, :busy} ->
+        {:error, Error.new(:busy, stage(pending.kind))}
+
       {:error, :expired_exchange} ->
         {:error, Error.new(:expired_exchange, :negotiate)}
 

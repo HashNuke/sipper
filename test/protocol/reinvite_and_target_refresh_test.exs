@@ -673,6 +673,44 @@ defmodule Sipper.Protocol.ReinviteAndTargetRefreshTest do
     finish(ctx, ctx.peer, 2)
   end
 
+  for offered <- [true, false] do
+    @tag queued: true, offered: offered
+    test "a queued change waits for the server transaction with offer #{offered}",
+         %{call: call} = ctx do
+      inv = incoming(ctx, 1, "INVITE")
+      :sys.suspend(call.flow)
+      command = :gen_server.send_request(call.flow, {:command, call, {:reoffer, "local"}})
+
+      try do
+        req = if ctx.offered, do: Message.set_body(inv, @bytes, @mime), else: inv
+        reply(ctx.peer, ctx.port, req)
+        response(ctx.peer, 100)
+        _ = :sys.get_state(:sys.get_state(ctx.ua).endpoint)
+        unless ctx.offered, do: response(ctx.peer, 488)
+      after
+        :sys.resume(call.flow)
+      end
+
+      assert {:reply, {:error, %Error{kind: :busy}}} = :gen_server.receive_response(command, 1000)
+
+      if ctx.offered do
+        assert_receive {:sipper_call, ^call, {:offer, _, x, :invite_response, _, _}}, 500
+        :ok = Sipper.reject(call, x, :unacceptable)
+        response(ctx.peer, 488)
+      end
+
+      ack = Message.put_first(incoming(ctx, 1, "ACK"), "Via", Message.get(inv, "Via"))
+      reply(ctx.peer, ctx.port, ack)
+      Process.sleep(40)
+      assert {:ok, _} = Sipper.reoffer(call, "next")
+      {sent, _, _} = recv(ctx.peer, "INVITE")
+      assert Message.cseq(sent) == {2, "INVITE"}
+      reply(ctx.peer, ctx.port, Message.response(sent, 488, "Rejected"))
+      recv(ctx.peer, "ACK")
+      finish(ctx, ctx.peer, 3)
+    end
+  end
+
   @tag race_hold: true, decision: 200
   test "crossing an outgoing change keeps 491 during a paused decision", %{call: call} = ctx do
     {:ok, _} = Sipper.reoffer(call, "out")

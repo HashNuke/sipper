@@ -5,6 +5,13 @@ defmodule Sipper.Laws.OfferAnswerTest do
   alias Sipper.OfferAnswer
 
   laws "re-INVITE session and target commitment" do
+    law(wait_for_ack(phase),
+      ensures: OfferAnswer.awaiting_ack?(phase, true) == true,
+      proof: ~LEAN"""
+      simp [«wait_for_ack:ensures/1», Elixir.Sipper.OfferAnswer.«awaiting_ack?/2»]
+      """
+    )
+
     law(unchanged_generation(target, generation),
       ensures: OfferAnswer.target_generation(target, target, generation) == generation,
       proof: ~LEAN"""

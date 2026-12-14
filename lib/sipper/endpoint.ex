@@ -1557,10 +1557,24 @@ defmodule Sipper.Endpoint do
 
   defp cancel_options(_, _), do: {:ok, []}
 
+  @spec admit_change(t(), Dialog.t() | nil, pid()) :: :ok | {:error, :busy}
+  defp admit_change(_, nil, _), do: :ok
+
+  defp admit_change(state, %Dialog{}, flow) do
+    active =
+      Enum.any?(state.servers, fn {_, record} ->
+        record[:change_flow] == flow and
+          Sipper.OfferAnswer.awaiting_ack?(record.tx.state, Map.has_key?(record, :success))
+      end)
+
+    if active, do: {:error, :busy}, else: :ok
+  end
+
   @spec request_message(t(), Sipper.Message.t(), keyword(), pid()) ::
           {{:ok, reference()} | {:error, term()}, t()}
   defp request_message(state, message, opts, pid) do
-    with {:ok, destination} <- message_destination(state, message, opts),
+    with :ok <- admit_change(state, opts[:reinvite], pid),
+         {:ok, destination} <- message_destination(state, message, opts),
          {:ok, state} <- ensure_transport(state, destination, opts) do
       do_request_message(state, message, opts, pid, destination)
     else

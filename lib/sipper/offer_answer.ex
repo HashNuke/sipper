@@ -54,6 +54,14 @@ defmodule Sipper.OfferAnswer do
   def refresh_target(old, nil, true), do: old
   def refresh_target(_, target, true), do: target
 
+  # RFC 3261 §14.1. Timer L can outlast the successful ACK.
+  @doc false
+  @spec awaiting_ack?(Sipper.Transaction.state(), boolean()) :: boolean()
+  def awaiting_ack?(_, true), do: true
+  def awaiting_ack?(:proceeding, false), do: true
+  def awaiting_ack?(:completed, false), do: true
+  def awaiting_ack?(_, false), do: false
+
   @doc false
   @spec private_prack?(Sipper.CallFlow.phase(), boolean()) :: boolean()
   def private_prack?(:ended, _), do: true
