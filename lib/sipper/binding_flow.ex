@@ -602,26 +602,17 @@ defmodule Sipper.BindingFlow do
         pending.identity
       )
 
-    if possible_ordinary?(state, pending, response, decision) do
-      if decision == :protocol do
-        cleanup_edge(state, flow, :failed, Error.new(:protocol, :register))
-      else
-        unsupported_edge(state, flow, response.status, true)
+    if state.outbound != nil and pending.expires > 0 and not Outbound.negotiated?(response) do
+      ordinary = BindingGrant.resolve(response, state.aor, pending.contact, pending.expires, nil)
+
+      case Outbound.unnegotiated(decision, ordinary) do
+        :protocol -> cleanup_edge(state, flow, :failed, Error.new(:protocol, :register))
+        :unsupported -> unsupported_edge(state, flow, response.status, true)
+        :missing -> apply_grant(state, flow, response, pending, decision)
       end
     else
       apply_grant(state, flow, response, pending, decision)
     end
-  end
-
-  @spec possible_ordinary?(t(), map(), Message.t(), BindingGrant.decision()) :: boolean()
-  defp possible_ordinary?(%{outbound: nil}, _, _, _), do: false
-  defp possible_ordinary?(_, %{expires: 0}, _, _), do: false
-
-  defp possible_ordinary?(state, pending, response, decision) do
-    not Outbound.negotiated?(response) and
-      (decision != :binding_missing or
-         BindingGrant.resolve(response, state.aor, pending.contact, pending.expires, nil) !=
-           :binding_missing)
   end
 
   @spec apply_grant(t(), flow(), Message.t(), map(), BindingGrant.decision()) :: t()

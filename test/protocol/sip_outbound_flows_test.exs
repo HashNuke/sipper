@@ -573,4 +573,29 @@ defmodule Sipper.Protocol.SipOutboundFlowsTest do
     assert {:error, :timeout} = :gen_udp.recv(elem(registrar, 0), 0, 100)
     assert :ok = Sipper.close(ua)
   end
+
+  for shape <- [:rows, :list, :mixed] do
+    @tag bare_hold: true, shape: shape
+    test "ambiguous ordinary #{shape} cannot authorize fallback", ctx do
+      a = edge()
+      registrar = edge()
+      {ua, b} = register_edges([a], registrar, :preferred)
+      {_, _, req} = p = request(a)
+      identified = Message.get(req, "Contact")
+      bare = hd(String.split(identified, ">")) <> ">"
+
+      entries =
+        case ctx.shape do
+          :rows -> [bare, bare]
+          :list -> [bare <> ", " <> bare]
+          :mixed -> [identified, bare, bare]
+        end
+
+      reply(p, 200, [{"Expires", "60"} | Enum.map(entries, &{"Contact", &1})])
+      reply(request(a), 200, [])
+      assert_receive {:sipper_registration, ^b, {:ended, {:failed, %Error{kind: :protocol}}}}, 500
+      assert {:error, :timeout} = :gen_udp.recv(elem(registrar, 0), 0, 100)
+      assert :ok = Sipper.close(ua)
+    end
+  end
 end

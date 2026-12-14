@@ -37,6 +37,14 @@ defmodule Sipper.Outbound do
   def failure_reason(false, _, unsupported), do: unsupported
 
   @doc false
+  @spec unnegotiated(Sipper.BindingGrant.decision(), Sipper.BindingGrant.decision()) ::
+          :protocol | :unsupported | :missing
+  def unnegotiated(_, :protocol), do: :protocol
+  def unnegotiated(:protocol, _), do: :protocol
+  def unnegotiated(:binding_missing, :binding_missing), do: :missing
+  def unnegotiated(_, _), do: :unsupported
+
+  @doc false
   @spec cleanup_confirmed?(Sipper.BindingGrant.decision(), Sipper.BindingGrant.decision()) ::
           boolean()
   def cleanup_confirmed?(:removed, :removed), do: true

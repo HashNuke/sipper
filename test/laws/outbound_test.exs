@@ -7,6 +7,13 @@ defmodule Sipper.Laws.OutboundTest do
   # Input domain: integer reg-ids and flow generations. Expected result: only
   # 1..2^31-1 are valid, and only the matching generation applies a disconnect.
   laws "outbound flow decisions" do
+    law(ordinary_ambiguity(identified),
+      ensures: Outbound.unnegotiated(identified, :protocol) == :protocol,
+      proof: ~LEAN"""
+      simp [«ordinary_ambiguity:ensures/1», Elixir.Sipper.Outbound.«unnegotiated/2»]
+      """
+    )
+
     law(rejection_precedence(reason, other),
       ensures: Outbound.failure_reason(true, reason, other) === reason,
       proof: ~LEAN"""
