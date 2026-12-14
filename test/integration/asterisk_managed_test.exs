@@ -157,6 +157,19 @@ defmodule Sipper.Integration.AsteriskManagedTest do
     assert_receive {:sipper_options, ^probe, {:ok, 200}}, 3_000
   end
 
+  test "600 drain reports a lost local BYE write after connection" do
+    env = env()
+    {:ok, ua} = Sipper.start_link(account: account(env))
+    {:ok, call} = Sipper.call(ua, target(env, "600"), offer: pcmu_offer(1, 40_000))
+    assert_receive {:sipper_call, ^call, {:connected, _}}, 5000
+    :ok = Sipper.TestInviteTimers.expire_accepted(ua)
+    ep = :sys.get_state(ua).endpoint
+    :gen_udp.close(:sys.get_state(ep).socket)
+    result = Sipper.close(ua, 1500)
+    assert_receive {:sipper_call, ^call, {:ended, :closing, {:unconfirmed, %{stage: :bye}}}}
+    assert {:error, %{kind: :drain_incomplete}} = result
+  end
+
   test "600 accepts media failure during a stalled OPTIONS dispatch" do
     env = env()
     {:ok, ua} = Sipper.start_link(account: account(env))

@@ -74,6 +74,29 @@ defmodule Sipper.Integration.AsteriskDeferredAckTest do
     }
   end
 
+  @tag separate_owner: true
+  test "600 owner loss fences an accepting ACK queued at the endpoint", c do
+    send(c.fallback, {:reserve, c.call, c.exchange})
+    assert_receive {:reserved, {:ok, :reserved}}, 500
+    ep = :sys.get_state(c.ua).endpoint
+    :sys.suspend(ep)
+
+    try do
+      send(c.responder, {:answer, c.call, c.exchange})
+      Process.sleep(60)
+      Process.unlink(c.owner)
+      Process.exit(c.owner, :kill)
+      Process.sleep(60)
+    after
+      :sys.resume(ep)
+    end
+
+    assert_receive {:answer_result, {:error, %{kind: :expired_exchange}}}, 500
+    assert {:owner_down, {:bye, :confirmed, _}} = cleanup(c.ua, c.call.ref, 100)
+    :ok = Sipper.TestInviteTimers.expire_accepted(c.ua)
+    assert :ok = Sipper.close(c.ua)
+  end
+
   test "600 cannot commit a queued primary after hangup while reserving", c do
     ep = :sys.get_state(c.ua).endpoint
     :ok = :sys.suspend(ep)

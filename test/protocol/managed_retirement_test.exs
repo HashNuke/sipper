@@ -25,6 +25,22 @@ defmodule Sipper.Protocol.ManagedRetirementTest do
     %{peer: {socket, port, source}, ua: ua, call: call, invite: invite}
   end
 
+  @tag capture_log: true
+  test "endpoint exit between ACK and private BYE is a sanitized cleanup failure", ctx do
+    {monitor, ep, _} = confirm(ctx)
+    :sys.suspend(ctx.call.flow)
+    send_packet(ctx.peer, success(ctx.peer, ctx.invite, "b"))
+    expect_packet(ctx.peer, "ACK", "b")
+    GenServer.stop(ep)
+    :sys.resume(ctx.call.flow)
+
+    assert_receive {:sipper_account, _, {:cleanup_failed, _, %{stage: :bye, kind: :transport}}},
+                   500
+
+    assert_receive {:sipper_call, _, {:ended, _, {:unconfirmed, %{stage: :bye}}}}
+    assert_receive {:DOWN, ^monitor, :process, _, :normal}
+  end
+
   @spec confirm(map()) :: {reference(), pid(), {binary(), binary()}}
   defp confirm(%{peer: peer, invite: invite, call: call, ua: ua}) do
     monitor = Process.monitor(call.flow)

@@ -82,6 +82,85 @@ defmodule Sipper.Protocol.ManagedByeTest do
   end
 
   @tag separate_owner: true
+  test "owner loss fences the accepting ACK already queued at the endpoint", %{
+    peer: c,
+    owner: owner
+  } do
+    x = offer(c)
+    assert {:ok, :reserved} = reply(c, c.f, x, {:decline, "reserve"})
+    ep = :sys.get_state(c.ua).endpoint
+    :sys.suspend(ep)
+
+    try do
+      send(c.r, {:reply, c.ua, c.call, x, "yes"})
+      Process.sleep(60)
+      Process.unlink(owner)
+      Process.exit(owner, :kill)
+      Process.sleep(60)
+    after
+      :sys.resume(ep)
+    end
+
+    assert {"ACK", "reserve"} = wire(c, 500)
+    respond(c, bye(c), 200)
+    assert_receive {:out, {:error, %{kind: :expired_exchange}}}
+  end
+
+  test "a failed BYE write during drain leaves an unconfirmed cleanup", %{peer: c} do
+    select_a(c, offer(c))
+    :ok = Sipper.TestInviteTimers.expire_accepted(c.ua)
+    ep = :sys.get_state(c.ua).endpoint
+    :gen_udp.close(:sys.get_state(ep).socket)
+    result = Sipper.close(c.ua, 1000)
+    assert_receive {:sipper_call, _, {:ended, :closing, {:unconfirmed, %{stage: :bye}}}}
+    assert {:error, %{kind: :drain_incomplete}} = result
+  end
+
+  test "endpoint exit after BYE terminates the operation promptly", %{peer: c} do
+    select_a(c, offer(c))
+    :ok = Sipper.hangup(c.call)
+    bye(c)
+    :ok = GenServer.stop(:sys.get_state(c.ua).endpoint)
+    assert_receive {:sipper_call, _, {:ended, :local, {:unconfirmed, %{stage: :bye}}}}, 500
+    refute_receive {:sipper_call, _, {:ended, _, _}}
+  end
+
+  test "a probe sent to a lost endpoint fails before its deadline", %{peer: c} do
+    :ok = GenServer.stop(:sys.get_state(c.ua).endpoint)
+    {:ok, probe} = Sipper.options(c.ua, "sip:600@127.0.0.1")
+    assert_receive {:sipper_options, ^probe, {:error, %{kind: :transport}}}, 500
+  end
+
+  @tag separate_owner: true, auth: true
+  test "a stalled worker cannot retry INVITE after owner loss", %{peer: c, owner: owner} do
+    :sys.suspend(c.call.flow)
+
+    try do
+      Process.unlink(owner)
+      Process.exit(owner, :kill)
+      Process.sleep(60)
+
+      challenge =
+        Message.response(c.inv, 401, "Unauthorized")
+        |> Message.put_first("To", Message.get(c.inv, "To") <> ";tag=a")
+        |> Message.add("WWW-Authenticate", ~s(Digest realm="lab", nonce="abc", qop="auth"))
+
+      :ok = :gen_udp.send(c.s, @ip, c.src, Message.encode(challenge))
+      assert {"ACK", _} = wire(c, 500)
+      assert :timeout = wire(c, 250)
+    after
+      :sys.resume(c.call.flow)
+    end
+  end
+
+  test "a pending probe is released on endpoint exit", %{peer: c} do
+    {:ok, probe} = Sipper.options(c.ua, "sip:600@127.0.0.1")
+    assert {"OPTIONS", _} = wire(c, 500)
+    :ok = GenServer.stop(:sys.get_state(c.ua).endpoint)
+    assert_receive {:sipper_options, ^probe, {:error, %{kind: :transport}}}, 500
+  end
+
+  @tag separate_owner: true
   test "owner loss while answering sends the reserved decline then BYE", %{peer: c, owner: owner} do
     x = offer(c)
     assert {:ok, :reserved} = reply(c, c.f, x, {:decline, "reserve"})

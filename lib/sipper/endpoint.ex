@@ -130,13 +130,15 @@ defmodule Sipper.Endpoint do
   @doc false
   @spec managed_bye(GenServer.server(), Sipper.Dialog.t(), keyword()) ::
           {:ok, reference()} | {:error, term()}
-  def managed_bye(endpoint, dialog, opts),
-    do:
-      GenServer.call(
-        endpoint,
-        {:bye, dialog, Keyword.put(opts, :notify_request, true), self()},
-        65_000
-      )
+  def managed_bye(endpoint, dialog, opts) do
+    GenServer.call(
+      endpoint,
+      {:bye, dialog, Keyword.put(opts, :notify_request, true), self()},
+      65_000
+    )
+  catch
+    :exit, _ -> {:error, :endpoint_unavailable}
+  end
 
   @doc false
   @spec prepare_cancel(GenServer.server(), reference()) ::

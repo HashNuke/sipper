@@ -58,6 +58,7 @@ defmodule Sipper.CallFlow do
   @typep early_leg :: %{
            required(:exchange) => reference(),
            optional(:cleanup) => cleanup(),
+           optional(:route) => {:known, Dialog.t()},
            optional(:progress) => integer(),
            optional(:stage) => OfferAnswer.stage(),
            optional(:description) => OfferAnswer.description(),
@@ -91,7 +92,11 @@ defmodule Sipper.CallFlow do
           transfer: map() | nil,
           tls_reference: binary() | nil,
           account: pid() | nil,
-          monitors: %{account: reference() | nil, responder: reference() | nil},
+          monitors: %{
+            endpoint: reference() | nil,
+            account: reference() | nil,
+            responder: reference() | nil
+          },
           ending:
             %{required(:ack_result) => ack_result(), optional(:failed_leg) => binary() | nil}
             | nil,
@@ -133,7 +138,7 @@ defmodule Sipper.CallFlow do
             transfer: nil,
             tls_reference: nil,
             account: nil,
-            monitors: %{account: nil, responder: nil},
+            monitors: %{endpoint: nil, account: nil, responder: nil},
             ending: nil,
             answers: %{},
             invite_window: :closed,
@@ -196,6 +201,7 @@ defmodule Sipper.CallFlow do
     state = struct(__MODULE__, config)
     state = %{state | call: %{state.call | flow: self()}}
     state = monitor_account(state)
+    state = put_in(state.monitors.endpoint, Process.monitor(state.endpoint))
     state = schedule_setup(state)
     {:ok, state, {:continue, :start}}
   end
@@ -790,6 +796,18 @@ defmodule Sipper.CallFlow do
       when is_reference(ref),
       do: process_loss(:account, state)
 
+  def handle_info(
+        {:DOWN, ref, :process, pid, _reason},
+        %{endpoint: pid, monitors: %{endpoint: ref}} = state
+      )
+      when is_reference(ref) do
+    if Enum.any?(state.pending, fn {_, op} -> op.kind == :fork_bye end) do
+      report_private_failure(state, Error.new(:transport, :bye))
+    end
+
+    stop_without_endpoint(state)
+  end
+
   def handle_info({:DOWN, ref, :process, _pid, _reason}, %{monitors: %{responder: ref}} = state)
       when is_reference(ref),
       do: process_loss(:responder, state)
@@ -1062,7 +1080,8 @@ defmodule Sipper.CallFlow do
 
   defp handle_transaction(ref, pending, {:transport_error, _reason}, state) do
     kind = if pending.kind == :bye, do: :bye, else: stage(pending.kind)
-    {:noreply, finish(state, {:failed, Error.new(:transport, kind)}, :no_request, ref)}
+    error = Error.new(:transport, kind)
+    {:noreply, finish(state, {:failed, error}, transport_cleanup(kind, error), ref)}
   end
 
   defp handle_transaction(ref, _pending, _other, state) do
@@ -1462,6 +1481,11 @@ defmodule Sipper.CallFlow do
         state
     end
   end
+
+  @doc false
+  @spec transport_cleanup(atom(), Error.t()) :: :no_request | {:unconfirmed, Error.t()}
+  def transport_cleanup(:bye, error), do: {:unconfirmed, error}
+  def transport_cleanup(_, _), do: :no_request
 
   @spec private_bye(t(), Dialog.t()) :: t()
   defp private_bye(state, dialog) do
@@ -1884,8 +1908,7 @@ defmodule Sipper.CallFlow do
         {:noreply, state}
 
       {:error, _reason} ->
-        {:noreply,
-         finish(state, cause, {:failed, Error.new(:protocol, :bye, summary: "BYE failed")})}
+        {:noreply, finish(state, cause, transport_cleanup(:bye, Error.new(:transport, :bye)))}
     end
   catch
     :exit, _ -> {:noreply, finish(state, cause, {:unconfirmed, Error.new(:ua_down, :bye)})}

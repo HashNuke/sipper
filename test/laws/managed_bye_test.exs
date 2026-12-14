@@ -7,6 +7,13 @@ defmodule Sipper.Laws.ManagedByeTest do
   # RFC 3261 §§13.2.2.4, 17.1.2.2. The two cleanup arguments are opaque
   # to this selection. Production supplies a typed error and a disposition.
   laws "managed BYE disposition" do
+    law(transport_loss_is_unconfirmed(error),
+      ensures: CallFlow.transport_cleanup(:bye, error) == {:unconfirmed, error},
+      proof: ~LEAN"""
+      simp [«transport_loss_is_unconfirmed:ensures/1», Elixir.Sipper.CallFlow.«transport_cleanup/2»]
+      """
+    )
+
     law(refusal_is_private_failure(status),
       requires: is_integer(status) and status >= 300 and status < 481,
       ensures: CallFlow.private_bye_failure?(status),

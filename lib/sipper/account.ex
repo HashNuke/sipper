@@ -1073,6 +1073,16 @@ defmodule Sipper.Account do
     {:noreply, %{state | bind: %{state.bind | observer: nil, observer_monitor: nil}}}
   end
 
+  def handle_info({{:probe_endpoint, ref}, monitor, :process, pid, _}, state) do
+    case state.pending[ref] do
+      %{endpoint_monitor: ^monitor, endpoint: ^pid} ->
+        handle_info({:sipper, ref, {:transport_error, :closed}}, state)
+
+      _ ->
+        {:noreply, state}
+    end
+  end
+
   def handle_info({:DOWN, monitor, :process, pid, reason}, state) do
     case Enum.find(state.pending, fn {_key, pending} -> pending[:task_monitor] == monitor end) do
       {key, pending} ->
@@ -1297,6 +1307,7 @@ defmodule Sipper.Account do
       {{:call_owner, ref}, monitors} ->
         case Map.fetch(state.calls, ref) do
           {:ok, record} ->
+            :ok = :atomics.put(record.stop_ref, 1, 1)
             send(record.flow, :owner_down)
             {:noreply, %{state | monitors: monitors}}
 
@@ -1389,6 +1400,8 @@ defmodule Sipper.Account do
 
   @spec replace_pending(t(), term(), reference(), map(), map()) :: t()
   defp replace_pending(state, key, ref, old, next) do
+    if old[:endpoint_monitor], do: Process.demonitor(old.endpoint_monitor, [:flush])
+
     next =
       next
       |> Map.put(:monitor, old.monitor)
@@ -1796,6 +1809,7 @@ defmodule Sipper.Account do
       probe: probe,
       correlation: correlation,
       tx_ref: ref,
+      endpoint_monitor: Process.monitor(endpoint, tag: {:probe_endpoint, ref}),
       owner: owner,
       uri: uri,
       opts: opts,
@@ -2143,6 +2157,7 @@ defmodule Sipper.Account do
         state
 
       {pending, pending_map} ->
+        if pending[:endpoint_monitor], do: Process.demonitor(pending.endpoint_monitor, [:flush])
         if pending[:timer], do: Process.cancel_timer(pending.timer)
         if pending[:monitor], do: Process.demonitor(pending.monitor, [:flush])
         abort_pending(state, pending)
