@@ -8,6 +8,10 @@ defmodule Sipper.SecureRoute do
           socket: {:inet.ip_address(), :inet.port_number()} | nil
         }
 
+  @spec matching_connection?(boolean(), boolean()) :: boolean()
+  def matching_connection?(false, _live), do: false
+  def matching_connection?(true, live), do: live
+
   # RFC 5630 §5.1.1.2. Hop TLS alone does not imply a SIPS Contact.
   @spec secure_contact?(boolean(), boolean()) :: boolean()
   def secure_contact?(true, _top_route), do: true

@@ -698,6 +698,68 @@ defmodule Sipper.Protocol.TLSTransportIntegrationTest do
     assert :ok = GenServer.stop(endpoint)
   end
 
+  test "concurrent service responses stay on the transaction connection", ctx do
+    owner = self()
+
+    slow =
+      TLSPeer.start(
+        fn request ->
+          send(owner, {:waiting, self(), request})
+
+          receive do
+            :finish -> Message.response(request, 200, "OK")
+          after
+            4000 -> nil
+          end
+        end,
+        ctx.slow_cert,
+        ctx.slow_key
+      )
+
+    on_exit(fn -> TLSPeer.stop(slow) end)
+
+    fast =
+      TLSPeer.start(
+        fn req ->
+          send(owner, {:ready, self()})
+
+          receive do
+            {:first, other} -> Message.response(other, 486, "Busy Here")
+            :control -> Message.response(req, 200, "OK")
+          after
+            4000 -> nil
+          end
+        end,
+        ctx.fast_cert,
+        ctx.fast_key
+      )
+
+    on_exit(fn -> TLSPeer.stop(fast) end)
+
+    resolver =
+      sips_resolver(%{
+        {"_sips._tcp.slow.example.test", :srv} => [srv(0, slow.port, "slow.edge.test")],
+        {"slow.edge.test", :a} => [a_record()],
+        {"_sips._tcp.fast.example.test", :srv} => [srv(0, fast.port, "fast.edge.test")],
+        {"fast.edge.test", :a} => [a_record()]
+      })
+
+    {:ok, ua} = Account.start_link([account: discovery_tls_account(ctx.ca)], resolver)
+    assert {:ok, first} = Sipper.options(ua, "sips:600@slow.example.test")
+    assert_receive {:waiting, slow_pid, request}, 2000
+    assert {:ok, _second} = Sipper.options(ua, "sips:600@fast.example.test")
+    assert_receive {:ready, fast_pid}, 2000
+    send(fast_pid, {:first, request})
+    assert {:ok, control} = Sipper.options(ua, "sips:601@fast.example.test")
+    assert_receive {:ready, ^fast_pid}, 2000
+    send(fast_pid, :control)
+    assert_receive {:sipper_options, ^control, {:ok, 200}}, 2000
+    send(slow_pid, :finish)
+    assert_receive {:sipper_options, ^first, result}, 2000
+    assert result == {:ok, 200}
+    assert :ok = Sipper.close(ua)
+  end
+
   test "cancelling one owner leaves another probe running", %{
     slow_cert: slow_cert,
     slow_key: slow_key,

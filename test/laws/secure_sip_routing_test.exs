@@ -4,6 +4,22 @@ defmodule Sipper.Laws.SecureSipRoutingTest do
 
   alias Sipper.SecureRoute
 
+  laws "TLS transaction delivery" do
+    law(other_socket_rejected(live),
+      ensures: SecureRoute.matching_connection?(false, live) == false,
+      proof: ~LEAN"""
+      simp [«other_socket_rejected:ensures/1», Elixir.Sipper.SecureRoute.«matching_connection?/2»]
+      """
+    )
+
+    law(original_socket_requires_live_generation(live),
+      ensures: SecureRoute.matching_connection?(true, live) == live,
+      proof: ~LEAN"""
+      simp [«original_socket_requires_live_generation:ensures/1», Elixir.Sipper.SecureRoute.«matching_connection?/2»]
+      """
+    )
+  end
+
   # RFC 5630 §5.1.1.2. The inputs describe the logical target and first Route.
   laws "local Contact policy" do
     law(duplicates_are_invalid(maddr),

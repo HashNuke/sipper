@@ -649,7 +649,7 @@ defmodule Sipper.Endpoint do
       {:ok, message, _rest} ->
         state =
           if Message.response?(message) do
-            handle_response(state, message)
+            handle_response(state, message, nil)
           else
             handle_request(state, message, {ip, port})
           end
@@ -1293,6 +1293,7 @@ defmodule Sipper.Endpoint do
 
     ref = opts[:probe_ref] || make_ref()
     key = {Message.top_via_branch(message), message.method}
+    connection_key = conn_key(state, destination, opts)
 
     record = %{
       tx: tx,
@@ -1308,7 +1309,8 @@ defmodule Sipper.Endpoint do
         ),
       deferred_acks: %{},
       failed_offers: %{},
-      conn_key: conn_key(state, destination, opts),
+      conn_key: connection_key,
+      connection: Map.get(state.conns, connection_key),
       timer_refs: %{},
       provisional: false,
       cancel_ref: nil,
@@ -1672,30 +1674,45 @@ defmodule Sipper.Endpoint do
 
   # -- responses ------------------------------------------------------------
 
-  @spec handle_response(t(), Sipper.Message.t()) :: t()
-  defp handle_response(state, response) do
+  @spec handle_response(t(), Sipper.Message.t(), port() | :ssl.sslsocket() | nil) :: t()
+  defp handle_response(state, response, socket) do
     if Message.valid_response?(response) do
-      handle_valid_response(state, response)
+      handle_valid_response(state, response, socket)
     else
       state
     end
   end
 
-  @spec handle_valid_response(t(), Sipper.Message.t()) :: t()
-  defp handle_valid_response(state, response) do
+  @spec handle_valid_response(t(), Sipper.Message.t(), port() | :ssl.sslsocket() | nil) :: t()
+  defp handle_valid_response(state, response, socket) do
     branch = Message.top_via_branch(response)
     {_number, method} = Message.cseq(response) || {nil, nil}
     key = {branch, method}
 
     case Map.fetch(state.transactions, key) do
       {:ok, record} ->
-        handle_matching_response(state, key, record, branch, method, response)
+        if delivery_allowed?(state, record, socket) do
+          handle_matching_response(state, key, record, branch, method, response)
+        else
+          state
+        end
 
       :error ->
         # RFC 6026 section 6: a response with no matching transaction is dropped.
         state
     end
   end
+
+  # Keep the TLS delivery policy separate from RFC 3261 §17.1.3 matching.
+  @spec delivery_allowed?(t(), map(), port() | :ssl.sslsocket() | nil) :: boolean()
+  defp delivery_allowed?(%{transport: :tls} = state, record, socket) do
+    Sipper.SecureRoute.matching_connection?(
+      not is_nil(socket) and record.connection == socket,
+      Map.get(state.conns, record.conn_key) == socket
+    )
+  end
+
+  defp delivery_allowed?(_state, _record, _socket), do: true
 
   @spec handle_matching_response(
           t(),
@@ -3111,10 +3128,10 @@ defmodule Sipper.Endpoint do
     end
   end
 
-  @spec consume_tcp_message(t(), port(), Sipper.Message.t()) :: t()
+  @spec consume_tcp_message(t(), port() | :ssl.sslsocket(), Sipper.Message.t()) :: t()
   defp consume_tcp_message(state, socket, message) do
     if Message.response?(message) do
-      handle_response(state, message)
+      handle_response(state, message, socket)
     else
       handle_request(state, message, tcp_peer(socket))
     end
