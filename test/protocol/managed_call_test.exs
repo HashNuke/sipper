@@ -183,8 +183,10 @@ defmodule Sipper.Protocol.ManagedCallTest do
 
     peer =
       Peer.start(fn request ->
-        if request.method == "INVITE" do
-          success(request, contact(), "remote-offer")
+        case request.method do
+          "INVITE" -> success(request, contact(), "remote-offer")
+          "BYE" -> Message.response(request, 200, "OK")
+          _other -> nil
         end
       end)
 
@@ -228,6 +230,79 @@ defmodule Sipper.Protocol.ManagedCallTest do
         send(parent, {:answer_result, result})
         answer_responder(parent)
     end
+  end
+
+  test "the fallback may decline a delayed offer in the ACK" do
+    parent = self()
+    responder = spawn(fn -> Process.sleep(:infinity) end)
+    fallback = spawn(fn -> answer_responder(parent) end)
+
+    peer =
+      Peer.start(fn request ->
+        case request.method do
+          "INVITE" -> success(request, contact(), "remote-offer")
+          "BYE" -> Message.response(request, 200, "OK")
+          _other -> nil
+        end
+      end)
+
+    remember_contact(peer)
+    {:ok, ua} = Sipper.start_link(account: account(peer))
+
+    assert {:ok, call} =
+             Sipper.call(ua, "sip:600@127.0.0.1",
+               offer: :delayed,
+               responder: responder,
+               fallback: fallback
+             )
+
+    assert_receive {:offer, ^fallback, ^call, {:offer, _leg, exchange, :ack, _o, _d}}, 2_000
+    send(fallback, {:answer, ua, call, exchange, {:decline, "decline-body"}})
+    assert_receive {:answer_result, {:ok, :declined}}, 2_000
+    refute_receive {:sipper_call, ^call, {:connected, _}}, 100
+    assert_receive {:sipper_call, ^call, {:ending, :media_failed}}, 2_000
+
+    Process.sleep(50)
+    requests = Peer.requests(peer)
+    ack = Enum.find(requests, &(&1.method == "ACK"))
+    assert ack.body == "decline-body"
+    assert Enum.any?(requests, &(&1.method == "BYE"))
+    assert :ok = Sipper.close(ua)
+  end
+
+  test "a duplicate delayed answer is rejected" do
+    parent = self()
+    responder = spawn(fn -> answer_responder(parent) end)
+    fallback = spawn(fn -> Process.sleep(:infinity) end)
+
+    peer =
+      Peer.start(fn request ->
+        case request.method do
+          "INVITE" -> success(request, contact(), "remote-offer")
+          "BYE" -> Message.response(request, 200, "OK")
+          _other -> nil
+        end
+      end)
+
+    remember_contact(peer)
+    {:ok, ua} = Sipper.start_link(account: account(peer))
+
+    assert {:ok, call} =
+             Sipper.call(ua, "sip:600@127.0.0.1",
+               offer: :delayed,
+               responder: responder,
+               fallback: fallback
+             )
+
+    assert_receive {:offer, ^responder, ^call, {:offer, _leg, exchange, :ack, _o, _d}}, 2_000
+    send(responder, {:answer, ua, call, exchange, "answer-one"})
+    assert_receive {:answer_result, {:ok, :connected}}, 2_000
+    assert_receive {:sipper_call, ^call, {:connected, _}}, 2_000
+
+    assert {:error, %Sipper.Error{kind: :expired_exchange}} =
+             Sipper.answer(ua, call, exchange, "answer-two")
+
+    assert :ok = Sipper.close(ua)
   end
 
   test "a normal call retires after its Timer M window" do
