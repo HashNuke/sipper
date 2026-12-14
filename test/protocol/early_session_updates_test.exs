@@ -67,6 +67,40 @@ defmodule Sipper.Protocol.EarlySessionUpdatesTest do
     Map.put(ctx, :final, final)
   end
 
+  @tag early: true, advanced: true
+  test "reliable progress advances the refreshed target generation only on changes", ctx do
+    prack = progress(ctx, "a")
+    wire(ctx, Message.response(prack, 200, "OK"))
+    wait_pracks(ctx, 100)
+    {:ok, _} = Sipper.update(ctx.call, "a", offer: :none)
+    changed = String.replace(ctx.target, "callee", "changed")
+    wire(ctx, Message.response(packet(ctx), 200, "OK", [{"Contact", "<#{changed}>"}]))
+    assert_receive {:sipper_call, _, {:target_changed, "a", 1}}, 500
+
+    for seq <- ["2", "3"] do
+      ringing =
+        Message.response(ctx.inv, 180, "Ringing", [
+          {"Contact", "<#{ctx.target}>"},
+          {"Require", "100rel"},
+          {"RSeq", seq}
+        ])
+        |> Message.put_first("To", Message.get(ctx.inv, "To") <> ";tag=a")
+
+      wire(ctx, ringing)
+      assert %{method: "PRACK", request_uri: target} = req = packet(ctx)
+      assert target == ctx.target
+      wire(ctx, Message.response(req, 200, "OK"))
+      wait_pracks(ctx, 100)
+    end
+
+    assert_receive {:sipper_call, _, {:target_changed, "a", 2}}, 500
+    wire(ctx, ctx.final)
+    assert %{method: "ACK"} = packet(ctx)
+    assert_receive {:sipper_call, _, {:connected, "a"}}, 500
+    assert :sys.get_state(ctx.call.flow).target_generation == 2
+    refute_received {:sipper_call, _, {:target_changed, _, _}}
+  end
+
   for where <- [:ringing, :reliable] do
     @tag early: true, generation: where
     test "an omitted Allow preserves the #{where} advertisement", ctx do

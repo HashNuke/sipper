@@ -2466,7 +2466,8 @@ defmodule Sipper.CallFlow do
     # RFC 3262 §4 orders received responses independently of PRACK transport.
     entry = state.early[leg] || %{exchange: make_ref()}
 
-    entry = reliable_target(entry, response)
+    state = reliable_target(state, leg, entry, response)
+    entry = Map.get(state.early, leg, entry)
 
     admitted =
       Map.merge(entry, %{
@@ -2501,8 +2502,8 @@ defmodule Sipper.CallFlow do
 
   # RFC 6141 §§4.7–4.9. Only admitted reliable progress can change
   # an established early target. Its initial route set remains intact.
-  @spec reliable_target(early_leg(), Message.t()) :: early_leg()
-  defp reliable_target(%{route: {:known, dialog}} = entry, response) do
+  @spec reliable_target(t(), binary(), early_leg(), Message.t()) :: t()
+  defp reliable_target(state, leg, %{route: {:known, dialog}}, response) do
     target =
       OfferAnswer.early_target(
         SecureRoute.refresh_contact?(response),
@@ -2510,10 +2511,10 @@ defmodule Sipper.CallFlow do
         Dialog.remote_target(response)
       )
 
-    %{entry | route: {:known, %{dialog | remote_target: target}}}
+    commit_early_target(state, leg, dialog, target)
   end
 
-  defp reliable_target(entry, _), do: entry
+  defp reliable_target(state, _, _, _), do: state
 
   @spec open_prack(t(), Message.t(), binary(), pos_integer(), {binary(), binary()}, Dialog.t()) ::
           t()
@@ -3550,11 +3551,17 @@ defmodule Sipper.CallFlow do
         SecureRoute.refresh_contact?(message)
       )
 
-    if target == old do
+    commit_early_target(state, leg, dialog, target)
+  end
+
+  @spec commit_early_target(t(), binary(), Dialog.t(), binary()) :: t()
+  defp commit_early_target(state, leg, dialog, target) do
+    previous = Map.get(state.early[leg], :target_generation, 0)
+    generation = OfferAnswer.target_generation(dialog.remote_target, target, previous)
+
+    if generation == previous do
       state
     else
-      generation = Map.get(state.early[leg], :target_generation, 0) + 1
-
       entry =
         Map.merge(state.early[leg], %{
           route: {:known, %{dialog | remote_target: target}},
