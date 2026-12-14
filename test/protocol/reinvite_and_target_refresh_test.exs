@@ -438,6 +438,25 @@ defmodule Sipper.Protocol.ReinviteAndTargetRefreshTest do
     assert_receive {:sipper_call, ^call, {:ended, _, {:bye, :confirmed, _}}}, 500
   end
 
+  @tag incoming: true, t1: 20
+  test "ACK loss after a committed change ends at the new target", %{call: call} = ctx do
+    {other, port} = listener()
+    target = "sip:600@127.0.0.1:#{port}"
+    x = incoming_offer(ctx, target)
+    assert {:ok, :answered} = Sipper.answer(call, x, {@mime, @bytes})
+    {final, raw} = response(ctx.peer, 200)
+    assert final.body == @bytes
+    assert_receive {:sipper_call, ^call, {:change, "winner", ^x, :committed}}, 500
+    assert_receive {:sipper_call, ^call, {:target_changed, "winner", 1}}, 500
+    assert {_, ^raw} = response(ctx.peer, 200)
+    assert_receive {:sipper_call, ^call, {:ending, {:failed, %Error{kind: :ack_failed}}}}, 2200
+    {bye, source, _} = recv(other, "BYE")
+    assert bye.request_uri == target
+    reply(other, source, Message.response(bye, 200, "OK"))
+    assert_receive {:sipper_call, ^call, {:ended, _, {:bye, :confirmed, _}}}, 1000
+    refute_received {:sipper_call, ^call, {:change, _, ^x, {:failed, _}}}
+  end
+
   @tag :incoming_race
   test "a matched CANCEL wins before the application decision", %{call: call} = ctx do
     x = incoming_offer(ctx, ctx.target)
