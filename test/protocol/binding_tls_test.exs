@@ -1,0 +1,192 @@
+defmodule Sipper.Protocol.BindingTLSTest do
+  use ExUnit.Case, async: false
+  alias Sipper.{BindingGrant, Credential, Error, Message}
+  alias Sipper.Test.TLSPeer
+  @host "voice.example.test"
+  @advertised {"ua.example.test", 5091}
+
+  setup_all do
+    dir = Path.join(System.tmp_dir!(), "sipper_binding_#{System.unique_integer([:positive])}")
+    on_exit(fn -> File.rm_rf!(dir) end)
+    {cert, key, ca} = TLSPeer.generate_cert(dir, @host, @host)
+    %{cert: cert, key: key, ca: ca}
+  end
+
+  setup ctx do
+    owner = self()
+
+    peer =
+      TLSPeer.start(
+        fn req ->
+          send(owner, {:wire, req})
+          respond(req, ctx)
+        end,
+        ctx.cert,
+        ctx.key,
+        close_after: ctx[:reconnect] || false
+      )
+
+    on_exit(fn -> TLSPeer.stop(peer) end)
+
+    config = [
+      aor: "sip:600@voice.example.test",
+      transport: :tls,
+      next_hop: {{127, 0, 0, 1}, peer.port},
+      tls: [trust: {:cacertfile, ctx.ca}]
+    ]
+
+    %{peer: peer, config: config}
+  end
+
+  for {name, extra, advertised, kind} <- [
+        {:no_contact, [], nil, :invalid_option},
+        {:literal, [registrar: "sips:127.0.0.1"], @advertised, :secure_route_required},
+        {:downgrade, [aor: "sips:600@voice.example.test", registrar: "sip:voice.example.test"],
+         @advertised, :secure_route_required}
+      ] do
+    @tag extra: extra, advertised: advertised, kind: kind
+    test "refuse #{name} before any connection", ctx do
+      {:ok, ua} =
+        Sipper.start_link(
+          account: Keyword.merge(ctx.config, ctx.extra),
+          advertised: ctx.advertised
+        )
+
+      assert {:error, %Error{stage: :admit, kind: kind}} = Sipper.register(ua)
+      assert kind == ctx.kind
+      assert TLSPeer.connections(ctx.peer) == 0
+      :ok = Sipper.close(ua)
+    end
+  end
+
+  test "a mismatched logical registrar fails TLS before any REGISTER", ctx do
+    config = Keyword.put(ctx.config, :registrar, "sips:wrong.example.test")
+    {:ok, ua} = Sipper.start_link(account: config, advertised: @advertised)
+    {:ok, b} = Sipper.register(ua)
+    assert_receive {:sipper_registration, ^b, {:ended, {:failed, error}}}, 1500
+    assert %Error{kind: :tls_identity} = error
+    assert TLSPeer.bytes_received(ctx.peer) == 0
+    :ok = Sipper.close(ua)
+  end
+
+  @tag reconnect: true
+  test "SIPS registration renews and removes after a verified reconnect", ctx do
+    config = Keyword.put(ctx.config, :aor, "sips:600@voice.example.test:5098")
+    {:ok, ua} = Sipper.start_link(account: config, advertised: @advertised)
+    {:ok, b} = Sipper.register(ua)
+    assert_receive {:sipper_registration, ^b, {:registered, info}}, 1500
+    assert info.contact == "sips:600@ua.example.test:5091"
+    assert TLSPeer.connections(ctx.peer) == 1
+    Process.sleep(100)
+    :ok = Sipper.refresh(b)
+    assert_receive {:sipper_registration, ^b, {:refreshed, _}}, 1500
+    :ok = Sipper.unregister(b)
+    assert_receive {:sipper_registration, ^b, {:ended, :removed}}, 1500
+    assert TLSPeer.snis(ctx.peer) == [@host, @host]
+    requests = TLSPeer.requests(ctx.peer)
+    assert Enum.map(requests, &Message.cseq/1) == for(n <- 1..3, do: {n, "REGISTER"})
+
+    for req <- requests do
+      assert req.request_uri == "sips:voice.example.test:5098"
+      assert Message.get_all(req, "Contact") == ["<#{info.contact}>"]
+      assert Message.get(req, "To") == "<sips:600@voice.example.test>"
+      assert Message.get(req, "From") =~ "<sips:600@voice.example.test>;tag="
+      assert is_nil(Message.get(req, "Route"))
+    end
+
+    assert :ok = Sipper.close(ua)
+  end
+
+  @tag authenticate: true
+  test "a SIPS registrar promotes the identity across 423 and Digest", ctx do
+    var = "SIPPER_TEST_BIND_TLS_#{System.unique_integer([:positive])}"
+    System.put_env(var, "fixture")
+    on_exit(fn -> System.delete_env(var) end)
+    service = "sips:voice.example.test"
+
+    credential =
+      Credential.new!(
+        scope: :origin,
+        service: service,
+        username: "600",
+        realm: "lab",
+        source: {:env, var}
+      )
+
+    config = Keyword.merge(ctx.config, registrar: service, credentials: [credential])
+    {:ok, ua} = Sipper.start_link(account: config, advertised: @advertised)
+    {:ok, b} = Sipper.register(ua)
+    assert_receive {:sipper_registration, ^b, {:registered, %{expires: 180}}}, 1500
+    :ok = Sipper.unregister(b)
+    assert_receive {:sipper_registration, ^b, {:ended, :removed}}, 1500
+    reqs = TLSPeer.requests(ctx.peer)
+    assert Enum.map(reqs, &Message.get(&1, "Expires")) == ["60", "90", "180", "180", "0", "0"]
+
+    for req <- reqs do
+      assert req.request_uri == service
+      assert Message.get(req, "To") == "<sips:600@voice.example.test>"
+      assert Message.get(req, "From") =~ "<sips:600@voice.example.test>;tag="
+      assert Message.get_all(req, "Contact") == ["<sips:600@ua.example.test:5091>"]
+    end
+
+    :ok = Sipper.close(ua)
+  end
+
+  test "TLS proxy keeps ordinary SIP registration and supplies the reference name", ctx do
+    config =
+      Keyword.merge(ctx.config,
+        registrar: "sip:registrar.example.test",
+        outbound_proxy: "sip:voice.example.test"
+      )
+
+    {:ok, ua} = Sipper.start_link(account: config, advertised: @advertised)
+    {:ok, b} = Sipper.register(ua)
+    assert_receive {:sipper_registration, ^b, {:registered, _}}, 1500
+    assert_receive {:wire, req}
+    assert req.request_uri == "sip:registrar.example.test"
+    assert Message.get(req, "To") == "<sip:600@voice.example.test>"
+    assert Message.get(req, "Contact") == "<sip:600@ua.example.test:5091>"
+    assert TLSPeer.sni(ctx.peer) == @host
+    assert :ok = Sipper.close(ua)
+  end
+
+  test "a positive SIP counterpart prevents confirmed SIPS removal" do
+    ours = "sips:600@ua.example.test:5091"
+    aor = "sips:600@voice.example.test"
+
+    for matching <- [[], [{"Contact", "<#{ours}>;expires=0"}]] do
+      res = %Message{
+        status: 200,
+        headers: [
+          {"To", "<#{aor}>"},
+          {"Contact", "<sip:600@ua.example.test:5091>;expires=60"} | matching
+        ]
+      }
+
+      assert BindingGrant.resolve(res, aor, ours, 0, nil) == :unconfirmed
+    end
+  end
+
+  @spec respond(Message.t(), map()) :: Message.t()
+  defp respond(req, ctx) do
+    expires = Message.get(req, "Expires")
+
+    cond do
+      ctx[:authenticate] && expires in ["60", "90"] ->
+        min = if expires == "60", do: "90", else: "180"
+        Message.response(req, 423, "Interval Too Brief", [{"Min-Expires", min}])
+
+      ctx[:authenticate] && is_nil(Message.get(req, "Authorization")) ->
+        Message.response(req, 401, "Unauthorized", [
+          {"WWW-Authenticate", ~s(Digest realm="lab",nonce="n",algorithm=SHA-256,qop="auth")}
+        ])
+
+      true ->
+        Message.response(req, 200, "OK", [
+          {"Contact", Message.get(req, "Contact")},
+          {"Expires", expires},
+          {"Record-Route", "<sip:ignore.example.test;lr>"}
+        ])
+    end
+  end
+end

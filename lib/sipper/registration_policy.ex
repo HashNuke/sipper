@@ -4,6 +4,22 @@ defmodule Sipper.RegistrationPolicy do
   """
 
   @doc false
+  # RFC 5630 §5.1.1.1. The binding identity follows the registrar,
+  # independently of TLS used only on the hop to an outbound proxy.
+  @spec profile(boolean(), boolean(), boolean()) ::
+          :secure_route_required | :invalid_option | :sip | :sips
+  def profile(true, false, _), do: :secure_route_required
+  def profile(_, _, false), do: :invalid_option
+  def profile(_, true, true), do: :sips
+  def profile(_, false, true), do: :sip
+
+  @doc false
+  @spec conflict?(non_neg_integer(), boolean(), non_neg_integer() | :invalid_expiry) :: boolean()
+  def conflict?(0, true, 0), do: false
+  def conflict?(0, true, _), do: true
+  def conflict?(_, _, _), do: false
+
+  @doc false
   @spec sign?(boolean(), boolean(), boolean()) :: boolean()
   def sign?(true, false, _), do: false
   def sign?(_, _, live), do: live

@@ -424,8 +424,13 @@ defmodule Sipper.BindingFlow do
   defp handle_event(ref, pending, {:timeout, _}, state),
     do: failed_request(drop_pending(state, ref), pending, :timer_f)
 
-  defp handle_event(ref, pending, {:transport_error, _}, state),
-    do: failed_request(drop_pending(state, ref), pending, :transport)
+  defp handle_event(ref, pending, {:transport_error, reason}, state),
+    do:
+      failed_request(
+        drop_pending(state, ref),
+        pending,
+        Sipper.SecureRoute.failure(reason, :transport)
+      )
 
   defp handle_event(ref, pending, _, state),
     do: failed_request(drop_pending(state, ref), pending, :protocol)

@@ -2872,7 +2872,9 @@ defmodule Sipper.Account do
     with :ok <- binding_options(opts, registrar),
          outbound = Keyword.get(opts, :outbound, state.outbound),
          :ok <- validate_outbound(outbound),
-         {:ok, destinations} <- registration_hops(state, registrar, outbound) do
+         {:ok, destinations} <- registration_hops(state, registrar, outbound),
+         {:ok, opts} <- bind_reference(registrar, opts, state),
+         {:ok, opts} <- registration_identity(state, registrar, opts) do
       if map_size(state.bindings) == 0 do
         start_binding(
           state,
@@ -2886,6 +2888,34 @@ defmodule Sipper.Account do
       end
     end
   end
+
+  @spec registration_identity(t(), binary(), keyword()) :: {:ok, keyword()} | {:error, Error.t()}
+  defp registration_identity(state, registrar, opts) do
+    aor = URI.parse(state.aor)
+    service = URI.parse(registrar)
+    reachable = state.transport != :tls or state.bind.advertised != nil
+
+    case Sipper.RegistrationPolicy.profile(
+           aor.scheme == "sips",
+           service.scheme == "sips",
+           reachable
+         ) do
+      scheme when scheme in [:sip, :sips] ->
+        identity = URI.to_string(%{aor | scheme: Atom.to_string(scheme)})
+        contact = registration_contact(state, Atom.to_string(scheme))
+        {:ok, Keyword.merge(opts, binding_aor: identity, binding_contact: contact)}
+
+      kind ->
+        {:error, Error.new(kind, :admit)}
+    end
+  end
+
+  @spec registration_contact(t(), binary()) :: binary()
+  defp registration_contact(%{bind: %{advertised: {host, port}}} = state, scheme) do
+    URI.to_string(%URI{scheme: scheme, user: state.user, host: host, port: port})
+  end
+
+  defp registration_contact(state, _), do: state.bind.local_contact
 
   @spec start_binding(
           t(),
@@ -2905,8 +2935,8 @@ defmodule Sipper.Account do
       binding: binding,
       channel: make_ref(),
       stop_ref: guard,
-      local_contact: state.bind.local_contact,
-      aor: state.aor,
+      local_contact: opts[:binding_contact],
+      aor: opts[:binding_aor],
       registrar: registrar,
       destinations: destinations,
       user: state.user,
@@ -2918,7 +2948,7 @@ defmodule Sipper.Account do
       outbound: outbound,
       expires: opts[:expires] || 60,
       refresh: opts[:refresh] || :manual,
-      tls_reference: state.tls_reference
+      tls_reference: opts[:tls_reference]
     }
 
     case BindingFlow.start(config) do
@@ -3061,7 +3091,7 @@ defmodule Sipper.Account do
   @spec default_registrar(binary()) :: binary()
   defp default_registrar(aor) do
     case URI.parse(aor) do
-      %URI{} = uri -> URI.to_string(%URI{scheme: uri.scheme, host: uri.host})
+      %URI{} = uri -> URI.to_string(%URI{scheme: uri.scheme, host: uri.host, port: uri.port})
       nil -> aor
     end
   end

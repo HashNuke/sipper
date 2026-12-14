@@ -489,6 +489,16 @@ defmodule Sipper.Integration.AsteriskManagedTest do
     assert :ok = Sipper.close(ua)
   end
 
+  test "an implicit registrar retains the configured AOR service port" do
+    config = account(env()) |> Keyword.delete(:registrar) |> Keyword.delete(:next_hop)
+    {:ok, ua} = Sipper.start_link(account: config)
+    {:ok, b} = Sipper.register(ua)
+    assert_receive {:sipper_registration, ^b, {:registered, _}}, 2000
+    :ok = Sipper.unregister(b)
+    assert_receive {:sipper_registration, ^b, {:ended, :removed}}, 2000
+    assert :ok = Sipper.close(ua)
+  end
+
   test "a pinned IPv4 Asterisk hop receives REGISTER for a logical IPv6 registrar" do
     env = env()
     config = Keyword.put(account(env), :registrar, "sip:[::1]:5099")

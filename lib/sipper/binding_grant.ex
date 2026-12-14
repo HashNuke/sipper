@@ -67,14 +67,34 @@ defmodule Sipper.BindingGrant do
     evidence =
       Enum.reduce_while(entries, :absent, fn entry, previous ->
         case parse_entry(Message.trim_ows(entry), ours, identity) do
-          :foreign -> {:cont, previous}
-          :protocol -> {:halt, :protocol}
-          {:match, _} when previous != :absent -> {:halt, :protocol}
-          {:match, local} -> {:cont, effective_grant(local, global, requested)}
+          :foreign ->
+            {:cont, previous}
+
+          {:counterpart, local} ->
+            effective = effective_grant(local, global, requested)
+
+            check_counterpart(requested, effective, previous)
+
+          :protocol ->
+            {:halt, :protocol}
+
+          {:match, _} when previous != :absent ->
+            {:halt, :protocol}
+
+          {:match, local} ->
+            {:cont, effective_grant(local, global, requested)}
         end
       end)
 
     outcome(requested, evidence)
+  end
+
+  @spec check_counterpart(expiry(), expiry() | :invalid_expiry, evidence()) ::
+          {:halt, :protocol} | {:cont, evidence()}
+  defp check_counterpart(requested, effective, previous) do
+    if Sipper.RegistrationPolicy.conflict?(requested, true, effective),
+      do: {:halt, :protocol},
+      else: {:cont, previous}
   end
 
   @spec effective_grant(
@@ -96,7 +116,7 @@ defmodule Sipper.BindingGrant do
   def outcome(_, error), do: error
 
   @spec parse_entry(binary(), binary(), identity()) ::
-          :foreign | :protocol | {:match, expiry() | :invalid_expiry | nil}
+          :foreign | :protocol | {:match | :counterpart, expiry() | :invalid_expiry | nil}
   defp parse_entry(entry, ours, identity) do
     with {raw, suffix} <- parts(entry),
          true <- contact_uri?(raw),
@@ -111,12 +131,17 @@ defmodule Sipper.BindingGrant do
       cond do
         same_binding?(identity, actual, matches?(raw, ours)) -> {:match, value}
         value == :invalid_expiry -> :protocol
+        counterpart?(raw, ours) -> {:counterpart, value}
         true -> :foreign
       end
     else
       _ -> :protocol
     end
   end
+
+  @spec counterpart?(binary(), binary()) :: boolean()
+  defp counterpart?(raw, "sips:" <> rest), do: matches?(raw, "sip:" <> rest)
+  defp counterpart?(_, _), do: false
 
   @spec parts(binary()) :: {binary(), binary()} | :invalid
   defp parts(entry) do

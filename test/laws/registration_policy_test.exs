@@ -63,6 +63,24 @@ defmodule Sipper.Laws.RegistrationPolicyTest do
       """
     )
 
+    law(no_registration_downgrade(advertised),
+      requires: is_boolean(advertised),
+      ensures: RegistrationPolicy.profile(true, false, advertised) == :secure_route_required,
+      proof: ~LEAN"""
+      simp [«no_registration_downgrade:ensures/1», Elixir.Sipper.RegistrationPolicy.«profile/3»]
+      """
+    )
+
+    law(positive_counterpart(seconds),
+      requires: is_integer(seconds) and seconds > 0,
+      ensures: RegistrationPolicy.conflict?(0, true, seconds) == true,
+      proof: ~LEAN"""
+      cases seconds <;> simp [«positive_counterpart:requires/1», Erlang.erlang.«is_integer/1», Lynx.Term.true,Lynx.Term.false,Lynx.Except.andAlso] at requires
+      simp [«positive_counterpart:ensures/1», Elixir.Sipper.RegistrationPolicy.«conflict?/3»]
+      all_goals split <;> simp_all <;> omega
+      """
+    )
+
     law(first_failure(pending),
       requires: is_integer(pending),
       ensures:
