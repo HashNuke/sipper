@@ -1148,9 +1148,21 @@ defmodule Sipper.Endpoint do
           {:reply, {:ok, _}, next} ->
             advance_transfer(next, {sub, []})
 
+          {:reply, {:error, :transfer_changed}, next} ->
+            rebuild_transfer(next, sub)
+
           {:reply, {:error, _}, next} ->
             advance_transfer(next, {sub, [Subscription.failure(:transport, :refer)]})
         end
+    end
+  end
+
+  @spec rebuild_transfer(t(), Subscription.t()) :: t()
+  defp rebuild_transfer(state, sub) do
+    if System.monotonic_time(:millisecond) < sub.deadline do
+      submit_transfer(state, sub)
+    else
+      advance_transfer(state, {sub, [Subscription.failure(:no_gruu, :refer)]})
     end
   end
 
@@ -2656,6 +2668,9 @@ defmodule Sipper.Endpoint do
       {:error, :prack_write} ->
         {{:error, :transport}, state}
 
+      {:error, :transfer_changed} ->
+        {{:error, :transfer_changed}, state}
+
       :ok ->
         record = sync_timers(record)
 
@@ -3158,6 +3173,16 @@ defmodule Sipper.Endpoint do
     end
   end
 
+  # Compare the complete binding-owned snapshot after Via construction.
+  # A committed Timer E retransmission retains the original wire image.
+  @spec check_transfer_write(t(), map(), :new | :retransmit) :: :ok | {:error, :transfer_changed}
+  defp check_transfer_write(state, %{transfer?: true, ref: ref}, :new) do
+    plan = state.routing.subscriptions[ref].plan
+    if Sipper.TransferRoute.current(plan) == plan, do: :ok, else: {:error, :transfer_changed}
+  end
+
+  defp check_transfer_write(_, _, _), do: :ok
+
   @spec write_request(
           t(),
           map(),
@@ -3170,6 +3195,7 @@ defmodule Sipper.Endpoint do
            record[:transfer?] != true or
              :atomics.get(state.routing.subscriptions[record.ref].gate, 1) == 0,
          :ok <- check_write(record.options_deadline),
+         :ok <- check_transfer_write(state, record, kind),
          :ok <- check_association(state, record, socket, kind),
          true <- registration_open?(record, kind),
          true <- probe_active?(record[:probe_ref]),

@@ -871,4 +871,72 @@ defmodule Sipper.Protocol.ManagedTransferTest do
     assert_receive {:sipper_call, _, {:change, "leg", ^x, :committed}}, 500
     refer(fresh)
   end
+
+  for change <- [:route, :identity, :unpublished] do
+    @tag first_write: change
+    test "renewal during REFER Via construction checks #{change} before sending", ctx do
+      b = ctx.b
+      [f] = :sys.get_state(b.flow).flows
+      [initial] = :sys.get_state(ctx.ua).bindings[b.ref].routes
+      send(b.flow, {:timeout, f.renew_timer, {:lease, :renew, 1, f.generation}})
+      {src, reg} = packet(ctx.s)
+      :sys.suspend(b.flow)
+      local = if ctx.first_write == :route, do: ctx.local, else: ctx.local <> "s"
+      grant(ctx, reg, src, local)
+      wait_for_response(b.flow, 100)
+      parent = self()
+      count = :atomics.new(1, [])
+
+      :sys.replace_state(f.endpoint, fn state ->
+        %{
+          state
+          | id_source: fn ->
+              if :atomics.add_get(count, 1, 1) == 3 do
+                send(parent, :building)
+
+                receive do
+                  :proceed -> :ok
+                after
+                  2000 -> :ok
+                end
+              end
+
+              state.id_source.()
+            end
+        }
+      end)
+
+      try do
+        assert {:ok, t} = Sipper.refer(ctx.call, @target)
+        assert_receive :building, 500
+        if ctx.first_write == :unpublished, do: :sys.suspend(ctx.ua)
+        :sys.resume(b.flow)
+
+        if ctx.first_write == :unpublished do
+          for _ <- 1..100,
+              Sipper.Gruu.contact(Sipper.RegistrationRoute.retry(initial), false) != local,
+              do: Process.sleep(5)
+
+          assert Sipper.Gruu.contact(Sipper.RegistrationRoute.retry(initial), false) == local
+        else
+          assert_receive {:sipper_registration, ^b, {:refreshed, _}}, 500
+        end
+
+        send(f.endpoint, :proceed)
+
+        if ctx.first_write == :route do
+          assert {^src, %{method: "REFER"} = sent} = packet(ctx.s)
+          assert Message.get(sent, "Route") == "<sip:new.example.test;lr>"
+        else
+          assert {:error, :timeout} = :gen_udp.recv(ctx.s, 0, 100)
+          :sys.resume(ctx.ua)
+          assert_receive {:sipper_transfer, ^t, {:ended, {:failed, %{kind: :no_gruu}}}}, 500
+        end
+      after
+        send(f.endpoint, :proceed)
+        :sys.resume(b.flow)
+        :sys.resume(ctx.ua)
+      end
+    end
+  end
 end
