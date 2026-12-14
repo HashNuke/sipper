@@ -2863,8 +2863,17 @@ defmodule Sipper.Account do
 
   defp relay_binding(state, %{phase: :removing}, _), do: state
 
-  defp relay_binding(state, record, {:routes, routes}),
-    do: put_in(state.bindings[record.binding.ref].routes, routes)
+  # Serialize renewal with route selection. Keep the published grant usable
+  # until its replacement is available. Loss has its own immediate guard.
+  defp relay_binding(state, record, {:routes, routes}) do
+    current = MapSet.new(routes, & &1.guard)
+
+    for old <- record.routes, not MapSet.member?(current, old.guard) do
+      :atomics.put(old.guard, 1, 1)
+    end
+
+    put_in(state.bindings[record.binding.ref].routes, routes)
+  end
 
   defp relay_binding(state, record, {:expired, pending}) do
     send(record.owner, {:sipper_registration, record.binding, {:lost, :expired}})

@@ -1388,7 +1388,6 @@ defmodule Sipper.BindingFlow do
   @spec activate(t(), flow(), integer(), pos_integer()) :: t()
   defp activate(state, flow, deadline, expires) do
     :atomics.put(flow.physical_guard, 2, deadline)
-    if flow.route_guard, do: :atomics.put(flow.route_guard, 1, 1)
     if flow.expiry_timer, do: Process.cancel_timer(flow.expiry_timer)
     if flow.renew_timer, do: Process.cancel_timer(flow.renew_timer)
     initial = flow.state != :registered

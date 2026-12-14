@@ -456,6 +456,7 @@ defmodule Sipper.Protocol.RegistrationServiceRoutesTest do
 
     if Enum.any?(messages, fn
          {:sipper, _, {^event, _}} -> true
+         {:binding_event, _, _, {^event, _}} -> true
          {:"$gen_cast", {^event, _, _, _, _}} -> true
          _ -> false
        end) do
@@ -464,5 +465,34 @@ defmodule Sipper.Protocol.RegistrationServiceRoutesTest do
       Process.sleep(2)
       await_queued(flow, event, n - 1)
     end
+  end
+
+  test "a live UDP association has no gap between published renewal snapshots", ctx do
+    port = grant(ctx, ["<sip:first.example.test;lr>"])
+    b = ctx.b
+    [snapshot] = :sys.get_state(ctx.ua).bindings[b.ref].routes
+    renew(ctx)
+    {^port, req} = receive_request(ctx, "REGISTER")
+    rows = for n <- 1..24, do: "<sip:r#{n}.test;lr>"
+
+    headers =
+      [{"Contact", Message.get(req, "Contact")}, {"Expires", "120"}, {"Require", "outbound"}] ++
+        Enum.map(rows, &{"Service-Route", &1})
+
+    :sys.suspend(ctx.ua)
+
+    try do
+      :ok =
+        :gen_udp.send(ctx.s, @ip, port, Message.encode(Message.response(req, 200, "OK", headers)))
+
+      await_queued(ctx.ua, :routes, 100)
+      assert Sipper.RegistrationRoute.live?(snapshot)
+    after
+      :sys.resume(ctx.ua)
+    end
+
+    assert_receive {:sipper_registration, ^b, {:refreshed, _}}, 500
+    refute Sipper.RegistrationRoute.live?(snapshot)
+    assert ^port = probe(ctx, rows)
   end
 end
