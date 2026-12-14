@@ -317,6 +317,11 @@ defmodule Sipper.Protocol.OutboundStreamTest do
   end
 
   for {prefix, suffix, valid} <- [
+        {"OPTIONS http://proxy.example/leg@[::1]/ SIP/2.0", "", false},
+        {"OPTIONS http://proxy.example?x=@[::1]", "", false},
+        {"OPTIONS http://bob@x@[::1]", "", false},
+        {"OPTIONS http://proxy.example/leg@", "[::1]/ SIP/2.0", false},
+        {"OPTIONS http://bob:pass@[::", "1]/%5Bx%5D SIP/2.0", true},
         {"OPTIONS http://[::", "1]/ SIP/2.0", true},
         {"OPTIONS http://[::1]/ SIP/2.0", "\r\nX-Test: ok", true},
         {"OPTIONS sip:user@a@", "", false},
