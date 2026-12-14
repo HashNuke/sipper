@@ -17,6 +17,10 @@ defmodule Sipper.Protocol.BindingIdentityTest do
         {:ordinary, :bad_tag, :protocol},
         {:outbound, {:urn, @instance <> "?=lookup"}, :active},
         {:outbound, {:urn, @instance <> "?+lookup"}, :active},
+        {:outbound, {:urn, @instance <> "?+lookup?="}, :protocol},
+        {:outbound, {:urn, @instance <> "?+lookup?=/site"}, :protocol},
+        {:outbound, {:urn, @instance <> "?+lookup?=site"}, :active},
+        {:outbound, {:urn, @instance <> "#section"}, :protocol},
         {:outbound, {:urn, "urn:uuid:bad"}, :protocol},
         {:outbound, {:urn, "https://edge.example.test"}, :protocol},
         {:ordinary, :foreign, :active},
@@ -92,6 +96,11 @@ defmodule Sipper.Protocol.BindingIdentityTest do
         do: [],
         else: [{"Contact", field}, {"Expires", "60"}]
 
+    fields =
+      if Message.get(req, "Expires") == "0" and invalid_component?(change),
+        do: List.keyreplace(fields, "Expires", 0, {"Expires", "0"}),
+        else: fields
+
     res = Message.response(req, 200, "OK", fields)
 
     case change do
@@ -108,6 +117,10 @@ defmodule Sipper.Protocol.BindingIdentityTest do
         res
     end
   end
+
+  @spec invalid_component?(term()) :: boolean()
+  defp invalid_component?({:urn, urn}), do: String.ends_with?(urn, ["?=", "?=/site", "#section"])
+  defp invalid_component?(_), do: false
 
   @spec contact(Message.t(), atom() | binary() | {:urn, binary()}) :: binary()
   defp contact(req, kind) when kind in [:foreign, :password, :http] do

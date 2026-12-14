@@ -193,21 +193,29 @@ defmodule Sipper.BindingGrant do
 
   # RFC 8141 §§2–3.1. Compare only the assigned name. The local
   # instance uses RFC 9562 §4 UUID syntax.
-  @urn ~r/\A"<([Uu][Rr][Nn]:([a-zA-Z0-9][a-zA-Z0-9-]{0,30}[a-zA-Z0-9]):[^\/?#][^?#]*)(?:\?[+=][^\/?#][^#]*)?(?:#[^#]*)?>"\z/
+  @urn ~r/\A"<([Uu][Rr][Nn]:([a-zA-Z0-9][a-zA-Z0-9-]{0,30}[a-zA-Z0-9]):[^\/?#][^?#]*)([^"]*)>"\z/
   @spec instance_value(binary()) :: binary() | nil
   defp instance_value(value) do
-    with [_, name, nid] <- Regex.run(@urn, value),
-         true <- Regex.match?(@absolute, name),
-         true <-
-           Regex.match?(
-             @absolute,
-             String.replace(binary_part(value, 2, byte_size(value) - 4), "#", "?")
-           ) do
+    with [_, name, nid, optional] <- Regex.run(@urn, value),
+         true <- Regex.match?(@absolute, name <> optional),
+         true <- components?(optional) do
       assigned_name(String.downcase(nid, :ascii), name, Sipper.Outbound.valid_instance_id?(name))
     else
       _ -> nil
     end
   end
+
+  # RFC 8141 §§2.3.1–2.3.2. Validate each component before ignoring
+  # it. The enclosing RFC 5626 uric grammar excludes raw fragments.
+  @spec components?(binary()) :: boolean()
+  defp components?(""), do: true
+  defp components?("?+" <> rest), do: Enum.all?(:binary.split(rest, "?="), &component?/1)
+  defp components?("?=" <> rest), do: component?(rest)
+  defp components?(_), do: false
+
+  @spec component?(binary()) :: boolean()
+  defp component?(<<first, _::binary>>) when first not in [?/, ??], do: true
+  defp component?(_), do: false
 
   @spec assigned_name(binary(), binary(), boolean()) :: binary() | nil
   def assigned_name("uuid", _, false), do: nil
