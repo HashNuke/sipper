@@ -2437,6 +2437,13 @@ defmodule Sipper.Account do
     end
   end
 
+  defp validate_offer({type, body}, opts, owner) do
+    if not Keyword.has_key?(opts, :content_type) and Sipper.CallContentType.valid?(type) and
+         is_binary(body),
+       do: validate_offer(body, opts, owner),
+       else: {:error, Error.new(:invalid_option, :admit)}
+  end
+
   defp validate_offer(offer, _opts, _owner) when is_binary(offer) and offer != "", do: :ok
   defp validate_offer(_offer, _opts, _owner), do: {:error, Error.new(:missing_offer, :admit)}
 
@@ -2503,11 +2510,7 @@ defmodule Sipper.Account do
         call: call,
         owner: owner,
         uri: uri,
-        offer:
-          if(opts[:offer] == :delayed,
-            do: :delayed,
-            else: {opts[:content_type] || "application/sdp", opts[:offer]}
-          ),
+        offer: Sipper.CallContentType.offer(opts[:offer], opts[:content_type]),
         opts: call_opts,
         candidates: candidates,
         lookup: lookup,

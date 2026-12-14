@@ -7,6 +7,13 @@ defmodule Sipper.Laws.CallContentTypeTest do
   # Production scans a binary one byte at a time. Reject ASCII control
   # octets except horizontal tab. Syntax and UTF-8 use ExUnit fixtures.
   laws "managed call header octets" do
+    law(preserve_pair(mime, bytes),
+      ensures: CallContentType.offer({mime, bytes}, nil) == {mime, bytes},
+      proof: ~LEAN"""
+      simp [«preserve_pair:ensures/2», Elixir.Sipper.CallContentType.«offer/2»]
+      """
+    )
+
     law(control_boundary(octet),
       requires: is_integer(octet),
       ensures:

@@ -7,6 +7,37 @@ defmodule Sipper.Protocol.ManagedCallTest do
   @offer "v=0\r\no=sipper 1 1 IN IP4 127.0.0.1\r\ns=-\r\nc=IN IP4 127.0.0.1\r\nt=0 0\r\nm=audio 30000 RTP/AVP 0\r\n"
   @changed "v=0\r\no=sipper 2 2 IN IP4 127.0.0.1\r\ns=-\r\nc=IN IP4 127.0.0.1\r\nt=0 0\r\nm=audio 30002 RTP/AVP 0\r\n"
 
+  test "a paired INVITE offer preserves its media parameters and opaque bytes" do
+    peer = Peer.start(fn request -> handle(request, @offer, :accept) end)
+    remember_contact(peer)
+    {:ok, ua} = Sipper.start_link(account: account(peer))
+    target = "sip:600@127.0.0.1"
+    type = ~s(application/sdp; x-label="a b")
+    bytes = <<0, 255, 1, 13, 10>>
+    assert {:ok, call} = Sipper.call(ua, target, offer: {type, bytes})
+    assert_receive {:sipper_call, ^call, {:connected, _}}, 2000
+    [invite | _] = Peer.requests(peer)
+    assert Message.get(invite, "Content-Type") == type
+    assert invite.body == bytes
+    :ok = Sipper.hangup(call)
+    assert_receive {:sipper_call, ^call, {:ended, :local, {:bye, :confirmed, _}}}, 2000
+  end
+
+  test "a paired offer cannot supply its type twice or inject a field" do
+    peer = Peer.start(fn _ -> nil end)
+    {:ok, ua} = Sipper.start_link(account: account(peer))
+
+    for opts <- [
+          [offer: {"application/sdp", @offer}, content_type: "application/sdp"],
+          [offer: {"application/sdp\n", @offer}]
+        ] do
+      assert {:error, %{kind: :invalid_option, stage: :admit}} =
+               Sipper.call(ua, "sip:600@127.0.0.1", opts)
+    end
+
+    assert Peer.requests(peer) == []
+  end
+
   test "a call establishes, reoffers and ends with a BYE" do
     peer = Peer.start(fn request -> handle(request, @offer, :accept) end)
     remember_contact(peer)

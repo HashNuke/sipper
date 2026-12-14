@@ -307,6 +307,18 @@ defmodule Sipper.Integration.AsteriskManagedTest do
     :ok = Sipper.close(ua)
   end
 
+  test "600 accepts an application MIME and offer pair" do
+    env = env()
+    {:ok, ua} = Sipper.start_link(account: account(env))
+    pair = {"application/sdp", pcmu_offer(1, 40_000)}
+    assert {:ok, call} = Sipper.call(ua, target(env, "600"), offer: pair)
+    assert_receive {:sipper_call, ^call, {:connected, _}}, 5000
+    :ok = Sipper.hangup(call)
+    assert_receive {:sipper_call, ^call, {:ended, :local, {:bye, :confirmed, _}}}, 5000
+    :ok = Sipper.TestInviteTimers.expire_accepted(ua)
+    :ok = Sipper.close(ua)
+  end
+
   test "600 resolves only the challenged realm" do
     env = env()
     config = account(env)

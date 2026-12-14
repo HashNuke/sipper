@@ -8,6 +8,15 @@ defmodule Sipper.CallContentType do
   @parameter ~r/[ \t]*;[ \t]*#{@token}[ \t]*=[ \t]*(?:#{@token}|#{@quoted})/
   @media_type ~r/\A#{@token}[ \t]*\/[ \t]*#{@token}(?:#{Regex.source(@parameter)})*\z/
 
+  @type offer :: :delayed | {binary(), binary()}
+
+  @doc false
+  @spec offer(offer() | binary(), binary() | nil) :: offer()
+  def offer({mime, bytes}, _), do: {mime, bytes}
+  def offer(:delayed, _), do: :delayed
+  def offer(bytes, nil), do: {"application/sdp", bytes}
+  def offer(bytes, mime), do: {mime, bytes}
+
   @spec valid?(term()) :: boolean()
   def valid?(value) when is_binary(value) do
     valid_octets?(value) and String.valid?(value) and Regex.match?(@media_type, value)
