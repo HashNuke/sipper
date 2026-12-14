@@ -337,6 +337,34 @@ defmodule Sipper.Protocol.ManagedForkTest do
     expect_packet(ctx.peer, "ACK", "a")
   end
 
+  for space <- ["\v", "\u00a0", "\r\n \u2002"] do
+    @space space
+    @tag reliable: :supported
+    test "non-SIP separator #{inspect(space)} cannot enable reliable progress", ctx do
+      msg =
+        reliable(ctx, "a", "1") |> Message.put_first("Require", "timer," <> @space <> "100rel")
+
+      send_packet(ctx.peer, msg)
+      assert_quiet(ctx.peer)
+      send_packet(ctx.peer, Message.put_first(msg, "Require", "timer,\r\n \t100REL"))
+      expect_packet(ctx.peer, "PRACK", "a")
+    end
+  end
+
+  for {status, header} <- [{420, "Unsupported"}, {421, "Require"}] do
+    @status status
+    @header header
+    test "malformed option spacing preserves generic #{@status} failure", ctx do
+      send_packet(
+        ctx.peer,
+        Message.response(ctx.invite, @status, "Extension")
+        |> Message.add(@header, "timer,\v100rel")
+      )
+
+      assert_receive {:sipper_call, _, {:ended, {:failed, %{kind: :sip_final}}, :final_acked}}
+    end
+  end
+
   @spec reliable(map(), binary(), binary()) :: Message.t()
   defp reliable(ctx, tag, seq) do
     progress(ctx, tag, 183) |> Message.add("Require", "100rel") |> Message.add("RSeq", seq)

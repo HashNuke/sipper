@@ -1110,8 +1110,15 @@ defmodule Sipper.Account do
   end
 
   def handle_info({:private_failure, ref, flow, stage, kind, status}, state)
-      when stage in [:ack, :bye] and
-             kind in [:ack_failed, :answer_unavailable, :sip_final, :transport, :timer_f] and
+      when stage in [:ack, :bye, :prack] and
+             kind in [
+               :ack_failed,
+               :prack_failed,
+               :answer_unavailable,
+               :sip_final,
+               :transport,
+               :timer_f
+             ] and
              (is_nil(status) or status in 300..699) do
     case state.calls[ref] do
       %{flow: ^flow} ->

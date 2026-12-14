@@ -110,6 +110,14 @@ defmodule Sipper.Endpoint do
       else: {:error, :options_deadline}
   end
 
+  @doc false
+  @spec prack_fits?(pid(), Message.t()) :: boolean()
+  def prack_fits?(endpoint, message) do
+    GenServer.call(endpoint, {:prack_fits, message}, 32_000)
+  catch
+    :exit, _ -> false
+  end
+
   @spec request_message(GenServer.server(), Sipper.Message.t(), keyword()) ::
           {:ok, reference()} | {:error, term()}
   def request_message(endpoint, message, opts) do
@@ -396,6 +404,11 @@ defmodule Sipper.Endpoint do
 
   def handle_call({:request, method, target, opts, pid}, _from, state) do
     submit_request(state, method, target, opts, pid)
+  end
+
+  def handle_call({:prack_fits, message}, _from, state) do
+    bytes = message |> prepare_message(state) |> Message.encode() |> IO.iodata_length()
+    {:reply, fits_transport?(state.transport, bytes), state}
   end
 
   def handle_call({:request_message, message, opts, pid}, _from, state) do
@@ -1216,15 +1229,18 @@ defmodule Sipper.Endpoint do
   def fits_transport?(:udp, bytes), do: bytes <= 1_300
   def fits_transport?(_stream, _bytes), do: true
 
-  defp do_request_message(state, message, opts, pid, destination) do
+  @spec prepare_message(Message.t(), t()) :: Message.t()
+  defp prepare_message(message, state) do
     branch = Message.top_via_branch(message) || new_branch(state)
 
-    message =
-      message
-      |> ensure_via(state, branch)
-      |> ensure_header("Max-Forwards", "70")
-      |> ensure_header("User-Agent", state.user_agent)
+    message
+    |> ensure_via(state, branch)
+    |> ensure_header("Max-Forwards", "70")
+    |> ensure_header("User-Agent", state.user_agent)
+  end
 
+  defp do_request_message(state, message, opts, pid, destination) do
+    message = prepare_message(message, state)
     encoded = IO.iodata_to_binary(Message.encode(message))
 
     if not state.tcp_switch and not fits_transport?(state.transport, byte_size(encoded)) do
@@ -1289,7 +1305,25 @@ defmodule Sipper.Endpoint do
       notify_request?: Keyword.get(opts, :notify_request, false)
     }
 
-    case write_request(state, record, message, socket) do
+    start_client_transaction(state, key, record, socket, opts)
+  end
+
+  @spec start_client_transaction(t(), tuple(), map(), term(), keyword()) ::
+          {{:ok, reference()} | {:error, term()}, t()}
+  defp start_client_transaction(
+         state,
+         key,
+         %{ref: ref, tx: tx, request: message} = record,
+         socket,
+         opts
+       ) do
+    case initial_write(state, record, message, socket, opts) do
+      {:error, :expired_exchange} ->
+        {{:error, :expired_exchange}, state}
+
+      {:error, :prack_write} ->
+        {{:error, :transport}, state}
+
       :ok ->
         record = sync_timers(record)
 
@@ -1313,8 +1347,22 @@ defmodule Sipper.Endpoint do
     end
   end
 
-  # Send the initial managed INVITE before any response or Digest
-  # retry, without requiring the worker to query the endpoint again.
+  @spec initial_write(t(), map(), Message.t(), term(), keyword()) :: :ok | {:error, term()}
+  defp initial_write(state, record, message, socket, opts) do
+    if commit_allowed?(System.monotonic_time(:millisecond), opts[:commit_before]) and
+         Sipper.Call.may_send?(opts[:accept_ref], :accept) do
+      case write_request(state, record, message, socket) do
+        {:error, _} when message.method == "PRACK" and record.notify_request? ->
+          {:error, :prack_write}
+
+        result ->
+          result
+      end
+    else
+      {:error, :expired_exchange}
+    end
+  end
+
   @spec notify_probe_identity(map(), Message.t()) :: :ok
   defp notify_probe_identity(%{probe_ref: nil}, _), do: :ok
 
@@ -2166,11 +2214,12 @@ defmodule Sipper.Endpoint do
   defp run_client_effect(
          _state,
          %{managed_dialog?: true, tx: %{kind: :client_invite}} = record,
-         {:deliver, %{status: 180} = message}
-       ) do
+         {:deliver, %{status: status} = message}
+       )
+       when status in 100..199 do
     send(
       record.pid,
-      {:sipper, record.ref, {:ringing, message, System.monotonic_time(:millisecond)}}
+      {:sipper, record.ref, {:provisional, message, System.monotonic_time(:millisecond)}}
     )
   end
 

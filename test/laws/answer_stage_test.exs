@@ -5,6 +5,37 @@ defmodule Sipper.Laws.AnswerStageTest do
 
   # RFC 6337 §3.1.1. Phase and opaque body presence per dialog.
   laws "initial answer delivery" do
+    law(late_final_cannot_select(cause),
+      ensures: OfferAnswer.early_mode(true, nil, {:expired, cause}) == {:cancelled, cause},
+      proof: ~LEAN"""
+      simp [«late_final_cannot_select:ensures/1», Elixir.Sipper.OfferAnswer.«early_mode/3»]
+      """
+    )
+
+    law(unselected_final(cause, status),
+      ensures: OfferAnswer.early_mode(false, cause, status) == :loser,
+      proof: ~LEAN"""
+      simp [«unselected_final:ensures/2», Elixir.Sipper.OfferAnswer.«early_mode/3»]
+      """
+    )
+
+    law(already_answered(body, mode),
+      ensures:
+        OfferAnswer.prack_final({:answered, body}, mode) ==
+          if(mode === :candidate, do: :select, else: :retire),
+      proof: ~LEAN"""
+      simp [«already_answered:ensures/2», Elixir.Sipper.OfferAnswer.«prack_final/2», Erlang.erlang.«=:=/2»]
+      split <;> simp_all
+      """
+    )
+
+    law(declined_never_selects(mode),
+      ensures: OfferAnswer.prack_final(:declined, mode) == :retire,
+      proof: ~LEAN"""
+      simp [«declined_never_selects:ensures/1», Elixir.Sipper.OfferAnswer.«prack_final/2»]
+      """
+    )
+
     law(mandatory_progress(reliable),
       ensures:
         OfferAnswer.provisional(:required, reliable) ==

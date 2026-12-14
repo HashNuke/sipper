@@ -9,6 +9,51 @@ defmodule Sipper.SIPp.RaceTest do
 
   @moduletag :sipp
 
+  test "an application answers a reliable SIPp offer before the INVITE final crosses PRACK" do
+    port = free_port()
+    sipp = start_sipp("uas_prack_offer.xml", port)
+
+    {:ok, ua} =
+      Sipper.start_link(account: [aor: "sip:600@127.0.0.1", next_hop: {{127, 0, 0, 1}, port}])
+
+    owner = self()
+
+    responder =
+      spawn_link(fn ->
+        receive do
+          {:sipper_call, call, {:offer, "early", exchange, :prack, {"application/sdp", offer}, _}} ->
+            answer =
+              "v=0\r\no=app 1 1 IN IP4 127.0.0.1\r\ns=-\r\nc=IN IP4 127.0.0.1\r\nt=0 0\r\nm=audio 40002 RTP/AVP 0\r\n"
+
+            send(owner, {:decision, offer, Sipper.answer(call, exchange, answer)})
+        end
+      end)
+
+    fallback = spawn_link(fn -> Process.sleep(:infinity) end)
+
+    on_exit(fn ->
+      Process.exit(fallback, :kill)
+      Process.exit(responder, :kill)
+    end)
+
+    {:ok, call} =
+      Sipper.call(ua, "sip:600@127.0.0.1",
+        offer: :delayed,
+        reliable: :required,
+        responder: responder,
+        fallback: fallback
+      )
+
+    assert_receive {:decision, offer, {:ok, :answered}}, 3000
+    assert offer =~ "m=audio 40000 RTP/AVP 0"
+    assert_receive {:sipper_call, ^call, {:connected, "early"}}, 1500
+    assert :ok = Sipper.hangup(call)
+    assert_receive {:sipper_call, ^call, {:ended, :local, {:bye, :confirmed, _}}}, 2000
+    assert {0, _} = wait_sipp(sipp, 4000)
+    :ok = Sipper.TestInviteTimers.expire_accepted(ua)
+    assert :ok = Sipper.close(ua)
+  end
+
   test "CANCEL races a final 200 and the dialog is still acknowledged and ended" do
     port = free_port()
     sipp = start_sipp("uas_cancel_race.xml", port)

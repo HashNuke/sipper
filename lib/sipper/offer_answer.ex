@@ -44,6 +44,22 @@ defmodule Sipper.OfferAnswer do
   def failure_kind(421, true), do: :reliable_required
   def failure_kind(_, _), do: :sip_final
 
+  @typep cause :: Sipper.CallCancellation.cause()
+  @doc false
+  @spec early_mode(boolean(), cause() | nil, :live | {:expired, cause()}) ::
+          :candidate | :loser | {:cancelled, cause()}
+  def early_mode(false, _, _), do: :loser
+  def early_mode(true, nil, {:expired, cause}), do: {:cancelled, cause}
+  def early_mode(true, nil, :live), do: :candidate
+  def early_mode(true, cause, _), do: {:cancelled, cause}
+
+  @type early_answer :: {:answered, {binary(), binary()}} | :declined | :waiting
+  @doc false
+  @spec prack_final(early_answer(), :candidate | :loser | {:cancelled, term()}) ::
+          :select | :retire
+  def prack_final({:answered, _}, mode), do: if(mode === :candidate, do: :select, else: :retire)
+  def prack_final(_, _), do: :retire
+
   @doc false
   @spec prack_action(:delayed | {binary(), binary()}, pos_integer() | nil, boolean()) ::
           :offer | :missing | :empty

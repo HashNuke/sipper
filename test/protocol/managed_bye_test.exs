@@ -1053,6 +1053,214 @@ defmodule Sipper.Protocol.ManagedByeTest do
     relay(parent)
   end
 
+  @tag timers: [reliable: :supported]
+  test "oversized PRACK does not consume the exchange", %{peer: c} do
+    x = early_offer(c, "a")
+    huge = :binary.copy("a", 1500)
+    assert {:error, %{stage: :prack}} = reply(c, c.f, x, {:decline, huge})
+    assert {:error, %{stage: :prack}} = reply(c, c.r, x, huge)
+    assert {:ok, :answered} = reply(c, c.r, x, "yes")
+    assert {"PRACK", "yes"} = wire(c, 500)
+  end
+
+  @tag timers: [reliable: :supported]
+  test "two reliable legs have independent answers and equal RSeq", %{peer: c} do
+    a = early_offer(c, "a")
+    b = early_offer(c, "b")
+    assert a != b
+    assert {:ok, :reserved} = reply(c, c.f, b, {:decline, "no-b"})
+    assert {:ok, :answered} = reply(c, c.r, a, "yes-a")
+    respond(c, receive_request(c, "PRACK"), 200)
+    success(c, "a", "")
+    assert {"ACK", ""} = wire(c, 500)
+    assert_receive {:sipper_call, _, {:connected, "a"}}
+    prack = receive_request(c, "PRACK")
+    assert prack.body == "no-b"
+    assert Message.to_tag(prack) == "b"
+    respond(c, prack, 200)
+    success(c, "b", "ignored")
+    assert {"ACK", ""} = wire(c, 500)
+    respond(c, bye(c), 200)
+    end_a(c)
+  end
+
+  @tag timers: [reliable: :supported]
+  test "failed INVITE still gets the reserved reliable decline", %{peer: c} do
+    x = early_offer(c, "a")
+    assert {:ok, :reserved} = reply(c, c.f, x, {:decline, "no"})
+
+    final =
+      Message.response(c.inv, 486, "Busy")
+      |> Message.put_first("To", Message.get(c.inv, "To") <> ";tag=a")
+
+    :ok = :gen_udp.send(c.s, @ip, c.src, Message.encode(final))
+    assert {"ACK", ""} = wire(c, 500)
+    assert {"PRACK", "no"} = wire(c, 500)
+    assert_receive {:sipper_call, _, {:ended, {:failed, %{status: 486}}, :final_acked}}
+  end
+
+  @tag timers: [reliable: :supported]
+  test "a PRACK queued past hangup cannot commit the accepting body", %{peer: c} do
+    x = early_offer(c, "a")
+    assert {:ok, :reserved} = reply(c, c.f, x, {:decline, "no"})
+    ep = :sys.get_state(c.ua).endpoint
+    :sys.suspend(ep)
+
+    try do
+      send(c.r, {:reply, c.ua, c.call, x, "yes"})
+      Process.sleep(60)
+      assert :ok = Sipper.hangup(c.call)
+    after
+      :sys.resume(ep)
+    end
+
+    assert {"PRACK", "no"} = wire(c, 500)
+    assert_receive {:out, {:error, %{kind: :expired_exchange}}}
+    assert {"CANCEL", ""} = wire(c, 500)
+  end
+
+  @tag timers: [reliable: :supported]
+  test "a final crossing an unanswered PRACK cannot select or repeat CSeq", %{peer: c} do
+    x = early_offer(c, "a")
+    assert {:ok, :reserved} = reply(c, c.f, x, {:decline, "no"})
+    success(c, "a", "")
+    assert {"ACK", ""} = wire(c, 500)
+    assert {"PRACK", "no"} = wire(c, 500)
+    req = bye(c)
+    assert Message.cseq(req) == {3, "BYE"}
+    respond(c, req, 200)
+    assert_receive {:sipper_call, _, {:ended, {:failed, %{stage: :prack}}, _}}
+    refute_received {:sipper_call, _, {:connected, _}}
+  end
+
+  @tag timers: [reliable: :supported]
+  test "a success after the setup cutoff cannot select a PRACK answer", %{peer: c} do
+    x = early_offer(c, "a")
+    assert {:ok, :answered} = reply(c, c.r, x, "yes")
+    respond(c, receive_request(c, "PRACK"), 200)
+
+    :sys.replace_state(
+      c.call.flow,
+      &put_in(&1.deadlines.limit, {System.monotonic_time(:millisecond) - 1, :setup_timeout})
+    )
+
+    success(c, "a", "")
+    assert {"ACK", ""} = wire(c, 500)
+    respond(c, bye(c), 200)
+    assert_receive {:sipper_call, _, {:ended, :setup_timeout, _}}
+    refute_received {:sipper_call, _, {:connected, _}}
+  end
+
+  @tag timers: [reliable: :supported]
+  test "a PRACK with a reserved answer uses it on responder death", %{peer: c} do
+    x = early_offer(c, "a")
+    assert {:ok, :reserved} = reply(c, c.f, x, {:decline, "no"})
+    Process.unlink(c.r)
+    Process.exit(c.r, :kill)
+    assert {"PRACK", "no"} = wire(c, 500)
+    assert {"CANCEL", ""} = wire(c, 500)
+  end
+
+  @spec provisional(peer(), binary(), integer()) :: :ok
+  defp provisional(c, leg, n) do
+    m =
+      Message.response(c.inv, 183, "Progress", [
+        {"Contact", "<sip:#{leg}@127.0.0.1:#{c.port}>"},
+        {"Require", "100rel"},
+        {"RSeq", Integer.to_string(n)}
+      ])
+      |> Message.put_first("To", Message.get(c.inv, "To") <> ";tag=" <> leg)
+      |> Message.set_body("offer-" <> leg, "application/sdp;profile=opaque")
+
+    :gen_udp.send(c.s, @ip, c.src, Message.encode(m))
+  end
+
+  @spec early_offer(peer(), binary()) :: reference()
+  defp early_offer(%{r: r, f: f} = c, leg) do
+    provisional(c, leg, 15)
+    assert_receive {:sipper_call, _, {:progress, ^leg, 183}}
+    assert_receive {:sipper_call, _, {:reliable, ^leg, 15}}
+    assert_receive {^r, {:sipper_call, _, {:offer, ^leg, x, :prack, body, deadline}}}, 500
+    assert body == {"application/sdp;profile=opaque", "offer-" <> leg}
+    assert_receive {^f, {:sipper_fallback, _, {:decline_needed, ^leg, ^x, ^body, ^deadline}}}
+    x
+  end
+
+  @spec receive_request(peer(), binary()) :: Message.t()
+  defp receive_request(c, method) do
+    assert {:ok, {@ip, _, bytes}} = :gen_udp.recv(c.s, 0, 500)
+    packet = Message.parse!(bytes, framing: :datagram)
+    assert packet.method == method
+    packet
+  end
+
+  @tag timers: [reliable: :supported]
+  test "a reliable offer is answered once in PRACK and later SDP cannot reopen it", %{peer: c} do
+    x = early_offer(c, "a")
+    provisional(c, "a", 15)
+    assert :timeout = wire(c, 80)
+    assert {:ok, :reserved} = reply(c, c.f, x, {:decline, "no"})
+    assert {:ok, :answered} = reply(c, c.r, x, {"application/sdp;profile=answer", "yes\r\n"})
+    prack = receive_request(c, "PRACK")
+    assert Message.get(prack, "RAck") == "15 1 INVITE"
+    assert Message.cseq(prack) == {2, "PRACK"}
+    assert Message.get(prack, "Content-Type") == "application/sdp;profile=answer"
+    assert prack.body == "yes\r\n"
+    assert {:error, %{kind: :expired_exchange}} = reply(c, c.r, x, "again")
+    refute_received {:sipper_call, _, {:connected, _}}
+    success(c, "a", "do-not-reapply")
+    assert {"ACK", ""} = wire(c, 500)
+    assert_receive {:sipper_call, _, {:connected, "a"}}
+    respond(c, prack, 200)
+    success(c, "a", "do-not-reapply")
+    assert {"ACK", ""} = wire(c, 500)
+    assert :ok = Sipper.hangup(c.call)
+    req = bye(c)
+    assert Message.cseq(req) == {3, "BYE"}
+    respond(c, req, 200)
+    assert_receive {:sipper_call, _, {:ended, :local, {:bye, :confirmed, _}}}
+    refute_received {_, {:sipper_call, _, {:offer, _, _, _, _, _}}}
+  end
+
+  @tag timers: [reliable: :required]
+  test "a reserved PRACK decline precedes CANCEL and the crossing final gets an empty ACK", %{
+    peer: c
+  } do
+    x = early_offer(c, "a")
+    assert {:ok, :reserved} = reply(c, c.f, x, {:decline, "decline"})
+    :ok = Sipper.hangup(c.call)
+    assert_receive {:sipper_call, _, {:ending, :local}}
+    prack = receive_request(c, "PRACK")
+    assert prack.body == "decline"
+    respond(c, prack, 200)
+    cancel = receive_request(c, "CANCEL")
+    respond(c, cancel, 200)
+    success(c, "a", "")
+    assert {"ACK", ""} = wire(c, 500)
+    req = bye(c)
+    assert Message.cseq(req) == {3, "BYE"}
+    respond(c, req, 200)
+    assert_receive {:sipper_call, _, {:ended, :local, {:bye, :confirmed, _}}}
+    refute_received {:sipper_call, _, {:connected, _}}
+  end
+
+  @tag timers: [reliable: :supported]
+  test "total answer failure sends empty PRACK and preserves unsuccessful cleanup", %{peer: c} do
+    x = early_offer(c, "a")
+    send(c.call.flow, {:answer_timeout, x})
+    prack = receive_request(c, "PRACK")
+    assert prack.body == ""
+    respond(c, prack, 200)
+    respond(c, receive_request(c, "CANCEL"), 200)
+    success(c, "a", "")
+    assert {"ACK", ""} = wire(c, 500)
+    respond(c, bye(c), 200)
+
+    assert_receive {:sipper_call, _,
+                    {:ended, {:failed, %{kind: :answer_unavailable}},
+                     {:unconfirmed, %{stage: :prack}}}}
+  end
+
   @spec success(peer(), binary(), binary()) :: :ok
   defp success(c, tag, body) do
     m =

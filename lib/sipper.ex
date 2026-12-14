@@ -79,7 +79,12 @@ defmodule Sipper do
     Account.call(ua, uri, opts)
   end
 
-  @doc "Supplies an application answer on the account pinned by the call."
+  @doc """
+  Supplies an application answer on the account pinned by the call.
+
+  For a reliable provisional offer, `{:ok, :answered}` means the PRACK was
+  sent. Wait for the connected event after the successful INVITE and ACK.
+  """
   @spec answer(Call.t(), reference(), term()) :: Sipper.CallFlow.answer_result()
   def answer(%Call{account: ua} = call, exchange, body), do: answer(ua, call, exchange, body)
 
@@ -96,7 +101,7 @@ defmodule Sipper do
   @spec hangup(Call.t()) :: :ok | {:error, Error.t()}
   def hangup(%Call{account: ua} = call), do: hangup(ua, call)
 
-  @doc "Resolves a pending application offer by supplying the ACK answer."
+  @doc "Supplies the application answer required in ACK or PRACK."
   @spec answer(ua(), Call.t(), reference(), term()) ::
           Sipper.CallFlow.answer_result()
   def answer(ua, call, exchange, body), do: Account.answer(ua, call, exchange, body)
