@@ -22,7 +22,7 @@ defmodule Sipper.CallFlow do
   @type phase :: :calling | :answering | :confirmed | :ending | :ended
   @typep invite_ack :: {:ok, Dialog.t()} | :error | {:deferred, integer()}
   @typep ack_result :: :ok | {:error, Error.t()}
-  @typep bye_cause :: CallCancellation.cause() | :media_failed | {:failed, Error.t()}
+  @typep bye_cause :: CallCancellation.cause() | {:failed, Error.t()}
   @type cleanup ::
           :no_request
           | :final_acked
@@ -152,6 +152,7 @@ defmodule Sipper.CallFlow do
 
   @type command ::
           :hangup
+          | :media_failed
           | {:reoffer, binary()}
           | {:update, term(), keyword()}
           | {:refer, binary()}
@@ -164,7 +165,11 @@ defmodule Sipper.CallFlow do
   def command(account, %Call{account: pinned, flow: flow} = call, action)
       when (is_pid(account) or is_atom(account)) and is_pid(pinned) and is_pid(flow) do
     if GenServer.whereis(account) == pinned and Process.alive?(pinned) and Process.alive?(flow) do
-      timeout = if action == :hangup or match?({:answer, _, _}, action), do: 65_000, else: 5_000
+      timeout =
+        if action in [:hangup, :media_failed] or match?({:answer, _, _}, action),
+          do: 65_000,
+          else: 5_000
+
       GenServer.call(flow, {:command, call, action}, timeout)
     else
       {:error, Error.new(:stale_handle, command_stage(action))}
@@ -178,6 +183,7 @@ defmodule Sipper.CallFlow do
     do: {:error, Error.new(:stale_handle, command_stage(action))}
 
   @spec command_stage(command()) :: :bye | :negotiate | :update | :refer
+  defp command_stage(:media_failed), do: :bye
   defp command_stage(:hangup), do: :bye
   defp command_stage({:reoffer, _}), do: :negotiate
   defp command_stage({:update, _, _}), do: :update
@@ -510,20 +516,24 @@ defmodule Sipper.CallFlow do
   defp dispatch({:reject, _exchange, _reason}, state),
     do: {:reply, {:error, Error.new(:unsupported, :negotiate)}, state}
 
-  defp dispatch(:hangup, %{phase: :answering} = state) do
-    {:reply, :ok, end_answer(state, :local)}
-  end
+  defp dispatch(action, state) when action in [:hangup, :media_failed] do
+    cause = if action == :hangup, do: :local, else: :media_failed
 
-  defp dispatch(:hangup, %{phase: :confirmed} = state) do
-    {:noreply, state} = send_bye(state, :local)
-    {:reply, :ok, state}
-  end
+    case CallCancellation.termination(state.phase, cause) do
+      {:decline, cause} ->
+        {:reply, :ok, end_answer(state, cause)}
 
-  defp dispatch(:hangup, %{phase: :calling} = state) do
-    {:reply, :ok, begin_cancel(state, :local)}
-  end
+      {:bye, cause} ->
+        {:noreply, state} = send_bye(state, cause)
+        {:reply, :ok, state}
 
-  defp dispatch(:hangup, state), do: {:reply, :ok, state}
+      {:cancel, cause} ->
+        {:reply, :ok, begin_cancel(state, cause)}
+
+      :keep ->
+        {:reply, :ok, state}
+    end
+  end
 
   defp dispatch({:reoffer, body}, %{phase: :confirmed} = state)
        when is_binary(body) and body != "" do
@@ -1575,7 +1585,7 @@ defmodule Sipper.CallFlow do
 
   # RFC 3261 §§13.2.2.4, 15.1.1. Seal every exchange before waiting on BYE.
   # A delayed primary reply or an already queued timer cannot reconnect it.
-  @spec end_answer(t(), :local | :setup_timeout | :ring_timeout) :: t()
+  @spec end_answer(t(), CallCancellation.intent() | :setup_timeout | :ring_timeout) :: t()
   defp end_answer(state, cause) do
     state = abandon_answers(state, cause)
 

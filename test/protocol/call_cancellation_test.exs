@@ -4,6 +4,39 @@ defmodule Sipper.Protocol.CallCancellationTest do
   alias Sipper.Message
   alias Sipper.TestLoopbackPeer, as: Peer
 
+  test "monitor pins the call account even after close" do
+    {ua, call, peer, invite} = dial([])
+    monitor = Sipper.monitor(call)
+    :ok = Peer.send_message(peer, response(invite, 486, "Busy Here"))
+    assert_receive {:sipper_call, ^call, {:ended, _, _}}, 1000
+    assert :ok = Sipper.close(ua)
+    assert_receive {:DOWN, ^monitor, :process, ^ua, _}
+    again = Sipper.monitor(call)
+    assert_receive {:DOWN, ^again, :process, ^ua, :noproc}
+    assert {:error, %{kind: :stale_handle}} = Sipper.media_failed(call)
+  end
+
+  test "media failure before 1xx is owner-only and survives repeated hangup" do
+    {ua, call, peer, invite} = dial([])
+    child = Task.async(fn -> Sipper.media_failed(call) end)
+    assert {:error, %{kind: :not_owner}} = Task.await(child)
+    assert {:error, %{kind: :not_owner}} = Sipper.reject(call, make_ref(), :busy)
+    assert {:error, %{kind: :expired_exchange}} = Sipper.answer(call, make_ref(), "answer")
+    assert :ok = Sipper.media_failed(call)
+    assert :ok = Sipper.hangup(call)
+    assert_receive {:sipper_call, ^call, {:ending, :media_failed}}
+    refute_receive {:request, %{method: "CANCEL"}}
+    :ok = Peer.send_message(peer, response(invite, 180, "Ringing"))
+    assert_receive {:request, %{method: "CANCEL"} = cancel}, 1000
+    refute Message.get(cancel, "Reason")
+    :ok = Peer.send_message(peer, response(cancel, 200, "OK"))
+    :ok = Peer.send_message(peer, response(invite, 487, "Request Terminated"))
+    assert_receive {:request, %{method: "ACK"}}, 1000
+    assert_receive {:sipper_call, ^call, {:ended, :media_failed, :cancelled}}
+    refute_receive {:sipper_call, ^call, _}
+    assert :ok = Sipper.close(ua)
+  end
+
   test "setup expiry waits for a provisional then CANCELs once and awaits INVITE 487" do
     {ua, call, peer, invite} = dial(setup_timeout: 150)
     assert_receive {:sipper_call, ^call, {:ending, :setup_timeout}}, 1_000

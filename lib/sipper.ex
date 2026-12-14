@@ -79,6 +79,23 @@ defmodule Sipper do
     Account.call(ua, uri, opts)
   end
 
+  @doc "Supplies an application answer on the account pinned by the call."
+  @spec answer(Call.t(), reference(), term()) :: Sipper.CallFlow.answer_result()
+  def answer(%Call{account: ua} = call, exchange, body), do: answer(ua, call, exchange, body)
+
+  @doc "Requests rejection without replacing a mandatory answer."
+  @spec reject(Call.t(), reference(), term()) :: {:error, Error.t()}
+  def reject(%Call{account: ua} = call, exchange, reason), do: reject(ua, call, exchange, reason)
+
+  @doc "Requests termination when the application cannot use its media."
+  @spec media_failed(Call.t()) :: :ok | {:error, Error.t()}
+  def media_failed(%Call{account: ua} = call),
+    do: Sipper.CallFlow.command(ua, call, :media_failed)
+
+  @doc "Requests termination on the account pinned by the call."
+  @spec hangup(Call.t()) :: :ok | {:error, Error.t()}
+  def hangup(%Call{account: ua} = call), do: hangup(ua, call)
+
   @doc "Resolves a pending application offer by supplying the ACK answer."
   @spec answer(ua(), Call.t(), reference(), term()) ::
           Sipper.CallFlow.answer_result()
@@ -118,7 +135,8 @@ defmodule Sipper do
   def refresh(ua, binding), do: Account.refresh(ua, binding)
 
   @doc "Monitors the exact account process."
-  @spec monitor(ua()) :: reference() | nil
+  @spec monitor(ua() | Call.t() | Probe.t()) :: reference() | nil
+  def monitor(%Call{account: pid}), do: Process.monitor(pid)
   def monitor(ua), do: Account.monitor(ua)
 
   @doc """

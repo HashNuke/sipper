@@ -157,6 +157,37 @@ defmodule Sipper.Integration.AsteriskManagedTest do
     assert_receive {:sipper_options, ^probe, {:ok, 200}}, 3_000
   end
 
+  for {ext, cleanup} <- [{"600", :bye}, {"601", :cancelled}] do
+    @ext ext
+    @cleanup cleanup
+    test "managed #{@ext} releases signaling after application media failure" do
+      env = env()
+      {:ok, ua} = Sipper.start_link(account: account(env))
+      {:ok, call} = Sipper.call(ua, target(env, @ext), offer: pcmu_offer(1, 40_000))
+
+      if @cleanup == :bye do
+        assert_receive {:sipper_call, ^call, {:connected, _}}, 5000
+      else
+        assert_receive {:sipper_call, ^call, {:progress, _, 180}}, 5000
+      end
+
+      assert :ok = Sipper.media_failed(call)
+      assert_receive {:sipper_call, ^call, {:ending, :media_failed}}, 1000
+      assert_receive {:sipper_call, ^call, {:ended, :media_failed, cleanup}}, 5000
+
+      case @cleanup do
+        :bye ->
+          assert {:bye, :confirmed, _} = cleanup
+          :ok = Sipper.TestInviteTimers.expire_accepted(ua)
+
+        :cancelled ->
+          assert cleanup == :cancelled
+      end
+
+      assert :ok = Sipper.close(ua)
+    end
+  end
+
   test "managed INVITE 600 establishes and a re-INVITE commits" do
     env = env()
     {:ok, ua} = Sipper.start_link(account: account(env))

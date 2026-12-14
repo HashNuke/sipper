@@ -30,8 +30,29 @@ defmodule Sipper.Laws.CallCancellationTest do
   end
 
   # Cause is opaque to this decision. Production supplies :setup_timeout,
-  # :ring_timeout, :local or :owner_down. Prove preservation for any term.
+  # :ring_timeout, :local, :media_failed, :closing or :owner_down. Prove preservation for any term.
   laws "managed INVITE termination (RFC 3261 sections 9.1 and 13.2.2.4)" do
+    law(media_before_confirmation(cause),
+      ensures: CallCancellation.termination(:calling, cause) == {:cancel, cause},
+      proof: ~LEAN"""
+      simp [«media_before_confirmation:ensures/1», Elixir.Sipper.CallCancellation.«termination/2»]
+      """
+    )
+
+    law(media_after_confirmation(cause),
+      ensures: CallCancellation.termination(:confirmed, cause) == {:bye, cause},
+      proof: ~LEAN"""
+      simp [«media_after_confirmation:ensures/1», Elixir.Sipper.CallCancellation.«termination/2»]
+      """
+    )
+
+    law(keep_first_cause(cause),
+      ensures: CallCancellation.termination(:ending, cause) == :keep,
+      proof: ~LEAN"""
+      simp [«keep_first_cause:ensures/1», Elixir.Sipper.CallCancellation.«termination/2»]
+      """
+    )
+
     law(no_early_cancel(cause),
       ensures: CallCancellation.step(:calling, :stop, cause) == {:wait, cause},
       proof: ~LEAN"""

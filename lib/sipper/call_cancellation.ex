@@ -1,7 +1,7 @@
 defmodule Sipper.CallCancellation do
   @moduledoc false
 
-  @type cause :: :setup_timeout | :ring_timeout | :local | :owner_down | :closing
+  @type cause :: :setup_timeout | :ring_timeout | :local | :media_failed | :owner_down | :closing
   @type phase :: :calling | :proceeding | :cancelling
   @type event :: :stop | :success | :terminated | :refused
   @type action :: :wait | :cancel | :ack_bye | :cancelled | :final_acked
@@ -18,6 +18,15 @@ defmodule Sipper.CallCancellation do
   def loss(:owner, :confirmed), do: :bye
   def loss(:owner, :ending), do: :keep
   def loss(:owner, :ended), do: :keep
+
+  # RFC 3261 §§9.1 and 15.1.1. Termination intent is latched once.
+  @type intent :: :local | :media_failed
+  @spec termination(Sipper.CallFlow.phase(), intent()) ::
+          {:cancel | :decline | :bye, intent()} | :keep
+  def termination(:calling, cause), do: {:cancel, cause}
+  def termination(:answering, cause), do: {:decline, cause}
+  def termination(:confirmed, cause), do: {:bye, cause}
+  def termination(_, _), do: :keep
 
   # RFC 3261 §§9.1, 13.2.2.4. Only INVITE responses enter this reducer.
   # A final response to CANCEL never resolves the INVITE transaction.
