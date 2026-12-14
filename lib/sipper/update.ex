@@ -23,6 +23,15 @@ defmodule Sipper.Update do
 
   # RFC 3311 §5.1 and RFC 6337 §4.3. An early offer waits for
   # completion of the reliable exchange and all corresponding PRACKs.
+  # A private PRACK must never inherit the final or replacement route.
+  @spec refresh_prack?(boolean(), boolean()) :: boolean()
+  def refresh_prack?(true, _), do: false
+  def refresh_prack?(_, same), do: same
+
+  @spec uncertain?(boolean(), boolean(), boolean()) :: boolean()
+  def uncertain?(true, false, success), do: success
+  def uncertain?(_, _, _), do: false
+
   @spec lost?(Sipper.Transaction.effect()) :: boolean()
   def lost?({:timeout, _}), do: true
   def lost?({:transport_error, _}), do: true

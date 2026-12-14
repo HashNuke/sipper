@@ -1384,6 +1384,43 @@ defmodule Sipper.Protocol.ManagedByeTest do
     assert {"CANCEL", ""} = wire(c, 500)
   end
 
+  @tag timers: [reliable: :supported, update: true], receipt: true
+  test "an out-of-turn RSeq cannot redirect a pending PRACK after refresh", %{peer: c} do
+    x = early_offer(c, "a")
+    uri = "sip:changed@127.0.0.1:#{c.port}"
+
+    request =
+      peer_update(c, 1)
+      |> Message.put_first("Contact", "<#{uri}>")
+      |> Message.set_body("", "application/sdp")
+
+    request_status(c, request, 200)
+    assert_receive {:sipper_call, _, {:target_changed, "a", 1}}, 500
+    provisional(c, "a", 16)
+    request_status(c, peer_update(c, 2), 500)
+    assert {:ok, :answered} = reply(c, c.r, x, "yes")
+    assert receive_request(c, "PRACK").request_uri == uri
+  end
+
+  @tag timers: [update: true], receipt: true
+  test "a refresh before the ACK decision carries the target generation through selection", %{
+    peer: c
+  } do
+    x = offer(c)
+    uri = "sip:changed@127.0.0.1:#{c.port}"
+
+    request =
+      peer_update(c, 1)
+      |> Message.put_first("Contact", "<#{uri}>")
+      |> Message.set_body("", "application/sdp")
+
+    request_status(c, request, 200)
+    assert_receive {:sipper_call, _, {:target_changed, "a", 1}}, 500
+    assert {:ok, :connected} = reply(c, c.r, x, "yes")
+    assert receive_request(c, "ACK").request_uri == uri
+    assert :sys.get_state(c.call.flow).target_generation == 1
+  end
+
   for method <- ["ACK", "PRACK"] do
     @tag timers: [reliable: :supported, update: true], endpoint_order: true, method: method
     test "an accepted refresh reroutes a queued #{method} answer", %{peer: c, method: method} do
@@ -1408,6 +1445,8 @@ defmodule Sipper.Protocol.ManagedByeTest do
       assert_receive {:out, {:ok, _}}, 500
       req = receive_request(c, method)
       assert req.request_uri == uri
+
+      assert_receive {:sipper_call, _, {:target_changed, "a", 1}}, 500
 
       if method == "ACK" do
         :ok = Sipper.hangup(c.call)

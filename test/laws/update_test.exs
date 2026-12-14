@@ -3,6 +3,28 @@ defmodule Sipper.Laws.UpdateTest do
   use Lynx.Case
 
   laws "UPDATE admission and exclusion" do
+    law(private_prack_keeps_route(same),
+      ensures: Sipper.Update.refresh_prack?(true, same) == false,
+      proof: ~LEAN"""
+      simp [«private_prack_keeps_route:ensures/1», Elixir.Sipper.Update.«refresh_prack?/2»]
+      """
+    )
+
+    law(old_prack_keeps_route(final),
+      ensures: Sipper.Update.refresh_prack?(final, false) == false,
+      proof: ~LEAN"""
+      simp [«old_prack_keeps_route:ensures/1», Elixir.Sipper.Update.«refresh_prack?/2»]
+      split <;> simp
+      """
+    )
+
+    law(missing_update_answer(status),
+      ensures: Sipper.Update.uncertain?(true, false, status) == status,
+      proof: ~LEAN"""
+      simp [«missing_update_answer:ensures/1», Elixir.Sipper.Update.«uncertain?/3»]
+      """
+    )
+
     law(early_deadline(limit, deadline),
       requires: is_integer(limit) and is_integer(deadline),
       ensures: Sipper.Endpoint.retry_cutoff(deadline, limit) <= limit,

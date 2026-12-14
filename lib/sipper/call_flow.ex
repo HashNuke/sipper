@@ -808,6 +808,10 @@ defmodule Sipper.CallFlow do
         {:reply, {:ok, :declined}, release_losers(state)}
 
       :candidate ->
+        # The endpoint can already have used a queued refresh. Apply its
+        # event in mailbox order against the last target seen by this flow.
+        dialog = selected_target(state, dialog)
+
         state = %{
           state
           | dialog: dialog,
@@ -822,6 +826,14 @@ defmodule Sipper.CallFlow do
           |> emit({:connected, Message.to_tag(answer.response)})
 
         {:reply, {:ok, :connected}, release_losers(state)}
+    end
+  end
+
+  @spec selected_target(t(), Dialog.t()) :: Dialog.t()
+  defp selected_target(state, dialog) do
+    case state.early[dialog.remote_tag] do
+      %{route: {:known, previous}} -> %{dialog | remote_target: previous.remote_target}
+      _ -> dialog
     end
   end
 
@@ -1194,7 +1206,8 @@ defmodule Sipper.CallFlow do
     {:noreply, emit(state, {:change, leg, Sipper.Exchange.new(), {:failed, error}})}
   end
 
-  def handle_info({:refresh_target, request, _}, %{phase: :calling} = state) do
+  def handle_info({:refresh_target, request, _}, %{phase: phase} = state)
+      when phase in [:calling, :answering] do
     leg = Message.from_tag(request)
 
     case state.early[leg] do
@@ -1383,6 +1396,8 @@ defmodule Sipper.CallFlow do
         answer_timeout: Keyword.get(state.opts, :answer_timeout, @answer_timeout),
         route_service: state.opts[:route_service],
         retry_window: state.opts[:retry_window],
+        ring_timeout: state.deadlines.ring_timeout,
+        reliable_policy: state.reliable,
         managed_dialog: true,
         headers: reliable_headers(state) ++ timer_headers(state)
       ] ++ extra ++ invite_identity(state)
@@ -2772,7 +2787,7 @@ defmodule Sipper.CallFlow do
 
   defp maybe_start_ring(state, received) do
     deadline = received + state.deadlines.ring_timeout
-    # Only the flow knows which reliable 180 survived RSeq admission.
+    # Receipt and owner delivery share the earliest admitted cutoff.
     if window = state.opts[:retry_window] do
       limit = Endpoint.retry_cutoff(:atomics.get(window, 1), deadline)
       :ok = :atomics.put(window, 1, limit)
@@ -2814,6 +2829,9 @@ defmodule Sipper.CallFlow do
           state
         else
           deadline = answer_deadline(state, received, :candidate)
+          early = state.early[leg] || %{exchange: exchange}
+          final_dialog = Dialog.from_response(state.invite, response)
+          state = put_in(state.early[leg], Map.put(early, :route, {:known, final_dialog}))
           event = {:offer, leg, exchange, :ack, offer, deadline}
 
           monitor = state.monitors.responder || Process.monitor(state.opts[:responder])

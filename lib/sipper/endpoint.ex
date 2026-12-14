@@ -1742,10 +1742,22 @@ defmodule Sipper.Endpoint do
     end
   end
 
+  @spec prack_route(t(), keyword()) :: Dialog.t() | nil
+  defp prack_route(state, opts) do
+    with %Dialog{} = dialog <- opts[:prack_dialog],
+         id = {dialog.call_id, dialog.local_tag, dialog.remote_tag},
+         %{generation: generation, final: final} <- state.managed_dialogs[id],
+         true <- Sipper.Update.refresh_prack?(final, generation == opts[:invite_generation]) do
+      dialog
+    else
+      _ -> nil
+    end
+  end
+
   @spec route_change(t(), Message.t(), keyword(), pid()) ::
           {:ok, Message.t(), keyword()} | {:error, atom()}
   defp route_change(state, message, opts, pid) do
-    original = opts[:reinvite] || opts[:update_dialog] || opts[:prack_dialog]
+    original = opts[:reinvite] || opts[:update_dialog] || prack_route(state, opts)
 
     case current_target(state, original, pid) do
       ^original ->
@@ -2141,6 +2153,8 @@ defmodule Sipper.Endpoint do
       managed_invite?: Keyword.get(opts, :managed_invite, false),
       answer_timeout: opts[:answer_timeout],
       retry_window: opts[:retry_window],
+      ring_timeout: opts[:ring_timeout],
+      reliable_policy: opts[:reliable_policy],
       reinvite: opts[:reinvite],
       early_generation: opts[:early_generation],
       tls_route: opts[:tls_route],
@@ -2881,6 +2895,8 @@ defmodule Sipper.Endpoint do
     mark_answer_due(next, request, response)
   end
 
+  defp track_offer(%{prack: :due} = binding, _, _), do: binding
+
   defp track_offer(binding, request, response) do
     n = Sipper.OfferAnswer.rseq(response)
 
@@ -2936,7 +2952,9 @@ defmodule Sipper.Endpoint do
         state.managed_dialogs[id] ||
           new_binding(record, match?(%URI{scheme: "sips"}, URI.parse(record.request.request_uri)))
 
-      put_in(state.managed_dialogs[id], track_offer(binding, record.request, response))
+      next = track_offer(binding, record.request, response)
+      note_ringing(record, response, binding.rseq != next.rseq)
+      put_in(state.managed_dialogs[id], next)
     else
       state
     end
@@ -2954,6 +2972,28 @@ defmodule Sipper.Endpoint do
   end
 
   defp track_early_dialog(state, _, _, _), do: state
+
+  # A blocked flow cannot shorten an incoming decision timer in time.
+  # Only an admitted 180 can start ringing. Later arrivals cannot extend it.
+  @spec note_ringing(map(), Message.t(), boolean()) :: :ok
+  defp note_ringing(
+         %{retry_window: window, ring_timeout: ms, reliable_policy: policy},
+         %{status: 180} = response,
+         advanced
+       )
+       when not is_nil(window) and is_integer(ms) do
+    mode =
+      Sipper.OfferAnswer.provisional(policy, Sipper.OfferAnswer.rel_option?(response, "Require"))
+
+    if mode == :preview or (mode == :reliable and advanced) do
+      limit = retry_cutoff(:atomics.get(window, 1), System.monotonic_time(:millisecond) + ms)
+      :atomics.put(window, 1, limit)
+    end
+
+    :ok
+  end
+
+  defp note_ringing(_, _, _), do: :ok
 
   @doc false
   @spec retry_cutoff(integer(), integer()) :: integer()
@@ -3696,12 +3736,24 @@ defmodule Sipper.Endpoint do
     id = {Message.call_id(request), Message.from_tag(request), Message.to_tag(request)}
 
     if state.managed_dialogs[id][:flow] == flow and same_generation?(state, record) and
-         Enum.any?(effects, &Sipper.Update.lost?/1),
+         Enum.any?(effects, &update_lost?(request, &1)),
        do: put_in(state.managed_dialogs[id].lost, true),
        else: state
   end
 
   defp retire_update(state, _, _), do: state
+
+  @spec update_lost?(Message.t(), Transaction.effect()) :: boolean()
+  defp update_lost?(request, {:deliver, %{status: status} = response} = effect) do
+    Sipper.Update.lost?(effect) or
+      Sipper.Update.uncertain?(
+        request.body != "",
+        Sipper.OfferAnswer.description(response) != nil,
+        status in 200..299
+      )
+  end
+
+  defp update_lost?(_, effect), do: Sipper.Update.lost?(effect)
 
   @spec apply_client_effects(t(), term(), map(), [Sipper.Transaction.effect()]) :: t()
   defp apply_client_effects(state, key, record, effects) do

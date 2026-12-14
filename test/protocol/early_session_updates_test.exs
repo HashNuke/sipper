@@ -68,6 +68,55 @@ defmodule Sipper.Protocol.EarlySessionUpdatesTest do
     Map.put(ctx, :final, final)
   end
 
+  @tag early: true, receipt: true
+  test "an UPDATE success missing its answer retires the leg before worker delivery", ctx do
+    ready_leg(ctx)
+    {:ok, _} = Sipper.update(ctx.call, "a", offer: "outgoing")
+    req = packet(ctx)
+    :sys.suspend(ctx.call.flow)
+
+    try do
+      fail_update(ctx, req, :missing)
+      wire(ctx, incoming(ctx, 1, :none))
+      assert %{status: 481} = packet(ctx)
+    after
+      :sys.resume(ctx.call.flow)
+    end
+  end
+
+  @tag early: true, receipt: true, extra: [ring_timeout: 460, answer_timeout: 1650]
+  test "first ringing bounds a subsequent UPDATE while the worker is suspended", ctx do
+    ready_leg(ctx)
+
+    ringing =
+      Message.response(ctx.inv, 180, "Ringing", [{"Contact", "<#{ctx.target}>"}])
+      |> Message.put_first("To", Message.get(ctx.inv, "To") <> ";tag=a")
+
+    :sys.suspend(ctx.call.flow)
+
+    try do
+      start = System.monotonic_time(:millisecond)
+      wire(ctx, ringing)
+      wire(ctx, incoming(ctx, 1, "peer"))
+      assert %{status: 504} = packet(ctx)
+      assert_in_delta System.monotonic_time(:millisecond) - start, 460, 150
+    after
+      :sys.resume(ctx.call.flow)
+    end
+
+    assert %{method: "CANCEL"} = cancel = packet(ctx)
+    wire(ctx, Message.response(cancel, 200, "OK"))
+
+    wire(
+      ctx,
+      Message.response(ctx.inv, 487, "Terminated")
+      |> Message.put_first("To", Message.get(ctx.inv, "To") <> ";tag=a")
+    )
+
+    assert %{method: "ACK"} = packet(ctx)
+    assert_receive {:sipper_call, _, {:ended, :ring_timeout, :cancelled}}, 500
+  end
+
   for status <- [408, 481, :timeout] do
     @tag early: true, endpoint_order: true, failure: status
     test "a refresh after #{status} cannot race a stalled worker", ctx do
