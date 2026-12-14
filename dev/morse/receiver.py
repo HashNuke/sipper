@@ -82,9 +82,12 @@ def run(directory):
     account.create(config)
     try:
         pump(endpoint, lambda: account.getInfo().regIsActive, 8)
-        with subprocess.Popen(["mix", "run", "send.exs", str(directory)]) as caller:
+        managed = os.environ.get("SIPPER_AUDIO_MODE") == "managed-audio"
+        script = "managed.exs" if managed else "send.exs"
+        with subprocess.Popen(["mix", "run", script, str(directory)],
+                              cwd="managed" if managed else ".") as caller:
             try:
-                pump(endpoint, lambda: caller.poll() is not None, 75)
+                pump(endpoint, lambda: caller.poll() is not None, 90)
                 if caller.returncode:
                     raise RuntimeError("Sipper caller failed")
                 pump(endpoint, lambda: account.call and account.call.finished, 5)
