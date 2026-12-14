@@ -33,6 +33,7 @@ defmodule Sipper.Account do
   }
 
   @type transport :: :udp | :tcp | :tls
+  @typep tracked_invitation :: :replay | {pid(), Invitation.t(), Invitation.reason() | nil}
   @typep endpoints :: %{(transport() | {:edge, pos_integer()}) => pid()}
 
   # API-000 default: bind UDP to loopback port 0. Every direct and resolved
@@ -64,10 +65,11 @@ defmodule Sipper.Account do
             refer_owner: pid() | nil,
             refer_monitor: reference() | nil,
             refer_channel: reference(),
-            trunk_channel: reference() | nil,
+            trunk_channel: :atomics.atomics_ref() | nil,
             trunk_wait: boolean(),
+            listener_request: {reference(), GenServer.from()} | nil,
             invitations: %{
-              reference() => :replay | {pid(), Invitation.t(), Invitation.reason() | nil}
+              reference() => tracked_invitation()
             },
             incoming: %{reference() => IncomingRefer.t()},
             retired_failures: [reference()],
@@ -461,6 +463,7 @@ defmodule Sipper.Account do
            trunk_channel: nil,
            invitations: %{},
            trunk_wait: false,
+           listener_request: nil,
            refer_channel: make_ref()
          },
          credentials: credentials,
@@ -903,7 +906,7 @@ defmodule Sipper.Account do
   def handle_call({:listen, _, _, _}, {caller, _}, state) when caller != state.admin,
     do: {:reply, {:error, Error.new(:not_owner, :admit)}, state}
 
-  def handle_call({:listen, dispatcher, peer, opts}, _, state) do
+  def handle_call({:listen, dispatcher, peer, opts}, from, state) do
     cond do
       state.closing != false ->
         {:reply, {:error, Error.new(:closing, :admit)}, state}
@@ -917,10 +920,12 @@ defmodule Sipper.Account do
       true ->
         channel = :atomics.new(1, [])
 
-        case GenServer.call(state.endpoint, {:listen, dispatcher, peer, opts, channel}, :infinity) do
-          {:ok, _} = ok -> {:reply, ok, put_in(state.bind.trunk_channel, channel)}
-          error -> {:reply, error, state}
-        end
+        # Keep the account responsive to close while the endpoint is busy.
+        request =
+          :gen_server.send_request(state.endpoint, {:listen, dispatcher, peer, opts, channel})
+
+        bind = %{state.bind | trunk_channel: channel, listener_request: {request, from}}
+        {:noreply, %{state | bind: bind}}
     end
   end
 
@@ -1455,6 +1460,14 @@ defmodule Sipper.Account do
 
   @impl true
   @spec handle_info(term(), t()) :: {:noreply, t()} | {:stop, :normal, t()}
+  def handle_info(
+        {:DOWN, request, :process, _, _} = message,
+        %{bind: %{listener_request: {request, from}}} = state
+      ) do
+    {:error, _} = :gen_server.check_response(message, request)
+    reject_listener(state, from, {:error, Error.new(:admission_unknown, :admit)})
+  end
+
   def handle_info({:withdraw_attempt, %Attempt{} = a}, state) do
     case state.calls[a.ref] do
       %{attempt: ^a, ended_delivered?: false} = record ->
@@ -1483,7 +1496,7 @@ defmodule Sipper.Account do
       )
       when is_reference(channel) do
     send(owner, event)
-    {:noreply, put_in(state.bind.invitations[i.ref], :replay)}
+    {:noreply, put_in(state.bind.invitations[Invitation.correlation(i)], :replay)}
   end
 
   def handle_info({:trunk_retired, channel, ref}, %{bind: %{trunk_channel: channel}} = state)
@@ -1825,7 +1838,29 @@ defmodule Sipper.Account do
     end
   end
 
+  def handle_info(message, %{bind: %{listener_request: {request, from}}} = state) do
+    case :gen_server.check_response(message, request) do
+      {:reply, {:ok, _} = ok} ->
+        GenServer.reply(from, ok)
+        {:noreply, put_in(state.bind.listener_request, nil)}
+
+      {:reply, {:error, _} = error} ->
+        reject_listener(state, from, error)
+
+      :no_reply ->
+        {:noreply, state}
+    end
+  end
+
   def handle_info(_message, state), do: {:noreply, state}
+
+  @spec reject_listener(t(), GenServer.from(), {:error, Error.t()}) :: {:noreply, t()}
+  defp reject_listener(state, from, error) do
+    GenServer.reply(from, error)
+    if state.closing, do: send(self(), :check_drain)
+    bind = %{state.bind | trunk_channel: nil, listener_request: nil, trunk_wait: false}
+    {:noreply, %{state | bind: bind}}
+  end
 
   # RFC 6026 §8.4. The flow retires only after Timer M and every
   # outstanding fork BYE. A visible end does not release its reference.
@@ -1847,7 +1882,7 @@ defmodule Sipper.Account do
 
   @spec track_invitation(t(), pid(), Invitation.message()) :: t()
   defp track_invitation(state, _, {:sipper_invitation, i, {:ended, _, outcome}}) do
-    state = update_in(state.bind.invitations, &Map.delete(&1, i.ref))
+    state = update_in(state.bind.invitations, &Map.delete(&1, Invitation.correlation(i)))
 
     if state.closing && outcome == :unconfirmed,
       do: update_in(state.closing.failed, &[i.ref | &1]),
@@ -1855,12 +1890,12 @@ defmodule Sipper.Account do
   end
 
   defp track_invitation(state, owner, {:sipper_invitation, i, {:ending, reason}}),
-    do: put_in(state.bind.invitations[i.ref], {owner, i, reason})
+    do: put_in(state.bind.invitations[Invitation.correlation(i)], {owner, i, reason})
 
   defp track_invitation(state, owner, {_, i, _}),
-    do: put_in(state.bind.invitations[i.ref], {owner, i, nil})
+    do: put_in(state.bind.invitations[Invitation.correlation(i)], {owner, i, nil})
 
-  @spec force_invitation(:replay | {pid(), Invitation.t(), Invitation.reason() | nil}) :: :ok
+  @spec force_invitation(tracked_invitation()) :: :ok
   defp force_invitation(:replay), do: :ok
 
   defp force_invitation({owner, i, reason}) do

@@ -797,6 +797,24 @@ defmodule Sipper.Protocol.TrunkTest do
     end
   end
 
+  @tag :default
+  test "a blocked listener installation cannot hold the account past drain", c do
+    :sys.suspend(c.ep)
+    down = Sipper.monitor(c.ua)
+
+    try do
+      _install = :gen_server.send_request(c.ua, {:listen, self(), {@ip, c.p}, []})
+      close = :gen_server.send_request(c.ua, {:close, System.monotonic_time(:millisecond) + 100})
+
+      assert {:reply, {:error, %Error{kind: :drain_incomplete}}} =
+               :gen_server.receive_response(close, 600)
+
+      assert_receive {:DOWN, ^down, :process, _, :normal}, 500
+    after
+      if Process.alive?(c.ep), do: :sys.resume(c.ep)
+    end
+  end
+
   @spec admission(map(), Message.t()) :: Sipper.Invitation.t()
   defp admission(c, req) do
     wire(c, req)

@@ -62,8 +62,14 @@ defmodule Sipper do
   @doc """
   Enable incoming INVITEs from one pinned loopback UDP peer.
   Only the account administrator may install a dispatcher. The result
-  is the existing UDP port. The pending limit defaults to 16 and the
-  monotonic decision timeout to 15,000 ms.
+  is the existing UDP port. Set `:pending_limit` to 1..128 (default 16)
+  and `:decision_timeout` to 1..30_000 ms (default 15_000).
+
+  The dispatcher receives `{:sipper_incoming, invitation, admission}`.
+  The current owner receives `{:sipper_invitation, invitation, event}`.
+  Monitor the account before listening. If it goes down before an
+  `:ended` event, cleanup is unconfirmed. An `:admission_unknown` error
+  means installation may still succeed.
   """
   @spec listen(pid(), pid(), Invitation.peer(), keyword()) ::
           {:ok, 1..65_535} | {:error, Error.t()}
@@ -98,7 +104,7 @@ defmodule Sipper do
   @spec correlation(Invitation.t() | Attempt.t() | Call.t()) :: reference()
   def correlation(%Attempt{ref: ref}), do: ref
   def correlation(%Call{ref: ref}), do: ref
-  def correlation(%Invitation{ref: ref}), do: ref
+  def correlation(%Invitation{} = invitation), do: Invitation.correlation(invitation)
 
   @doc "Send ringing without extending the decision deadline."
   @spec ring(Invitation.t()) :: Invitation.result()
@@ -251,7 +257,7 @@ defmodule Sipper do
   @doc "Monitors the exact account process."
   @spec monitor(Invitation.t() | ua() | Call.t() | Probe.t() | Binding.t() | Sipper.Transfer.t()) ::
           reference() | nil
-  def monitor(%Invitation{account: pid}), do: Process.monitor(pid)
+  def monitor(%Invitation{} = invitation), do: Process.monitor(Invitation.account(invitation))
   def monitor(%Sipper.Transfer{account: pid}), do: Process.monitor(pid)
   def monitor(%Binding{account: pid}), do: Process.monitor(pid)
   def monitor(%Call{account: pid}), do: Process.monitor(pid)

@@ -57,10 +57,16 @@ defmodule Sipper.Endpoint do
            },
            answer: {URI.t(), resolution()} | nil
          }
-  @opaque t :: %__MODULE__{
-            managed_dialogs: %{optional(dialog_id()) => managed_dialog()},
-            routing: routing()
-          }
+  @opaque t :: state()
+  # Shared only with the endpoint's synchronous trunk handlers.
+  @typedoc false
+  @type state :: %__MODULE__{
+          servers: map(),
+          t1: pos_integer(),
+          t2: pos_integer(),
+          managed_dialogs: %{optional(dialog_id()) => managed_dialog()},
+          routing: routing()
+        }
 
   defstruct transport: :udp,
             routing: %{

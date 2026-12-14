@@ -8,84 +8,92 @@ defmodule Sipper.TrunkDialog do
           until: integer(),
           interval: pos_integer(),
           acked: boolean(),
+          remote_closed?: boolean(),
           ending: Invitation.reason() | nil,
           bye: reference() | nil
         }
 
-  @spec accept(Endpoint.t(), Trunk.entry(), binary()) :: {Invitation.result(), Endpoint.t()}
-  def accept(state, e, body) do
-    {result, state} = Endpoint.trunk_response(state, e.key, 200, body)
+  @spec accept(Endpoint.state(), Trunk.entry(), binary()) ::
+          {Invitation.result(), Endpoint.state()}
+  def accept(state, entry, body) do
+    {result, state} = Endpoint.trunk_response(state, entry.key, 200, body)
 
     case result do
       :ok ->
-        Process.cancel_timer(e.timer)
-        r = state.servers[e.key]
-        {n, _} = Message.cseq(r.request)
+        Process.cancel_timer(entry.timer)
+        record = state.servers[entry.key]
+        {n, _} = Message.cseq(record.request)
 
         dialog = %Dialog{
-          call_id: Message.call_id(r.request),
-          local_tag: r.to_tag,
-          remote_tag: Message.from_tag(r.request),
-          local_uri: Address.uri_string(Address.parse(Message.get(r.request, "To"))),
-          remote_uri: Address.uri_string(Address.parse(Message.get(r.request, "From"))),
-          remote_target: Dialog.remote_target(r.request),
+          call_id: Message.call_id(record.request),
+          local_tag: record.to_tag,
+          remote_tag: Message.from_tag(record.request),
+          local_uri: Address.uri_string(Address.parse(Message.get(record.request, "To"))),
+          remote_uri: Address.uri_string(Address.parse(Message.get(record.request, "From"))),
+          remote_target: Dialog.remote_target(record.request),
           invite_cseq: n,
           state: :confirmed
         }
 
         life = %{
           dialog: dialog,
-          final: r.tx.last_response,
+          final: record.tx.last_response,
           until: now() + 64 * state.t1,
           interval: state.t1,
           acked: false,
+          remote_closed?: false,
           ending: nil,
           bye: nil
         }
 
-        e = %{
-          e
-          | phase: Trunk.transition(e.phase, :accept),
+        entry = %{
+          entry
+          | phase: Trunk.transition(entry.phase, :accept),
             life: life,
             dialog_id: {dialog.call_id, dialog.local_tag, dialog.remote_tag}
         }
 
-        emit(state, e, :accepted)
-        state = put_in(state.servers[e.key].phase, :accepted)
-        {:ok, schedule(state, e)}
+        emit(state, entry, :accepted)
+        state = put_in(state.servers[entry.key].phase, :accepted)
+        {:ok, schedule(state, entry)}
 
       {:error, %Error{kind: :limit}} ->
         {result, state}
 
       {:error, error} ->
-        Process.cancel_timer(e.timer)
-        {result, finish(state, e, {:failed, error}, :unconfirmed)}
+        Process.cancel_timer(entry.timer)
+        {result, finish(state, entry, {:failed, error}, :unconfirmed)}
     end
   end
 
-  @spec schedule(Endpoint.t(), Trunk.entry()) :: Endpoint.t()
-  defp schedule(state, e) do
-    at = min(now() + e.life.interval, e.life.until)
-    timer = :erlang.start_timer(at, self(), {:invitation, e.handle.ref}, abs: true)
-    store(state, %{e | timer: timer})
+  @spec schedule(Endpoint.state(), Trunk.entry()) :: Endpoint.state()
+  defp schedule(state, entry) do
+    at = min(now() + entry.life.interval, entry.life.until)
+
+    timer =
+      :erlang.start_timer(at, self(), {:invitation, Invitation.correlation(entry.handle)},
+        abs: true
+      )
+
+    store(state, %{entry | timer: timer})
   end
 
   # RFC 3261 §13.3.1.4. The UAS, independently of transaction Timer L,
   # retransmits the same response until ACK or the absolute 64*T1 cutoff.
-  @spec tick(Endpoint.t(), Trunk.entry()) :: Endpoint.t()
+  @spec tick(Endpoint.state(), Trunk.entry()) :: Endpoint.state()
   def tick(state, %{life: %{acked: true}}), do: state
   def tick(state, %{life: %{bye: ref}}) when is_reference(ref), do: state
 
-  def tick(state, e) do
-    if now() >= e.life.until do
-      settle_ack(state, e, false)
+  def tick(state, entry) do
+    if now() >= entry.life.until do
+      settle_ack(state, entry, false)
     else
-      Endpoint.repeat_trunk(state, e.life.final)
-      schedule(state, put_in(e.life.interval, min(2 * e.life.interval, state.t2)))
+      Endpoint.repeat_trunk(state, entry.life.final)
+      schedule(state, put_in(entry.life.interval, min(2 * entry.life.interval, state.t2)))
     end
   end
 
-  @spec reserved?(Endpoint.t(), Message.t()) :: boolean()
+  @spec reserved?(Endpoint.state(), Message.t()) :: boolean()
   def reserved?(_, %{method: "ACK"}), do: true
 
   def reserved?(state, %{method: "BYE"} = req) do
@@ -102,109 +110,115 @@ defmodule Sipper.TrunkDialog do
 
   def reserved?(_, _), do: false
 
-  @spec match_entry(Endpoint.t(), Message.t()) :: Trunk.entry() | nil
+  @spec match_entry(Endpoint.state(), Message.t()) :: Trunk.entry() | nil
   def match_entry(%{routing: %{trunk: nil}}, _), do: nil
 
   def match_entry(state, req) do
     id = {Message.call_id(req), Message.to_tag(req), Message.from_tag(req)}
 
     Enum.find_value(state.routing.trunk.entries, fn
-      {_, %{dialog_id: ^id, phase: :ended} = e} -> if req.method == "ACK", do: e
-      {_, %{dialog_id: ^id} = e} -> e
+      {_, %{dialog_id: ^id, phase: :replay} = entry} -> if req.method == "ACK", do: entry
+      {_, %{dialog_id: ^id, life: %{remote_closed?: true}}} -> nil
+      {_, %{dialog_id: ^id} = entry} -> entry
       _ -> nil
     end)
   end
 
-  @spec ack(Endpoint.t(), Message.t(), Trunk.entry()) :: Endpoint.t()
+  @spec ack(Endpoint.state(), Message.t(), Trunk.entry()) :: Endpoint.state()
   def ack(state, _, %{phase: :pending}), do: state
 
-  def ack(state, req, e) do
+  def ack(state, req, entry) do
     cond do
-      e.life.acked or e.life.bye != nil ->
+      entry.life.acked or entry.life.bye != nil ->
         state
 
-      Endpoint.remote_sequence(req) != {:ok, e.life.dialog.invite_cseq} ->
+      Endpoint.remote_sequence(req) != {:ok, entry.life.dialog.invite_cseq} ->
         state
 
-      now() >= e.life.until ->
-        settle_ack(state, e, false)
+      now() >= entry.life.until ->
+        settle_ack(state, entry, false)
 
       true ->
-        settle_ack(state, e, true)
+        settle_ack(state, entry, true)
     end
   end
 
-  @spec settle_ack(Endpoint.t(), Trunk.entry(), boolean()) :: Endpoint.t()
-  defp settle_ack(state, %{phase: :ended} = e, _) do
-    Process.cancel_timer(e.timer)
-    send(e.handle.account, {:trunk_retired, state.routing.trunk.channel, e.handle.ref})
-    update_in(state.routing.trunk.entries, &Map.delete(&1, e.handle.ref))
+  @spec settle_ack(Endpoint.state(), Trunk.entry(), boolean()) :: Endpoint.state()
+  defp settle_ack(state, %{phase: :replay} = entry, _) do
+    Process.cancel_timer(entry.timer)
+
+    send(
+      Invitation.account(entry.handle),
+      {:trunk_retired, state.routing.trunk.channel, Invitation.correlation(entry.handle)}
+    )
+
+    update_in(state.routing.trunk.entries, &Map.delete(&1, Invitation.correlation(entry.handle)))
   end
 
-  defp settle_ack(state, e, acked) do
-    Process.cancel_timer(e.timer)
-    e = put_in(e.life.acked, acked)
+  defp settle_ack(state, entry, acked) do
+    Process.cancel_timer(entry.timer)
+    entry = put_in(entry.life.acked, acked)
 
-    e =
+    entry =
       cond do
-        :atomics.get(state.routing.trunk.channel, 1) != 0 -> ending(state, e, :closing)
-        not Process.alive?(e.owner) -> ending(state, e, :owner_down)
-        not acked -> ending(state, e, :ack_timeout)
-        true -> e
+        :atomics.get(state.routing.trunk.channel, 1) != 0 -> ending(state, entry, :closing)
+        not Process.alive?(entry.owner) -> ending(state, entry, :owner_down)
+        not acked -> ending(state, entry, :ack_timeout)
+        true -> entry
       end
 
-    case Trunk.after_ack(e.life.ending != nil, acked) do
+    case Trunk.after_ack(entry.life.ending != nil, acked) do
       :connect ->
-        emit(state, e, :connected)
-        store(state, e)
+        emit(state, entry, :connected)
+        store(state, entry)
 
       :bye ->
-        send_bye(state, e)
+        send_bye(state, entry)
     end
   end
 
-  @spec stop(Endpoint.t(), Trunk.entry(), Invitation.reason()) :: Endpoint.t()
-  def stop(state, e, reason) do
-    e = ending(state, e, reason)
+  @spec stop(Endpoint.state(), Trunk.entry(), Invitation.reason()) :: Endpoint.state()
+  def stop(state, entry, reason) do
+    entry = ending(state, entry, reason)
 
     cond do
-      e.life.bye != nil -> state
-      e.life.acked -> send_bye(state, e)
-      true -> store(state, e)
+      entry.life.bye != nil -> state
+      entry.life.acked -> send_bye(state, entry)
+      true -> store(state, entry)
     end
   end
 
   # RFC 3261 §§12.2.1, 15.1.1. BYE may only follow ACK or timeout.
-  @spec send_bye(Endpoint.t(), Trunk.entry()) :: Endpoint.t()
-  defp send_bye(state, e) do
-    msg = Dialog.request(e.life.dialog, "BYE")
+  @spec send_bye(Endpoint.state(), Trunk.entry()) :: Endpoint.state()
+  defp send_bye(state, entry) do
+    msg = Dialog.request(entry.life.dialog, "BYE")
 
     case Endpoint.trunk_bye(state, msg) do
-      {{:ok, ref}, state} -> store(state, put_in(e.life.bye, ref))
-      {{:error, _}, state} -> finish(state, e, e.life.ending, :unconfirmed)
+      {{:ok, ref}, state} -> store(state, put_in(entry.life.bye, ref))
+      {{:error, _}, state} -> finish(state, entry, entry.life.ending, :unconfirmed)
     end
   end
 
-  @spec result(Endpoint.t(), reference(), term()) :: Endpoint.t() | nil
+  @spec result(Endpoint.state(), reference(), term()) :: Endpoint.state() | nil
   def result(%{routing: %{trunk: nil}}, _, _), do: nil
 
   def result(state, ref, event) do
-    e =
+    entry =
       Enum.find_value(state.routing.trunk.entries, fn
-        {_, %{life: %{bye: ^ref}} = e} -> e
+        {_, %{life: %{bye: ^ref}} = entry} -> entry
         _ -> nil
       end)
 
-    if e do
+    if entry do
       case event do
         {:response, %{status: status}} when status in 200..299 ->
-          finish(state, e, e.life.ending, :bye_confirmed)
+          finish(state, entry, entry.life.ending, :bye_confirmed)
 
         {:response, %{status: status}} when status >= 300 ->
-          finish(state, e, e.life.ending, :unconfirmed)
+          finish(state, entry, entry.life.ending, :unconfirmed)
 
         {kind, _} when kind in [:transport_error, :timeout] ->
-          finish(state, e, e.life.ending, :unconfirmed)
+          finish(state, entry, entry.life.ending, :unconfirmed)
 
         _ ->
           state
@@ -212,29 +226,33 @@ defmodule Sipper.TrunkDialog do
     end
   end
 
-  @spec remote(Endpoint.t(), term(), Message.t(), Trunk.entry()) :: Endpoint.t()
-  def remote(state, key, req, e) do
-    state = put_in(state.servers[key], Map.put(state.servers[key], :trunk_ref, e.handle.ref))
+  @spec remote(Endpoint.state(), term(), Message.t(), Trunk.entry()) :: Endpoint.state()
+  def remote(state, key, req, entry) do
+    state =
+      put_in(
+        state.servers[key],
+        Map.put(state.servers[key], :trunk_ref, Invitation.correlation(entry.handle))
+      )
 
     if Trunk.dialog_body?(req) do
-      process_request(state, key, req, e)
+      process_request(state, key, req, entry)
     else
       elem(Endpoint.trunk_response(state, key, 415), 1)
     end
   end
 
-  @spec process_request(Endpoint.t(), term(), Message.t(), Trunk.entry()) :: Endpoint.t()
-  defp process_request(state, key, req, e) do
+  @spec process_request(Endpoint.state(), term(), Message.t(), Trunk.entry()) :: Endpoint.state()
+  defp process_request(state, key, req, entry) do
     case Endpoint.remote_sequence(req) do
-      {:ok, n} when n > e.remote_seq and req.method == "OPTIONS" ->
-        Endpoint.trunk_options(store(state, %{e | remote_seq: n}), key, req)
+      {:ok, n} when n > entry.remote_seq and req.method == "OPTIONS" ->
+        Endpoint.trunk_options(store(state, %{entry | remote_seq: n}), key, req)
 
-      {:ok, n} when n > e.remote_seq ->
+      {:ok, n} when n > entry.remote_seq ->
         {result, state} = Endpoint.trunk_response(state, key, 200)
 
         remote_bye(
           state,
-          %{e | remote_seq: n},
+          %{entry | remote_seq: n},
           if(result == :ok, do: :remote_bye, else: :unconfirmed)
         )
 
@@ -246,53 +264,62 @@ defmodule Sipper.TrunkDialog do
     end
   end
 
-  @spec remote_bye(Endpoint.t(), Trunk.entry(), Invitation.outcome()) :: Endpoint.t()
-  defp remote_bye(state, e, outcome) do
+  @spec remote_bye(Endpoint.state(), Trunk.entry(), Invitation.outcome()) :: Endpoint.state()
+  defp remote_bye(state, entry, outcome) do
     case Trunk.remote_end(
-           e.phase,
-           match?(%{bye: ref} when is_reference(ref), e.life),
-           match?(%{acked: true}, e.life)
+           entry.phase,
+           match?(%{bye: ref} when is_reference(ref), entry.life),
+           match?(%{acked: true}, entry.life)
          ) do
       :refuse ->
-        Trunk.early_bye(state, e)
+        Trunk.early_bye(state, entry)
 
       :wait_local ->
-        store(state, %{e | dialog_id: nil})
+        store(state, put_in(entry.life.remote_closed?, true))
 
       :finish ->
-        finish(state, e, :remote, outcome)
+        finish(state, entry, :remote, outcome)
 
       :replay ->
-        Process.demonitor(e.monitor, [:flush])
-        e = ending(state, e, :remote)
-        event = {:sipper_invitation, e.handle, {:ended, e.life.ending, outcome}}
-        send(e.handle.account, {:trunk_replay, state.routing.trunk.channel, e.owner, event})
-        store(state, %{e | phase: :ended, monitor: nil})
+        Process.demonitor(entry.monitor, [:flush])
+        entry = ending(state, entry, :remote)
+        event = {:sipper_invitation, entry.handle, {:ended, entry.life.ending, outcome}}
+
+        send(
+          Invitation.account(entry.handle),
+          {:trunk_replay, state.routing.trunk.channel, entry.owner, event}
+        )
+
+        store(state, %{entry | phase: :replay, monitor: nil})
     end
   end
 
-  @spec ending(Endpoint.t(), Trunk.entry(), Invitation.reason()) :: Trunk.entry()
-  defp ending(_, %{life: %{ending: reason}} = e, _) when not is_nil(reason), do: e
+  @spec ending(Endpoint.state(), Trunk.entry(), Invitation.reason()) :: Trunk.entry()
+  defp ending(_, %{life: %{ending: reason}} = entry, _) when not is_nil(reason), do: entry
 
-  defp ending(state, e, reason) do
-    emit(state, e, {:ending, reason})
-    if e.life, do: put_in(e.life.ending, reason), else: e
+  defp ending(state, entry, reason) do
+    emit(state, entry, {:ending, reason})
+    if entry.life, do: put_in(entry.life.ending, reason), else: entry
   end
 
-  @spec finish(Endpoint.t(), Trunk.entry(), Invitation.reason(), Invitation.outcome()) ::
-          Endpoint.t()
-  defp finish(state, e, reason, outcome) do
-    Process.cancel_timer(e.timer)
-    Process.demonitor(e.monitor, [:flush])
-    e = ending(state, e, reason)
-    emit(state, e, {:ended, if(e.life, do: e.life.ending, else: reason), outcome})
-    update_in(state.routing.trunk.entries, &Map.delete(&1, e.handle.ref))
+  @spec finish(Endpoint.state(), Trunk.entry(), Invitation.reason(), Invitation.outcome()) ::
+          Endpoint.state()
+  defp finish(state, entry, reason, outcome) do
+    Process.cancel_timer(entry.timer)
+    Process.demonitor(entry.monitor, [:flush])
+    entry = ending(state, entry, reason)
+    emit(state, entry, {:ended, if(entry.life, do: entry.life.ending, else: reason), outcome})
+    update_in(state.routing.trunk.entries, &Map.delete(&1, Invitation.correlation(entry.handle)))
   end
 
-  @spec emit(Endpoint.t(), Trunk.entry(), Invitation.event()) :: :ok
-  defp emit(state, e, event), do: Trunk.notify(state, e, {:sipper_invitation, e.handle, event})
-  @spec store(Endpoint.t(), Trunk.entry()) :: Endpoint.t()
-  defp store(state, e), do: put_in(state.routing.trunk.entries[e.handle.ref], e)
+  @spec emit(Endpoint.state(), Trunk.entry(), Invitation.event()) :: :ok
+  defp emit(state, entry, event),
+    do: Trunk.notify(state, entry, {:sipper_invitation, entry.handle, event})
+
+  @spec store(Endpoint.state(), Trunk.entry()) :: Endpoint.state()
+  defp store(state, entry),
+    do: put_in(state.routing.trunk.entries[Invitation.correlation(entry.handle)], entry)
+
   @spec now() :: integer()
   defp now, do: System.monotonic_time(:millisecond)
 end

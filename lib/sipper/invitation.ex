@@ -38,6 +38,19 @@ defmodule Sipper.Invitation do
   @type action :: :ring | :busy | :declined | {:assign, pid()} | {:accept, binary()} | :hangup
 
   @doc false
+  @spec new(pid(), pid()) :: t()
+  def new(account, endpoint),
+    do: %__MODULE__{account: account, endpoint: endpoint, ref: make_ref()}
+
+  @doc false
+  @spec correlation(t()) :: reference()
+  def correlation(%__MODULE__{ref: ref}), do: ref
+
+  @doc false
+  @spec account(t()) :: pid()
+  def account(%__MODULE__{account: account}), do: account
+
+  @doc false
   @spec command(t(), action()) :: result()
   def command(%__MODULE__{account: ua, endpoint: ep} = i, action) do
     if Process.alive?(ua) and Process.alive?(ep) do
