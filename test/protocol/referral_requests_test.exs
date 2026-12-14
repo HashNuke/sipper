@@ -131,6 +131,15 @@ defmodule Sipper.Protocol.ReferralRequestsTest do
 
   for field <- [
         "Contact: <>",
+        "Contact: <sip:a@@example.test>",
+        "Contact: <sip:@example.test>",
+        "Contact: <sip:a:b:c@example.test>",
+        "Contact: <sip:a@example.test;foo=>",
+        "Contact: <sip:a@example.test;transport=tcp;Transport=udp>",
+        "Contact: <sip:a@example.test;ttl=400>",
+        "Contact: <sip:a@example.test?header>",
+        "Contact: <sip:a@example.test?=value>",
+        "Record-Route: <sip:node.test;lr;lr>",
         "Via: SIP/2.0/UDP server.test:notaport",
         "Via: SIP/2.0/UDP server.test;branch=a;branch=b",
         "From: <sip:test@host>;x==foo"
@@ -144,6 +153,9 @@ defmodule Sipper.Protocol.ReferralRequestsTest do
 
   for field <- [
         "Content-Length: 500",
+        "Retry-After: 1800 (busy;duration=5);duration=600",
+        "Retry-After: 0 (busy (here;duration=5));duration=600",
+        "Contact: <sip:a;?b:p@node.test;foo=value?h=>",
         "Via: SIP / 2.0 / UDP  server.test : 5060;branch=a",
         "To: <tel:+14085551212>;tag=t"
       ] do

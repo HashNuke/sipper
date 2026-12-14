@@ -39,7 +39,7 @@ defmodule Sipper.Retry do
   @retry_after ~r"""
   \A[ \t]*([0-9]+)[ \t]*
   (?<comment>\((?:[^()\\]++|\\.|(?&comment))*\))?
-  (?:
+  ((?:
     [ \t]*;[ \t]*
     (?:
       duration[ \t]*=[ \t]*[0-9]+
@@ -47,8 +47,17 @@ defmodule Sipper.Retry do
       (?!duration(?=[ \t;=]|\z))[-a-z0-9.!%*_+\x60'~]+
       (?:[ \t]*=[ \t]*(?:[-a-z0-9.!%*_+\x60'~]+|\[[0-9a-f:.]+\]|"(?:[^"\\]++|\\.)*"))?
     )
-  )*[ \t]*\z
+  )*)[ \t]*\z
   """ix
+
+  @doc false
+  @spec parameters(binary()) :: binary() | nil
+  def parameters(value) do
+    case Regex.run(@retry_after, value, capture: [3]) do
+      [suffix] -> suffix
+      _ -> nil
+    end
+  end
 
   @doc false
   @spec delay_seconds([binary()]) :: pos_integer() | nil

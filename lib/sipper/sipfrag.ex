@@ -64,8 +64,12 @@ defmodule Sipper.Sipfrag do
       params?("content-disposition", Enum.map_join(fields, &(";" <> &1)))
   end
 
-  defp valid?("retry-after", value),
-    do: Sipper.Retry.delay_seconds([value]) != nil and unique_parameters?(value)
+  defp valid?("retry-after", value) do
+    case Sipper.Retry.parameters(value) do
+      nil -> false
+      suffix -> unique_parameters?("0" <> suffix)
+    end
+  end
 
   defp valid?("cseq", value) do
     case Regex.run(~r/\A([0-9]+)[ \t]+[A-Za-z0-9.!%*_+\x60'~-]+\z/, value) do
@@ -121,18 +125,49 @@ defmodule Sipper.Sipfrag do
     end
   end
 
+  # Validate the wire form before URI parsing can collapse repeated keys.
+  # RFC 3261 §§19.1.1 and 25.1 give user, password, parameter and header
+  # components different sets of permitted unescaped delimiters.
+  @token ~S|[a-zA-Z0-9.!%*_+\x60'~-]+|
+  @base ~S|a-zA-Z0-9_.!~*'()%-|
+  @header ~S|\[\]/?:+$|
+  @sip ~r/\Asips?:(?:[&=+$,;?\/#{@base}]+(?::[&=+$,#{@base}]*)?@)?(\[[a-f0-9:.]+\]|[a-z0-9.-]+)(?::([0-9]+))?((?:;[\[\]\/:&+$#{@base}]+(?:=[\[\]\/:&+$#{@base}]+)?)*)((?:\?[#{@header}#{@base}]+=[#{@header}#{@base}]*(?:&[#{@header}#{@base}]+=[#{@header}#{@base}]*)*)?)\z/i
+
   @spec sip_uri?(binary()) :: boolean()
   defp sip_uri?(value) do
-    case Sipper.URI.parse(value) do
-      %Sipper.URI{host: host, port: port} ->
-        Sipper.Credential.strict_host?(host) and (port == nil or port in 1..65_535)
+    case Regex.run(@sip, value) do
+      [_, host, port, suffix, _] ->
+        host?(host) and (port == "" or String.to_integer(port) in 1..65_535) and
+          uri_parameters?(suffix)
 
       _ ->
         false
     end
   end
 
-  @token ~S|[a-zA-Z0-9.!%*_+\x60'~-]+|
+  @spec uri_parameters?(binary()) :: boolean()
+  defp uri_parameters?(suffix) do
+    [_ | fields] = :binary.split(suffix, ";", [:global])
+
+    params =
+      Enum.map(fields, fn field ->
+        [key | rest] = :binary.split(field, "=")
+        {Message.ascii_downcase(URI.decode(key)), List.first(rest, "")}
+      end)
+
+    length(params) == map_size(Map.new(params)) and
+      Enum.all?(params, fn
+        {key, value} when key in ["user", "method", "transport"] ->
+          Regex.match?(~r/\A#{@token}\z/, value)
+
+        {key, value} when key in ["maddr", "ttl"] ->
+          parameter?("via", key, value, "")
+
+        _ ->
+          true
+      end)
+  end
+
   @via ~r/\A#{@token}[ \t]*\/[ \t]*#{@token}[ \t]*\/[ \t]*#{@token}[ \t]+(\[[0-9a-fA-F:.]+\]|[a-zA-Z0-9.-]+)(?:[ \t]*:[ \t]*([0-9]+))?([ \t]*(?:;.*)?)\z/
   @spec via?(binary()) :: boolean()
   defp via?(value) do
