@@ -111,14 +111,30 @@ defmodule Sipper.Endpoint do
     GenServer.call(endpoint, {:cancel, invite_ref}, 5_000)
   end
 
+  # The account enforces the shared administrative deadline and terminates
+  # outstanding workers on expiry. Keep raw Client waits independent.
+  @doc false
+  @spec managed_cancel(GenServer.server(), reference()) :: {:ok, reference()} | {:error, atom()}
+  def managed_cancel(endpoint, ref), do: GenServer.call(endpoint, {:cancel, ref}, 65_000)
+
+  @doc false
+  @spec managed_bye(GenServer.server(), Sipper.Dialog.t(), keyword()) ::
+          {:ok, reference()} | {:error, term()}
+  def managed_bye(endpoint, dialog, opts),
+    do: GenServer.call(endpoint, {:bye, dialog, opts, self()}, 65_000)
+
   @doc false
   @spec prepare_cancel(GenServer.server(), reference()) ::
           {:ok, :calling | :proceeding, pos_integer()} | :final
-  def prepare_cancel(endpoint, ref), do: GenServer.call(endpoint, {:prepare_cancel, ref})
+  def prepare_cancel(endpoint, ref), do: GenServer.call(endpoint, {:prepare_cancel, ref}, 65_000)
+
+  @doc false
+  @spec abort_async(GenServer.server(), reference()) :: :ok
+  def abort_async(endpoint, ref), do: GenServer.cast(endpoint, {:abort, ref})
 
   @doc false
   @spec expire_cancel(GenServer.server(), reference()) :: :expired | :final
-  def expire_cancel(endpoint, ref), do: GenServer.call(endpoint, {:expire_cancel, ref})
+  def expire_cancel(endpoint, ref), do: GenServer.call(endpoint, {:expire_cancel, ref}, 65_000)
 
   @doc false
   @spec abort(GenServer.server(), reference()) :: :ok
@@ -417,26 +433,7 @@ defmodule Sipper.Endpoint do
     end
   end
 
-  def handle_call({:abort, ref}, _from, state) do
-    state = cancel_tls_dial(state, ref)
-
-    case Map.fetch(state.by_ref, ref) do
-      {:ok, record} ->
-        Enum.each(record.timer_refs, fn {_name, {_ms, timer}} -> Process.cancel_timer(timer) end)
-        key = {Message.top_via_branch(record.request), record.request.method}
-        state = retire_dialogs(state, record.tx.branch, %{})
-
-        {:reply, :ok,
-         %{
-           state
-           | transactions: Map.delete(state.transactions, key),
-             by_ref: Map.delete(state.by_ref, ref)
-         }}
-
-      :error ->
-        {:reply, :ok, state}
-    end
-  end
+  def handle_call({:abort, ref}, _from, state), do: {:reply, :ok, abort_request(state, ref)}
 
   def handle_call({:ack_fits, ref, response, opts}, {caller, _}, state) do
     fits =
@@ -523,6 +520,31 @@ defmodule Sipper.Endpoint do
 
       :error ->
         {:reply, {:error, :unknown_transaction}, state}
+    end
+  end
+
+  @impl true
+  @spec handle_cast({:abort, reference()}, t()) :: {:noreply, t()}
+  def handle_cast({:abort, ref}, state), do: {:noreply, abort_request(state, ref)}
+
+  @spec abort_request(t(), reference()) :: t()
+  defp abort_request(state, ref) do
+    state = cancel_tls_dial(state, ref)
+
+    case Map.fetch(state.by_ref, ref) do
+      {:ok, record} ->
+        Enum.each(record.timer_refs, fn {_name, {_ms, timer}} -> Process.cancel_timer(timer) end)
+        key = {Message.top_via_branch(record.request), record.request.method}
+        state = retire_dialogs(state, record.tx.branch, %{})
+
+        %{
+          state
+          | transactions: Map.delete(state.transactions, key),
+            by_ref: Map.delete(state.by_ref, ref)
+        }
+
+      :error ->
+        state
     end
   end
 
@@ -679,7 +701,7 @@ defmodule Sipper.Endpoint do
 
   @spec redact_record(term()) :: term()
   defp redact_record(%{request: request} = record) do
-    %{record | request: redact_message(request)}
+    record |> Map.put(:request, redact_message(request)) |> Map.delete(:failed_offers)
   end
 
   defp redact_record(record), do: record
@@ -1191,6 +1213,7 @@ defmodule Sipper.Endpoint do
           message.body
         ),
       deferred_acks: %{},
+      failed_offers: %{},
       conn_key: conn_key(state, destination, opts),
       timer_refs: %{},
       provisional: false,
@@ -1579,7 +1602,12 @@ defmodule Sipper.Endpoint do
           resend_ack(state, response)
 
         {:ack, success} ->
-          acknowledge_offer(state, record, success)
+          record = state.transactions[key]
+          ack_key = Sipper.Ack.key(success)
+          count = Sipper.Ack.with_duplicate(record.deferred_acks[ack_key])
+          original = Map.get(record.failed_offers, ack_key, success)
+          {state, record} = acknowledge_offer(state, record, original, count)
+          store_invite(state, record)
 
         {:replay, ack, destination} ->
           ack_key = Sipper.Ack.key(response)
@@ -1696,8 +1724,10 @@ defmodule Sipper.Endpoint do
 
   defp finish_replays(_, record), do: record
 
-  @spec acknowledge_offer(t(), map(), Message.t()) :: t()
-  defp acknowledge_offer(state, record, response) do
+  @spec acknowledge_offer(t(), map(), Message.t(), pos_integer()) :: {t(), map()}
+  defp acknowledge_offer(state, record, response, count) do
+    key = Sipper.Ack.key(response)
+
     {result, state} =
       case valid_ack(record, response) do
         :ok ->
@@ -1708,16 +1738,39 @@ defmodule Sipper.Endpoint do
           {error, state}
       end
 
-    # Keep signed ACKs and transport diagnostics inside the endpoint.
-    outcome =
-      case result do
-        {:ok, %{dialog: dialog}} -> {:ok, dialog}
-        {:error, _reason} -> :error
-      end
+    # Do not let a retransmission change the route of an unacknowledged
+    # dialog. Only a successful write creates an ACK cache entry.
+    case result do
+      {:ok, %{dialog: dialog}} ->
+        record = %{record | failed_offers: Map.delete(record.failed_offers, key)}
+        record = replay_pending(state, record, key, Map.fetch!(state.acks, key), count - 1)
+        send(record.pid, {:sipper, record.ref, {:invite_ack, response, {:ok, dialog}}})
+        {state, record}
 
-    send(record.pid, {:sipper, record.ref, {:invite_ack, response, outcome}})
-    state
+      {:error, _} ->
+        if not Map.has_key?(record.failed_offers, key) do
+          send(record.pid, {:sipper, record.ref, {:invite_ack, response, :error}})
+        end
+
+        record = put_in(record.failed_offers[key], response)
+        {state, put_in(record.deferred_acks[key], {:pending, count})}
+    end
   end
+
+  @spec finish_offers(t(), map()) :: {t(), map()}
+  defp finish_offers(state, %{tx: %{state: :terminated}, failed_offers: failures} = record) do
+    Enum.reduce(failures, {state, record}, fn {key, response}, {acc, entry} ->
+      {:pending, count} = entry.deferred_acks[key]
+      {acc, entry} = acknowledge_offer(acc, entry, response, count)
+
+      if Map.has_key?(entry.failed_offers, key),
+        do: send(entry.pid, {:sipper, entry.ref, :ack_replay_failed})
+
+      {acc, entry}
+    end)
+  end
+
+  defp finish_offers(state, record), do: {state, record}
 
   @spec auth_context(keyword()) :: map() | nil
   defp auth_context(opts) do
@@ -1910,6 +1963,7 @@ defmodule Sipper.Endpoint do
 
   @spec apply_client_effects(t(), term(), map(), [Sipper.Transaction.effect()]) :: t()
   defp apply_client_effects(state, key, record, effects) do
+    {state, record} = finish_offers(state, record)
     record = finish_replays(state, record)
     Enum.each(effects, fn effect -> run_client_effect(state, record, effect) end)
 

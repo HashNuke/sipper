@@ -674,16 +674,18 @@ defmodule Sipper.Account do
   end
 
   def handle_call({:close, deadline}, from, state) do
+    Process.send_after(self(), :check_drain, deadline, abs: true)
+    state = %{state | closing: %{from: from, deadline: deadline, failed: []}}
+    Enum.each(state.calls, fn {_ref, record} -> send(record.flow, :account_close) end)
+
     state =
       Enum.reduce(state.pending, state, fn {key, pending}, acc ->
         emit(pending, {:error, Error.new(:closing, :options)})
         drop_pending(acc, key)
       end)
 
-    Enum.each(state.calls, fn {_ref, record} -> send(record.flow, :account_close) end)
-    Process.send_after(self(), :check_drain, deadline, abs: true)
     send(self(), :check_drain)
-    {:noreply, %{state | closing: %{from: from, deadline: deadline, failed: []}}}
+    {:noreply, state}
   end
 
   @doc false
@@ -1119,6 +1121,12 @@ defmodule Sipper.Account do
   def cleanup_complete?(nil, _), do: false
   def cleanup_complete?(_, nil), do: true
 
+  @doc false
+  @spec retired_cleanly?(boolean(), Sipper.CallFlow.cleanup() | nil, nil | {:error, atom()}) ::
+          boolean()
+  def retired_cleanly?(false, _, _), do: false
+  def retired_cleanly?(true, cleanup, private), do: cleanup_complete?(cleanup, private)
+
   @spec retire_call(t(), reference(), map(), term()) :: t()
   defp retire_call(state, ref, record, reason) do
     Process.demonitor(record.owner_monitor, [:flush])
@@ -1132,7 +1140,7 @@ defmodule Sipper.Account do
         relay_call_event(state, ref, {:ended, {:failed, error}, {:unconfirmed, error}})
       end
 
-    complete = reason == :normal and cleanup_complete?(record.cleanup, record.private_failure)
+    complete = retired_cleanly?(reason == :normal, record.cleanup, record.private_failure)
 
     state =
       if state.closing && not complete,
@@ -2088,7 +2096,9 @@ defmodule Sipper.Account do
     end
 
     if pending[:tx_ref] do
-      Endpoint.abort(endpoint, pending.tx_ref)
+      if state.closing,
+        do: Endpoint.abort_async(endpoint, pending.tx_ref),
+        else: Endpoint.abort(endpoint, pending.tx_ref)
     end
 
     :ok

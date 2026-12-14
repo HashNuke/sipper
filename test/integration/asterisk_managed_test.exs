@@ -197,6 +197,28 @@ defmodule Sipper.Integration.AsteriskManagedTest do
     assert :ok = Sipper.close(ua)
   end
 
+  @tag capture_log: true
+  test "managed 600 drain survives a five-second endpoint stall before BYE" do
+    env = env()
+    {:ok, ua} = Sipper.start_link(account: account(env))
+    {:ok, call} = Sipper.call(ua, target(env, "600"), offer: pcmu_offer(1, 40_000))
+    assert_receive {:sipper_call, ^call, {:connected, _}}, 5000
+    :ok = Sipper.TestInviteTimers.expire_accepted(ua)
+    ep = :sys.get_state(ua).endpoint
+    :sys.suspend(ep)
+
+    peer =
+      Task.async(fn ->
+        Process.sleep(5150)
+        if Process.alive?(ep), do: :sys.resume(ep)
+      end)
+
+    result = Sipper.close(ua, 6700)
+    Task.await(peer, 6500)
+    assert :ok = result
+    assert_receive {:sipper_call, ^call, {:ended, :closing, {:bye, :confirmed, _}}}, 500
+  end
+
   test "managed 600 reports the live ACK window past a one-second drain budget" do
     env = env()
     {:ok, ua} = Sipper.start_link(account: account(env))

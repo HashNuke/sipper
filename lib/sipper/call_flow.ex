@@ -1211,12 +1211,8 @@ defmodule Sipper.CallFlow do
         start_session(state, response)
 
       :error ->
-        finish(
-          state,
-          {:failed, Error.new(:ack_failed, :ack, summary: "ACK failed")},
-          :no_request,
-          ref
-        )
+        error = Error.new(:ack_failed, :ack)
+        finish(state, {:failed, error}, {:unconfirmed, error}, ref)
     end
   end
 
@@ -1258,7 +1254,7 @@ defmodule Sipper.CallFlow do
 
   @spec private_bye(t(), Dialog.t()) :: t()
   defp private_bye(state, dialog) do
-    case Endpoint.bye(state.endpoint, dialog, credentials: state.opts[:credentials] || []) do
+    case Endpoint.managed_bye(state.endpoint, dialog, credentials: state.opts[:credentials] || []) do
       {:ok, ref} ->
         put_in(state.pending[ref], %{kind: :fork_bye})
 
@@ -1653,7 +1649,9 @@ defmodule Sipper.CallFlow do
   defp send_bye(state, cause) do
     state = emit_ending(state, cause)
 
-    case Endpoint.bye(state.endpoint, state.dialog, credentials: state.opts[:credentials] || []) do
+    case Endpoint.managed_bye(state.endpoint, state.dialog,
+           credentials: state.opts[:credentials] || []
+         ) do
       {:ok, ref} ->
         state = %{state | phase: :ending, cancel_cause: cause}
         state = %{state | pending: Map.put(state.pending, ref, %{kind: :bye})}
@@ -1926,7 +1924,7 @@ defmodule Sipper.CallFlow do
 
   @spec send_cancel(t(), pos_integer()) :: t()
   defp send_cancel(state, t1) do
-    case Endpoint.cancel(state.endpoint, state.invite_ref) do
+    case Endpoint.managed_cancel(state.endpoint, state.invite_ref) do
       {:error, :final_response_received} -> state
       _result -> %{state | cancel_timer: :erlang.start_timer(64 * t1, self(), :cancel_bound)}
     end

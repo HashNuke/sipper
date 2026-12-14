@@ -7,6 +7,27 @@ defmodule Sipper.Laws.ManagedRetirementTest do
   # Remaining time is signed milliseconds. The account tracks local call
   # references until each worker retires after all its wire obligations.
   laws "account drain follows monitored retirement" do
+    law(unconfirmed_cleanup(error),
+      ensures: Account.cleanup_complete?({:unconfirmed, error}, nil) == false,
+      proof: ~LEAN"""
+      simp [«unconfirmed_cleanup:ensures/1», Elixir.Sipper.Account.«cleanup_complete?/2»]
+      """
+    )
+
+    law(confirmed_bye(auth),
+      ensures: Account.cleanup_complete?({:bye, :confirmed, auth}, nil),
+      proof: ~LEAN"""
+      simp [«confirmed_bye:ensures/1», Elixir.Sipper.Account.«cleanup_complete?/2»]
+      """
+    )
+
+    law(worker_loss_is_incomplete(cleanup),
+      ensures: Account.retired_cleanly?(false, cleanup, nil) == false,
+      proof: ~LEAN"""
+      simp [«worker_loss_is_incomplete:ensures/1», Elixir.Sipper.Account.«retired_cleanly?/3»]
+      """
+    )
+
     law(failed_cleanup(error),
       ensures: Account.cleanup_complete?({:failed, error}, nil) == false,
       proof: ~LEAN"""
