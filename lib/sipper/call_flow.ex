@@ -1767,6 +1767,7 @@ defmodule Sipper.CallFlow do
       reinvite: pending[:reinvite],
       update_leg: if(pending.kind == :update, do: pending.leg),
       update_dialog: pending[:update_dialog],
+      prack_dialog: pending[:prack_dialog],
       managed_dialog: pending.kind == :reinvite,
       tls_route: pending[:tls_route],
       route_service: state.opts[:route_service],
@@ -2680,6 +2681,8 @@ defmodule Sipper.CallFlow do
 
     pending = %{
       kind: :prack,
+      prack_dialog: dialog,
+      tls_route: state.opts[:tls_route],
       leg: leg,
       rseq: source.prack,
       endpoint: source.prack_endpoint,

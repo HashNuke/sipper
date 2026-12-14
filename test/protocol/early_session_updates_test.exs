@@ -68,6 +68,51 @@ defmodule Sipper.Protocol.EarlySessionUpdatesTest do
     Map.put(ctx, :final, final)
   end
 
+  for status <- [408, 481, :timeout] do
+    @tag early: true, endpoint_order: true, failure: status
+    test "a refresh after #{status} cannot race a stalled worker", ctx do
+      ready_leg(ctx)
+      {:ok, _} = Sipper.update(ctx.call, "a", offer: :none)
+      req = packet(ctx)
+      :sys.suspend(ctx.call.flow)
+
+      try do
+        fail_update(ctx, req, ctx.failure)
+        wire(ctx, incoming(ctx, 1, :none))
+        assert %{status: 481} = packet(ctx)
+      after
+        :sys.resume(ctx.call.flow)
+      end
+    end
+  end
+
+  @tag early: true, endpoint_order: true, extra: [setup_timeout: 550, answer_timeout: 2200]
+  test "the endpoint bounds the early decision before the worker can publish it", ctx do
+    ready_leg(ctx)
+    {limit, _} = :sys.get_state(ctx.call.flow).deadlines.limit
+    :sys.suspend(ctx.call.flow)
+
+    try do
+      wire(ctx, incoming(ctx, 1, "peer"))
+      assert %{status: 504} = packet(ctx)
+      assert_in_delta System.monotonic_time(:millisecond), limit, 150
+    after
+      :sys.resume(ctx.call.flow)
+    end
+
+    assert %{method: "CANCEL"} = cancel = packet(ctx)
+    wire(ctx, Message.response(cancel, 200, "OK"))
+
+    wire(
+      ctx,
+      Message.response(ctx.inv, 487, "Terminated")
+      |> Message.put_first("To", Message.get(ctx.inv, "To") <> ";tag=a")
+    )
+
+    assert %{method: "ACK"} = packet(ctx)
+    assert_receive {:sipper_call, _, {:ended, :setup_timeout, :cancelled}}, 500
+  end
+
   @tag early: true, hold: true
   test "a repeated reliable response cannot revive an UPDATE-lost leg", ctx do
     ready_leg(ctx)

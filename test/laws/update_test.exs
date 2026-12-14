@@ -3,6 +3,25 @@ defmodule Sipper.Laws.UpdateTest do
   use Lynx.Case
 
   laws "UPDATE admission and exclusion" do
+    law(early_deadline(limit, deadline),
+      requires: is_integer(limit) and is_integer(deadline),
+      ensures: Sipper.Endpoint.retry_cutoff(deadline, limit) <= limit,
+      proof: ~LEAN"""
+      simp only [«early_deadline:requires/2», Lynx.Term.true, Lynx.Except.andAlso_eq_true] at requires
+      cases limit <;> simp [Erlang.erlang.«is_integer/1», Lynx.Term.true, Lynx.Term.false] at requires
+      cases deadline <;> simp at requires
+      simp [«early_deadline:ensures/2», Elixir.Sipper.Endpoint.«retry_cutoff/2»]
+      split <;> simp_all <;> omega
+      """
+    )
+
+    law(expired_update_is_lost(reason),
+      ensures: Sipper.Update.lost?({:timeout, reason}) == true,
+      proof: ~LEAN"""
+      simp [«expired_update_is_lost:ensures/1», Elixir.Sipper.Update.«lost?/1»]
+      """
+    )
+
     law(retired_leg_cannot_commit(selected),
       ensures: Sipper.Update.live_exchange?(false, selected) == false,
       proof: ~LEAN"""

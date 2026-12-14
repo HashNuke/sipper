@@ -23,6 +23,12 @@ defmodule Sipper.Update do
 
   # RFC 3311 §5.1 and RFC 6337 §4.3. An early offer waits for
   # completion of the reliable exchange and all corresponding PRACKs.
+  @spec lost?(Sipper.Transaction.effect()) :: boolean()
+  def lost?({:timeout, _}), do: true
+  def lost?({:transport_error, _}), do: true
+  def lost?({:deliver, %{status: status}}), do: status in [408, 481]
+  def lost?(_), do: false
+
   @spec live_exchange?(boolean(), boolean()) :: boolean()
   def live_exchange?(false, _), do: false
   def live_exchange?(true, selected), do: selected

@@ -1384,6 +1384,56 @@ defmodule Sipper.Protocol.ManagedByeTest do
     assert {"CANCEL", ""} = wire(c, 500)
   end
 
+  for method <- ["ACK", "PRACK"] do
+    @tag timers: [reliable: :supported, update: true], endpoint_order: true, method: method
+    test "an accepted refresh reroutes a queued #{method} answer", %{peer: c, method: method} do
+      x = if method == "ACK", do: offer(c), else: early_offer(c, "a")
+      uri = "sip:changed@127.0.0.1:#{c.port}"
+
+      request =
+        peer_update(c, 1)
+        |> Message.put_first("Contact", "<#{uri}>")
+        |> Message.set_body("", "application/sdp")
+
+      :sys.suspend(c.call.flow)
+
+      try do
+        send(c.r, {:reply, c.ua, c.call, x, "yes"})
+        Process.sleep(40)
+        request_status(c, request, 200)
+      after
+        :sys.resume(c.call.flow)
+      end
+
+      assert_receive {:out, {:ok, _}}, 500
+      req = receive_request(c, method)
+      assert req.request_uri == uri
+
+      if method == "ACK" do
+        :ok = Sipper.hangup(c.call)
+        assert bye(c).request_uri == uri
+      end
+    end
+  end
+
+  @tag timers: [update: true], endpoint_order: true
+  test "an UPDATE offer colliding with an outstanding ACK answer gets 500 immediately", %{peer: c} do
+    x = offer(c)
+    :sys.suspend(c.call.flow)
+
+    try do
+      send(c.r, {:reply, c.ua, c.call, x, "yes"})
+      Process.sleep(40)
+      raw = request_status(c, peer_update(c, 1), 500)
+      assert Message.get(Message.parse!(raw, framing: :datagram), "Retry-After")
+    after
+      :sys.resume(c.call.flow)
+    end
+
+    assert_receive {:out, {:ok, :connected}}, 500
+    assert {"ACK", "yes"} = wire(c, 500)
+  end
+
   @tag timers: [reliable: :supported, update: true], hold: true
   test "a delayed winner retires its sibling's outstanding UPDATE", %{peer: c} do
     a = early_offer(c, "a")
