@@ -131,7 +131,7 @@ defmodule Sipper.Protocol.TLSTransportIntegrationTest do
         "other.example.test"
       ])
 
-    {python, port} = start_python_peer(cert, key, ["2", "1"])
+    {python, port} = start_python_peer(cert, key, ["2", "1", "prime256v1"])
     account = tls_account(%{port: port}, ca)
     {:ok, ua} = Sipper.start_link(account: account)
 

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Minimal independent TLS SIP peer for Sipper acceptance tests.
 
-Usage: tls_sip_peer.py CERT KEY PORT [CONNECTIONS] [REQUESTS_PER_CONNECTION]
+Usage: tls_sip_peer.py CERT KEY PORT [CONNECTIONS] [REQUESTS_PER_CONNECTION] [CURVE]
 Prints PORT and READY, then SNI/PROTOCOL/EARLY per connection, then BYTES, REQUESTS and
 CONNECTIONS. Answers each request with 200 OK and exits after the configured
 number of connections.
@@ -19,7 +19,19 @@ context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
 context.minimum_version = ssl.TLSVersion.TLSv1_3
 context.maximum_version = ssl.TLSVersion.TLSv1_3
 context.load_cert_chain(cert, key)
-context.set_servername_callback(lambda _socket, name, _context: print("SNI", name, flush=True))
+if len(sys.argv) > 6:
+    context.set_ecdh_curve(sys.argv[6])
+
+
+def remember_name(tls, name, _context):
+    # RFC 9846 §4.2.2 allows another ClientHello after HelloRetryRequest.
+    # Require the same name on every callback for this one connection.
+    if not name or getattr(tls, "requested_name", name) != name:
+        return ssl.ALERT_DESCRIPTION_ILLEGAL_PARAMETER
+    tls.requested_name = name
+
+
+context.set_servername_callback(remember_name)
 
 listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
 listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -53,6 +65,7 @@ for _ in range(connections):
     connection.settimeout(8)
     tls = context.wrap_socket(connection, server_side=True)
     sessions.append(tls)
+    print("SNI", tls.requested_name, flush=True)
     print("PROTOCOL", tls.version(), flush=True)
     print("EARLY", tls.pending(), flush=True)
 
