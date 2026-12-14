@@ -152,13 +152,12 @@ defmodule Sipper.Protocol.BindingPeerTest do
     assert remaining > 0
     {:ok, socket} = :gen_tcp.accept(listener, remaining)
 
-    case :inet.peername(socket) do
-      {:ok, ^source} ->
-        socket
-
-      {:ok, _other} ->
-        :ok = :gen_tcp.close(socket)
-        accept_source(listener, source, deadline)
+    if :inet.peername(socket) == {:ok, source} do
+      socket
+    else
+      # An unrelated client may already have reset its connection.
+      :ok = :gen_tcp.close(socket)
+      accept_source(listener, source, deadline)
     end
   end
 
