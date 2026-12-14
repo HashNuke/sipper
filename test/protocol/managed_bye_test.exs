@@ -873,10 +873,10 @@ defmodule Sipper.Protocol.ManagedByeTest do
     end_a(c)
   end
 
-  for {method, status} <- [{"INVITE", 405}, {"INFO", 501}] do
+  for {method, status} <- [{"INVITE", 500}, {"INFO", 501}] do
     @method method
     @status status
-    test "method policy precedes stale sequence for #{@method}", %{peer: c} do
+    test "stale sequence policy for #{@method}", %{peer: c} do
       early_options(c)
       if @method == "INVITE", do: select_a(c, offer(c))
       req = remote_bye(c, "a", "stale")

@@ -12,6 +12,20 @@ defmodule Sipper.Laws.OfferAnswerTest do
       """
     )
 
+    law(outgoing_collision(body),
+      ensures: OfferAnswer.incoming(:outgoing, body) == 491,
+      proof: ~LEAN"""
+      simp [«outgoing_collision:ensures/1», Elixir.Sipper.OfferAnswer.«incoming/2»]
+      """
+    )
+
+    law(incoming_collision(body),
+      ensures: OfferAnswer.incoming(:incoming, body) == 500,
+      proof: ~LEAN"""
+      simp [«incoming_collision:ensures/1», Elixir.Sipper.OfferAnswer.«incoming/2»]
+      """
+    )
+
     law(glare_window(now, deadline),
       requires: is_integer(now) and is_integer(deadline),
       ensures: OfferAnswer.glare_wait?(now, deadline) == now < deadline,

@@ -29,6 +29,14 @@ defmodule Sipper.OfferAnswer do
           early: %{binary() => {binary(), binary() | nil}}
         }
 
+  # RFC 3261 §14.2. Check collisions before deciding an offerless request.
+  @doc false
+  @spec incoming(:incoming | :outgoing | :idle, boolean()) :: 491 | 500 | 488 | :offer
+  def incoming(:outgoing, _), do: 491
+  def incoming(:incoming, _), do: 500
+  def incoming(:idle, true), do: :offer
+  def incoming(:idle, false), do: 488
+
   # RFC 6141 §4.7. Only an unambiguous Contact replaces the target.
   @doc false
   @spec refresh_target(binary(), binary() | nil, boolean()) :: binary()

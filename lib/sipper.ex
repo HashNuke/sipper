@@ -89,7 +89,7 @@ defmodule Sipper do
   def answer(%Call{account: ua} = call, exchange, body), do: answer(ua, call, exchange, body)
 
   @doc "Requests rejection without replacing a mandatory answer."
-  @spec reject(Call.t(), reference(), term()) :: {:error, Error.t()}
+  @spec reject(Call.t(), reference(), term()) :: :ok | {:error, Error.t()}
   def reject(%Call{account: ua} = call, exchange, reason), do: reject(ua, call, exchange, reason)
 
   @doc "Requests termination when the application cannot use its media."
@@ -107,7 +107,7 @@ defmodule Sipper do
   def answer(ua, call, exchange, body), do: Account.answer(ua, call, exchange, body)
 
   @doc "Rejects a pending application offer where a negative final is allowed."
-  @spec reject(ua(), Call.t(), reference(), term()) :: {:error, Error.t()}
+  @spec reject(ua(), Call.t(), reference(), term()) :: :ok | {:error, Error.t()}
   def reject(ua, call, exchange, reason), do: Account.reject(ua, call, exchange, reason)
 
   @doc "Latches call termination. A repeated request is idempotent."

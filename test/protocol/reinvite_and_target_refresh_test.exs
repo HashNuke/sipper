@@ -7,11 +7,14 @@ defmodule Sipper.Protocol.ReinviteAndTargetRefreshTest do
   @mime "application/sdp; x-mode=opaque"
   @bytes <<0, 255, 1, 13, 10>>
 
-  setup do
+  setup context do
     {peer, port} = listener()
     target = "sip:600@127.0.0.1:#{port}"
-    {:ok, ua} = Sipper.start_link(account: [aor: "sip:601@127.0.0.1", next_hop: {@ip, port}])
-    {:ok, call} = Sipper.call(ua, target, offer: "initial")
+    {:ok, ua} = start_account(context, aor: "sip:601@127.0.0.1", next_hop: {@ip, port})
+
+    {:ok, call} =
+      Sipper.call(ua, target, offer: "initial", answer_timeout: context[:decision] || 5000)
+
     {inv, ua_port, _} = recv(peer, "INVITE")
 
     initial =
@@ -21,7 +24,7 @@ defmodule Sipper.Protocol.ReinviteAndTargetRefreshTest do
     recv(peer, "ACK")
     assert_receive {:sipper_call, ^call, {:answer, "winner", _, :final, _}}, 1000
     assert_receive {:sipper_call, ^call, {:connected, "winner"}}, 1000
-    %{peer: peer, port: ua_port, target: target, call: call, ua: ua}
+    %{inv: inv, peer: peer, port: ua_port, target: target, call: call, ua: ua}
   end
 
   test "the reoffer answer precedes commit and duplicate finals replay one ACK each",
@@ -320,6 +323,193 @@ defmodule Sipper.Protocol.ReinviteAndTargetRefreshTest do
     assert :sys.get_state(call.flow).early["winner"].last_mismatch == x
     finish(ctx, ctx.peer, 3)
   end
+
+  @tag :incoming
+  test "an offerless incoming change is refused without disturbing the call", ctx do
+    req = incoming(ctx, 1, "INVITE")
+    reply(ctx.peer, ctx.port, req)
+    response(ctx.peer, 100)
+    response(ctx.peer, 488)
+    finish(ctx, ctx.peer, 2)
+  end
+
+  @tag :incoming
+  test "crossing an outgoing change takes precedence over offerless refusal", ctx do
+    {:ok, _} = Sipper.reoffer(ctx.call, "out")
+    {inv, _, _} = recv(ctx.peer, "INVITE")
+    reply(ctx.peer, ctx.port, incoming(ctx, 1, "INVITE"))
+    response(ctx.peer, 100)
+    {collision, _} = response(ctx.peer, 491)
+    assert [] == Message.get_all(collision, "Retry-After")
+    reply(ctx.peer, ctx.port, Message.response(inv, 488, "Rejected"))
+    recv(ctx.peer, "ACK")
+    assert_receive {:sipper_call, _, {:change, _, _, {:failed, _}}}, 500
+    finish(ctx, ctx.peer, 3)
+  end
+
+  @tag :incoming
+  test "higher CSeq while deciding gets one cached 500 and rejection preserves target",
+       %{call: call} = ctx do
+    {_, port} = listener()
+    target = "sip:600@127.0.0.1:#{port}"
+    x = incoming_offer(ctx, target)
+    assert {:error, %Error{kind: :busy}} = Sipper.reoffer(call, "out")
+    req = incoming(ctx, 2, "INVITE")
+    reply(ctx.peer, ctx.port, req)
+    response(ctx.peer, 100)
+    {collision, bytes} = response(ctx.peer, 500)
+    assert [delay] = Message.get_all(collision, "Retry-After")
+    assert String.to_integer(delay) in 0..10
+    reply(ctx.peer, ctx.port, req)
+    assert {_, ^bytes} = response(ctx.peer, 500)
+    assert :ok = Sipper.reject(call, x, :unacceptable)
+    response(ctx.peer, 488)
+
+    assert_receive {:sipper_call, ^call, {:change, "winner", ^x, {:failed, %Error{status: 488}}}},
+                   500
+
+    assert {:error, %Error{kind: :expired_exchange}} = Sipper.answer(call, x, "late")
+    finish(ctx, ctx.peer, 2)
+  end
+
+  @tag :incoming
+  test "incoming answer commits opaque bytes and target, replay stops on matching ACK",
+       %{call: call} = ctx do
+    {other, port} = listener()
+    target = "sip:600@127.0.0.1:#{port}"
+    x = incoming_offer(ctx, target)
+    assert {:ok, :answered} = Sipper.answer(call, x, {@mime, @bytes})
+    {final, bytes} = response(ctx.peer, 200)
+    assert final.body == @bytes
+    assert Message.get(final, "Content-Type") == @mime
+    assert Message.get(final, "Contact")
+    assert_receive {:sipper_call, ^call, {:change, "winner", ^x, :committed}}, 500
+    assert_receive {:sipper_call, ^call, {:target_changed, "winner", 1}}, 500
+    reply(ctx.peer, ctx.port, incoming(ctx, 2, "ACK"))
+    assert {_, ^bytes} = response(ctx.peer, 200)
+    reply(ctx.peer, ctx.port, incoming(ctx, 1, "ACK"))
+    assert {:error, :timeout} = :gen_udp.recv(ctx.peer, 0, 1100)
+    finish(ctx, other, 2)
+  end
+
+  @tag incoming: true, decision: 200
+  test "a missed decision refuses the exchange only", %{call: call} = ctx do
+    x = incoming_offer(ctx, ctx.target)
+    response(ctx.peer, 488)
+    assert_receive {:sipper_call, ^call, {:change, _, ^x, {:failed, _}}}, 500
+    assert {:error, %Error{kind: :expired_exchange}} = Sipper.answer(call, x, "late")
+    finish(ctx, ctx.peer, 2)
+  end
+
+  @tag incoming: true, t1: 20
+  test "missing ACK retransmits and then ends with BYE", %{call: call} = ctx do
+    x = incoming_offer(ctx, ctx.target)
+    assert {:ok, :answered} = Sipper.answer(call, x, "accepted")
+    {_, raw} = response(ctx.peer, 200)
+    assert {_, ^raw} = response(ctx.peer, 200)
+    assert_receive {:sipper_call, ^call, {:ending, {:failed, %Error{kind: :ack_failed}}}}, 2200
+    {bye, port} = after_replays(ctx.peer, raw)
+    reply(ctx.peer, port, Message.response(bye, 200, "OK"))
+    assert_receive {:sipper_call, ^call, {:ended, _, {:bye, :confirmed, _}}}, 500
+  end
+
+  @tag :incoming_race
+  test "a matched CANCEL wins before the application decision", %{call: call} = ctx do
+    x = incoming_offer(ctx, ctx.target)
+    req = incoming(ctx, 1, "INVITE")
+    cancel = Message.put_first(%{req | method: "CANCEL"}, "CSeq", "1 CANCEL")
+    :sys.suspend(call.flow)
+
+    try do
+      reply(ctx.peer, ctx.port, cancel)
+      response(ctx.peer, 200)
+      response(ctx.peer, 487)
+    after
+      :sys.resume(call.flow)
+    end
+
+    assert_receive {:sipper_call, ^call, {:change, _, ^x, {:failed, %Error{status: 487}}}}, 500
+    assert {:error, %Error{kind: :expired_exchange}} = Sipper.answer(call, x, "late")
+    finish(ctx, ctx.peer, 2)
+  end
+
+  @tag :incoming_race
+  test "accepted response replay and matching ACK survive flow suspension", %{call: call} = ctx do
+    x = incoming_offer(ctx, ctx.target)
+    assert {:ok, :answered} = Sipper.answer(call, x, "answer")
+    {_, raw} = response(ctx.peer, 200)
+    :sys.suspend(call.flow)
+
+    try do
+      assert {_, ^raw} = response(ctx.peer, 200)
+      reply(ctx.peer, ctx.port, incoming(ctx, 1, "ACK"))
+      assert {:error, :timeout} = :gen_udp.recv(ctx.peer, 0, 1100)
+    after
+      :sys.resume(call.flow)
+    end
+
+    finish(ctx, ctx.peer, 2)
+  end
+
+  @spec after_replays(:gen_udp.socket(), binary()) :: {Message.t(), :inet.port_number()}
+  defp after_replays(peer, raw) do
+    case :gen_udp.recv(peer, 0, 500) do
+      {:ok, {_, _, ^raw}} -> after_replays(peer, raw)
+      {:ok, {_, port, bytes}} -> {%Message{method: "BYE"} = Message.parse!(bytes), port}
+    end
+  end
+
+  @spec incoming_offer(map(), binary()) :: reference()
+  defp incoming_offer(%{call: call} = ctx, target) do
+    req =
+      incoming(ctx, 1, "INVITE")
+      |> Message.put_first("Contact", "<#{target}>")
+      |> Message.set_body(@bytes, @mime)
+
+    reply(ctx.peer, ctx.port, req)
+    response(ctx.peer, 100)
+
+    assert_receive {:sipper_call, ^call,
+                    {:offer, "winner", x, :invite_response, {@mime, @bytes}, deadline}},
+                   500
+
+    assert deadline > System.monotonic_time(:millisecond)
+    reply(ctx.peer, ctx.port, req)
+    response(ctx.peer, 100)
+    refute_received {:sipper_call, ^call, {:offer, _, _, _, _, _}}
+    x
+  end
+
+  @spec incoming(map(), pos_integer(), binary()) :: Message.t()
+  defp incoming(ctx, n, method) do
+    {:ok, port} = :inet.port(ctx.peer)
+
+    Message.request(method, "sip:601@127.0.0.1:#{ctx.port}")
+    |> Message.add("Via", "SIP/2.0/UDP 127.0.0.1:#{port};branch=z9hG4bK#{method}#{n};rport")
+    |> Message.add("From", Message.get(ctx.inv, "To") <> ";tag=winner")
+    |> Message.add("To", Message.get(ctx.inv, "From"))
+    |> Message.add("Call-ID", Message.call_id(ctx.inv))
+    |> Message.add("CSeq", "#{n} #{method}")
+    |> Message.add("Contact", "<#{ctx.target}>")
+    |> Message.add("Max-Forwards", "70")
+  end
+
+  @spec response(:gen_udp.socket(), integer()) :: {Message.t(), binary()}
+  defp response(socket, status) do
+    assert {:ok, {@ip, _, raw}} = :gen_udp.recv(socket, 0, 1500)
+    msg = Message.parse!(raw)
+    assert msg.status == status
+    {msg, raw}
+  end
+
+  @spec start_account(map(), keyword()) :: GenServer.on_start()
+  defp start_account(%{t1: t1}, account),
+    do:
+      Sipper.Account.start_link([account: Keyword.put(account, :t1, t1)], fn _, _ ->
+        {:error, :nodata}
+      end)
+
+  defp start_account(_, account), do: Sipper.start_link(account: account)
 
   @spec listener() :: {:gen_udp.socket(), :inet.port_number()}
   defp listener do

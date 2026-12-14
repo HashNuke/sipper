@@ -58,6 +58,13 @@ defmodule Sipper.CallFlow do
            optional(:fallback) => {{binary(), binary()}, boolean()}
          }
 
+  @typep inbound :: %{
+           key: term(),
+           request: Message.t(),
+           exchange: reference(),
+           deadline: integer(),
+           timer: reference()
+         }
   @type session :: %{
           interval: pos_integer(),
           role: session_role(),
@@ -128,6 +135,7 @@ defmodule Sipper.CallFlow do
             setup_timer: reference() | nil,
             ring_timer: reference() | nil,
             limit: {integer(), :setup_timeout | :ring_timeout} | nil,
+            inbound: inbound() | nil,
             glare_until: integer() | nil,
             ring_started?: boolean()
           }
@@ -169,6 +177,7 @@ defmodule Sipper.CallFlow do
               setup_timer: nil,
               ring_timer: nil,
               limit: nil,
+              inbound: nil,
               glare_until: nil,
               ring_started?: false
             }
@@ -485,6 +494,20 @@ defmodule Sipper.CallFlow do
 
   @spec authorize_command(command(), pid(), Call.t() | nil, Call.t(), t()) ::
           {boolean(), atom()}
+  defp authorize_command(
+         {action, x, _},
+         caller,
+         current,
+         call,
+         %{deadlines: %{inbound: %{exchange: x}}} = state
+       )
+       when action in [:answer, :reject] do
+    case Call.authorize(current, call, caller, state.opts[:responder] || state.owner) do
+      :ok -> {true, :not_owner}
+      reason -> {false, reason}
+    end
+  end
+
   defp authorize_command({:answer, _exchange, body}, caller, current, call, state) do
     decline? = match?({:decline, _}, body)
 
@@ -771,6 +794,23 @@ defmodule Sipper.CallFlow do
   end
 
   @spec dispatch(command(), t()) :: {:reply, result(), t()}
+  defp dispatch({action, x, body}, %{deadlines: %{inbound: %{exchange: x} = pending}} = state)
+       when action in [:answer, :reject] do
+    cond do
+      System.monotonic_time(:millisecond) >= pending.deadline ->
+        {:reply, {:error, Error.new(:expired_exchange, :negotiate)}, refuse_incoming(state, 488)}
+
+      action == :reject and body == :unacceptable ->
+        {:reply, :ok, refuse_incoming(state, 488)}
+
+      action == :reject or match?({:decline, _}, body) ->
+        {:reply, {:error, Error.new(:invalid_option, :negotiate)}, state}
+
+      true ->
+        accept_incoming(state, normalize_answer(body))
+    end
+  end
+
   defp dispatch({:answer, exchange, body}, state) do
     caller = Process.get(:sipper_command_caller)
     decline? = match?({:decline, _}, body)
@@ -1020,6 +1060,19 @@ defmodule Sipper.CallFlow do
       {:noreply, state}
     end
   end
+
+  def handle_info({:incoming_invite, key, request, received}, state) do
+    {:noreply, incoming_invite(state, key, request, received)}
+  end
+
+  def handle_info({:decision_expiry, x}, %{deadlines: %{inbound: %{exchange: x}}} = state),
+    do: {:noreply, refuse_incoming(state, 488)}
+
+  def handle_info({:cancel_change, key}, %{deadlines: %{inbound: %{key: key}}} = state),
+    do: {:noreply, close_incoming(state, 487)}
+
+  def handle_info(:missing_change_ack, %{phase: :confirmed} = state),
+    do: send_bye(state, {:failed, Error.new(:ack_failed, :ack)})
 
   def handle_info({:notify, request, terminal}, state) do
     {:noreply, handle_refer_notify(state, request, terminal)}
@@ -1597,6 +1650,8 @@ defmodule Sipper.CallFlow do
   end
 
   @spec busy?(t()) :: boolean()
+  defp busy?(%{deadlines: %{inbound: %{}}}), do: true
+
   defp busy?(state) do
     Enum.any?(state.pending, fn {_ref, pending} ->
       pending.kind in [:invite, :reinvite, :update]
@@ -2829,6 +2884,105 @@ defmodule Sipper.CallFlow do
     end
   end
 
+  @spec incoming_invite(t(), term(), Message.t(), integer()) :: t()
+  defp incoming_invite(state, key, request, received) do
+    offer = OfferAnswer.description(request)
+    deadline = answer_deadline(state, received, :candidate)
+
+    collision =
+      cond do
+        state.deadlines.inbound != nil -> :incoming
+        busy?(state) -> :outgoing
+        true -> :idle
+      end
+
+    case OfferAnswer.incoming(collision, offer != nil) do
+      :offer -> open_incoming(state, key, request, offer, deadline)
+      status -> negative_change(state, key, request, status)
+    end
+  end
+
+  @spec open_incoming(t(), term(), Message.t(), OfferAnswer.description(), integer()) :: t()
+  defp open_incoming(state, key, request, offer, deadline) do
+    if state.phase == :confirmed and state.dialog.remote_tag == Message.from_tag(request) and
+         System.monotonic_time(:millisecond) < deadline do
+      x = Sipper.Exchange.new()
+      timer = Process.send_after(self(), {:decision_expiry, x}, deadline, abs: true)
+      pending = %{exchange: x, key: key, request: request, deadline: deadline, timer: timer}
+      event = {:offer, state.dialog.remote_tag, x, :invite_response, offer, deadline}
+      send(state.opts[:responder] || state.owner, {:sipper_call, state.call, event})
+      put_in(state.deadlines.inbound, pending)
+    else
+      negative_change(state, key, request, 488)
+    end
+  end
+
+  @spec negative_change(t(), term(), Message.t(), integer()) :: t()
+  defp negative_change(state, key, request, status) do
+    headers =
+      if status == 500, do: [{"Retry-After", Integer.to_string(Enum.random(0..10))}], else: []
+
+    Endpoint.respond(
+      state.endpoint,
+      key,
+      Message.response(request, status, Message.reason_phrase(status), headers)
+    )
+
+    state
+  end
+
+  @spec refuse_incoming(t(), integer()) :: t()
+  defp refuse_incoming(%{deadlines: %{inbound: nil}} = state, _), do: state
+
+  defp refuse_incoming(%{deadlines: %{inbound: pending}} = state, status) do
+    negative_change(state, pending.key, pending.request, status)
+    close_incoming(state, status)
+  end
+
+  @spec close_incoming(t(), integer()) :: t()
+  defp close_incoming(%{deadlines: %{inbound: pending}} = state, status) do
+    Process.cancel_timer(pending.timer)
+    error = Error.new(:change_rejected, :negotiate, status: status)
+
+    emit(
+      put_in(state.deadlines.inbound, nil),
+      {:change, state.dialog.remote_tag, pending.exchange, {:failed, error}}
+    )
+  end
+
+  @spec accept_incoming(t(), {:ok, OfferAnswer.description()} | :error) :: {:reply, result(), t()}
+  defp accept_incoming(state, :error),
+    do: {:reply, {:error, Error.new(:invalid_option, :negotiate)}, state}
+
+  defp accept_incoming(%{deadlines: %{inbound: pending}} = state, {:ok, {mime, bytes} = body}) do
+    response =
+      Message.response(pending.request, 200, "OK", [{"Contact", "<#{state.opts[:contact]}>"}])
+      |> Message.set_body(bytes, mime)
+
+    case Endpoint.answer_change(state.endpoint, pending.key, response, pending.deadline) do
+      {:ok, _final} ->
+        Process.cancel_timer(pending.timer)
+
+        target =
+          OfferAnswer.refresh_target(
+            state.dialog.remote_target,
+            Dialog.remote_target(pending.request),
+            SecureRoute.refresh_contact?(pending.request)
+          )
+
+        next =
+          put_in(state.deadlines.inbound, nil)
+          |> apply_change(%{body: body}, :answered, target)
+          |> emit({:change, state.dialog.remote_tag, pending.exchange, :committed})
+          |> renew_session()
+
+        {:reply, {:ok, :answered}, next}
+
+      {:error, reason} ->
+        {:reply, {:error, Error.new(reason, :negotiate)}, state}
+    end
+  end
+
   @spec handle_change_response(reference(), map(), Message.t(), t()) :: t()
   defp handle_change_response(
          ref,
@@ -3288,6 +3442,7 @@ defmodule Sipper.CallFlow do
 
   @spec send_bye(t(), bye_cause()) :: {:noreply, t()}
   defp send_bye(state, cause) do
+    state = refuse_incoming(state, 487)
     state = emit_ending(state, cause)
 
     case Endpoint.managed_bye(state.endpoint, state.dialog, cleanup_options(state)) do
@@ -3801,7 +3956,7 @@ defmodule Sipper.CallFlow do
   defp finish(%{phase: :ended} = state, _cause, _cleanup, _ref), do: state
 
   defp finish(state, cause, cleanup, ref) do
-    state = state |> cancel_deadlines() |> retire_cancel_timer()
+    state = state |> refuse_incoming(487) |> cancel_deadlines() |> retire_cancel_timer()
     # Private answers can arrive after the visible end, even after M
     # if their request was delivered before expiry.
     {private, retired} = Enum.split_with(state.answers, fn {_, entry} -> entry.mode == :loser end)

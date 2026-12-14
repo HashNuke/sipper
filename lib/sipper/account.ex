@@ -221,7 +221,7 @@ defmodule Sipper.Account do
   def answer(account, %Call{} = call, exchange, body),
     do: CallFlow.command(account, call, {:answer, exchange, body})
 
-  @spec reject(GenServer.server(), Call.t(), reference(), term()) :: {:error, Error.t()}
+  @spec reject(GenServer.server(), Call.t(), reference(), term()) :: :ok | {:error, Error.t()}
   def reject(account, %Call{} = call, exchange, reason),
     do: CallFlow.command(account, call, {:reject, exchange, reason})
 
@@ -2629,6 +2629,7 @@ defmodule Sipper.Account do
           setup_timer: nil,
           ring_timer: nil,
           limit: nil,
+          inbound: nil,
           glare_until: nil,
           ring_started?: false
         },

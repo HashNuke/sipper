@@ -334,6 +334,11 @@ defmodule Sipper.Endpoint do
     GenServer.call(endpoint, {:request_info, ref}, 5_000)
   end
 
+  @spec answer_change(GenServer.server(), term(), Message.t(), integer()) ::
+          {:ok, Message.t()} | {:error, atom()}
+  def answer_change(endpoint, key, response, deadline),
+    do: GenServer.call(endpoint, {:answer_change, key, response, deadline})
+
   @spec respond(GenServer.server(), term(), Sipper.Message.t()) ::
           {:ok, Sipper.Message.t()} | {:error, atom()}
   def respond(endpoint, server_key, %Message{} = response) do
@@ -673,6 +678,28 @@ defmodule Sipper.Endpoint do
     end
   end
 
+  def handle_call({:answer_change, key, response, deadline}, {flow, _}, state) do
+    with %{change_flow: ^flow, tx: %{state: :proceeding}} = record <- state.servers[key],
+         true <- commit_allowed?(System.monotonic_time(:millisecond), deadline) do
+      prepared = prepare_response(response, record.request, record.source, record.to_tag)
+      {tx, [{:send_response, ^prepared}]} = Transaction.respond(record.tx, prepared)
+
+      cond do
+        not fits_transport?(state.transport, IO.iodata_length(Message.encode(prepared))) ->
+          {:reply, {:error, :limit}, state}
+
+        send_response(state, record.source, prepared) == :ok ->
+          record = schedule_success(%{record | tx: tx}, key, state.t1)
+          {:reply, {:ok, prepared}, apply_server_effects(state, key, record, [])}
+
+        true ->
+          {:reply, {:error, :transport}, state}
+      end
+    else
+      _ -> {:reply, {:error, :expired_exchange}, state}
+    end
+  end
+
   def handle_call({:respond, server_key, response}, _from, state) do
     case Map.fetch(state.servers, server_key) do
       {:ok, record} ->
@@ -951,9 +978,26 @@ defmodule Sipper.Endpoint do
     end
   end
 
+  def handle_info({:timeout, timer, {:repeat_success, key}}, state) do
+    case state.servers[key] do
+      %{success: {^timer, interval}} = record ->
+        send_response(state, record.source, record.tx.last_response)
+        next = schedule_success(record, key, min(2 * interval, state.t2))
+        {:noreply, put_in(state.servers[key], next)}
+
+      _ ->
+        {:noreply, state}
+    end
+  end
+
   def handle_info({:server_timer, key, name}, state) do
     case Map.fetch(state.servers, key) do
       {:ok, record} ->
+        if name == :l and not is_nil(record[:success]) do
+          Process.cancel_timer(elem(record.success, 0))
+          send(record.change_flow, :missing_change_ack)
+        end
+
         record = %{record | timer_refs: Map.delete(record.timer_refs, name)}
         {tx, effects} = Transaction.timer(record.tx, name)
         {:noreply, apply_server_effects(state, key, %{record | tx: tx}, effects)}
@@ -3554,6 +3598,14 @@ defmodule Sipper.Endpoint do
           binary() | nil,
           {:ok, term(), map()} | :error
         ) :: t()
+  defp deliver_request(
+         state,
+         %{method: "ACK"} = request,
+         _,
+         _,
+         {:ok, _, %{change_flow: _, tx: %{state: :accepted}}}
+       ), do: acknowledge_change(state, request)
+
   defp deliver_request(state, request, _, _, {:ok, key, record}) do
     {tx, effects} = Transaction.receive_request(record.tx, request)
     apply_server_effects(state, key, %{record | tx: tx}, effects)
@@ -3589,8 +3641,7 @@ defmodule Sipper.Endpoint do
           binary() | nil
         ) :: t()
   defp start_server(state, %Message{method: "ACK"} = request, _source, _branch) do
-    notify_handler(state, {:ack, request})
-    state
+    acknowledge_change(state, request)
   end
 
   defp start_server(state, %Message{method: "CANCEL"} = cancel, source, branch) do
@@ -3655,6 +3706,35 @@ defmodule Sipper.Endpoint do
 
     route_server_request(state, request, key)
   end
+
+  # RFC 3261 §13.3.1.4 and RFC 6026 §8.4. Keep Timer L even after ACK.
+  @spec schedule_success(map(), term(), pos_integer()) :: map()
+  defp schedule_success(record, key, interval) do
+    timer = :erlang.start_timer(interval, self(), {:repeat_success, key})
+    Map.put(record, :success, {timer, interval})
+  end
+
+  @spec acknowledge_change(t(), Message.t()) :: t()
+  defp acknowledge_change(state, request) do
+    with true <- valid_request_identity?(request),
+         {:ok, n} <- remote_sequence(request),
+         {key, %{success: {timer, _}} = record} <-
+           Enum.find(state.servers, &success_for?(&1, request, n)) do
+      Process.cancel_timer(timer)
+      put_in(state.servers[key], Map.delete(record, :success))
+    else
+      _ -> notify_handler(state, {:ack, request})
+    end
+  end
+
+  @spec success_for?({term(), map()}, Message.t(), non_neg_integer()) :: boolean()
+  defp success_for?({_, %{success: _, request: invite}}, ack, n) do
+    Message.cseq(invite) == {n, "INVITE"} and Message.call_id(invite) == Message.call_id(ack) and
+      Message.to_tag(invite) == Message.to_tag(ack) and
+      Message.from_tag(invite) == Message.from_tag(ack)
+  end
+
+  defp success_for?(_, _, _), do: false
 
   @spec route_server_request(t(), Message.t(), term()) :: t()
   defp route_server_request(%{handler: {:managed, _}} = state, request, key) do
@@ -3762,10 +3842,29 @@ defmodule Sipper.Endpoint do
     {tx, effects} = Transaction.respond(tx, response)
     state = apply_server_effects(state, key, %{record | tx: tx}, effects)
 
-    if invite_record do
-      notify_handler(state, {:cancel, cancel, invite_record.tx.request})
-    else
-      state
+    case invite_record do
+      %{change_flow: flow, tx: %{state: :proceeding}, request: invite} ->
+        invite_key = put_elem(key, 3, "INVITE")
+
+        {_, state} =
+          respond_to_server(
+            state,
+            invite_key,
+            invite_record,
+            Message.response(invite, 487, "Request Terminated")
+          )
+
+        send(flow, {:cancel_change, invite_key})
+        state
+
+      %{change_flow: _} ->
+        state
+
+      nil ->
+        state
+
+      _ ->
+        notify_handler(state, {:cancel, cancel, invite_record.tx.request})
     end
   end
 
@@ -3994,6 +4093,7 @@ defmodule Sipper.Endpoint do
   @doc false
   @spec sequence_state(binary(), non_neg_integer() | nil) ::
           :dispatch | {:check, non_neg_integer() | nil}
+  def sequence_state("INVITE", previous), do: {:check, previous}
   def sequence_state("BYE", previous), do: {:check, previous}
   def sequence_state("OPTIONS", previous), do: {:check, previous}
   def sequence_state("NOTIFY", previous), do: {:check, previous}
@@ -4018,7 +4118,7 @@ defmodule Sipper.Endpoint do
         send(flow, {:remote_bye, request})
         remove_dialog(state, Map.fetch!(state.dialogs, id))
       else
-        accepted = request.method in ["OPTIONS", "NOTIFY"]
+        accepted = request.method in ["OPTIONS", "NOTIFY", "INVITE"]
         next = remote_cseq(accepted, previous, n)
         state = put_in(state.managed_dialogs[id].remote_cseq, next)
         deliver_dialog_request(state, flow, event)
@@ -4069,6 +4169,12 @@ defmodule Sipper.Endpoint do
   # The endpoint matched both tags, Call-ID and the TLS generation.
   # Dispatch directly to that owner rather than searching by Call-ID.
   @spec deliver_dialog_request(t(), pid(), {:request, Message.t(), term()}) :: t()
+  defp deliver_dialog_request(state, flow, {:request, %{method: "INVITE"} = request, key}) do
+    record = state.servers[key]
+    send(flow, {:incoming_invite, key, request, record.started_at})
+    put_in(state.servers[key][:change_flow], flow)
+  end
+
   defp deliver_dialog_request(state, flow, {:request, %{method: "NOTIFY"} = request, key}) do
     id = {Message.call_id(request), Message.to_tag(request), Message.from_tag(request)}
     {status, _} = Message.parameters(Message.get(request, "Subscription-State") || "")
