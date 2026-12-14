@@ -754,8 +754,9 @@ defmodule Sipper.Protocol.OutboundStreamTest do
     req |> String.split("\r\n") |> copy_fields() |> Enum.take(5) |> Enum.join("\r\n")
   end
 
-  @tag :inbound_tls
-  test "the same TLS REFER cannot recreate a declined decision" do
+  @spec tls_decision() ::
+          {pid(), Sipper.Binding.t(), term(), binary(), binary(), Sipper.Transfer.t()}
+  defp tls_decision do
     {ua, b, s, host} = tls_edge()
     {:ok, register} = :ssl.recv(s, 0, 1500)
     local = "sip:device@#{host};gr=local"
@@ -796,6 +797,70 @@ defmodule Sipper.Protocol.OutboundStreamTest do
 
     :ok = :ssl.send(s, req)
     assert_receive {:sipper_refer, t, _}, 1000
+    {ua, b, s, host, req, t}
+  end
+
+  @spec tls_frame(term(), binary()) :: {binary(), binary()}
+  defp tls_frame(s, buffer) do
+    with [head, body] <- :binary.split(buffer, "\r\n\r\n"),
+         [_, digits] <- Regex.run(~r/Content-Length: (\d+)/i, head),
+         size = String.to_integer(digits),
+         <<payload::binary-size(size), rest::binary>> <- body do
+      {head <> "\r\n\r\n" <> payload, rest}
+    else
+      _ ->
+        {:ok, bytes} = :ssl.recv(s, 0, 1500)
+        tls_frame(s, buffer <> bytes)
+    end
+  end
+
+  @spec confirm_notify(term(), binary()) :: :ok
+  defp confirm_notify(s, raw) do
+    fields =
+      for name <- ~w(Via From To Call-ID CSeq) do
+        Enum.find(String.split(raw, "\r\n"), &String.starts_with?(&1, name <> ": "))
+      end
+
+    :ok =
+      :ssl.send(s, [
+        "SIP/2.0 200 OK\r\n",
+        Enum.join(fields, "\r\n"),
+        "\r\nContent-Length: 0\r\n\r\n"
+      ])
+  end
+
+  @tag :inbound_tls
+  test "the verified edge receives status-only NOTIFY for a separately answered call" do
+    {_, _, s, host, _, t} = tls_decision()
+    assert {:ok, target} = Sipper.accept_refer(t, offer: "second")
+    {frames, rest} = Enum.map_reduce(1..3, "", fn _, acc -> tls_frame(s, acc) end)
+    assert Enum.any?(frames, &String.starts_with?(&1, "SIP/2.0 200 OK"))
+    invite = Enum.find(frames, &String.starts_with?(&1, "INVITE sip:other@#{host} "))
+    assert String.ends_with?(invite, "\r\n\r\nsecond")
+    initial = Enum.find(frames, &String.starts_with?(&1, "NOTIFY sip:peer@#{host};gr=other "))
+    assert initial =~ "Event: refer;id=7\r\n"
+    assert String.ends_with?(initial, "\r\n\r\nSIP/2.0 100 Trying\r\n")
+    confirm_notify(s, initial)
+
+    :ok =
+      :ssl.send(s, [
+        "SIP/2.0 200 Private\r\n",
+        transaction_fields(invite),
+        "\r\nContact: <sip:other@#{host}>\r\nContent-Type: application/sdp\r\nContent-Length: 6\r\n\r\nanswer"
+      ])
+
+    assert_receive {:sipper_call, ^target, {:connected, "edge"}}, 1000
+    {<<"ACK ", _::binary>>, rest} = tls_frame(s, rest)
+    {<<"NOTIFY ", _::binary>> = last, ""} = tls_frame(s, rest)
+    assert last =~ "Subscription-State: terminated;reason=noresource\r\n"
+    assert String.ends_with?(last, "\r\n\r\nSIP/2.0 200 OK\r\n")
+    confirm_notify(s, last)
+    assert_receive {:sipper_transfer, ^t, {:ended, :succeeded}}, 1000
+  end
+
+  @tag :inbound_tls
+  test "the same TLS REFER cannot recreate a declined decision" do
+    {ua, b, s, _, req, t} = tls_decision()
     assert :ok = Sipper.decline_refer(t)
     assert {:ok, <<"SIP/2.0 603 ", _::binary>> = first} = :ssl.recv(s, 0, 1000)
     [route] = :sys.get_state(ua).bindings[b.ref].routes

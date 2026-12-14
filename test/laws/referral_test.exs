@@ -6,6 +6,15 @@ defmodule Sipper.Laws.ReferralTest do
   # RFC 3515 §§2.4.5–7. Only a terminated notification with
   # successful sipfrag can complete an accepted action.
   laws "REFER evidence" do
+    law(missing_dialog_removes(status),
+      requires: is_integer(status) and status == 481,
+      ensures: Sipper.Notifier.fatal?(status) == true,
+      proof: ~LEAN"""
+      simp [«missing_dialog_removes:requires/1», Erlang.erlang.«is_integer/1», Erlang.erlang.«==/2»] at requires
+      cases status <;> simp_all [«missing_dialog_removes:ensures/1», Elixir.Sipper.Notifier.«fatal?/1», Erlang.erlang.«==/2»]
+      """
+    )
+
     law(bound_expiry(previous, proposed),
       requires: is_integer(previous) and is_integer(proposed),
       ensures:

@@ -790,6 +790,25 @@ defmodule Sipper.Account do
     {:reply, {:ok, handle}, put_in(state.transfers[ref], entry)}
   end
 
+  @spec accept_refer(t(), IncomingRefer.t(), term(), pid()) :: {:reply, term(), t()}
+  defp accept_refer(state, inc, {:accept, [offer: offer]}, owner) when offer != :delayed do
+    with {:ok, current} <- IncomingRefer.authorize(state, inc),
+         true <- current.call == inc.call and map_size(state.transfers) < 128,
+         {:ok, call, next} <-
+           admit_call(current.target, [offer: offer, setup_timeout: 60_000], owner, state) do
+      {:reply, {:ok, call}, IncomingRefer.accept(next, current, call, owner)}
+    else
+      {:error, error} -> {:reply, {:error, error}, state}
+      _ -> {:reply, {:error, Error.new(:refer_denied, :refer)}, IncomingRefer.decline(state, inc)}
+    end
+  end
+
+  defp accept_refer(state, _, {:accept, []}, _),
+    do: {:reply, {:error, Error.new(:missing_offer, :refer)}, state}
+
+  defp accept_refer(state, _, _, _),
+    do: {:reply, {:error, Error.new(:invalid_option, :refer)}, state}
+
   @spec drop_transfer(t(), reference()) :: t()
   defp drop_transfer(state, ref) do
     case Map.pop(state.transfers, ref) do
@@ -822,13 +841,16 @@ defmodule Sipper.Account do
     end
   end
 
-  def handle_call({:refer_decision, handle, :decline}, {caller, _}, state) do
+  def handle_call({:refer_decision, handle, decision}, {caller, _}, state) do
     case state.bind.incoming[handle.ref] do
       %{handle: ^handle} when caller != state.bind.refer_owner ->
         {:reply, {:error, Error.new(:not_owner, :refer)}, state}
 
-      %{handle: ^handle} = inc ->
+      %{handle: ^handle} = inc when decision == :decline ->
         {:reply, :ok, IncomingRefer.decline(state, inc)}
+
+      %{handle: ^handle} = inc ->
+        accept_refer(state, inc, decision, caller)
 
       _ ->
         {:reply, {:error, Error.new(:stale_handle, :refer)}, state}
@@ -1437,6 +1459,10 @@ defmodule Sipper.Account do
 
   def handle_info({{:transfer_owner, ref}, monitor, :process, _, _}, state) do
     case state.transfers[ref] do
+      %{monitor: ^monitor, target: _} = entry when is_reference(monitor) ->
+        GenServer.cast(entry.endpoint, {:notify_status, entry.channel, 500})
+        {:noreply, state}
+
       %{monitor: ^monitor} = entry when is_reference(monitor) ->
         :atomics.put(entry.gate, 1, 1)
         GenServer.cast(entry.endpoint, {:drain_transfer, entry.handle, entry.channel})
@@ -1565,8 +1591,11 @@ defmodule Sipper.Account do
     end
   end
 
-  def handle_info({:sipper_call, call, event}, state) do
-    {:noreply, relay_call_event(state, call.ref, event)}
+  def handle_info({:flow_event, ref, stop, event}, state) when is_reference(stop) do
+    case state.calls[ref] do
+      %{stop_ref: ^stop} -> {:noreply, relay_call_event(state, ref, event)}
+      _ -> {:noreply, state}
+    end
   end
 
   def handle_info(:check_drain, %{closing: %{deadline: deadline}} = state) do
@@ -1711,6 +1740,7 @@ defmodule Sipper.Account do
 
         Enum.each(events, fn payload ->
           send(record.owner, {:sipper_call, record.call, payload})
+          IncomingRefer.report(state, record, payload)
         end)
 
         %{state | calls: Map.put(state.calls, ref, record)}
@@ -3045,9 +3075,20 @@ defmodule Sipper.Account do
     :ok
   end
 
+  @spec recheck_notifiers(t(), map()) :: :ok
+  defp recheck_notifiers(state, record) do
+    for {_, %{binding_stop: stop} = entry} <- state.transfers, stop == record.stop_ref do
+      GenServer.cast(entry.endpoint, {:recheck_notifier, entry.channel})
+    end
+
+    :ok
+  end
+
   @spec release_binding(t(), map(), boolean()) :: t()
   defp release_binding(state, record, failed) do
     :atomics.put(record.stop_ref, 2, -9_223_372_036_854_775_808)
+
+    recheck_notifiers(state, record)
 
     Enum.each(state.endpoints, fn {_, endpoint} ->
       Endpoint.abort_registration(endpoint, record.stop_ref)
@@ -3108,6 +3149,7 @@ defmodule Sipper.Account do
       :atomics.put(old.guard, 1, 1)
     end
 
+    recheck_notifiers(state, record)
     put_in(state.bindings[record.binding.ref].routes, routes)
   end
 
@@ -3154,6 +3196,7 @@ defmodule Sipper.Account do
     unless record.expired,
       do: send(record.owner, {:sipper_registration, record.binding, {:ending, :remove}})
 
+    recheck_notifiers(state, record)
     BindingFlow.command(record.flow, record.channel, :unregister)
     routes = Enum.map(record.routes, &%{&1 | gruu: nil})
     put_in(state.bindings[ref], %{record | phase: :removing, timer: timer, routes: routes})

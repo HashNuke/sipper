@@ -258,6 +258,45 @@ defmodule Sipper.IncomingRefer do
     end
   end
 
+  @spec accept(Account.t(), t(), Sipper.Call.t(), pid()) :: Account.t()
+  def accept(state, inc, call, owner) do
+    Process.cancel_timer(inc.timer)
+    ref = inc.handle.ref
+    channel = make_ref()
+    gate = :atomics.new(1, [])
+
+    entry = %{
+      handle: inc.handle,
+      channel: channel,
+      gate: gate,
+      owner: owner,
+      endpoint: inc.endpoint,
+      call: inc.call.ref,
+      target: call.ref,
+      binding_stop: inc.plan.route.stop,
+      monitor: Process.monitor(owner, tag: {:transfer_owner, ref}),
+      endpoint_monitor: Process.monitor(inc.endpoint, tag: {:transfer_endpoint, ref})
+    }
+
+    GenServer.cast(inc.endpoint, {:accept_refer, inc, channel, gate})
+
+    state
+    |> update_in([Access.key(:bind), :incoming], &Map.delete(&1, ref))
+    |> put_in([Access.key(:transfers), ref], entry)
+    |> put_in([Access.key(:calls), call.ref, :referral], ref)
+  end
+
+  @spec report(Account.t(), map(), term()) :: :ok
+  def report(state, record, event) do
+    with %{target: target} = entry <- state.transfers[record[:referral]],
+         true <- target == record.call.ref,
+         status when is_integer(status) <- Sipper.Notifier.status(event) do
+      GenServer.cast(entry.endpoint, {:notify_status, entry.channel, status})
+    end
+
+    :ok
+  end
+
   @spec respond(t(), 403 | 603) :: :ok
   defp respond(inc, status),
     do: GenServer.cast(inc.endpoint, {:refer_reply, inc.key, inc.tag, status})

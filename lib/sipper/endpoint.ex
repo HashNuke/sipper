@@ -3,6 +3,7 @@ defmodule Sipper.Endpoint do
   use GenServer
 
   alias Sipper.{Dialog, Message, SecureRoute, Subscription, Transaction, URI}
+  alias Sipper.{IncomingRefer, Notifier}
   alias Sipper.TLS.Verify
   alias Sipper.Transport.UDP, as: UDPTransport
 
@@ -40,6 +41,7 @@ defmodule Sipper.Endpoint do
   @typep routing :: %{
            refer_replays: %{term() => {term(), term(), Message.t(), integer()}},
            refer_channel: reference() | nil,
+           notifiers: %{reference() => Notifier.t()},
            subscriptions: %{reference() => Subscription.t()},
            pings: Sipper.StreamProbe.t(),
            probes: Sipper.UdpProbe.t(),
@@ -61,6 +63,7 @@ defmodule Sipper.Endpoint do
             routing: %{
               refer_replays: %{},
               refer_channel: nil,
+              notifiers: %{},
               subscriptions: %{},
               pings: %{},
               probes: %{},
@@ -565,6 +568,7 @@ defmodule Sipper.Endpoint do
           routing: %{
             refer_replays: %{},
             refer_channel: opts[:refer_channel],
+            notifiers: %{},
             subscriptions: %{},
             pings: %{},
             probes: %{},
@@ -605,6 +609,7 @@ defmodule Sipper.Endpoint do
           routing: %{
             refer_replays: %{},
             refer_channel: opts[:refer_channel],
+            notifiers: %{},
             subscriptions: %{},
             pings: %{},
             probes: %{},
@@ -875,6 +880,9 @@ defmodule Sipper.Endpoint do
   @spec handle_cast(
           {:transfer, Sipper.Transfer.t(), reference(), pid(), reference(),
            Sipper.TransferRoute.t()}
+          | {:accept_refer, IncomingRefer.t(), reference(), reference()}
+          | {:recheck_notifier, reference()}
+          | {:notify_status, reference(), 100..699}
           | {:refer_reply, term(), binary(), 403 | 603}
           | {:retire_transfer, reference()}
           | {:drain_transfer, Sipper.Transfer.t(), reference()}
@@ -898,6 +906,27 @@ defmodule Sipper.Endpoint do
     {:noreply, submit_transfer(state, sub)}
   end
 
+  def handle_cast({:accept_refer, inc, channel, gate}, state) do
+    n = Notifier.start(inc, channel, gate)
+    {:noreply, begin_notifier(put_in(state.routing.notifiers[channel], n), n)}
+  end
+
+  def handle_cast({:recheck_notifier, channel}, state) do
+    with %Notifier{} = n <- state.routing.notifiers[channel],
+         false <- Notifier.live?(n.inc.plan, n.gate) do
+      {:noreply, finish_notifier(state, n, Subscription.failure(:no_gruu, :notify))}
+    else
+      _ -> {:noreply, state}
+    end
+  end
+
+  def handle_cast({:notify_status, channel, status}, state) do
+    case state.routing.notifiers[channel] do
+      %{terminal: false} = n -> {:noreply, send_notify(state, n, status, false)}
+      _ -> {:noreply, state}
+    end
+  end
+
   def handle_cast({:refer_reply, key, tag, status}, state) do
     case state.servers[key] do
       %{to_tag: ^tag, request: req, tx: %{state: phase}} when phase in [:trying, :proceeding] ->
@@ -909,7 +938,7 @@ defmodule Sipper.Endpoint do
   end
 
   def handle_cast({:drain_transfer, handle, channel}, state) do
-    next = retire_transfer(state, channel)
+    next = state |> retire_transfer(channel) |> retire_notifier(channel)
     send(handle.account, {:transfer_retired, handle.ref, channel})
     {:noreply, next}
   end
@@ -1104,6 +1133,107 @@ defmodule Sipper.Endpoint do
       {:reply, {:error, reason}, next} ->
         send(flow, {:sipper, ref, {:transport_error, reason}})
         {:noreply, next}
+    end
+  end
+
+  @spec begin_notifier(t(), Notifier.t()) :: t()
+  defp begin_notifier(state, n) do
+    inc = n.inc
+    record = state.servers[inc.key]
+
+    if record != nil and record.to_tag == inc.tag and Notifier.live?(inc.plan, n.gate) do
+      contact = {"Contact", "<#{inc.plan.local}>"}
+
+      routes =
+        for value <- Message.get_all(inc.request, "Record-Route"), do: {"Record-Route", value}
+
+      response = Message.response(inc.request, 200, "OK", [contact | routes])
+      {_, next} = respond_to_server(state, inc.key, record, response)
+      notify_owner(n, :accepted)
+      send_notify(next, n, 100, false)
+    else
+      if record, do: GenServer.cast(self(), {:refer_reply, inc.key, inc.tag, 403})
+      finish_notifier(state, n, Subscription.failure(:no_gruu, :refer))
+    end
+  end
+
+  @spec notify_owner(Notifier.t(), Sipper.Transfer.event()) :: :ok
+  defp notify_owner(n, event) do
+    send(n.inc.handle.account, {:transfer_event, n.inc.handle.ref, n.channel, event})
+    :ok
+  end
+
+  @spec send_notify(t(), Notifier.t(), 100..699, boolean()) :: t()
+  defp send_notify(state, n, code, timeout) do
+    plan = n.inc.plan
+    route = Sipper.RegistrationRoute.retry(plan.route)
+    opts = [registered_route: route, tls_reference: route.reference, notifier: n.channel]
+    {req, next, event} = Notifier.request(n, code, timeout)
+
+    with true <- Notifier.live?(plan, n.gate),
+         :ok <- if(map_size(n.pending) < 32, do: :ok, else: :limit),
+         {{:ok, ref}, updated} <- do_request_message(state, req, opts, self(), route.destination) do
+      n = put_in(next.pending[ref], event)
+      if code in 101..199, do: notify_owner(n, {:progress, code})
+      put_in(updated.routing.notifiers[n.channel], n)
+    else
+      :limit -> finish_notifier(state, n, Subscription.failure(:limit, :notify))
+      false -> finish_notifier(state, n, Subscription.failure(:no_gruu, :notify))
+      _ -> finish_notifier(state, n, Subscription.failure(:transport, :notify))
+    end
+  end
+
+  @spec check_notifier_write(t(), map()) :: :ok | {:error, :no_gruu}
+  defp check_notifier_write(state, %{notifier: channel}) when is_reference(channel) do
+    case state.routing.notifiers[channel] do
+      nil -> {:error, :no_gruu}
+      n -> if Notifier.live?(n.inc.plan, n.gate), do: :ok, else: {:error, :no_gruu}
+    end
+  end
+
+  defp check_notifier_write(_, _), do: :ok
+
+  @spec notify_result(t(), reference(), term()) :: t()
+  defp notify_result(state, ref, event) do
+    case Enum.find(state.routing.notifiers, fn {_, n} -> Map.has_key?(n.pending, ref) end) do
+      nil -> state
+      {_, n} -> apply_notify_result(state, n, ref, event)
+    end
+  end
+
+  @spec apply_notify_result(t(), Notifier.t(), reference(), term()) :: t()
+  defp apply_notify_result(state, _, _, {:response, %{status: code}}) when code < 200, do: state
+
+  defp apply_notify_result(state, n, ref, event) do
+    result =
+      if Notifier.live?(n.inc.plan, n.gate),
+        do: Notifier.result(n, ref, event),
+        else: {:done, Subscription.failure(:no_gruu, :notify)}
+
+    case result do
+      :keep -> update_in(state.routing.notifiers[n.channel].pending, &Map.delete(&1, ref))
+      {:done, event} -> finish_notifier(state, n, event)
+    end
+  end
+
+  @spec finish_notifier(t(), Notifier.t(), Sipper.Transfer.event()) :: t()
+  defp finish_notifier(state, n, event) do
+    notify_owner(n, event)
+    retire_notifier(state, n.channel)
+  end
+
+  @spec retire_notifier(t(), reference()) :: t()
+  defp retire_notifier(state, channel) do
+    case Map.pop(state.routing.notifiers, channel) do
+      {nil, _} ->
+        state
+
+      {n, rest} ->
+        Process.cancel_timer(n.timer)
+
+        Enum.reduce(Map.keys(n.pending), put_in(state.routing.notifiers, rest), fn ref, acc ->
+          abort_request(acc, ref)
+        end)
     end
   end
 
@@ -1533,9 +1663,16 @@ defmodule Sipper.Endpoint do
     end
   end
 
+  def handle_info({:timeout, timer, {:notifier, channel}}, state) do
+    case state.routing.notifiers[channel] do
+      %{timer: ^timer, terminal: false} = n -> {:noreply, send_notify(state, n, n.latest, true)}
+      _ -> {:noreply, state}
+    end
+  end
+
   def handle_info({:sipper, ref, event}, state) do
     case state.routing.subscriptions[ref] do
-      nil -> {:noreply, state}
+      nil -> {:noreply, notify_result(state, ref, event)}
       sub -> {:noreply, advance_transfer(state, Subscription.result(sub, event))}
     end
   end
@@ -2636,6 +2773,7 @@ defmodule Sipper.Endpoint do
       original_socket: udp_socket(state, message) || state.socket,
       outbound_binding?: opts[:outbound_identity] != nil,
       transfer?: opts[:transfer_ref] != nil,
+      notifier: opts[:notifier],
       stop_ref: opts[:stop_ref],
       managed_invite?: Keyword.get(opts, :managed_invite, false),
       session_timer: opts[:session_timer] || :disabled,
@@ -3199,6 +3337,7 @@ defmodule Sipper.Endpoint do
              :atomics.get(state.routing.subscriptions[record.ref].gate, 1) == 0,
          :ok <- check_write(record.options_deadline),
          :ok <- check_transfer_write(state, record, kind),
+         :ok <- check_notifier_write(state, record),
          :ok <- check_association(state, record, socket, kind),
          true <- registration_open?(record, kind),
          true <- probe_active?(record[:probe_ref]),
@@ -3410,7 +3549,8 @@ defmodule Sipper.Endpoint do
 
   @spec source_allowed?(t(), map(), integer(), response_source()) :: boolean()
   defp source_allowed?(%{handler: {:managed, _}, transport: transport}, record, status, source)
-       when status in [401, 407] or record.outbound_binding? or record.transfer? do
+       when status in [401, 407] or record.outbound_binding? or record.transfer? or
+              is_reference(record.notifier) do
     expected = if transport == :udp, do: record.destination, else: record.connection
     challenge_source?(expected, source)
   end
@@ -3512,6 +3652,10 @@ defmodule Sipper.Endpoint do
   defp track_timer(state, _, _, _), do: state
 
   @spec correlated?(map(), Message.t()) :: boolean()
+  defp correlated?(%{notifier: channel, request: req}, response) when is_reference(channel) do
+    same_request?(req, response) and Message.to_tag(req) == Message.to_tag(response)
+  end
+
   defp correlated?(%{transfer?: true, request: request}, response) do
     same_request?(request, response) and
       (response.status < 200 or is_binary(Message.to_tag(response)))
@@ -4563,7 +4707,7 @@ defmodule Sipper.Endpoint do
   @spec retransmit_probe(t(), map(), Transaction.t(), [Transaction.effect()]) ::
           {Transaction.t(), [Transaction.effect()]}
   defp retransmit_probe(state, %{probe_ref: ref} = record, tx, [{:send_request, _} = effect])
-       when is_reference(ref) or record.transfer? do
+       when is_reference(ref) or record.transfer? or is_reference(record.notifier) do
     case run_client_effect(state, record, effect) do
       :ok -> {tx, []}
       {:error, reason} -> Transaction.transport_error(tx, reason)
@@ -4881,11 +5025,11 @@ defmodule Sipper.Endpoint do
   # Reject a different peer before it can create or replay a transaction.
   defp incoming_action(
          %{handler: {:managed, _}},
-         %{method: "NOTIFY"},
+         %{method: method},
          source,
          {:ok, _, %{source: previous}}
        )
-       when source != previous, do: :ignore
+       when method in ["NOTIFY", "SUBSCRIBE", "REFER"] and source != previous, do: :ignore
 
   defp incoming_action(
          %{handler: {:managed, _}} = state,
@@ -5564,6 +5708,9 @@ defmodule Sipper.Endpoint do
   end
 
   @spec unmatched_managed(t(), {:request, Message.t(), term()}) :: t()
+  defp unmatched_managed(state, {:request, %{method: "SUBSCRIBE"} = req, key}),
+    do: refresh_subscription(state, req, key)
+
   defp unmatched_managed(state, {:request, %{method: "REFER"} = req, key}),
     do: receive_refer(state, key, req)
 
@@ -5577,6 +5724,35 @@ defmodule Sipper.Endpoint do
     case SecureRoute.unmatched(request.method, Message.to_tag(request) != nil) do
       :reject -> dialog_response(state, key, request, 481)
       :deliver -> dispatch_handler(state, event)
+    end
+  end
+
+  @spec refresh_subscription(t(), Message.t(), term()) :: t()
+  defp refresh_subscription(state, req, key) do
+    record = state.servers[key]
+
+    with true <- is_binary(Message.to_tag(req)),
+         {_, n} <-
+           Enum.find(state.routing.notifiers, fn {_, n} ->
+             Notifier.matches?(n, req, record.source)
+           end),
+         {:ok, seq} <- remote_sequence(req),
+         [] <- unsupported_requirements(req),
+         {200, next, expires} <- Notifier.refresh(n, req, seq, record.started_at) do
+      response =
+        Message.response(req, 200, "OK", [
+          {"Expires", Integer.to_string(expires)},
+          {"Contact", "<#{n.inc.plan.local}>"}
+        ])
+
+      {_, updated} = respond_to_server(state, key, record, response)
+      updated = put_in(updated.routing.notifiers[n.channel], next)
+      send_notify(updated, next, next.latest, next.deadline <= record.started_at)
+    else
+      false -> dialog_response(state, key, req, 403)
+      [_ | _] = tags -> respond_unsupported(state, req, key, tags)
+      code when code in [400, 481, 500] -> dialog_response(state, key, req, code)
+      _ -> dialog_response(state, key, req, 481)
     end
   end
 

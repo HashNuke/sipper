@@ -23,11 +23,19 @@ defmodule Sipper.Protocol.ManagedTransferTest do
     parent = self()
 
     receiver =
-      if ctx[:receiver] == :worker,
+      if ctx[:receiver] in [:worker, :acceptor],
         do:
           spawn_link(fn ->
             receive do
-              msg -> send(parent, msg)
+              {:sipper_refer, t, _} when ctx.receiver == :acceptor ->
+                send(parent, {:admitted, self(), Sipper.accept_refer(t, offer: "other")})
+
+                receive do
+                  :exit -> :ok
+                end
+
+              msg ->
+                send(parent, msg)
             end
           end),
         else: if(ctx[:receiver], do: self())
@@ -948,5 +956,253 @@ defmodule Sipper.Protocol.ManagedTransferTest do
         :sys.resume(ctx.ua)
       end
     end
+  end
+
+  @spec request_decision(map()) :: Sipper.Transfer.t()
+  defp request_decision(ctx) do
+    wire(ctx.s, ctx.src, incoming(ctx))
+    assert_receive {:sipper_refer, t, {:requested, _, _, _}}, 500
+    t
+  end
+
+  @tag :receiver
+  test "acceptance revalidates the live call and decision owner", ctx do
+    t = request_decision(ctx)
+
+    assert {:error, %{kind: :not_owner}} =
+             Task.async(fn -> Sipper.accept_refer(t, offer: "other") end) |> Task.await()
+
+    assert {:error, %{kind: :missing_offer}} = Sipper.accept_refer(t, [])
+    assert :ok = Sipper.hangup(ctx.call)
+    assert {_, %{method: "BYE"}} = packet(ctx.s)
+    assert {:error, %{kind: :refer_denied}} = Sipper.accept_refer(t, offer: "other")
+    assert {_, %{status: 603}} = packet(ctx.s)
+    assert {:error, :timeout} = :gen_udp.recv(ctx.s, 0, 50)
+  end
+
+  @spec accept_transfer(map()) :: {Sipper.Transfer.t(), Sipper.Call.t(), Message.t(), Message.t()}
+  defp accept_transfer(ctx) do
+    t = request_decision(ctx)
+    assert {:ok, call} = Sipper.accept_refer(t, offer: "other")
+    refute call == ctx.call
+    assert_receive {:sipper_transfer, ^t, :accepted}, 500
+    msgs = for _ <- 1..3, do: elem(packet(ctx.s), 1)
+    assert %{status: 200} = ok = Enum.find(msgs, &(&1.status == 200))
+    assert Message.get(ok, "Contact") == "<#{ctx.local}>"
+
+    assert %{body: "other", request_uri: "sip:other@127.0.0.1"} =
+             inv = Enum.find(msgs, &(&1.method == "INVITE"))
+
+    refute Message.get(inv, "Authorization")
+    refute Message.call_id(inv) == Message.call_id(ctx.inv)
+    assert %{body: "SIP/2.0 100 Trying\r\n"} = first = Enum.find(msgs, &(&1.method == "NOTIFY"))
+    assert first.request_uri == ctx.remote
+    assert Message.get(first, "Event") == "refer;id=7"
+    assert Message.get(first, "Subscription-State") =~ ~r/^active;expires=1(19|20)$/
+    assert Message.get(first, "Content-Type") == "message/sipfrag"
+    assert Message.call_id(first) == "incoming@example.test"
+    assert Message.to_tag(first) == "initiator"
+    assert Message.from_tag(first) == Message.to_tag(ok)
+    assert Message.get(first, "Contact") == "<#{ctx.local}>"
+    {t, call, inv, first}
+  end
+
+  @tag :receiver
+  test "acceptance sends initial state and sanitized ringing and failed action", ctx do
+    {t, _, inv, first} = accept_transfer(ctx)
+    wire(ctx.s, ctx.src, Message.response(first, 200, "OK"))
+    final(ctx, inv, 180)
+    assert {_, %{method: "NOTIFY", body: "SIP/2.0 180 Ringing\r\n"} = ring} = packet(ctx.s)
+    assert Message.cseq(ring) == {2, "NOTIFY"}
+    wire(ctx.s, ctx.src, Message.response(ring, 200, "OK"))
+    final(ctx, inv, 486)
+    assert {_, %{method: "ACK"}} = packet(ctx.s)
+    assert {_, %{method: "NOTIFY", body: "SIP/2.0 486 Busy Here\r\n"} = last} = packet(ctx.s)
+    assert Message.get(last, "Subscription-State") == "terminated;reason=noresource"
+    wire(ctx.s, ctx.src, Message.response(last, 200, "OK"))
+
+    assert_receive {:sipper_transfer, ^t, {:ended, {:failed, %{kind: :sip_final, status: 486}}}},
+                   500
+
+    original = ctx.call
+    refute_received {:sipper_call, ^original, {:ending, _}}
+  end
+
+  @tag :receiver
+  test "a fatal NOTIFY response retires only the subscription", ctx do
+    {t, call, inv, first} = accept_transfer(ctx)
+    wire(ctx.s, ctx.src, Message.response(first, 481, "No such dialog"))
+    assert_receive {:sipper_transfer, ^t, {:ended, {:failed, %{status: 481}}}}, 500
+    final(ctx, inv, 486)
+    {_, %{method: "ACK"}} = packet(ctx.s)
+    assert_receive {:sipper_call, ^call, {:ending, _}}, 500
+    assert {:error, :timeout} = :gen_udp.recv(ctx.s, 0, 50)
+  end
+
+  test "the notifier treats exactly the RFC 6665 fatal responses as removal" do
+    for status <- 200..699 do
+      expected = status in [404, 405, 410, 416, 480, 481, 482, 483, 484, 485, 489, 501, 604]
+      assert Sipper.Notifier.fatal?(status) == expected
+    end
+  end
+
+  @spec subscribe(map(), Message.t(), pos_integer(), non_neg_integer()) :: Message.t()
+  defp subscribe(ctx, first, seq, expires) do
+    Message.request("SUBSCRIBE", ctx.local)
+    |> Message.add("Via", "SIP/2.0/UDP 127.0.0.1:#{ctx.port};branch=z9hG4bK-sub#{seq};rport")
+    |> Message.add("From", Message.get(first, "To"))
+    |> Message.add("To", Message.get(first, "From"))
+    |> Message.add("Call-ID", Message.call_id(first))
+    |> Message.add("CSeq", "#{seq} SUBSCRIBE")
+    |> Message.add("Max-Forwards", "70")
+    |> Message.add("Event", "refer;id=7")
+    |> Message.add("Contact", "<#{ctx.remote}>")
+    |> Message.add("Expires", Integer.to_string(expires))
+  end
+
+  @tag :receiver
+  test "a refresh can only shorten the lease and zero removes the subscription", ctx do
+    {_t, call, inv, first} = accept_transfer(ctx)
+    wire(ctx.s, ctx.src, Message.response(first, 200, "OK"))
+    deliver(ctx, Message.put(subscribe(ctx, first, 8, 2), "Event", "refer;id=9"), 481)
+
+    for {seq, seconds} <- [{9, 10}, {10, 80}, {11, 0}] do
+      req = subscribe(ctx, first, seq, seconds)
+      wire(ctx.s, ctx.src, req)
+      {_, %{status: 200} = ok} = packet(ctx.s)
+      assert String.to_integer(Message.get(ok, "Expires")) in 0..10
+      {_, %{method: "NOTIFY", body: "SIP/2.0 100 Trying\r\n"} = current} = packet(ctx.s)
+
+      if seconds == 0 do
+        assert Message.get(ok, "Expires") == "0"
+        assert Message.get(current, "Subscription-State") == "terminated;reason=timeout"
+      else
+        assert Message.get(current, "Subscription-State") in [
+                 "active;expires=9",
+                 "active;expires=10"
+               ]
+      end
+
+      wire(ctx.s, ctx.src, Message.response(current, 200, "OK"))
+      deliver(ctx, req, 200)
+    end
+
+    final(ctx, inv, 486)
+    {_, %{method: "ACK"}} = packet(ctx.s)
+    assert_receive {:sipper_call, ^call, {:ending, _}}, 500
+    assert {:error, :timeout} = :gen_udp.recv(ctx.s, 0, 50)
+  end
+
+  @tag :receiver
+  test "a nonfatal response preserves the lease until automatic timeout", ctx do
+    {t, _, inv, first} = accept_transfer(ctx)
+    wire(ctx.s, ctx.src, Message.response(first, 500, "Error"))
+    deliver(ctx, subscribe(ctx, first, 8, 1), 200)
+    {_, %{method: "NOTIFY"} = next} = packet(ctx.s)
+    wire(ctx.s, ctx.src, Message.response(next, 200, "OK"))
+    final(ctx, inv, 180)
+    {_, %{method: "NOTIFY"} = ring} = packet(ctx.s)
+    wire(ctx.s, ctx.src, Message.response(ring, 200, "OK"))
+    assert {:ok, {_, _, raw}} = :gen_udp.recv(ctx.s, 0, 1800)
+    last = Message.parse!(raw)
+    assert Message.get(last, "Subscription-State") == "terminated;reason=timeout"
+    assert last.body == "SIP/2.0 180 Ringing\r\n"
+    wire(ctx.s, ctx.src, Message.response(last, 200, "OK"))
+    assert_receive {:sipper_transfer, ^t, {:ended, {:failed, %{kind: :notify_timeout}}}}, 500
+  end
+
+  test "a new refer subscription cannot be created by SUBSCRIBE", ctx do
+    req =
+      %{incoming(ctx) | method: "SUBSCRIBE"}
+      |> Message.put("CSeq", "1 SUBSCRIBE")
+      |> Message.add("Event", "refer")
+      |> Message.add("Expires", "60")
+
+    deliver(ctx, req, 403)
+  end
+
+  @tag :receiver
+  test "public call events cannot manufacture a successful action", ctx do
+    {t, call, inv, first} = accept_transfer(ctx)
+    wire(ctx.s, ctx.src, Message.response(first, 200, "OK"))
+    send(call.account, {:sipper_call, call, {:connected, "fake"}})
+    refute_receive {:sipper_call, ^call, {:connected, "fake"}}, 80
+    final(ctx, inv, 486)
+    {_, %{method: "ACK"}} = packet(ctx.s)
+    {_, %{body: "SIP/2.0 486 Busy Here\r\n"} = last} = packet(ctx.s)
+    wire(ctx.s, ctx.src, Message.response(last, 200, "OK"))
+    assert_receive {:sipper_transfer, ^t, {:ended, {:failed, %{status: 486}}}}, 500
+  end
+
+  for reason <- [:renewal, :withdrawal] do
+    @tag receiver: true, loss: reason
+    test "an idle notifier retires on identity loss by #{reason}", ctx do
+      {t, call, inv, first} = accept_transfer(ctx)
+      wire(ctx.s, ctx.src, Message.response(first, 200, "OK"))
+      b = ctx.b
+
+      if ctx.loss == :renewal do
+        [f] = :sys.get_state(b.flow).flows
+        send(b.flow, {:timeout, f.renew_timer, {:lease, :renew, 1, f.generation}})
+        {src, reg} = packet(ctx.s)
+        grant(ctx, reg, src, ctx.local <> "s")
+        assert_receive {:sipper_registration, ^b, {:refreshed, _}}, 500
+      else
+        assert :ok = Sipper.unregister(b)
+        {_, %{method: "REGISTER"}} = packet(ctx.s)
+      end
+
+      assert_receive {:sipper_transfer, ^t, {:ended, {:failed, %{kind: :no_gruu}}}}, 300
+      final(ctx, inv, 486)
+      {_, %{method: "ACK"}} = packet(ctx.s)
+      assert_receive {:sipper_call, ^call, {:ending, _}}, 500
+      assert {:error, :timeout} = :gen_udp.recv(ctx.s, 0, 40)
+    end
+  end
+
+  @tag receiver: :acceptor
+  test "loss of the accepting owner fails the action and cancels only its target", ctx do
+    wire(ctx.s, ctx.src, incoming(ctx))
+    assert_receive {:admitted, owner, {:ok, _}}, 500
+    msgs = for _ <- 1..3, do: elem(packet(ctx.s), 1)
+    first = Enum.find(msgs, &(&1.method == "NOTIFY"))
+    inv = Enum.find(msgs, &(&1.method == "INVITE"))
+    wire(ctx.s, ctx.src, Message.response(first, 200, "OK"))
+    final(ctx, inv, 180)
+    {_, %{method: "NOTIFY"} = ring} = packet(ctx.s)
+    wire(ctx.s, ctx.src, Message.response(ring, 200, "OK"))
+    send(owner, :exit)
+    last = for _ <- 1..2, do: elem(packet(ctx.s), 1)
+
+    assert %{body: "SIP/2.0 500 Server Internal Error\r\n"} =
+             failure = Enum.find(last, &(&1.method == "NOTIFY"))
+
+    assert Message.get(failure, "Subscription-State") == "terminated;reason=noresource"
+    assert Message.call_id(Enum.find(last, &(&1.method == "CANCEL"))) == Message.call_id(inv)
+    wire(ctx.s, ctx.src, Message.response(failure, 200, "OK"))
+    original = ctx.call
+    refute_received {:sipper_call, ^original, {:ending, _}}
+  end
+
+  @tag receiver: true, t1: 15
+  test "Timer F retires the notifier while the independent target is ringing", ctx do
+    {t, call, inv, first} = accept_transfer(ctx)
+    final(ctx, inv, 180)
+    assert_receive {:sipper_transfer, ^t, {:ended, {:failed, %{kind: :timer_f}}}}, 1600
+    final(ctx, inv, 486)
+    assert_receive {:sipper_call, ^call, {:ending, _}}, 500
+
+    for _ <- 1..30, reduce: false do
+      true ->
+        true
+
+      false ->
+        {_, msg} = packet(ctx.s)
+        if msg.method == "NOTIFY", do: assert(Message.call_id(msg) == Message.call_id(first))
+        msg.method == "ACK"
+    end
+    |> then(&assert(&1))
+
+    assert {:error, :timeout} = :gen_udp.recv(ctx.s, 0, 60)
   end
 end

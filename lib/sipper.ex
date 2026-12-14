@@ -149,6 +149,14 @@ defmodule Sipper do
 
   def refer(ua, call, target), do: Account.refer(ua, call, target)
 
+  @doc "Accepts a pending REFER and reserves a separate call with the owner's offer."
+  @spec accept_refer(Sipper.Transfer.t(), keyword()) :: {:ok, Call.t()} | {:error, Error.t()}
+  def accept_refer(%Sipper.Transfer{} = handle, opts) do
+    GenServer.call(handle.account, {:refer_decision, handle, {:accept, opts}})
+  catch
+    :exit, _ -> {:error, Error.new(:admission_unknown, :refer)}
+  end
+
   @doc "Declines an inbound transfer as the configured decision owner."
   @spec decline_refer(Sipper.Transfer.t()) :: :ok | {:error, Error.t()}
   def decline_refer(%Sipper.Transfer{} = handle) do
