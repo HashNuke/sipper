@@ -1,0 +1,92 @@
+defmodule Sipper.Protocol.ReferralRequestsTest do
+  use ExUnit.Case, async: true
+  alias Sipper.{Message, Referral}
+
+  @spec notification(binary(), binary()) :: Message.t()
+  defp notification(state, fragment) do
+    Message.request("NOTIFY", "sip:600@example.test;gr")
+    |> Message.add("Event", "refer;id=1")
+    |> Message.add("Subscription-State", state)
+    |> Message.set_body(fragment, "message/sipfrag;version=2.0")
+  end
+
+  test "REFER acceptance never supplies action success" do
+    for status <- [200, 202] do
+      assert Referral.outcome(:accepted, status) == :accepted
+    end
+
+    for status <- 100..699 do
+      expected =
+        cond do
+          status < 200 -> :invalid_notify
+          status < 300 -> :succeeded
+          true -> :sip_final
+        end
+
+      assert Referral.outcome(:terminated, status) == expected
+    end
+  end
+
+  test "only the first sipfrag line determines status and termination ignores expiry" do
+    msg =
+      notification(
+        "Terminated;reason=noresource;expires=1",
+        "SIP/2.0 486 Busy\r\nX-Note: SIP/2.0 200 OK\r\n"
+      )
+
+    assert Referral.evidence(msg) == {:ok, :terminated, 486, nil}
+
+    assert Referral.evidence(notification("active;expires=9", "SIP/2.0 180 Ringing\r\n")) ==
+             {:ok, :active, 180, 9}
+
+    assert Referral.evidence(notification("pending;expires=0", "SIP/2.0 100 Trying\r\n")) ==
+             {:ok, :pending, 100, 0}
+  end
+
+  test "invalid correlated NOTIFY cannot complete an action" do
+    good = notification("terminated", "SIP/2.0 200 OK\r\n")
+
+    for bad <- [
+          Message.add(good, "Subscription-State", "active"),
+          Message.add(good, "Content-Type", "message/sipfrag"),
+          Message.put(good, "Content-Type", "text/plain"),
+          Message.put(good, "Subscription-State", "terminated-extra"),
+          Message.put(good, "Subscription-State", "active;expires=5;Expires=8"),
+          Message.put(good, "Subscription-State", "active;expires=abc"),
+          Message.put(good, "Subscription-State", "pending;expires=\"8\""),
+          notification("terminated", "SIP/2.0 100 Trying\r\n"),
+          notification("terminated", "SIP/2.0 2000 OK\r\n"),
+          notification("terminated", "noise SIP/2.0 200 OK\r\n"),
+          notification("terminated", "SIP/2.0 200 OK\n"),
+          notification("terminated", "SIP/2.0 200 OK\r\n" <> String.duplicate("x", 4096))
+        ] do
+      assert Referral.evidence(bad) == :invalid_notify
+    end
+  end
+
+  for {header, value} <- [
+        {"Content-Type", "message/sipfrag;version=1.0"},
+        {"Content-Type", "message/sipfrag;version=2.0;VERSION=2.0"},
+        {"Subscription-State", "terminated;reason"},
+        {"Subscription-State", ~s(terminated;reason="noresource")},
+        {"Subscription-State", "terminated;retry-after=no"}
+      ] do
+    @tag field: header, value: value
+    test "invalid #{value} cannot declare success", ctx do
+      request =
+        notification("terminated", "SIP/2.0 200 OK\r\n") |> Message.put(ctx.field, ctx.value)
+
+      assert Referral.evidence(request) == :invalid_notify
+    end
+  end
+
+  test "a mismatched event or ambiguous id cannot consume the transfer" do
+    good = notification("terminated", "SIP/2.0 200 OK\r\n")
+    assert Referral.matches?(good, 1)
+    assert Referral.matches?(Message.put(good, "Event", "refer"), 1)
+
+    for event <- ["refer;id=2", "Refer;id=1;ID=1", "refer;id=\"1\"", "referx", "presence"] do
+      refute Referral.matches?(Message.put(good, "Event", event), 1)
+    end
+  end
+end

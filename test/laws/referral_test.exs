@@ -1,0 +1,30 @@
+defmodule Sipper.Laws.ReferralTest do
+  use ExUnit.Case, async: true
+  use Lynx.Case
+  alias Sipper.Referral
+
+  # RFC 3515 §§2.4.5–7. Only a terminated notification with
+  # successful sipfrag can complete an accepted action.
+  laws "REFER evidence" do
+    law(acceptance_alone(status),
+      requires: status == 200 or status == 202,
+      ensures: Referral.outcome(:accepted, status) == :accepted,
+      proof: ~LEAN"""
+      simp [«acceptance_alone:ensures/1», Elixir.Sipper.Referral.«outcome/2»]
+      """
+    )
+
+    law(terminal_success(status),
+      requires: is_integer(status) and status >= 100 and status <= 699,
+      ensures:
+        Referral.outcome(:terminated, status) == :succeeded == (status >= 200 and status < 300),
+      proof: ~LEAN"""
+      simp [«terminal_success:requires/1», Erlang.erlang.«is_integer/1»] at requires
+      cases status <;> simp_all [«terminal_success:ensures/1», Elixir.Sipper.Referral.«outcome/2»,
+        Erlang.erlang.«==/2», Erlang.erlang.«>=/2», Erlang.erlang.«</2»]
+      rename_i n
+      cases compare n 200 <;> cases compare n 300 <;> simp
+      """
+    )
+  end
+end
