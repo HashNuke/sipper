@@ -49,6 +49,7 @@ defmodule Sipper.Account do
           supported: [Discovery.transport()],
           transport: transport(),
           outbound_proxy: URI.t() | nil,
+          outbound: keyword() | nil,
           closing: false | %{from: GenServer.from(), deadline: integer(), failed: [reference()]},
           pending: %{reference() => map()},
           calls: %{reference() => map()},
@@ -2903,7 +2904,9 @@ defmodule Sipper.Account do
 
     with :ok <- binding_options(opts, registrar),
          outbound = Keyword.get(opts, :outbound, state.outbound),
+         :ok <- validate_outbound(state.outbound),
          :ok <- validate_outbound(outbound),
+         {:ok, opts} <- select_outbound(opts, state.outbound, outbound),
          {:ok, uri} <- parse_registrar(registrar),
          {:ok, opts} <- bind_reference(registrar, opts, state),
          :ok <- registration_security(uri, state, outbound),
@@ -3145,7 +3148,20 @@ defmodule Sipper.Account do
     end
   end
 
-  @spec validate_outbound(keyword() | nil) :: :ok | {:error, Error.t()}
+  @spec select_outbound(keyword(), keyword() | nil, keyword() | nil) ::
+          {:ok, keyword()} | {:error, Error.t()}
+  defp select_outbound(opts, nil, nil), do: {:ok, opts}
+
+  defp select_outbound(opts, configured, selected) do
+    approved = Enum.sort(configured || []) === Enum.sort(selected || [])
+
+    case Outbound.admission(approved, Keyword.get(opts, :refresh, :auto)) do
+      :auto -> {:ok, Keyword.put(opts, :refresh, :auto)}
+      :reject -> {:error, Error.new(:invalid_option, :admit)}
+    end
+  end
+
+  @spec validate_outbound(term()) :: :ok | {:error, Error.t()}
   defp validate_outbound(nil), do: :ok
 
   defp validate_outbound(outbound) do
@@ -3160,6 +3176,10 @@ defmodule Sipper.Account do
     flows = outbound[:flows] || []
 
     cond do
+      Keyword.keys(outbound) -- [:instance, :flows, :mode] != [] or
+        outbound[:mode] not in [:required, :preferred] or flows == [] ->
+        {:error, Error.new(:invalid_option, :admit)}
+
       not Outbound.valid_instance_id?(instance) ->
         {:error, Error.new(:invalid_option, :admit, summary: "invalid outbound instance")}
 

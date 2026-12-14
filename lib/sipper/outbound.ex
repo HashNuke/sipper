@@ -25,6 +25,13 @@ defmodule Sipper.Outbound do
   @default_all_failed_base 30
   @default_survivor_base 90
 
+  # RFC 5626 §4.2. The account provisions the ordered edge set.
+  @doc false
+  @spec admission(boolean(), :manual | :auto) :: :reject | :auto
+  def admission(false, _), do: :reject
+  def admission(true, :manual), do: :reject
+  def admission(true, :auto), do: :auto
+
   @doc "True for the RFC 5626 reg-id range, 1 to 2^31-1."
   @spec valid_reg_id?(term()) :: boolean()
   def valid_reg_id?(reg_id), do: is_integer(reg_id) and reg_id in 1..@max_reg_id

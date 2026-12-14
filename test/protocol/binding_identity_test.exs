@@ -40,12 +40,14 @@ defmodule Sipper.Protocol.BindingIdentityTest do
         end)
 
       service = "sip:127.0.0.1:#{peer.port}"
-      {:ok, ua} = Sipper.start_link(account: [aor: "sip:600@127.0.0.1", registrar: service])
 
       opts =
         if ctx.mode == :outbound,
           do: [outbound: [instance: @instance, flows: [{1, service}], mode: :required]],
           else: []
+
+      {:ok, ua} =
+        Sipper.start_link(account: [aor: "sip:600@127.0.0.1", registrar: service] ++ opts)
 
       {:ok, b} = Sipper.register(ua, opts)
 

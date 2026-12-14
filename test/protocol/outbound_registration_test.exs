@@ -17,8 +17,10 @@ defmodule Sipper.Protocol.OutboundRegistrationTest do
   test "duplicate reg-ids cannot redirect one flow to the other edge" do
     first = Peer.start(fn _ -> nil end)
     second = Peer.start(fn _ -> nil end)
-    {:ok, ua} = Sipper.start_link(account: Keyword.delete(account(first), :next_hop))
     flows = for peer <- [first, second], do: {1, "sip:127.0.0.1:#{peer.port}"}
+
+    {:ok, ua} =
+      Sipper.start_link(account: approved(Keyword.delete(account(first), :next_hop), flows))
 
     assert {:error, %Error{kind: :invalid_option, stage: :admit}} =
              Sipper.register(ua,
@@ -63,7 +65,7 @@ defmodule Sipper.Protocol.OutboundRegistrationTest do
             {Keyword.put(config, :outbound_proxy, uri), []}
 
           :edge ->
-            {config,
+            {approved(config, [{1, uri}]),
              [refresh: :auto, outbound: [instance: @instance, mode: :required, flows: [{1, uri}]]]}
         end
 
@@ -119,7 +121,11 @@ defmodule Sipper.Protocol.OutboundRegistrationTest do
   test "an explicit TCP flow cannot use the default UDP binding endpoint" do
     peer = Peer.start(fn _ -> nil end)
     config = account(peer) |> Keyword.delete(:next_hop) |> Keyword.put(:routing, :rfc3263)
-    {:ok, ua} = Sipper.start_link(account: config)
+
+    {:ok, ua} =
+      Sipper.start_link(
+        account: approved(config, [{1, "sip:127.0.0.1:#{peer.port};transport=tcp"}])
+      )
 
     assert {:error, %Error{kind: :invalid_option, stage: :admit}} =
              Sipper.register(ua,
@@ -139,7 +145,9 @@ defmodule Sipper.Protocol.OutboundRegistrationTest do
   test "an explicit registration flow cannot replace a different fixed hop" do
     pinned = Peer.start(fn _ -> nil end)
     edge = Peer.start(fn _ -> nil end)
-    {:ok, ua} = Sipper.start_link(account: account(pinned))
+
+    {:ok, ua} =
+      Sipper.start_link(account: approved(account(pinned), [{1, "sip:127.0.0.1:#{edge.port}"}]))
 
     assert {:error, %Error{kind: :invalid_option, stage: :admit}} =
              Sipper.register(ua,
@@ -157,7 +165,9 @@ defmodule Sipper.Protocol.OutboundRegistrationTest do
 
   test "REGISTER carries outbound identity and reports the grant" do
     peer = Peer.start(fn request -> register_response(request, 200, 60) end)
-    {:ok, ua} = Sipper.start_link(account: account(peer))
+
+    {:ok, ua} =
+      Sipper.start_link(account: approved(account(peer), [{1, "sip:127.0.0.1:#{peer.port}"}]))
 
     assert {:ok, %Binding{} = binding} =
              Sipper.register(ua,
@@ -187,7 +197,8 @@ defmodule Sipper.Protocol.OutboundRegistrationTest do
         Message.response(req, 200, "OK", [{"Contact", wrong}, {"Expires", "60"}])
       end)
 
-    {:ok, ua} = Sipper.start_link(account: account(peer))
+    {:ok, ua} =
+      Sipper.start_link(account: approved(account(peer), [{1, "sip:127.0.0.1:#{peer.port}"}]))
 
     {:ok, b} =
       Sipper.register(ua,
@@ -204,7 +215,9 @@ defmodule Sipper.Protocol.OutboundRegistrationTest do
 
   test "unregister sends zero expiry and ends the binding" do
     peer = Peer.start(fn request -> register_response(request, 200, 60) end)
-    {:ok, ua} = Sipper.start_link(account: account(peer))
+
+    {:ok, ua} =
+      Sipper.start_link(account: approved(account(peer), [{1, "sip:127.0.0.1:#{peer.port}"}]))
 
     assert {:ok, binding} =
              Sipper.register(ua,
@@ -231,7 +244,8 @@ defmodule Sipper.Protocol.OutboundRegistrationTest do
         Message.response(request, 439, "First Hop Lacks Outbound Support")
       end)
 
-    {:ok, ua} = Sipper.start_link(account: account(peer))
+    {:ok, ua} =
+      Sipper.start_link(account: approved(account(peer), [{1, "sip:127.0.0.1:#{peer.port}"}]))
 
     assert {:ok, binding} =
              Sipper.register(ua,
@@ -258,6 +272,11 @@ defmodule Sipper.Protocol.OutboundRegistrationTest do
           account: [
             aor: "sip:600@127.0.0.1",
             registrar: "sip:127.0.0.1:5060",
+            outbound: [
+              instance: @instance,
+              flows: [{1, "sip:127.0.0.1:#{silent.port}"}, {2, "sip:127.0.0.1:#{accepting.port}"}],
+              mode: :required
+            ],
             t1: 10
           ]
         ],
@@ -294,6 +313,10 @@ defmodule Sipper.Protocol.OutboundRegistrationTest do
                outbound: [instance: "not-a-urn", flows: [{1, "sip:127.0.0.1"}], mode: :required]
              )
   end
+
+  @spec approved(keyword(), [{pos_integer(), binary()}]) :: keyword()
+  defp approved(config, flows),
+    do: Keyword.put(config, :outbound, instance: @instance, flows: flows, mode: :required)
 
   defp account(peer) do
     [
