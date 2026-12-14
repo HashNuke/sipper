@@ -3,6 +3,10 @@ defmodule Sipper.RegistrationPolicy do
   Pure registration retry and expiry decisions from RFC 3261 section 10.
   """
 
+  @doc false
+  @spec valid_expiry?(term()) :: boolean()
+  def valid_expiry?(seconds), do: is_integer(seconds) and seconds > 0 and seconds <= 4_294_967_295
+
   @doc """
   Decides whether a 423 Min-Expires response permits a retry.
 

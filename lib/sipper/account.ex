@@ -230,17 +230,37 @@ defmodule Sipper.Account do
   def refer(account, call, target), do: CallFlow.command(account, call, {:refer, target})
 
   @spec register(GenServer.server(), keyword()) :: {:ok, Binding.t()} | {:error, Error.t()}
-  def register(account, opts), do: GenServer.call(account, {:register, opts, self()}, :infinity)
+  def register(account, opts) do
+    ref = make_ref()
+    deadline = System.monotonic_time(:millisecond) + 1_000
+
+    with {:ok, pid} <- resolve_account(account, ref) do
+      try do
+        GenServer.call(pid, {:register, opts, ref, deadline}, 1_000)
+      catch
+        :exit, _ -> {:error, Error.new(admission_loss(:submitted), :admit, correlation: ref)}
+      end
+    end
+  end
 
   @spec unregister(GenServer.server(), Binding.t()) :: :ok | {:error, Error.t()}
-  def unregister(_account, %Binding{flow: flow}) when is_pid(flow),
-    do: BindingFlow.unregister(flow)
-
-  def unregister(_account, _binding), do: {:error, Error.new(:stale_handle, :remove)}
+  def unregister(account, binding), do: binding_command(account, binding, :remove)
 
   @spec refresh(GenServer.server(), Binding.t()) :: :ok | {:error, Error.t()}
-  def refresh(_account, %Binding{flow: flow}) when is_pid(flow), do: BindingFlow.refresh(flow)
-  def refresh(_account, _binding), do: {:error, Error.new(:stale_handle, :register)}
+  def refresh(account, binding), do: binding_command(account, binding, :register)
+
+  @spec binding_command(GenServer.server(), Binding.t(), :remove | :register) ::
+          :ok | {:error, Error.t()}
+  defp binding_command(account, binding, stage) do
+    with %Binding{account: pinned, ref: ref} <- binding,
+         {:ok, ^pinned} <- resolve_account(account, ref) do
+      GenServer.call(pinned, {:binding, binding, stage}, 1_000)
+    else
+      _ -> {:error, Error.new(:stale_handle, stage)}
+    end
+  catch
+    :exit, _ -> {:error, Error.new(:admission_unknown, stage)}
+  end
 
   @spec close(GenServer.server(), timeout()) :: :ok | {:error, Error.t()}
   def close(account, timeout) do
@@ -702,14 +722,25 @@ defmodule Sipper.Account do
     end
   end
 
-  def handle_call({:register, _opts, _owner}, _from, %{closing: %{}} = state) do
-    {:reply, {:error, Error.new(:closing, :admit)}, state}
+  def handle_call({:register, opts, ref, deadline}, {owner, _}, state) do
+    result =
+      cond do
+        state.closing != false -> {:error, Error.new(:closing, :admit)}
+        expired?(deadline) -> {:error, Error.new(:admission_unknown, :admit)}
+        true -> admit_binding(opts, owner, ref, state)
+      end
+
+    case result do
+      {:ok, binding, state} -> {:reply, {:ok, binding}, state}
+      {:error, %Error{} = error} -> {:reply, {:error, %{error | correlation: ref}}, state}
+    end
   end
 
-  def handle_call({:register, opts, owner}, _from, state) do
-    case admit_binding(opts, owner, state) do
-      {:ok, binding, state} -> {:reply, {:ok, binding}, state}
-      {:error, %Error{} = error} -> {:reply, {:error, error}, state}
+  def handle_call({:binding, binding, stage}, {owner, _}, state) do
+    case state.bindings[binding.ref] do
+      %{binding: ^binding, owner: ^owner} = record -> binding_intent(state, record, stage)
+      %{binding: ^binding} -> {:reply, {:error, Error.new(:not_owner, stage)}, state}
+      _ -> {:reply, {:error, Error.new(:stale_handle, stage)}, state}
     end
   end
 
@@ -1069,6 +1100,17 @@ defmodule Sipper.Account do
 
   @impl true
   @spec handle_info(term(), t()) :: {:noreply, t()} | {:stop, :normal, t()}
+  def handle_info({:binding_event, channel, %Binding{} = binding, event}, state) do
+    case state.bindings[binding.ref] do
+      %{binding: ^binding, channel: ^channel} = record ->
+        send(record.owner, {:sipper_registration, binding, event})
+        {:noreply, binding_event(state, record, event)}
+
+      _ ->
+        {:noreply, state}
+    end
+  end
+
   def handle_info({:call_suppression, ref, flow, candidate, seconds}, state)
       when is_integer(seconds) and seconds > 0 do
     case state.calls[ref] do
@@ -1408,7 +1450,26 @@ defmodule Sipper.Account do
   defp retire_monitored_call(state, monitor, flow, reason) do
     case Enum.find(state.calls, fn {_, call} -> call.monitor == monitor and call.flow == flow end) do
       {ref, record} -> retire_call(state, ref, record, reason)
-      nil -> state
+      nil -> retire_monitored_binding(state, monitor, flow)
+    end
+  end
+
+  @spec retire_monitored_binding(t(), reference(), pid()) :: t()
+  defp retire_monitored_binding(state, monitor, flow) do
+    case Enum.find(state.bindings, fn {_, record} ->
+           record.monitor == monitor and record.flow == flow
+         end) do
+      nil ->
+        state
+
+      {ref, record} ->
+        cause =
+          if record.phase == :removing,
+            do: {:removal_unconfirmed, Error.new(:ua_down, :remove)},
+            else: {:failed, Error.new(:ua_down, :register)}
+
+        send(record.owner, {:sipper_registration, record.binding, {:ended, cause}})
+        %{state | bindings: Map.delete(state.bindings, ref)}
     end
   end
 
@@ -2596,6 +2657,7 @@ defmodule Sipper.Account do
       | credentials: :redacted,
         holder: :redacted,
         pending: :redacted,
+        bindings: :redacted,
         tls: :redacted
     }
 
@@ -2646,43 +2708,131 @@ defmodule Sipper.Account do
 
   @spec format_ip(:inet.ip_address()) :: binary()
   defp format_ip(ip), do: ip |> :inet.ntoa() |> to_string()
-  @spec admit_binding(keyword(), pid(), t()) :: {:ok, Binding.t(), t()} | {:error, Error.t()}
-  defp admit_binding(opts, owner, state) do
-    outbound = opts[:outbound] || state.outbound
+  @spec binding_event(t(), map(), term()) :: t()
+  defp binding_event(state, record, {:ended, _}) do
+    Process.demonitor(record.monitor, [:flush])
+    BindingFlow.command(record.flow, record.channel, :retire)
+    %{state | bindings: Map.delete(state.bindings, record.binding.ref)}
+  end
 
-    registrar = opts[:registrar] || state.registrar || default_registrar(state)
+  defp binding_event(state, %{phase: :removing}, _), do: state
 
-    with :ok <- validate_outbound(outbound),
+  defp binding_event(state, record, event)
+       when elem(event, 0) in [:registered, :refreshed, :refresh_failed],
+       do: put_in(state.bindings[record.binding.ref].phase, :active)
+
+  defp binding_event(state, _, _), do: state
+
+  @spec binding_intent(t(), map(), :remove | :register) ::
+          {:reply, :ok | {:error, Error.t()}, t()}
+  defp binding_intent(state, %{phase: :removing}, :remove), do: {:reply, :ok, state}
+
+  defp binding_intent(state, record, :remove) do
+    BindingFlow.command(record.flow, record.channel, :unregister)
+    {:reply, :ok, put_in(state.bindings[record.binding.ref].phase, :removing)}
+  end
+
+  defp binding_intent(
+         %{closing: false} = state,
+         %{phase: :active, refresh: :manual} = record,
+         :register
+       ) do
+    BindingFlow.command(record.flow, record.channel, :refresh)
+    {:reply, :ok, put_in(state.bindings[record.binding.ref].phase, :refreshing)}
+  end
+
+  defp binding_intent(state, _, :register),
+    do: {:reply, {:error, Error.new(:busy, :register)}, state}
+
+  @spec binding_options(keyword(), binary()) :: :ok | {:error, Error.t()}
+  defp binding_options(opts, registrar) do
+    allowed = [:registrar, :outbound, :auth, :expires, :refresh]
+
+    cond do
+      not Keyword.keyword?(opts) or Keyword.keys(opts) -- allowed != [] ->
+        {:error, Error.new(:invalid_option, :admit)}
+
+      Keyword.get(opts, :registrar, registrar) != registrar ->
+        {:error, Error.new(:invalid_target, :admit)}
+
+      Keyword.get(opts, :auth, :account) not in [:account, :none] or
+          Keyword.get(opts, :refresh, :manual) not in [:manual, :auto] ->
+        {:error, Error.new(:invalid_option, :admit)}
+
+      not Sipper.RegistrationPolicy.valid_expiry?(Keyword.get(opts, :expires, 60)) ->
+        {:error, Error.new(:invalid_expiry, :admit)}
+
+      true ->
+        :ok
+    end
+  end
+
+  @spec admit_binding(keyword(), pid(), reference(), t()) ::
+          {:ok, Binding.t(), t()} | {:error, Error.t()}
+  defp admit_binding(opts, owner, ref, state) do
+    registrar = state.registrar || default_registrar(state)
+
+    with :ok <- binding_options(opts, registrar),
+         outbound = Keyword.get(opts, :outbound, state.outbound),
+         :ok <- validate_outbound(outbound),
          {:ok, destinations} <- registration_hops(state, registrar, outbound) do
-      binding = Binding.new(self(), state.incarnation, make_ref(), nil)
-
-      config = %{
-        endpoint: state.endpoint,
-        binding: binding,
-        owner: owner,
-        aor: state.aor,
-        registrar: registrar,
-        destinations: destinations,
-        user: state.user,
-        credentials: credentials_for(registrar, opts, state),
-        auth_profile: state.bind.profile,
-        outbound: outbound,
-        expires: opts[:expires] || 60,
-        refresh: opts[:refresh] || :manual,
-        tls_reference: state.tls_reference
-      }
-
-      case BindingFlow.start(config) do
-        {:ok, flow} ->
-          monitor = Process.monitor(flow)
-          binding = %{binding | flow: flow}
-          record = %{flow: flow, owner: owner, binding: binding, monitor: monitor}
-
-          {:ok, binding, %{state | bindings: Map.put(state.bindings, binding.ref, record)}}
-
-        {:error, _reason} ->
-          {:error, Error.new(:protocol, :admit, summary: "binding admission failed")}
+      if map_size(state.bindings) == 0 do
+        start_binding(
+          state,
+          Binding.new(self(), state.incarnation, ref, nil),
+          owner,
+          opts,
+          {registrar, outbound, destinations}
+        )
+      else
+        {:error, Error.new(:busy, :admit)}
       end
+    end
+  end
+
+  @spec start_binding(
+          t(),
+          Binding.t(),
+          pid(),
+          keyword(),
+          {binary(), keyword() | nil, registration_routes()}
+        ) :: {:ok, Binding.t(), t()} | {:error, Error.t()}
+  defp start_binding(state, binding, owner, opts, {registrar, outbound, destinations}) do
+    config = %{
+      endpoint: state.endpoint,
+      binding: binding,
+      channel: make_ref(),
+      aor: state.aor,
+      registrar: registrar,
+      destinations: destinations,
+      user: state.user,
+      credentials: credentials_for(registrar, opts, state),
+      auth_profile: state.bind.profile,
+      outbound: outbound,
+      expires: opts[:expires] || 60,
+      refresh: opts[:refresh] || :manual,
+      tls_reference: state.tls_reference
+    }
+
+    case BindingFlow.start(config) do
+      {:ok, flow} ->
+        monitor = Process.monitor(flow)
+        binding = %{binding | flow: flow}
+
+        record = %{
+          flow: flow,
+          owner: owner,
+          binding: binding,
+          monitor: monitor,
+          channel: config.channel,
+          phase: :registering,
+          refresh: config.refresh
+        }
+
+        {:ok, binding, %{state | bindings: Map.put(state.bindings, binding.ref, record)}}
+
+      {:error, _reason} ->
+        {:error, Error.new(:protocol, :admit, summary: "binding admission failed")}
     end
   end
 
@@ -2795,7 +2945,7 @@ defmodule Sipper.Account do
   @spec default_registrar(t()) :: binary()
   defp default_registrar(state) do
     case URI.parse(state.aor) do
-      %URI{} = uri -> "sip:#{uri.host}"
+      %URI{} = uri -> URI.to_string(%URI{scheme: uri.scheme, host: uri.host})
       nil -> state.aor
     end
   end
@@ -2803,7 +2953,14 @@ defmodule Sipper.Account do
   @spec validate_outbound(keyword() | nil) :: :ok | {:error, Error.t()}
   defp validate_outbound(nil), do: :ok
 
-  defp validate_outbound(outbound) when is_list(outbound) do
+  defp validate_outbound(outbound) do
+    if Keyword.keyword?(outbound),
+      do: validate_binding_flows(outbound),
+      else: {:error, Error.new(:invalid_option, :admit)}
+  end
+
+  @spec validate_binding_flows(keyword()) :: :ok | {:error, Error.t()}
+  defp validate_binding_flows(outbound) do
     instance = outbound[:instance]
     flows = outbound[:flows] || []
 

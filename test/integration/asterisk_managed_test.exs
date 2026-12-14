@@ -498,6 +498,22 @@ defmodule Sipper.Integration.AsteriskManagedTest do
     :ok = Sipper.close(ua)
   end
 
+  test "an active Asterisk binding excludes a second registration" do
+    env = env()
+    {:ok, ua} = Sipper.start_link(account: account(env))
+    {:ok, binding} = Sipper.register(ua)
+    assert_receive {:sipper_registration, ^binding, {:registered, _}}, 5000
+    socket = :sys.get_state(:sys.get_state(ua).endpoint).socket
+    {:ok, before} = :inet.getstat(socket, [:send_cnt])
+    duplicate = Sipper.register(ua)
+    {:ok, after_duplicate} = :inet.getstat(socket, [:send_cnt])
+    assert :ok = Sipper.unregister(ua, binding)
+    assert_receive {:sipper_registration, ^binding, {:ended, :removed}}, 5000
+    assert {:error, %Sipper.Error{kind: :busy, stage: :admit}} = duplicate
+    assert before == after_duplicate
+    :ok = Sipper.close(ua)
+  end
+
   test "managed registration grants and removes a contact" do
     env = env()
     {:ok, ua} = Sipper.start_link(account: account(env))

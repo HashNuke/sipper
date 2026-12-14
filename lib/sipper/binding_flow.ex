@@ -22,14 +22,15 @@ defmodule Sipper.BindingFlow do
   @type t :: %__MODULE__{
           endpoint: pid(),
           binding: Binding.t(),
-          owner: pid(),
+          channel: reference(),
+          account_monitor: reference(),
           aor: binary(),
           registrar: binary(),
           destinations: %{pos_integer() => {:inet.ip_address(), :inet.port_number()}},
           user: binary(),
           credentials: list(),
           auth_profile: :standard | :loopback_lab,
-          outbound: map() | nil,
+          outbound: keyword() | nil,
           expires: pos_integer(),
           refresh: :manual | :auto,
           generation: non_neg_integer(),
@@ -40,7 +41,8 @@ defmodule Sipper.BindingFlow do
 
   defstruct endpoint: nil,
             binding: nil,
-            owner: nil,
+            channel: nil,
+            account_monitor: nil,
             aor: nil,
             registrar: nil,
             destinations: %{},
@@ -58,16 +60,18 @@ defmodule Sipper.BindingFlow do
   @spec start(map()) :: GenServer.on_start()
   def start(config), do: GenServer.start(__MODULE__, config)
 
-  @spec unregister(GenServer.server()) :: :ok | {:error, Error.t()}
-  def unregister(flow), do: GenServer.call(flow, :unregister, 65_000)
-
-  @spec refresh(GenServer.server()) :: :ok | {:error, Error.t()}
-  def refresh(flow), do: GenServer.call(flow, :refresh, 65_000)
+  @spec command(pid(), reference(), :refresh | :unregister | :retire) :: :ok
+  def command(flow, channel, command), do: GenServer.cast(flow, {channel, command})
 
   @impl true
-  @spec init(map()) :: {:ok, t()}
+  @spec init(map()) :: {:ok, t(), {:continue, :start}}
   def init(config) do
-    state = struct(__MODULE__, config)
+    state =
+      struct(
+        __MODULE__,
+        Map.put(config, :account_monitor, Process.monitor(config.binding.account))
+      )
+
     {:ok, state, {:continue, :start}}
   end
 
@@ -79,8 +83,10 @@ defmodule Sipper.BindingFlow do
   end
 
   @impl true
-  @spec handle_call(term(), GenServer.from(), t()) :: {:reply, term(), t()}
-  def handle_call(:unregister, _from, state) do
+  @spec handle_cast(term(), t()) :: {:noreply, t()} | {:stop, :normal, t()}
+  def handle_cast({channel, :retire}, %{channel: channel} = state), do: {:stop, :normal, state}
+
+  def handle_cast({channel, :unregister}, %{channel: channel} = state) do
     {state, refs} =
       Enum.reduce(state.flows, {state, []}, fn flow, {state, refs} ->
         case send_register(state, flow, 0, false) do
@@ -95,21 +101,26 @@ defmodule Sipper.BindingFlow do
       emit(state, {:ending, :remove})
     end
 
-    {:reply, :ok, state}
+    {:noreply, state}
   end
 
-  def handle_call(:refresh, _from, state) do
+  def handle_cast({channel, :refresh}, %{channel: channel} = state) do
     state =
       case state.flows do
         [flow | _rest] -> refresh_flow(state, flow)
         [] -> state
       end
 
-    {:reply, :ok, state}
+    {:noreply, state}
   end
 
+  def handle_cast(_, state), do: {:noreply, state}
+
   @impl true
-  @spec handle_info(term(), t()) :: {:noreply, t()}
+  @spec handle_info(term(), t()) :: {:noreply, t()} | {:stop, :normal, t()}
+  def handle_info({:DOWN, ref, :process, _, _}, %{account_monitor: ref} = state),
+    do: {:stop, :normal, state}
+
   def handle_info({:sipper, ref, event}, state) do
     case Map.fetch(state.pending, ref) do
       :error -> {:noreply, state}
@@ -480,7 +491,7 @@ defmodule Sipper.BindingFlow do
 
   @spec emit(t(), term()) :: t()
   defp emit(state, event) do
-    send(state.owner, {:sipper_registration, state.binding, event})
+    send(state.binding.account, {:binding_event, state.channel, state.binding, event})
     state
   end
 

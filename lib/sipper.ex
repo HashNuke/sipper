@@ -131,9 +131,17 @@ defmodule Sipper do
   @spec register(ua(), keyword()) :: {:ok, Binding.t()} | {:error, Error.t()}
   def register(ua, opts \\ []), do: Account.register(ua, opts)
 
+  @doc "Queues removal on the account that owns this binding."
+  @spec unregister(Binding.t()) :: :ok | {:error, Error.t()}
+  def unregister(%Binding{account: ua} = binding), do: unregister(ua, binding)
+
   @doc "Removes the managed binding."
   @spec unregister(ua(), Binding.t()) :: :ok | {:error, Error.t()}
   def unregister(ua, binding), do: Account.unregister(ua, binding)
+
+  @doc "Requests a manual refresh on the original account."
+  @spec refresh(Binding.t()) :: :ok | {:error, Error.t()}
+  def refresh(%Binding{account: ua} = binding), do: refresh(ua, binding)
 
   @doc "Refreshes the managed binding once."
   @spec refresh(ua(), Binding.t()) :: :ok | {:error, Error.t()}
