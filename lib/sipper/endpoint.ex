@@ -12,6 +12,7 @@ defmodule Sipper.Endpoint do
            contact: binary() | nil,
            update?: boolean(),
            timer: Sipper.SessionTimer.negotiation(),
+           peer_grant: reference() | nil,
            lost: boolean(),
            prack: nil | :due | :sent,
            final: boolean(),
@@ -2254,6 +2255,7 @@ defmodule Sipper.Endpoint do
       contact: Message.get(record.request, "Contact"),
       update?: Sipper.Update.supported?(record.request),
       timer: Sipper.SessionTimer.negotiation(record.session_timer),
+      peer_grant: nil,
       lost: false,
       prack: nil,
       final: false,
@@ -2371,9 +2373,19 @@ defmodule Sipper.Endpoint do
   defp current_dialog_write?(state, opts, flow) do
     change = opts[:reinvite] || opts[:update_dialog]
 
-    current_confirmed?(state, change, opts[:early_generation], flow) and
+    current_grant?(state, change, opts[:refresh_guard]) and
+      current_confirmed?(state, change, opts[:early_generation], flow) and
       current_early?(state, opts[:early_generation], opts) and
       current_acceptance?(state, opts[:accepting_invite])
+  end
+
+  @spec current_grant?(t(), Dialog.t() | binary() | nil, nil | {:peer, reference() | nil}) ::
+          boolean()
+  defp current_grant?(_, _, nil), do: true
+
+  defp current_grant?(state, %Dialog{} = dialog, {:peer, token}) do
+    id = {dialog.call_id, dialog.local_tag, dialog.remote_tag}
+    match?(%{peer_grant: ^token}, state.managed_dialogs[id])
   end
 
   @spec current_confirmed?(t(), Dialog.t() | nil, {reference(), pos_integer()} | nil, pid()) ::
@@ -4897,8 +4909,9 @@ defmodule Sipper.Endpoint do
       | floor: max(record.timer_state.floor, state.managed_dialogs[id].timer.floor)
     }
 
-    send(record.change_flow, {:timer_granted, leg, timer.active, timer.floor, sent})
-    put_in(state.managed_dialogs[id].timer, timer)
+    token = make_ref()
+    send(record.change_flow, {:timer_granted, leg, timer.active, timer.floor, sent, token})
+    update_in(state.managed_dialogs[id], &%{&1 | timer: timer, peer_grant: token})
   end
 
   @spec refresh_dialog(t(), term(), map(), binary()) :: t()

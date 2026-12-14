@@ -1272,15 +1272,16 @@ defmodule Sipper.CallFlow do
   def handle_info({:timer_floor, _, _, _}, state), do: {:noreply, state}
 
   def handle_info(
-        {:timer_granted, leg, grant, floor, sent},
+        {:timer_granted, leg, grant, floor, sent, token},
         %{phase: :confirmed, dialog: %{remote_tag: leg}} = state
       ) do
     current = state.early[leg][:session_floor] || 0
     state = put_in(state.early[leg][:session_floor], max(floor, current))
+    state = put_in(state.early[leg][:peer_grant], token)
     {:noreply, install_session(state, grant, sent)}
   end
 
-  def handle_info({:timer_granted, _, _, _, _}, state), do: {:noreply, state}
+  def handle_info({:timer_granted, _, _, _, _, _}, state), do: {:noreply, state}
 
   def handle_info({:refresh_target, request, _}, %{phase: phase} = state)
       when phase in [:calling, :answering] do
@@ -1861,6 +1862,7 @@ defmodule Sipper.CallFlow do
       reinvite: pending[:reinvite],
       update_leg: if(pending.kind == :update, do: pending.leg),
       update_dialog: pending[:update_dialog],
+      refresh_guard: if(pending[:refresh], do: {:peer, state.early[pending.leg][:peer_grant]}),
       timer_receipt: Map.has_key?(pending, :timer_request),
       prack_dialog: pending[:prack_dialog],
       managed_dialog: pending.kind == :reinvite,
@@ -4113,7 +4115,8 @@ defmodule Sipper.CallFlow do
   end
 
   @spec commit_failure(t(), map(), Error.t(), reference()) :: t()
-  defp commit_failure(state, %{refresh: _}, _, ref), do: refresh_failed(drop_pending(state, ref))
+  defp commit_failure(state, %{refresh: _}, reason, ref),
+    do: refresh_submission_error(drop_pending(state, ref), reason)
 
   defp commit_failure(state, %{kind: :reinvite} = pending, error, ref) do
     next =
@@ -4173,11 +4176,22 @@ defmodule Sipper.CallFlow do
   @spec refresh_event(t(), reference(), map(), term(), boolean()) :: t()
   defp refresh_event(state, ref, pending, {:response, response}, current) do
     case Sipper.SessionTimer.refresh_result(current, response.status) do
-      :ignore -> drop_pending(state, ref)
-      :wait -> state
-      :replace -> replace_refresh(state, ref, pending, response)
-      :retry -> handle_change_response(ref, pending, response, state)
-      :fail -> refresh_failed(drop_pending(state, ref))
+      :ignore ->
+        drop_pending(state, ref)
+
+      :wait ->
+        state
+
+      :replace ->
+        if Sipper.SessionTimer.timely?(pending.received, state.session.expires_at),
+          do: replace_refresh(state, ref, pending, response),
+          else: refresh_failed(drop_pending(state, ref))
+
+      :retry ->
+        handle_change_response(ref, pending, response, state)
+
+      :fail ->
+        refresh_failed(drop_pending(state, ref))
     end
   end
 
@@ -4196,6 +4210,12 @@ defmodule Sipper.CallFlow do
       grant -> install_session(next, grant, pending.received)
     end
   end
+
+  @spec refresh_submission_error(t(), Error.t()) :: t()
+  defp refresh_submission_error(state, %{kind: kind}) when kind in [:busy, :expired_exchange],
+    do: arm_session(state, :refresh, 100)
+
+  defp refresh_submission_error(state, _), do: refresh_failed(state)
 
   @spec refresh_failed(t()) :: t()
   defp refresh_failed(state) do
@@ -4593,7 +4613,7 @@ defmodule Sipper.CallFlow do
 
       case send_update(state, :none, state.dialog, operation) do
         {:reply, {:ok, _}, next} -> next
-        {:reply, {:error, _}, next} -> refresh_failed(next)
+        {:reply, {:error, error}, next} -> refresh_submission_error(next, error)
       end
     else
       refresh_failed(state)

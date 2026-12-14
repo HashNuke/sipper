@@ -264,6 +264,9 @@ defmodule Sipper.SessionTimer do
   end
 
   @type tick :: :refresh | :session_expiry
+  @spec timely?(integer(), integer()) :: boolean()
+  def timely?(receipt, deadline), do: receipt < deadline
+
   @spec callback(boolean(), tick()) :: tick() | :ignore
   def callback(false, _), do: :ignore
   def callback(true, event), do: event
