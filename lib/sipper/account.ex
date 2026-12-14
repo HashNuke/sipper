@@ -803,6 +803,9 @@ defmodule Sipper.Account do
       parsed.scheme not in ["sip", "sips"] ->
         {:error, Error.new(:invalid_target, :admit, correlation: correlation)}
 
+      not SecureRoute.valid_parameters?(parsed) ->
+        {:error, Error.new(:invalid_target, :admit, correlation: correlation)}
+
       parsed.password != nil or parsed.headers != [] or not Credential.strict_host?(parsed.host) ->
         {:error, Error.new(:invalid_target, :admit, correlation: correlation)}
 
@@ -976,6 +979,13 @@ defmodule Sipper.Account do
   @spec discovery_service(binary(), binary() | nil) :: binary()
   def discovery_service(target, nil), do: target
   def discovery_service(_target, proxy), do: proxy
+
+  # RFC 3263 §§4.1–4.2. Select the secure DNS service without changing
+  # the Request-URI, the account proxy or the identity used for TLS.
+  @doc false
+  @spec discovery_scheme(binary(), [transport()]) :: binary()
+  def discovery_scheme(_, [:tls]), do: "sips"
+  def discovery_scheme(scheme, _), do: scheme
 
   @spec resolve_for_options(binary(), t(), integer()) ::
           {:ok, [map()]} | {:error, Error.t()}
@@ -2064,7 +2074,13 @@ defmodule Sipper.Account do
     opts = [resolver: state.resolver, supported: state.supported]
     opts = if is_integer(deadline), do: Keyword.put(opts, :deadline_ms, deadline), else: opts
 
-    case Discovery.resolve(uri, opts) do
+    service = URI.parse(uri)
+    scheme = discovery_scheme(service.scheme, state.supported)
+
+    lookup =
+      if scheme == service.scheme, do: uri, else: URI.to_string(%{service | scheme: scheme})
+
+    case Discovery.resolve(lookup, opts) do
       {:ok, candidates} ->
         supported = Enum.filter(candidates, &(&1.transport in state.supported))
 

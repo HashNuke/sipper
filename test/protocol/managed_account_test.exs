@@ -6,6 +6,28 @@ defmodule Sipper.Protocol.ManagedAccountTest do
   alias Sipper.Test.DNS, as: Zone
   alias Sipper.TestLoopbackPeer, as: Peer
 
+  @tag :proxy_policy
+  test "a proxy cannot hide unsupported target parameters" do
+    parent = self()
+
+    resolver = fn name, _ ->
+      send(parent, {:lookup, name})
+      {:error, :nodata}
+    end
+
+    {:ok, ua} =
+      start_discovery(resolver, transport: :udp, outbound_proxy: "sip:proxy.example.test")
+
+    target = "sip:600@voice.example.test;Maddr=other.example.test"
+
+    assert {:error, %Error{kind: :invalid_target, stage: :admit}} =
+             Sipper.call(ua, target, offer: "local")
+
+    assert {:error, %Error{kind: :invalid_target, stage: :admit}} = Sipper.options(ua, target)
+    refute_received {:lookup, _}
+    :ok = Sipper.close(ua)
+  end
+
   for stop <- [:local, :owner_down, :closing, :setup_timeout] do
     @tag stop: stop
     test "call admission precedes blocked DNS and #{stop} stops resolution", %{stop: stop} do

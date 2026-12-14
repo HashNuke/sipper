@@ -332,6 +332,42 @@ defmodule Sipper.Protocol.TLSTransportIntegrationTest do
     Agent.stop(mode)
   end
 
+  @tag :proxy_policy
+  test "TLS discovers a SIP proxy through secure SRV while preserving the logical target", ctx do
+    parent = self()
+
+    peer =
+      TLSPeer.start(
+        fn request ->
+          send(parent, {:proxied, request})
+          Message.response(request, 486, "Busy Here")
+        end,
+        ctx.cert,
+        ctx.key
+      )
+
+    on_exit(fn -> TLSPeer.stop(peer) end)
+
+    resolver =
+      sips_resolver(%{
+        {"_sips._tcp.voice.example.test", :srv} => [srv(0, peer.port, "edge.test")],
+        {"edge.test", :a} => [a_record()]
+      })
+
+    account =
+      Keyword.put(discovery_tls_account(ctx.ca), :outbound_proxy, "sip:voice.example.test")
+
+    {:ok, ua} =
+      Account.start_link([account: account, advertised: {"ua.example.test", 5091}], resolver)
+
+    target = "sips:601@good.example.test"
+    assert {:ok, call} = Sipper.call(ua, target, offer: "local")
+    assert_receive {:proxied, %{method: "INVITE", request_uri: ^target}}, 1500
+    assert_receive {:sipper_call, ^call, {:ended, _, _}}, 1000
+    assert TLSPeer.sni(peer) == "voice.example.test"
+    :ok = Sipper.close(ua)
+  end
+
   test "a handshake refusal stops after target one and later recovers", %{
     cert: cert,
     key: key,
