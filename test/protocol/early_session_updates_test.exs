@@ -349,6 +349,125 @@ defmodule Sipper.Protocol.EarlySessionUpdatesTest do
     wire(ctx, Message.response(bye, 200, "OK"))
   end
 
+  for {header, value, accept} <- [
+        {"Content-Type", "application/x-unhandled", "Accept"},
+        {"Content-Encoding", "x-unhandled", "Accept-Encoding"}
+      ] do
+    @tag required_content: {header, value, accept}, confirmed_fix: true
+    test "unsupported required #{header} gets 415 without a target change", ctx do
+      {name, value, accept} = ctx.required_content
+
+      req =
+        incoming(ctx, 1, "opaque")
+        |> Message.put_first(name, value)
+        |> Message.add("Content-Disposition", "session;handling=required")
+
+      wire(ctx, req)
+      assert %{status: 415} = failure = packet(ctx)
+      assert [allowed] = Message.get_all(failure, accept)
+      assert allowed in ["application/sdp", "identity"]
+      refute_received {:sipper_call, _, {:offer, _, _, _, _, _}}
+      :ok = Sipper.hangup(ctx.call)
+      assert packet(ctx).request_uri == ctx.target
+    end
+  end
+
+  @tag :confirmed_fix
+  test "an unsupported optional body can be ignored without decoding it", ctx do
+    req =
+      incoming(ctx, 1, "opaque")
+      |> Message.add("Content-Encoding", "x-optional")
+      |> Message.add("Content-Disposition", "session;handling=optional")
+
+    wire(ctx, req)
+    assert %{status: 200, body: ""} = packet(ctx)
+    refute_received {:sipper_call, _, {:offer, _, _, _, _, _}}
+  end
+
+  @tag :confirmed_fix
+  test "an older incoming change cannot restore the first Contact", ctx do
+    req = incoming(ctx, 1, "offer") |> Message.put_first("CSeq", "1 INVITE")
+    wire(ctx, %{req | method: "INVITE"})
+    assert %{status: 100} = packet(ctx)
+    assert_receive {:sipper_call, _, {:offer, "a", x, :invite_response, _, _}}, 500
+    refresh(ctx, 2)
+    assert {:ok, :answered} = Sipper.answer(ctx.call, x, "answer")
+    assert %{status: 200} = packet(ctx)
+    assert_receive {:sipper_call, _, {:change, "a", ^x, :committed}}, 500
+    :ok = Sipper.hangup(ctx.call)
+    assert packet(ctx).request_uri == String.replace(ctx.target, "callee", "changed2")
+  end
+
+  @tag :confirmed_fix
+  test "a re-INVITE response without Contact uses the latest target for ACK and BYE", ctx do
+    {:ok, x} = Sipper.reoffer(ctx.call, "outgoing")
+    inv = packet(ctx)
+    refresh(ctx, 1)
+    wire(ctx, Message.response(inv, 200, "OK") |> Message.set_body("answer", "application/sdp"))
+    target = String.replace(ctx.target, "callee", "changed1")
+    assert %{method: "ACK", request_uri: ^target} = packet(ctx)
+    assert_receive {:sipper_call, _, {:change, "a", ^x, :committed}}, 500
+    :ok = Sipper.hangup(ctx.call)
+    assert packet(ctx).request_uri == target
+  end
+
+  for action <- [:hangup, :update] do
+    @tag action: action, confirmed_fix: true
+    test "a queued #{action} honors an already accepted bodyless UPDATE", ctx do
+      :sys.suspend(ctx.call.flow)
+
+      cmd =
+        try do
+          cmd =
+            case ctx.action do
+              :hangup ->
+                :ok = Sipper.hangup(ctx.call)
+
+              :update ->
+                :gen_server.send_request(
+                  ctx.call.flow,
+                  {:command, ctx.call, {:update, "a", [offer: :none]}}
+                )
+            end
+
+          refresh(ctx, 1)
+          cmd
+        after
+          :sys.resume(ctx.call.flow)
+        end
+
+      if ctx.action == :update,
+        do: assert({:reply, {:ok, _}} = :gen_server.receive_response(cmd, 1000))
+
+      req = packet(ctx)
+      assert req.request_uri == String.replace(ctx.target, "callee", "changed1")
+      wire(ctx, Message.response(req, 200, "OK"))
+    end
+  end
+
+  @tag :confirmed_fix
+  test "a failed bodyless 200 write releases the transaction and preserves target", ctx do
+    req = incoming(ctx, 1, :none)
+    wire(ctx, Message.put_first(req, "Via", Message.get(req, "Via") <> ";maddr=224.0.0.1"))
+    assert {:error, :timeout} = :gen_udp.recv(ctx.s, 0, 100)
+    ep = :sys.get_state(ctx.ua).endpoint
+    assert :sys.get_state(ep).servers == %{}
+
+    assert_receive {:sipper_call, _,
+                    {:change, "a", _, {:failed, %Error{stage: :update, kind: :transport}}}},
+                   500
+
+    :ok = Sipper.hangup(ctx.call)
+    assert packet(ctx).request_uri == ctx.target
+  end
+
+  @spec refresh(map(), pos_integer()) :: :ok
+  defp refresh(ctx, n) do
+    wire(ctx, incoming(ctx, n, :none))
+    assert %{status: 200} = packet(ctx)
+    :ok
+  end
+
   @spec incoming(map(), pos_integer(), :none | binary()) :: Message.t()
   defp incoming(ctx, n, body) do
     target = String.replace(ctx.target, "callee", "changed#{n}")

@@ -31,6 +31,60 @@ defmodule Sipper.Update do
   def incoming(:outgoing_invite, true), do: 491
   def incoming(:idle, true), do: :offer
 
+  # RFC 6141 §§4.6–4.8. A later successful remote request supersedes
+  # an older pending one regardless of application decision order.
+  @spec commit_target(boolean(), binary() | nil, binary() | nil) :: binary() | nil
+  def commit_target(false, current, _), do: current
+  def commit_target(true, _, target), do: target
+
+  @type content :: :offer | :ignore | :encoding | :type
+  @spec content(boolean(), boolean(), boolean()) :: content()
+  def content(_, true, true), do: :offer
+  def content(true, _, _), do: :ignore
+  def content(false, false, _), do: :encoding
+  def content(false, true, false), do: :type
+
+  # RFC 3261 §§8.2.3 and 20.11. An absent handling parameter means required.
+  @spec inbound(Message.t()) :: {:ok, OfferAnswer.description() | nil} | {:error, Message.t()}
+  def inbound(%{body: ""}), do: {:ok, nil}
+
+  def inbound(request) do
+    offer = OfferAnswer.description(request)
+    encodings = Message.get_all(request, "Content-Encoding")
+
+    identity =
+      encodings == [] or
+        Enum.all?(encodings, &(Message.ascii_downcase(Message.trim_ows(&1)) == "identity"))
+
+    case content(optional?(request), identity, offer != nil) do
+      :offer ->
+        {:ok, offer}
+
+      :ignore ->
+        {:ok, nil}
+
+      problem ->
+        accept = if offer == nil, do: [{"Accept", "application/sdp"}], else: []
+
+        fields =
+          if problem == :encoding, do: [{"Accept-Encoding", "identity"} | accept], else: accept
+
+        {:error, Message.response(request, 415, "Unsupported Media Type", fields)}
+    end
+  end
+
+  @spec optional?(Message.t()) :: boolean()
+  defp optional?(request) do
+    with [field] <- Message.get_all(request, "Content-Disposition"),
+         {_, params} <- Message.parameters(field),
+         [{_, value}] when is_binary(value) <-
+           Enum.filter(params, fn {name, _} -> Message.ascii_downcase(name) == "handling" end) do
+      Message.ascii_downcase(value) == "optional"
+    else
+      _ -> false
+    end
+  end
+
   @spec offer(term()) :: {:ok, offer()} | :error
   def offer(offer: :none), do: {:ok, :none}
 

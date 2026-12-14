@@ -11,6 +11,7 @@ defmodule Sipper.Endpoint do
            allow: binary(),
            contact: binary() | nil,
            update?: boolean(),
+           refreshed_at: integer() | nil,
            answer_timeout: pos_integer(),
            remote_cseq: non_neg_integer() | nil,
            branch: binary() | nil,
@@ -342,7 +343,7 @@ defmodule Sipper.Endpoint do
   def forget_dialog(endpoint, dialog), do: GenServer.call(endpoint, {:forget_dialog, dialog})
 
   @spec answer_change(GenServer.server(), term(), Message.t(), integer(), reference()) ::
-          {:ok, Message.t()} | {:error, atom()}
+          {:ok, binary() | nil} | {:error, atom()}
   def answer_change(endpoint, key, response, deadline, stop_ref),
     do: GenServer.call(endpoint, {:answer_change, key, response, deadline, stop_ref})
 
@@ -647,6 +648,8 @@ defmodule Sipper.Endpoint do
   end
 
   def handle_call({:bye, dialog, opts, pid} = command, from, state) do
+    dialog = current_target(state, dialog, pid)
+
     with {:ok, dialog, route} <-
            SecureRoute.resolve(dialog, opts[:tls_route], false, opts[:commit_before]),
          opts = Keyword.merge(opts, route),
@@ -710,7 +713,8 @@ defmodule Sipper.Endpoint do
 
         send_response(state, record.source, prepared) == :ok ->
           record = completed_change(%{record | tx: tx}, key, state.t1)
-          {:reply, {:ok, prepared}, apply_server_effects(state, key, record, [])}
+          {state, target} = commit_remote_target(state, record.request)
+          {:reply, {:ok, target}, apply_server_effects(state, key, record, [])}
 
         true ->
           {:reply, {:error, :transport}, state}
@@ -1600,6 +1604,7 @@ defmodule Sipper.Endpoint do
           {{:ok, reference()} | {:error, term()}, t()}
   defp request_message(state, message, opts, pid) do
     with :ok <- admit_change(state, opts[:reinvite] || opts[:update_leg], pid),
+         {:ok, message, opts} <- route_change(state, message, opts, pid),
          {:ok, destination} <- message_destination(state, message, opts),
          {:ok, state} <- ensure_transport(state, destination, opts) do
       do_request_message(state, message, opts, pid, destination)
@@ -1658,6 +1663,64 @@ defmodule Sipper.Endpoint do
 
       {:error, reason} ->
         {{:error, reason}, state}
+    end
+  end
+
+  @spec current_target(t(), Dialog.t() | nil, pid()) :: Dialog.t() | nil
+  defp current_target(_, nil, _), do: nil
+
+  defp current_target(state, dialog, flow) do
+    id = {dialog.call_id, dialog.local_tag, dialog.remote_tag}
+
+    case {state.managed_dialogs[id], state.dialogs[id]} do
+      {%{flow: ^flow}, %Dialog{remote_target: target}} -> %{dialog | remote_target: target}
+      _ -> dialog
+    end
+  end
+
+  @spec commit_remote_target(t(), Message.t()) :: {t(), binary() | nil}
+  defp commit_remote_target(state, request) do
+    id = {Message.call_id(request), Message.to_tag(request), Message.from_tag(request)}
+    {n, _} = Message.cseq(request)
+    previous = state.managed_dialogs[id][:refreshed_at]
+    newer = is_nil(previous) or previous < n
+    current = state.dialogs[id] && state.dialogs[id].remote_target
+    valid = SecureRoute.refresh_contact?(request)
+    target = Sipper.Update.commit_target(newer and valid, current, Dialog.remote_target(request))
+
+    if newer and valid and Map.has_key?(state.dialogs, id) do
+      next = put_in(state.dialogs[id].remote_target, target)
+      {put_in(next.managed_dialogs[id].refreshed_at, n), target}
+    else
+      {state, target}
+    end
+  end
+
+  @spec route_change(t(), Message.t(), keyword(), pid()) ::
+          {:ok, Message.t(), keyword()} | {:error, atom()}
+  defp route_change(state, message, opts, pid) do
+    original = opts[:reinvite] || opts[:update_dialog]
+
+    case current_target(state, original, pid) do
+      ^original ->
+        {:ok, message, opts}
+
+      current ->
+        with {:ok, dialog, route} <-
+               SecureRoute.resolve(current, opts[:tls_route], false, opts[:commit_before]) do
+          routing = Dialog.routing(dialog)
+          message = Message.delete(%{message | request_uri: routing.request_uri}, "Route")
+          message = Enum.reduce(routing.route_set, message, &Message.add(&2, "Route", &1))
+
+          opts =
+            Keyword.merge(opts,
+              destination: route[:destination],
+              tls_reference: route[:tls_reference],
+              dialog_target: unless(route[:destination], do: routing.destination)
+            )
+
+          {:ok, message, opts}
+        end
     end
   end
 
@@ -2043,6 +2106,7 @@ defmodule Sipper.Endpoint do
       allow: Message.get(record.request, "Allow") || "OPTIONS",
       contact: Message.get(record.request, "Contact"),
       update?: Sipper.Update.supported?(record.request),
+      refreshed_at: nil,
       answer_timeout: record[:answer_timeout] || 5000,
       remote_cseq: nil,
       branch: Message.top_via_branch(record.request),
@@ -2835,6 +2899,35 @@ defmodule Sipper.Endpoint do
     end
   end
 
+  defp finish_response(
+         state,
+         key,
+         %{request: %{method: "UPDATE"} = request, pid: pid} = record,
+         %{status: status} = response,
+         [{:deliver, _}] = effects
+       )
+       when status in 200..299 do
+    id = {Message.call_id(request), Message.from_tag(request), Message.to_tag(request)}
+
+    state =
+      case {state.managed_dialogs[id], state.dialogs[id]} do
+        {%{flow: ^pid}, %Dialog{} = dialog} ->
+          target =
+            Sipper.OfferAnswer.refresh_target(
+              dialog.remote_target,
+              Dialog.remote_target(response),
+              SecureRoute.refresh_contact?(response)
+            )
+
+          put_in(state.dialogs[id].remote_target, target)
+
+        _ ->
+          state
+      end
+
+    apply_client_effects(state, key, record, effects)
+  end
+
   defp finish_response(state, key, record, response, effects) do
     case authenticate_retry(state, key, record, response, effects) do
       {:retried, state} ->
@@ -3021,7 +3114,7 @@ defmodule Sipper.Endpoint do
     case valid_ack(record, response) do
       :ok ->
         dialog = Dialog.from_response(record.request, response)
-        previous = record[:reinvite]
+        previous = current_target(state, record[:reinvite], record.pid)
 
         routes =
           Sipper.OfferAnswer.ack_routes(
@@ -4389,11 +4482,14 @@ defmodule Sipper.Endpoint do
 
     case send_response(state, record.source, final) do
       :ok ->
-        send(record.change_flow, {:refresh_target, record.request})
+        {state, target} = commit_remote_target(state, record.request)
+        send(record.change_flow, {:refresh_target, record.request, target})
         apply_server_effects(state, key, cancel_trying(%{record | tx: tx}), [])
 
-      _ ->
-        state
+      {:error, _} ->
+        # RFC 3261 §17.2.4. No response was committed on this transport.
+        send(record.change_flow, {:refresh_failed, Message.from_tag(record.request)})
+        apply_server_effects(state, key, %{record | tx: %{record.tx | state: :terminated}}, [])
     end
   end
 
@@ -4407,13 +4503,47 @@ defmodule Sipper.Endpoint do
 
   defp deliver_dialog_request(state, flow, {:request, %{method: method} = request, key})
        when method in ["INVITE", "UPDATE"] do
+    content =
+      if method == "UPDATE",
+        do: Sipper.Update.inbound(request),
+        else: {:ok, Sipper.OfferAnswer.description(request)}
+
+    case content do
+      {:ok, offer} ->
+        receive_change(state, flow, request, key, offer)
+
+      {:error, response} ->
+        {_, next} = respond_to_server(state, key, state.servers[key], response)
+        next
+    end
+  end
+
+  defp deliver_dialog_request(state, flow, {:request, %{method: "NOTIFY"} = request, key}) do
+    id = {Message.call_id(request), Message.to_tag(request), Message.from_tag(request)}
+    {status, _} = Message.parameters(Message.get(request, "Subscription-State") || "")
+    terminal = status |> Message.trim_ows() |> Message.ascii_downcase() |> SecureRoute.terminal?()
+
+    state =
+      if terminal,
+        do: clear_referral(state, id),
+        else: state
+
+    send(flow, {:notify, request, terminal})
+    dialog_response(state, key, request, 200)
+  end
+
+  defp deliver_dialog_request(state, _, event), do: dispatch_handler(state, event)
+
+  @spec receive_change(t(), pid(), Message.t(), term(), Sipper.OfferAnswer.description() | nil) ::
+          t()
+  defp receive_change(state, flow, request, key, offer) do
+    method = request.method
     record = Map.put(state.servers[key], :change_flow, flow)
     if method == "INVITE", do: send(flow, {:server_open, key, Message.cseq(request)})
     id = {Message.call_id(request), Message.to_tag(request), Message.from_tag(request)}
 
     # RFC 3261 §14.2. Classify at receipt, before a stalled worker or
     # a later transaction timer can change the collision response.
-    offer = Sipper.OfferAnswer.description(request)
 
     case classify_change(
            method,
@@ -4441,22 +4571,6 @@ defmodule Sipper.Endpoint do
         next
     end
   end
-
-  defp deliver_dialog_request(state, flow, {:request, %{method: "NOTIFY"} = request, key}) do
-    id = {Message.call_id(request), Message.to_tag(request), Message.from_tag(request)}
-    {status, _} = Message.parameters(Message.get(request, "Subscription-State") || "")
-    terminal = status |> Message.trim_ows() |> Message.ascii_downcase() |> SecureRoute.terminal?()
-
-    state =
-      if terminal,
-        do: clear_referral(state, id),
-        else: state
-
-    send(flow, {:notify, request, terminal})
-    dialog_response(state, key, request, 200)
-  end
-
-  defp deliver_dialog_request(state, _, event), do: dispatch_handler(state, event)
 
   @doc false
   @spec remote_cseq(boolean(), non_neg_integer() | nil, non_neg_integer()) ::

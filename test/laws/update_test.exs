@@ -3,6 +3,20 @@ defmodule Sipper.Laws.UpdateTest do
   use Lynx.Case
 
   laws "UPDATE admission and exclusion" do
+    law(older_target_stays_retired(current, stale),
+      ensures: Sipper.Update.commit_target(false, current, stale) == current,
+      proof: ~LEAN"""
+      simp [«older_target_stays_retired:ensures/2», Elixir.Sipper.Update.«commit_target/3»]
+      """
+    )
+
+    law(unsupported_required_encoding(supported),
+      ensures: Sipper.Update.content(false, false, supported) == :encoding,
+      proof: ~LEAN"""
+      simp [«unsupported_required_encoding:ensures/1», Elixir.Sipper.Update.«content/3»]
+      """
+    )
+
     law(incoming_update_excludes_update(body),
       ensures: Sipper.Update.incoming(:incoming_update, body) == 500,
       proof: ~LEAN"""

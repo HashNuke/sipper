@@ -1166,15 +1166,13 @@ defmodule Sipper.CallFlow do
     {:noreply, put_in(state.deadlines.latest_invite, n)}
   end
 
-  def handle_info({:refresh_target, request}, %{phase: :confirmed} = state) do
-    if state.dialog.remote_tag == Message.from_tag(request) do
-      target =
-        OfferAnswer.refresh_target(
-          state.dialog.remote_target,
-          Dialog.remote_target(request),
-          SecureRoute.refresh_contact?(request)
-        )
+  def handle_info({:refresh_failed, leg}, state) do
+    error = Error.new(:transport, :update)
+    {:noreply, emit(state, {:change, leg, Sipper.Exchange.new(), {:failed, error}})}
+  end
 
+  def handle_info({:refresh_target, request, target}, %{phase: :confirmed} = state) do
+    if state.dialog.remote_tag == Message.from_tag(request) do
       {:noreply, state |> apply_change(%{body: :none}, :missing, target) |> renew_session()}
     else
       {:noreply, state}
@@ -1732,6 +1730,7 @@ defmodule Sipper.CallFlow do
     [
       reinvite: pending[:reinvite],
       update_leg: if(pending.kind == :update, do: pending.leg),
+      update_dialog: pending[:update_dialog],
       managed_dialog: pending.kind == :reinvite,
       tls_route: pending[:tls_route],
       route_service: state.opts[:route_service],
@@ -1779,6 +1778,7 @@ defmodule Sipper.CallFlow do
 
         pending = %{
           kind: :update,
+          update_dialog: dialog,
           exchange: exchange,
           body: body,
           leg: dialog.remote_tag,
@@ -3293,14 +3293,7 @@ defmodule Sipper.CallFlow do
            pending.deadline,
            state.stop_ref
          ) do
-      {:ok, _final} ->
-        target =
-          OfferAnswer.refresh_target(
-            state.dialog.remote_target,
-            Dialog.remote_target(pending.request),
-            SecureRoute.refresh_contact?(pending.request)
-          )
-
+      {:ok, target} ->
         next =
           put_in(state.deadlines.inbound, nil)
           |> apply_change(%{body: body}, :answered, target)
