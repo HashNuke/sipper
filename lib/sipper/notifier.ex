@@ -83,8 +83,12 @@ defmodule Sipper.Notifier do
   end
 
   # RFC 6665 §§4.2.1.4 and 4.2.2. The effective lease cannot grow.
+  @spec terminate?(non_neg_integer()) :: boolean()
+  def terminate?(0), do: true
+  def terminate?(_), do: false
+
   @spec refresh(t(), Message.t(), non_neg_integer(), integer()) ::
-          {200, t(), non_neg_integer()} | 400 | 481 | 500
+          {200, t(), non_neg_integer()} | 400 | 481 | 500 | 503
   def refresh(n, req, seq, received) do
     expires = Sipper.BindingGrant.seconds(Message.get_all(req, "Expires"))
 
@@ -94,6 +98,9 @@ defmodule Sipper.Notifier do
 
       seq <= n.remote_seq ->
         500
+
+      map_size(n.pending) >= 32 ->
+        503
 
       not is_integer(expires) ->
         400

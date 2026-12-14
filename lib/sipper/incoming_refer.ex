@@ -29,7 +29,8 @@ defmodule Sipper.IncomingRefer do
     :handle,
     :timer,
     :call,
-    :plan
+    :plan,
+    :reservation
   ]
 
   @type id :: {binary(), binary(), binary()}
@@ -46,6 +47,7 @@ defmodule Sipper.IncomingRefer do
           handle: Transfer.t() | nil,
           timer: reference() | nil,
           call: Sipper.Call.t() | nil,
+          reservation: {pid(), reference(), pid(), reference()} | nil,
           plan: TransferRoute.t() | nil
         }
 
@@ -278,7 +280,13 @@ defmodule Sipper.IncomingRefer do
       endpoint_monitor: Process.monitor(inc.endpoint, tag: {:transfer_endpoint, ref})
     }
 
-    GenServer.cast(inc.endpoint, {:accept_refer, inc, channel, gate})
+    reservation =
+      {call.flow, state.calls[call.ref].stop_ref, owner, state.calls[inc.call.ref].stop_ref}
+
+    GenServer.cast(
+      inc.endpoint,
+      {:accept_refer, %{inc | reservation: reservation}, channel, gate}
+    )
 
     state
     |> update_in([Access.key(:bind), :incoming], &Map.delete(&1, ref))

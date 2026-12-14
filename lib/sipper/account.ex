@@ -795,7 +795,13 @@ defmodule Sipper.Account do
     with {:ok, current} <- IncomingRefer.authorize(state, inc),
          true <- current.call == inc.call and map_size(state.transfers) < 128,
          {:ok, call, next} <-
-           admit_call(current.target, [offer: offer, setup_timeout: 60_000], owner, state) do
+           admit_call(
+             current.target,
+             [offer: offer, setup_timeout: 60_000],
+             owner,
+             state,
+             inc.deadline
+           ) do
       {:reply, {:ok, call}, IncomingRefer.accept(next, current, call, owner)}
     else
       {:error, error} -> {:reply, {:error, error}, state}
@@ -2801,8 +2807,9 @@ defmodule Sipper.Account do
       :forced
   end
 
-  @spec admit_call(binary(), keyword(), pid(), t()) :: {:ok, Call.t(), t()} | {:error, Error.t()}
-  defp admit_call(uri, opts, owner, state) do
+  @spec admit_call(binary(), keyword(), pid(), t(), integer() | nil) ::
+          {:ok, Call.t(), t()} | {:error, Error.t()}
+  defp admit_call(uri, opts, owner, state, decision \\ nil) do
     with :ok <- validate_call_offer(opts, owner),
          :ok <-
            Sipper.SessionTimer.admit(
@@ -2811,7 +2818,7 @@ defmodule Sipper.Account do
            ),
          {:ok, opts} <- bind_reference(uri, opts, state),
          {:ok, opts} <- prepare_call_contact(uri, opts, state) do
-      start_call(uri, opts, owner, state)
+      start_call(uri, opts, owner, state, decision)
     end
   end
 
@@ -2959,9 +2966,9 @@ defmodule Sipper.Account do
       do: filter_credentials(state.credentials, uri, state)
   end
 
-  @spec start_call(binary(), keyword(), pid(), t()) ::
+  @spec start_call(binary(), keyword(), pid(), t(), integer() | nil) ::
           {:ok, Call.t(), t()} | {:error, Error.t()}
-  defp start_call(uri, opts, owner, state) do
+  defp start_call(uri, opts, owner, state, decision) do
     with {:ok, candidates, lookup} <- call_route(uri, opts, state) do
       call = %Call{
         account: self(),
@@ -2972,6 +2979,7 @@ defmodule Sipper.Account do
 
       call_opts =
         opts
+        |> Keyword.put(:refer_deadline, decision)
         |> Keyword.put(:t1, state.t1)
         |> Keyword.put(:auth_profile, state.bind.profile)
         |> Keyword.put(:outbound_enabled, not is_nil(state.outbound))

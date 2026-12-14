@@ -316,6 +316,33 @@ defmodule Sipper.CallFlow do
   @impl true
   @spec handle_continue({:start, lookup() | nil}, t()) :: {:noreply, t()} | {:stop, :normal, t()}
   def handle_continue({:start, lookup}, state) do
+    case await_referral(state, state.opts[:refer_deadline]) do
+      :accepted -> start_attempt(state, lookup)
+      {:denied, cause} -> {:stop, :normal, finish(state, cause, :no_request)}
+    end
+  end
+
+  @spec await_referral(t(), integer() | nil) :: :accepted | {:denied, term()}
+  defp await_referral(_, nil), do: :accepted
+
+  defp await_referral(state, deadline) do
+    stop = state.stop_ref
+    account = state.monitors.account
+    endpoint = state.monitors.endpoint
+    denied = {:denied, {:failed, Error.new(:refer_denied, :refer)}}
+
+    receive do
+      {:refer_commit, ^stop, true} -> :accepted
+      {:refer_commit, ^stop, false} -> denied
+      {:stop_call, ^stop, cause} -> {:denied, cause}
+      {:DOWN, ref, :process, _, _} when ref in [account, endpoint] -> denied
+    after
+      max(0, deadline - System.monotonic_time(:millisecond) + 1000) -> denied
+    end
+  end
+
+  @spec start_attempt(t(), lookup() | nil) :: {:noreply, t()} | {:stop, :normal, t()}
+  defp start_attempt(state, lookup) do
     case resolve_and_send(state, lookup) do
       {:ok, state} ->
         {:noreply, state}
@@ -1631,6 +1658,7 @@ defmodule Sipper.CallFlow do
         secure_contact:
           Sipper.RegistrationRoute.secure_contact?(route, state.opts[:secure_contact] == true),
         tls_route: state.opts[:tls_route],
+        referral_target: is_integer(state.opts[:refer_deadline]),
         managed_invite: true,
         registered_route: route,
         outbound_enabled: enabled,
