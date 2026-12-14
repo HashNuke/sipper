@@ -220,4 +220,27 @@ defmodule Sipper.URI do
   defimpl String.Chars do
     def to_string(uri), do: Sipper.URI.to_string(uri)
   end
+
+  # RFC 3261 §§19.1.1 and 19.1.4. Compare unreserved escapes for
+  # routing policy only. Preserve the provisioned URI on the flow.
+  @doc false
+  @spec policy_parameters(t()) :: t()
+  def policy_parameters(uri) do
+    params =
+      for {name, value} <- uri.params,
+          do: {policy_component(name), value && policy_component(value)}
+
+    %{uri | params: params}
+  end
+
+  @spec policy_component(binary()) :: binary()
+  defp policy_component(value) do
+    Regex.replace(~r/%[0-9A-Fa-f]{2}/, value, fn encoded ->
+      decoded = Elixir.URI.decode(encoded)
+
+      if Regex.match?(~r/^[a-zA-Z0-9_.!~*'()-]$/, decoded),
+        do: decoded,
+        else: String.upcase(encoded)
+    end)
+  end
 end

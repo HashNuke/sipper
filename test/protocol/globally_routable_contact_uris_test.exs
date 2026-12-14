@@ -77,6 +77,15 @@ defmodule Sipper.Protocol.GloballyRoutableContactUrisTest do
     refute Gruu.select(cleared.gruu, false)
   end
 
+  for params <- ["foo%26bar=one;foo&bar=two", "transport=%75dp", "%74ransport=%75dp"] do
+    @tag extension: params
+    test "preserve valid GRUU with #{params}", ctx do
+      raw = @public <> ";" <> ctx.extension
+      route = grant(ctx, ~s(;pub-gruu="#{raw}"))
+      assert Gruu.select(route.gruu, false) == raw
+    end
+  end
+
   test "preserve escaped extension parameter names verbatim", ctx do
     raw = @public <> ";foo%2Cbar=value"
     route = grant(ctx, ~s(;pub-gruu="#{raw}"))

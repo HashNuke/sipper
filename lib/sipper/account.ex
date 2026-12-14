@@ -3231,7 +3231,7 @@ defmodule Sipper.Account do
     edges =
       for {_, hop} <- outbound[:flows] || [],
           %URI{} = edge <- [URI.parse(hop)],
-          do: edge_parameters(edge)
+          do: URI.policy_parameters(edge)
 
     refusal =
       Enum.any?([uri, state.outbound_proxy | edges], fn
@@ -3298,7 +3298,7 @@ defmodule Sipper.Account do
   defp registration_edge(state, hop) do
     with %URI{password: nil, headers: []} = parsed <- URI.parse(hop),
          true <- valid_service_host?(Credential.strict_host?(parsed.host), parsed.user),
-         uri = edge_parameters(parsed),
+         uri = URI.policy_parameters(parsed),
          true <- uri_param(uri, "ttl") == nil,
          :ok <- validate_route_service(uri, state),
          {:ok, :resolve} <- admit_service(uri, state, make_ref()),
@@ -3310,27 +3310,6 @@ defmodule Sipper.Account do
       {:error, _} = failure -> failure
       _ -> {:error, Error.new(:invalid_option, :admit)}
     end
-  end
-
-  # RFC 3261 §§19.1.1 and 19.1.4. Compare unreserved escapes for
-  # routing policy only. Preserve the provisioned URI on the flow.
-  @spec edge_parameters(URI.t()) :: URI.t()
-  defp edge_parameters(uri) do
-    params =
-      for {name, value} <- uri.params, do: {edge_component(name), value && edge_component(value)}
-
-    %{uri | params: params}
-  end
-
-  @spec edge_component(binary()) :: binary()
-  defp edge_component(value) do
-    Regex.replace(~r/%[0-9A-Fa-f]{2}/, value, fn encoded ->
-      decoded = Elixir.URI.decode(encoded)
-
-      if Regex.match?(~r/^[a-zA-Z0-9_.!~*'()-]$/, decoded),
-        do: decoded,
-        else: String.upcase(encoded)
-    end)
   end
 
   @spec registration_route(URI.t(), t()) :: {:ok, BindingFlow.route()} | {:error, Error.t()}

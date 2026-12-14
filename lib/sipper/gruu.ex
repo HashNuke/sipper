@@ -41,18 +41,15 @@ defmodule Sipper.Gruu do
          true <- Credential.strict_host?(uri.host) do
       # RFC 3261 §§19.1.4, 25.1. Compare escaped names only for policy.
       # Never rebuild the opaque URI from this normalized view.
-      params = for {name, value} <- uri.params, do: {normalize(name), value}
-      names = Enum.map(params, &elem(&1, 0))
+      policy = URI.policy_parameters(uri)
+      names = Enum.map(policy.params, fn {name, _} -> Message.ascii_downcase(name) end)
 
       "gr" in names and "method" not in names and "ttl" not in names and
-        compatible?(%{uri | params: params})
+        compatible?(policy)
     else
       _ -> false
     end
   end
-
-  @spec normalize(binary()) :: binary()
-  defp normalize(name), do: name |> Elixir.URI.decode() |> Message.ascii_downcase()
 
   @spec compatible?(URI.t()) :: boolean()
   defp compatible?(%URI{scheme: "sips"} = uri), do: SecureRoute.supports_hop?(uri, :tls)
