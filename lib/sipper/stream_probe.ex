@@ -220,16 +220,32 @@ defmodule Sipper.StreamProbe do
   end
 
   @spec address?(binary(), binary(), boolean()) :: boolean()
-  defp address?(scheme, rest, true) do
-    Regex.match?(@target_fragment, rest) and
-      (scheme in ["sip", "sips"] or not String.contains?(rest, ["[", "]"]))
+  defp address?(scheme, rest, partial) do
+    pattern = if partial, do: @target_fragment, else: @sip_target
+
+    Regex.match?(pattern, rest) and
+      valid_address?(scheme, complete_escape(rest, partial), partial)
   end
 
-  defp address?(scheme, rest, false) when scheme in ["sip", "sips"] do
-    Regex.match?(@sip_target, rest) and Sipper.URI.parse(scheme <> ":" <> rest) != nil
+  @spec complete_escape(binary(), boolean()) :: binary()
+  defp complete_escape(rest, false), do: rest
+
+  defp complete_escape(rest, true) do
+    cond do
+      String.ends_with?(rest, "%") -> rest <> "00"
+      Regex.match?(~r/%[0-9a-fA-F]\z/, rest) -> rest <> "0"
+      true -> rest
+    end
   end
 
-  defp address?(_, rest, false), do: Regex.match?(@absolute, rest)
+  @spec valid_address?(binary(), binary(), boolean()) :: boolean()
+  defp valid_address?(scheme, rest, partial) when scheme in ["sip", "sips"],
+    do: Sipper.TargetPrefix.sip?(rest, partial)
+
+  defp valid_address?(_, "", partial), do: partial
+
+  defp valid_address?(_, rest, partial),
+    do: Regex.match?(@absolute, rest) or Sipper.TargetPrefix.absolute_ip?(rest, partial)
 
   @spec frame_allowed?(t(), socket(), binary()) :: boolean()
   def frame_allowed?(pings, socket, buffer) do

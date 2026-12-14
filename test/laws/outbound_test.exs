@@ -35,6 +35,13 @@ defmodule Sipper.Laws.OutboundTest do
       """
     )
 
+    law(complete_target(server, user),
+      ensures: Outbound.target_possible?(false, server, user) === server,
+      proof: ~LEAN"""
+      simp [«complete_target:ensures/2», Elixir.Sipper.Outbound.«target_possible?/3», Erlang.erlang.«=:=/2»]
+      """
+    )
+
     law(finishing_frame(valid),
       ensures: Outbound.frame_allowed?(true, valid) === valid,
       proof: ~LEAN"""

@@ -60,6 +60,12 @@ defmodule Sipper.Outbound do
   def recovery_action(false, false), do: :retry
 
   @doc false
+  # Before @ arrives the apparent server may still be userinfo.
+  @spec target_possible?(boolean(), boolean(), boolean()) :: boolean()
+  def target_possible?(false, server, _), do: server
+  def target_possible?(true, server, user), do: server or user
+
+  @doc false
   @spec frame_allowed?(boolean(), boolean()) :: boolean()
   def frame_allowed?(true, valid), do: valid
   def frame_allowed?(false, _), do: true
