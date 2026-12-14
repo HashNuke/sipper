@@ -19,11 +19,23 @@ defmodule Sipper.Invitation do
           offer: {binary(), binary()},
           deadline: integer()
         }
-  @type reason :: :busy | :declined | :expired | :cancelled | :owner_down | :closing
-  @type event :: {:ending, reason()} | {:ended, reason(), :final_sent | :unconfirmed}
+  @type reason ::
+          :busy
+          | :declined
+          | :expired
+          | :cancelled
+          | :owner_down
+          | :closing
+          | :local
+          | :remote
+          | :ack_timeout
+          | {:failed, Error.t()}
+  @type outcome :: :final_sent | :remote_bye | :bye_confirmed | :unconfirmed
+  @type event ::
+          :assigned | :accepted | :connected | {:ending, reason()} | {:ended, reason(), outcome()}
   @type message :: {:sipper_incoming, t(), admission()} | {:sipper_invitation, t(), event()}
   @type result :: :ok | {:error, Error.t()}
-  @type action :: :ring | :busy | :declined
+  @type action :: :ring | :busy | :declined | {:assign, pid()} | {:accept, binary()} | :hangup
 
   @doc false
   @spec command(t(), action()) :: result()

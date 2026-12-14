@@ -85,6 +85,14 @@ defmodule Sipper do
   @spec ring(Invitation.t()) :: Invitation.result()
   def ring(invitation), do: Invitation.command(invitation, :ring)
 
+  @doc "Assign an invitation once. Only its new owner may accept it."
+  @spec assign(Invitation.t(), pid()) :: Invitation.result()
+  def assign(i, pid), do: Invitation.command(i, {:assign, pid})
+
+  @doc "Accept with application SDP. Wait for :connected before treating ACK as received."
+  @spec accept(Invitation.t(), binary()) :: Invitation.result()
+  def accept(i, body), do: Invitation.command(i, {:accept, body})
+
   @doc "Refuse a pending INVITE with busy (486) or decline (603)."
   @spec decline(Invitation.t(), :busy | :declined) :: Invitation.result()
   def decline(invitation, reason) when reason in [:busy, :declined],
@@ -134,7 +142,8 @@ defmodule Sipper do
     do: Account.stop_call(ua, call, :media_failed)
 
   @doc "Requests termination on the account pinned by the call."
-  @spec hangup(Call.t()) :: :ok | {:error, Error.t()}
+  @spec hangup(Call.t() | Invitation.t()) :: :ok | {:error, Error.t()}
+  def hangup(%Invitation{} = i), do: Invitation.command(i, :hangup)
   def hangup(%Call{account: ua} = call), do: hangup(ua, call)
 
   @doc "Supplies the application answer required in ACK or PRACK."

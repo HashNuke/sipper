@@ -22,6 +22,7 @@ defmodule Sipper.Account do
     Endpoint,
     Error,
     IncomingRefer,
+    Invitation,
     Message,
     Outbound,
     Probe,
@@ -63,6 +64,8 @@ defmodule Sipper.Account do
             refer_monitor: reference() | nil,
             refer_channel: reference(),
             trunk_channel: reference() | nil,
+            trunk_wait: boolean(),
+            invitations: %{reference() => {pid(), Invitation.t(), Invitation.reason() | nil}},
             incoming: %{reference() => IncomingRefer.t()},
             retired_failures: [reference()],
             profile: :standard | :loopback_lab,
@@ -450,6 +453,8 @@ defmodule Sipper.Account do
            profile: profile,
            refer_owner: refer_owner,
            trunk_channel: nil,
+           invitations: %{},
+           trunk_wait: false,
            refer_channel: make_ref()
          },
          credentials: credentials,
@@ -904,7 +909,7 @@ defmodule Sipper.Account do
         {:reply, {:error, Error.new(:unsupported, :admit)}, state}
 
       true ->
-        channel = make_ref()
+        channel = :atomics.new(1, [])
 
         case GenServer.call(state.endpoint, {:listen, dispatcher, peer, opts, channel}, :infinity) do
           {:ok, _} = ok -> {:reply, ok, put_in(state.bind.trunk_channel, channel)}
@@ -1018,6 +1023,7 @@ defmodule Sipper.Account do
   end
 
   def handle_call({:close, deadline}, from, state) do
+    state = begin_trunk_drain(state)
     state = IncomingRefer.decline_all(state)
     Process.send_after(self(), :check_drain, deadline, abs: true)
 
@@ -1445,7 +1451,17 @@ defmodule Sipper.Account do
       )
       when is_reference(channel) do
     send(owner, event)
+    state = track_invitation(state, owner, event)
+    if state.closing, do: send(self(), :check_drain)
     {:noreply, state}
+  end
+
+  def handle_info(
+        {:trunk_drained, channel},
+        %{bind: %{trunk_channel: channel, trunk_wait: true}} = state
+      ) do
+    send(self(), :check_drain)
+    {:noreply, put_in(state.bind.trunk_wait, false)}
   end
 
   def handle_info({:timeout, timer, {:binding_cutoff, ref}}, state) do
@@ -1761,10 +1777,12 @@ defmodule Sipper.Account do
   def handle_info(:check_drain, %{closing: %{deadline: deadline}} = state) do
     remaining = deadline - System.monotonic_time(:millisecond)
 
-    case drain_action(
-           Map.keys(state.calls) ++ Map.keys(state.bindings) ++ Map.keys(state.transfers),
-           remaining
-         ) do
+    refs =
+      Map.keys(state.calls) ++
+        Map.keys(state.bindings) ++ Map.keys(state.transfers) ++ Map.keys(state.bind.invitations)
+
+    case drain_action(refs, remaining) do
+      :done when state.bind.trunk_wait and remaining > 0 -> {:noreply, state}
       :wait -> {:noreply, state}
       :done -> finish_drain(state, [])
       {:expired, refs} -> finish_drain(state, refs)
@@ -1781,8 +1799,42 @@ defmodule Sipper.Account do
   def drain_action(_refs, remaining) when remaining > 0, do: :wait
   def drain_action(refs, _remaining), do: {:expired, refs}
 
+  @spec begin_trunk_drain(t()) :: t()
+  defp begin_trunk_drain(%{bind: %{trunk_channel: nil}} = state), do: state
+
+  defp begin_trunk_drain(state) do
+    channel = state.bind.trunk_channel
+    :atomics.put(channel, 1, 1)
+    send(state.endpoint, {:trunk_drain, channel})
+    put_in(state.bind.trunk_wait, true)
+  end
+
+  @spec track_invitation(t(), pid(), Invitation.message()) :: t()
+  defp track_invitation(state, _, {:sipper_invitation, i, {:ended, _, outcome}}) do
+    state = update_in(state.bind.invitations, &Map.delete(&1, i.ref))
+
+    if state.closing && outcome == :unconfirmed,
+      do: update_in(state.closing.failed, &[i.ref | &1]),
+      else: state
+  end
+
+  defp track_invitation(state, owner, {:sipper_invitation, i, {:ending, reason}}),
+    do: put_in(state.bind.invitations[i.ref], {owner, i, reason})
+
+  defp track_invitation(state, owner, {_, i, _}),
+    do: put_in(state.bind.invitations[i.ref], {owner, i, nil})
+
+  @spec force_invitation({pid(), Invitation.t(), Invitation.reason() | nil}) :: :ok
+  defp force_invitation({owner, i, reason}) do
+    if is_nil(reason), do: send(owner, {:sipper_invitation, i, {:ending, :closing}})
+    send(owner, {:sipper_invitation, i, {:ended, reason || :closing, :unconfirmed}})
+    :ok
+  end
+
   @spec finish_drain(t(), [reference()]) :: {:stop, :normal, t()}
   defp finish_drain(state, refs) do
+    Enum.each(Map.values(state.bind.invitations), &force_invitation/1)
+
     if refs != [],
       do: Enum.each(Map.values(state.bind.stream_tables), &Endpoint.close_transports/1)
 
@@ -1797,7 +1849,9 @@ defmodule Sipper.Account do
     result =
       case refs ++ state.closing.failed do
         [] ->
-          if :forced in shutdown, do: {:error, Error.new(:drain_incomplete, :drain)}, else: :ok
+          if state.bind.trunk_wait or :forced in shutdown,
+            do: {:error, Error.new(:drain_incomplete, :drain)},
+            else: :ok
 
         outstanding ->
           {:error, Error.new(:drain_incomplete, :drain, incomplete: outstanding)}

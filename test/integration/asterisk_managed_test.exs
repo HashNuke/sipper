@@ -10,6 +10,36 @@ defmodule Sipper.Integration.AsteriskManagedTest do
   alias Sipper.Call
 
   @moduletag :asterisk
+  @tag :trunk_answer
+  test "602 originates a trunk call, ACKs the answer and sends BYE" do
+    env = env()
+    {:ok, inbound} = Sipper.start_link(account: account(env))
+    peer = {{127, 0, 0, 1}, String.to_integer(env.port)}
+    assert {:ok, _} = Sipper.listen(inbound, self(), peer, decision_timeout: 1200)
+    {:ok, b} = Sipper.register(inbound)
+    assert_receive {:sipper_registration, ^b, {:registered, _}}, 5000
+    {:ok, outbound} = Sipper.start_link(account: account(env))
+    {:ok, call} = Sipper.call(outbound, target(env, "602"), offer: pcmu_offer(1, 40_000))
+
+    try do
+      assert_receive {:sipper_incoming, i, %{peer: ^peer}}, 3000
+      assert :ok = Sipper.ring(i)
+      assert_receive {:sipper_call, ^call, {:progress, _, 180}}, 2000
+      assert :ok = Sipper.assign(i, self())
+      assert_receive {:sipper_invitation, ^i, :assigned}
+      assert :ok = Sipper.accept(i, pcmu_offer(2, 40_002))
+      assert_receive {:sipper_invitation, ^i, :accepted}, 2500
+      assert_receive {:sipper_invitation, ^i, :connected}, 2000
+      assert_receive {:sipper_call, ^call, {:connected, _}}, 2000
+      assert :ok = Sipper.hangup(call)
+      assert_receive {:sipper_call, ^call, {:ended, :local, {:bye, :confirmed, _}}}, 2000
+      assert_receive {:sipper_invitation, ^i, {:ended, :remote, :remote_bye}}, 3000
+    after
+      :ok = Sipper.unregister(b)
+      assert_receive {:sipper_registration, ^b, {:ended, :removed}}, 2000
+    end
+  end
+
   @tag :trunk_decline
   test "602 originates a fresh INVITE to the dispatcher and observes busy" do
     env = env()

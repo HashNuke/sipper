@@ -1472,6 +1472,15 @@ defmodule Sipper.Endpoint do
 
   @impl true
   @spec handle_info(term(), t()) :: {:noreply, t()}
+  def handle_info(
+        {:trunk_drain, channel},
+        %{routing: %{trunk: %{channel: channel}}, handler: {:managed, account}} = state
+      ) do
+    next = Sipper.Trunk.drain(state)
+    send(account, {:trunk_drained, channel})
+    {:noreply, next}
+  end
+
   def handle_info({:trunk_down, monitor, :process, _, _}, state),
     do: {:noreply, Sipper.Trunk.down(state, monitor)}
 
@@ -1784,8 +1793,12 @@ defmodule Sipper.Endpoint do
 
   def handle_info({:sipper, ref, event}, state) do
     case state.routing.subscriptions[ref] do
-      nil -> {:noreply, notify_result(state, ref, event)}
-      sub -> {:noreply, advance_transfer(state, Subscription.result(sub, event))}
+      nil ->
+        {:noreply,
+         Sipper.TrunkDialog.result(state, ref, event) || notify_result(state, ref, event)}
+
+      sub ->
+        {:noreply, advance_transfer(state, Subscription.result(sub, event))}
     end
   end
 
@@ -2897,6 +2910,7 @@ defmodule Sipper.Endpoint do
       identity: opts[:identity],
       original_socket: udp_socket(state, message) || state.socket,
       outbound_binding?: opts[:outbound_identity] != nil,
+      trunk_bye: opts[:trunk_bye] == true,
       transfer?: opts[:transfer_ref] != nil,
       notifier: opts[:notifier],
       notify_timeout: opts[:notify_timeout],
@@ -3680,7 +3694,8 @@ defmodule Sipper.Endpoint do
 
   @spec source_allowed?(t(), map(), integer(), response_source()) :: boolean()
   defp source_allowed?(%{handler: {:managed, _}, transport: transport}, record, status, source)
-       when status in [401, 407] or record.outbound_binding? or record.transfer? or
+       when status in [401, 407] or record.trunk_bye or record.outbound_binding? or
+              record.transfer? or
               record.referral_target or is_integer(record.options_deadline) or
               is_reference(record.notifier) do
     expected = if transport == :udp, do: record.destination, else: record.connection
@@ -3823,6 +3838,9 @@ defmodule Sipper.Endpoint do
   defp track_timer(state, _, _, _), do: state
 
   @spec correlated?(map(), Message.t()) :: boolean()
+  defp correlated?(%{trunk_bye: true, request: req}, response),
+    do: same_request?(req, response) and Message.to_tag(req) == Message.to_tag(response)
+
   defp correlated?(%{notifier: channel, request: req}, response) when is_reference(channel) do
     same_request?(req, response) and Message.to_tag(req) == Message.to_tag(response)
   end
@@ -5377,7 +5395,15 @@ defmodule Sipper.Endpoint do
           binary() | nil
         ) :: t()
   defp start_server(state, %Message{method: "ACK"} = request, _source, _branch) do
-    acknowledge_change(state, request)
+    case Sipper.TrunkDialog.match_entry(state, request) do
+      nil ->
+        acknowledge_change(state, request)
+
+      e ->
+        if valid_request_identity?(request),
+          do: Sipper.TrunkDialog.ack(state, request, e),
+          else: state
+    end
   end
 
   defp start_server(state, %Message{method: "CANCEL"} = cancel, source, branch) do
@@ -5993,6 +6019,17 @@ defmodule Sipper.Endpoint do
   end
 
   @spec unmatched_managed(t(), {:request, Message.t(), term()}) :: t()
+  defp unmatched_managed(
+         %{handler: {:managed, _}, routing: %{trunk: trunk}} = state,
+         {:request, %{method: "BYE"} = request, key}
+       )
+       when not is_nil(trunk) do
+    case Sipper.TrunkDialog.match_entry(state, request) do
+      nil -> dialog_response(state, key, request, 481)
+      e -> Sipper.TrunkDialog.remote(state, key, request, e)
+    end
+  end
+
   defp unmatched_managed(state, {:request, %{method: "REFER"} = req, key}),
     do: receive_refer(state, key, req)
 
@@ -6508,14 +6545,24 @@ defmodule Sipper.Endpoint do
   def bye_status(true, _), do: 400
 
   @doc false
-  @spec trunk_response(t(), term(), integer()) :: {Sipper.Invitation.result(), t()}
-  def trunk_response(state, key, status) do
+  @spec trunk_bye(t(), Message.t()) :: {{:ok, reference()} | {:error, term()}, t()}
+  def trunk_bye(state, request),
+    do: do_request_message(state, request, [trunk_bye: true], self(), state.routing.trunk.peer)
+
+  @doc false
+  @spec repeat_trunk(t(), Message.t()) :: :ok | {:error, term()}
+  def repeat_trunk(state, response), do: send_response(state, state.routing.trunk.peer, response)
+
+  @doc false
+  @spec trunk_response(t(), term(), integer(), binary() | nil) ::
+          {Sipper.Invitation.result(), t()}
+  def trunk_response(state, key, status, body \\ nil) do
     r = Map.fetch!(state.servers, key)
 
     headers =
       case status do
-        180 -> [{"Contact", "<sip:127.0.0.1:#{state.port}>"}]
         415 -> [{"Accept", "application/sdp"}, {"Accept-Encoding", "identity"}]
+        code when code == 180 or is_binary(body) -> [{"Contact", "<sip:127.0.0.1:#{state.port}>"}]
         _ -> []
       end
 
@@ -6523,6 +6570,18 @@ defmodule Sipper.Endpoint do
       Message.response(r.request, status, Message.reason_phrase(status), headers)
       |> prepare_response(r.request, r.source, r.to_tag)
 
+    response = if body, do: Message.set_body(response, body, "application/sdp"), else: response
+
+    if body && not fits_transport?(:udp, IO.iodata_length(Message.encode(response))) do
+      {{:error, Sipper.Error.new(:limit, :invite)}, state}
+    else
+      commit_trunk_response(state, key, r, response)
+    end
+  end
+
+  @spec commit_trunk_response(t(), term(), map(), Message.t()) ::
+          {Sipper.Invitation.result(), t()}
+  defp commit_trunk_response(state, key, r, response) do
     {tx, [{:send_response, wire}]} = Transaction.respond(r.tx, response)
 
     result =

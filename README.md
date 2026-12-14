@@ -14,6 +14,7 @@ authentication, retransmissions, dialogs, and when an SDP offer or answer is due
 ## Highlights
 
 - **Authenticated registration** with refresh and explicit removal.
+- **Opt-in incoming calls** from one direct loopback UDP peer.
 - **Outbound call control** with ringing, cancellation, and hangup.
 - **SIP transaction handling** with retransmission, timeout, and fork handling.
 - **Media stack of your choice** with SDP bytes passed through to your application.
@@ -24,11 +25,16 @@ authentication, retransmissions, dialogs, and when an SDP offer or answer is due
 The managed client places outbound calls and handles requests on their early
 and confirmed dialogs. The application supplies SDP bytes, chooses the media
 format and owns the media pipeline. Registration does not enable incoming
-calls. The lab responder is separate.
+calls. To receive calls in the loopback lab, the account administrator
+calls `Sipper.listen(account, dispatcher, {{127, 0, 0, 1}, peer_port})`.
+It returns the account’s UDP port. The peer must send an initial SDP offer
+and a direct Contact at that address and port. The reported From header
+is unverified. This profile excludes proxies and public carrier traffic.
 
 | SIP feature | Managed client support |
 | --- | --- |
 | OPTIONS and call control | Probe a service, place a call, cancel while ringing or hang up. Each operation has an owner. Forked calls select one leg and retire the others with the required ACK and BYE. |
+| Incoming INVITE | Disabled by default (405). The dispatcher can ring, decline or assign one owner. The owner supplies answer bytes with `Sipper.accept/2`. Wait for `:connected` after ACK. Either party can hang up. |
 | Registration | REGISTER with manual or automatic refresh, grant expiry and explicit removal. Configure a registrar separately from the account identity. Sipper rejects malformed registrar settings at startup. |
 | SIP Digest | Scope credentials by service, realm and origin or proxy. The holder reads an environment variable when signing. SHA-256 and SHA-512-256 families are enabled by default. The loopback lab enables MD5 explicitly with `profile: :loopback_lab`. |
 | Transactions and transport | UDP with retransmission and `rport`, TCP and TLS streams. Handle timeouts, late responses, retransmitted finals and CANCEL crossing a successful INVITE. |

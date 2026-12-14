@@ -2,6 +2,7 @@ defmodule Sipper.Trunk do
   @moduledoc false
   alias Sipper.{Address, Dialog, Endpoint, Error, Invitation, Message, OfferAnswer, URI}
   alias Sipper.Transport.UDP
+  alias Sipper.TrunkDialog
   @ip {127, 0, 0, 1}
   @type phase :: :new | :pending | :accepted | :ended
   @type event :: :invite | :ring | :accept | :decline | :expire | :cancel
@@ -12,6 +13,8 @@ defmodule Sipper.Trunk do
           timer: reference(),
           deadline: integer(),
           expiry: 480 | 487,
+          monitor: reference() | nil,
+          life: TrunkDialog.t() | nil,
           phase: phase()
         }
   @type t :: %{
@@ -34,6 +37,10 @@ defmodule Sipper.Trunk do
   def transition(:pending, :decline), do: :ended
   def transition(:pending, :expire), do: :ended
   def transition(phase, _), do: phase
+
+  @spec after_ack(boolean(), boolean()) :: :bye | :connect
+  def after_ack(false, true), do: :connect
+  def after_ack(_, _), do: :bye
 
   @spec install(Endpoint.t(), pid(), Invitation.peer(), keyword(), reference()) ::
           {listen_result(), Endpoint.t()}
@@ -76,7 +83,9 @@ defmodule Sipper.Trunk do
   def permits?(state, req, source, match) do
     fresh = req.method == "INVITE" and Message.to_tag(req) == nil
     bound = match?({:ok, _, %{trunk_ref: _}}, match)
-    pinned = fresh or bound or trunk_cancel?(state, req)
+
+    pinned =
+      fresh or bound or trunk_cancel?(state, req) or TrunkDialog.match_entry(state, req) != nil
 
     authorized?(pinned, source == state.routing.trunk.peer) and
       valid_delivery?(pinned, req, source, match, state)
@@ -91,9 +100,10 @@ defmodule Sipper.Trunk do
 
   defp valid_delivery?(true, req, source, match, state) do
     cancel = cancellation(state, req)
+    reserved = cancel == :matched or TrunkDialog.reserved?(state, req)
 
     safe_via?(req, source) and cancel != :invalid and
-      capacity?(match != :error, cancel == :matched, map_size(state.servers) < 512)
+      capacity?(match != :error, reserved, map_size(state.servers) < 512)
   end
 
   # RFC 3261 §9.2. Each admitted INVITE can add at most one CANCEL
@@ -249,7 +259,10 @@ defmodule Sipper.Trunk do
 
   @spec available?(t()) :: boolean()
   defp available?(t),
-    do: is_pid(t.dispatcher) and Process.alive?(t.dispatcher) and map_size(t.entries) < t.limit
+    do:
+      :atomics.get(t.channel, 1) == 0 and is_pid(t.dispatcher) and Process.alive?(t.dispatcher) and
+        map_size(t.entries) < 128 and
+        Enum.count(t.entries, fn {_, e} -> e.phase == :pending end) < t.limit
 
   @spec valid?(Message.t()) :: boolean()
   defp valid?(req) do
@@ -345,6 +358,8 @@ defmodule Sipper.Trunk do
           timer: timer,
           deadline: deadline,
           expiry: status,
+          monitor: nil,
+          life: nil,
           phase: :pending
         }
 
@@ -376,21 +391,56 @@ defmodule Sipper.Trunk do
   end
 
   @spec decide(Endpoint.t(), entry(), Invitation.action()) :: {Invitation.result(), Endpoint.t()}
+  defp decide(state, %{phase: :accepted} = e, :hangup),
+    do: {:ok, TrunkDialog.stop(state, e, :local)}
+
+  defp decide(state, %{phase: :accepted}, _), do: error(state, :stale_handle)
+
   defp decide(state, e, action) do
     cond do
+      :atomics.get(state.routing.trunk.channel, 1) != 0 ->
+        error(state, :closing)
+
       now() >= e.deadline ->
-        {{:error, Error.new(:expired_exchange, :invite)}, expire(state, e)}
+        error(expire(state, e), :expired_exchange)
 
-      action == :ring ->
-        Endpoint.trunk_response(state, e.key, 180)
-
-      action in [:busy, :declined] ->
-        finish(state, e, :decline, action, if(action == :busy, do: 486, else: 603))
+      not Process.alive?(e.owner) ->
+        error(elem(finish(state, e, :decline, :owner_down, 480), 1), :stale_handle)
 
       true ->
-        {{:error, Error.new(:invalid_option, :invite)}, state}
+        pending(state, e, action)
     end
   end
+
+  @spec pending(Endpoint.t(), entry(), Invitation.action()) :: {Invitation.result(), Endpoint.t()}
+  defp pending(state, e, :ring), do: Endpoint.trunk_response(state, e.key, 180)
+
+  defp pending(state, e, action) when action in [:busy, :declined],
+    do: finish(state, e, :decline, action, if(action == :busy, do: 486, else: 603))
+
+  defp pending(state, %{monitor: nil} = e, {:assign, pid})
+       when is_pid(pid) and node(pid) == node() do
+    if Process.alive?(pid) do
+      e = %{e | owner: pid, monitor: Process.monitor(pid, tag: :trunk_down)}
+      notify(state, e, {:sipper_invitation, e.handle, :assigned})
+      {:ok, put_in(state.routing.trunk.entries[e.handle.ref], e)}
+    else
+      error(state, :invalid_option)
+    end
+  end
+
+  defp pending(state, %{monitor: m}, {:assign, _}) when is_reference(m),
+    do: error(state, :stale_handle)
+
+  defp pending(state, %{monitor: nil}, {:accept, _}), do: error(state, :not_owner)
+
+  defp pending(state, e, {:accept, b}) when is_binary(b) and b != "",
+    do: TrunkDialog.accept(state, e, b)
+
+  defp pending(state, _, _), do: error(state, :invalid_option)
+
+  @spec error(Endpoint.t(), Error.kind()) :: {Invitation.result(), Endpoint.t()}
+  defp error(state, kind), do: {{:error, Error.new(kind, :invite)}, state}
 
   @spec cancel(Endpoint.t(), reference()) :: Endpoint.t()
   def cancel(state, ref) do
@@ -403,6 +453,7 @@ defmodule Sipper.Trunk do
   @spec timeout(Endpoint.t(), reference(), reference()) :: Endpoint.t()
   def timeout(state, ref, timer) do
     case get_in(state.routing.trunk, [:entries, ref]) do
+      %{timer: ^timer, phase: :accepted} = e -> TrunkDialog.tick(state, e)
       %{timer: ^timer} = e -> expire(state, e)
       _ -> state
     end
@@ -412,20 +463,38 @@ defmodule Sipper.Trunk do
   defp expire(state, e), do: elem(finish(state, e, :expire, :expired, e.expiry), 1)
 
   @spec down(Endpoint.t(), reference()) :: Endpoint.t()
-  def down(%{routing: %{trunk: %{monitor: monitor}}} = state, monitor) do
-    state = put_in(state.routing.trunk.dispatcher, nil)
+  def down(%{routing: %{trunk: nil}} = state, _), do: state
 
-    Enum.reduce(state.routing.trunk.entries, state, fn {_, e}, acc ->
-      elem(finish(acc, e, :decline, :owner_down, 480), 1)
-    end)
+  def down(state, monitor) do
+    t = state.routing.trunk
+
+    if t.monitor == monitor do
+      state = put_in(state.routing.trunk.dispatcher, nil)
+      retire(state, nil, :owner_down)
+    else
+      retire(state, monitor, :owner_down)
+    end
   end
 
-  def down(state, _), do: state
+  @spec drain(Endpoint.t()) :: Endpoint.t()
+  def drain(state), do: retire(put_in(state.routing.trunk.dispatcher, nil), :all, :closing)
+
+  @spec retire(Endpoint.t(), :all | reference() | nil, Invitation.reason()) :: Endpoint.t()
+  defp retire(state, monitor, reason) do
+    Enum.reduce(state.routing.trunk.entries, state, fn {_, e}, acc ->
+      cond do
+        monitor != :all and monitor != e.monitor -> acc
+        e.phase == :pending -> elem(finish(acc, e, :decline, reason, 480), 1)
+        true -> TrunkDialog.stop(acc, e, reason)
+      end
+    end)
+  end
 
   @spec finish(Endpoint.t(), entry(), event(), Invitation.reason(), integer()) ::
           {Invitation.result(), Endpoint.t()}
   defp finish(state, e, event, reason, status) do
     if transition(e.phase, event) == :ended and e.phase == :pending do
+      if e.monitor, do: Process.demonitor(e.monitor, [:flush])
       Process.cancel_timer(e.timer)
       {result, state} = Endpoint.trunk_response(state, e.key, status)
       notify(state, e, {:sipper_invitation, e.handle, {:ending, reason}})
@@ -439,7 +508,7 @@ defmodule Sipper.Trunk do
   end
 
   @spec notify(Endpoint.t(), entry(), Invitation.message()) :: :ok
-  defp notify(state, e, message) do
+  def notify(state, e, message) do
     send(e.handle.account, {:trunk_event, state.routing.trunk.channel, e.owner, message})
     :ok
   end

@@ -6,7 +6,16 @@ defmodule Sipper.Protocol.TrunkTest do
   setup tags do
     {:ok, s} = :gen_udp.open(0, [:binary, ip: @ip, active: false])
     {:ok, p} = :inet.port(s)
-    {:ok, ua} = Sipper.start_link(account: [aor: "sip:600@127.0.0.1"])
+
+    {:ok, ua} =
+      if tags[:fast] do
+        Sipper.Account.start_link([account: [aor: "sip:600@127.0.0.1", t1: 20]], fn _, _ ->
+          {:error, :nodata}
+        end)
+      else
+        Sipper.start_link(account: [aor: "sip:600@127.0.0.1"])
+      end
+
     ep = :sys.get_state(ua).endpoint
     port = Sipper.Endpoint.local_port(ep)
 
@@ -212,11 +221,7 @@ defmodule Sipper.Protocol.TrunkTest do
     req = invite(c)
     i = admission(c, req)
 
-    :sys.replace_state(c.ep, fn st ->
-      [record] = Map.values(st.servers)
-      %{st | servers: Enum.reduce(1..511, st.servers, &Map.put(&2, &1, record))}
-    end)
-
+    fill_table(c)
     cancel = method(req, "CANCEL")
     wire(c, cancel)
     ok = packet(c, 200)
@@ -334,6 +339,299 @@ defmodule Sipper.Protocol.TrunkTest do
   test "listen rejects non-local account identifiers", c do
     remote = :erlang.binary_to_term(<<131, 88, 100, 0, 9, "a@testing", 1::32, 0::32, 0::32>>)
     assert {:error, %Error{kind: :invalid_option}} = Sipper.listen(remote, self(), {@ip, c.p})
+  end
+
+  test "an assigned owner is required to send a nonempty answer", c do
+    i = admission(c, invite(c))
+    assert {:error, %Error{kind: :not_owner}} = Sipper.accept(i, "answer")
+
+    assert {:error, %Error{kind: :not_owner}} =
+             Task.await(Task.async(fn -> Sipper.assign(i, self()) end))
+
+    assert :ok = Sipper.assign(i, self())
+    assert_receive {:sipper_invitation, ^i, :assigned}
+    assert {:error, %Error{kind: :stale_handle}} = Sipper.assign(i, self())
+    assert {:error, %Error{kind: :invalid_option}} = Sipper.accept(i, "")
+    wire(c, method(invite(c), "CANCEL"))
+    packet(c, 200)
+    packet(c, 487)
+    assert {:error, %Error{kind: :stale_handle}} = Sipper.accept(i, "late")
+  end
+
+  test "accepted retains one decision, exact answer and local tag until the matching ACK", c do
+    {i, final} = accept(c)
+    assert {:error, %Error{kind: :stale_handle}} = Sipper.decline(i, :busy)
+    assert {:error, %Error{kind: :stale_handle}} = Sipper.accept(i, "late")
+    wire(c, invite(c))
+    wire(c, method(invite(c), "CANCEL"))
+    assert Message.cseq(packet(c, 200)) == {1, "CANCEL"}
+    ack = dialog_request(c, final, "ACK")
+    wire(c, Message.put(ack, "CSeq", "2 ACK"))
+    wire(c, Message.put(ack, "To", "<sip:600@127.0.0.1>;tag=foreign"))
+    {:ok, other} = :gen_udp.open(0, [:binary, ip: @ip, active: false])
+    wire(%{c | s: other}, ack)
+    assert ^final = packet(c, 200)
+    refute_received {:sipper_invitation, ^i, :connected}
+    wire(c, ack)
+    assert_receive {:sipper_invitation, ^i, :connected}, 500
+    wire(c, ack)
+    wire(c, invite(c))
+    assert {:error, :timeout} = :gen_udp.recv(c.s, 0, 120)
+    refute_received {:sipper_invitation, ^i, :connected}
+    refute_received {:sipper_incoming, _, _}
+    bye = dialog_request(c, final, "BYE")
+    wire(c, bye)
+    ok = packet(c, 200)
+    assert_receive {:sipper_invitation, ^i, {:ending, :remote}}
+    assert_receive {:sipper_invitation, ^i, {:ended, :remote, :remote_bye}}
+    wire(c, bye)
+    assert ^ok = packet(c, 200)
+    refute_received {:sipper_invitation, ^i, {:ended, _, _}}
+  end
+
+  test "local end before ACK defers BYE and suppresses connected", c do
+    {i, final} = accept(c)
+    assert :ok = Sipper.hangup(i)
+    assert :ok = Sipper.hangup(i)
+    assert_receive {:sipper_invitation, ^i, {:ending, :local}}
+    assert {:error, :timeout} = :gen_udp.recv(c.s, 0, 100)
+    wire(c, dialog_request(c, final, "ACK"))
+    confirm_bye(c, final)
+    assert_receive {:sipper_invitation, ^i, {:ended, :local, :bye_confirmed}}, 500
+    refute_received {:sipper_invitation, ^i, :connected}
+    refute_received {:sipper_invitation, ^i, {:ending, _}}
+  end
+
+  @tag fast: true
+  test "missing ACK retransmits before cleanup at 64 T1", c do
+    {i, final} = accept(c)
+    assert ^final = packet(c, 200)
+    assert_receive {:sipper_invitation, ^i, {:ending, :ack_timeout}}, 2000
+    confirm_bye(c, final)
+    assert_receive {:sipper_invitation, ^i, {:ended, :ack_timeout, :bye_confirmed}}, 500
+    refute_received {:sipper_invitation, ^i, :connected}
+  end
+
+  test "the post-ACK action preserves prior termination intent" do
+    assert Trunk.after_ack(false, true) == :connect
+    assert Trunk.after_ack(false, false) == :bye
+    assert Trunk.after_ack(true, true) == :bye
+  end
+
+  test "a dead assigned owner cannot be replaced before acceptance", c do
+    i = admission(c, invite(c))
+
+    owner =
+      spawn(fn ->
+        receive do
+          {:sipper_invitation, ^i, :assigned} -> :ok
+        end
+      end)
+
+    assert :ok = Sipper.assign(i, owner)
+    packet(c, 480)
+    assert {:error, %Error{kind: :stale_handle}} = Sipper.assign(i, self())
+  end
+
+  test "assigned owner loss after 200 waits for ACK before BYE", c do
+    i = admission(c, invite(c))
+
+    owner =
+      spawn(fn ->
+        receive do
+          {:sipper_invitation, ^i, :assigned} -> :ok = Sipper.accept(i, "answer")
+        end
+      end)
+
+    assert :ok = Sipper.assign(i, owner)
+    final = packet(c, 200)
+    assert {:error, :timeout} = :gen_udp.recv(c.s, 0, 100)
+    wire(c, dialog_request(c, final, "ACK"))
+    confirm_bye(c, final)
+  end
+
+  test "an expired drain reports the unsettled invitation reference", c do
+    {i, _} = accept(c)
+    ref = Sipper.correlation(i)
+    assert {:error, %Error{kind: :drain_incomplete, incomplete: refs}} = Sipper.close(c.ua, 100)
+    assert ref in refs
+    assert_receive {:sipper_invitation, ^i, {:ending, :closing}}
+    assert_receive {:sipper_invitation, ^i, {:ended, :closing, :unconfirmed}}
+  end
+
+  test "closing refuses pending work and reports a terminal event before DOWN", c do
+    i = admission(c, invite(c))
+    monitor = Sipper.monitor(i)
+    assert :ok = Sipper.close(c.ua, 1000)
+    packet(c, 480)
+    assert_receive {:sipper_invitation, ^i, {:ended, :closing, :final_sent}}
+    assert_receive {:DOWN, ^monitor, :process, _, _}
+    assert {:error, %Error{kind: :stale_handle}} = Sipper.ring(i)
+  end
+
+  test "a confirmed owner drains with BYE and the dispatcher cannot retake it", c do
+    {i, final} = accept(c)
+    wire(c, dialog_request(c, final, "ACK"))
+    assert_receive {:sipper_invitation, ^i, :connected}
+    peer = Task.async(fn -> confirm_bye(c, final) end)
+    assert :ok = Sipper.close(c.ua, 1500)
+    assert :ok = Task.await(peer)
+    assert_receive {:sipper_invitation, ^i, {:ended, :closing, :bye_confirmed}}
+    refute_received {:sipper_invitation, ^i, {:ended, _, _}}
+  end
+
+  @spec fill_table(map()) :: map()
+  defp fill_table(c) do
+    :sys.replace_state(c.ep, fn st ->
+      [record] = Map.values(st.servers)
+      %{st | servers: Enum.reduce(1..511, st.servers, &Map.put(&2, &1, record))}
+    end)
+  end
+
+  test "an admitted dialog retains ACK and BYE at transaction capacity", c do
+    {i, final} = accept(c)
+    fill_table(c)
+    wire(c, dialog_request(c, final, "ACK"))
+    assert_receive {:sipper_invitation, ^i, :connected}, 300
+    wire(c, dialog_request(c, final, "BYE"))
+    packet(c, 200)
+    assert_receive {:sipper_invitation, ^i, {:ended, :remote, :remote_bye}}
+  end
+
+  test "a queued answer loses to the account drain fence", c do
+    i = admission(c, invite(c))
+    assert :ok = Sipper.assign(i, self())
+    assert_receive {:sipper_invitation, ^i, :assigned}
+    :sys.suspend(c.ep)
+
+    try do
+      answer = :gen_server.send_request(c.ep, {:invitation, i, {:accept, "late"}})
+      drain = :gen_server.send_request(c.ua, {:close, System.monotonic_time(:millisecond) + 1000})
+      assert :sys.get_state(c.ua).closing
+      :sys.resume(c.ep)
+
+      assert {:reply, {:error, %Error{kind: :closing}}} =
+               :gen_server.receive_response(answer, 500)
+
+      packet(c, 480)
+      assert {:reply, :ok} = :gen_server.receive_response(drain, 1000)
+    after
+      if Process.alive?(c.ep), do: :sys.resume(c.ep)
+    end
+  end
+
+  test "an account restart never inherits the invitation or listener", c do
+    {i, _} = accept(c)
+    monitor = Sipper.monitor(i)
+    Process.unlink(c.ua)
+    Process.exit(c.ua, :kill)
+    assert_receive {:DOWN, ^monitor, :process, _, :killed}, 500
+    assert {:error, %Error{kind: :stale_handle}} = Sipper.hangup(i)
+    {:ok, replacement} = Sipper.start_link(account: [aor: "sip:600@127.0.0.1"])
+    port = Sipper.Endpoint.local_port(:sys.get_state(replacement).endpoint)
+    c = %{c | port: port}
+    wire(c, invite(c))
+    packet(c, 100)
+    packet(c, 405)
+    refute_received {:sipper_invitation, ^i, {:ended, _, _}}
+  end
+
+  @tag fast: true
+  test "BYE timeout cannot be confirmed by an unrelated reply", c do
+    {i, final} = accept(c)
+    wire(c, dialog_request(c, final, "ACK"))
+    assert_receive {:sipper_invitation, ^i, :connected}
+    assert :ok = Sipper.hangup(i)
+    assert_receive {:sipper_invitation, ^i, {:ending, :local}}
+    assert {:ok, {@ip, _, raw}} = :gen_udp.recv(c.s, 0, 500)
+    assert %Message{method: "BYE"} = bye = Message.parse!(raw)
+    ok = Message.response(bye, 200, "OK")
+    {:ok, other} = :gen_udp.open(0, [:binary, ip: @ip, active: false])
+    wire(%{c | s: other}, ok)
+    wire(c, Message.put(ok, "Call-ID", "wrong"))
+    wire(c, Message.put(ok, "To", "<sip:caller@example.test>;tag=wrong"))
+    assert_receive {:sipper_invitation, ^i, {:ended, :local, :unconfirmed}}, 2500
+    refute_received {:sipper_invitation, ^i, {:ended, _, _}}
+  end
+
+  test "oversize answer and stale BYE do not consume authority", c do
+    i = admission(c, invite(c))
+    :ok = Sipper.assign(i, self())
+    assert {:error, %Error{kind: :limit}} = Sipper.accept(i, String.duplicate("x", 1301))
+    :ok = Sipper.accept(i, "small")
+    final = packet(c, 200)
+    wire(c, dialog_request(c, final, "ACK"))
+    assert_receive {:sipper_invitation, ^i, :connected}
+    bye = dialog_request(c, final, "BYE")
+    wire(c, Message.put(bye, "CSeq", "0 BYE"))
+    packet(c, 500)
+    wire(c, Message.put(bye, "Via", Message.get(invite(c, "new-bye"), "Via")))
+    packet(c, 200)
+    assert_receive {:sipper_invitation, ^i, {:ended, :remote, :remote_bye}}
+  end
+
+  test "ACK queued before a drain cannot connect after the fence", c do
+    {i, final} = accept(c)
+    socket = :sys.get_state(c.ep).socket
+    :sys.suspend(c.ep)
+
+    try do
+      send(
+        c.ep,
+        {:udp, socket, @ip, c.p,
+         IO.iodata_to_binary(Message.encode(dialog_request(c, final, "ACK")))}
+      )
+
+      drain = :gen_server.send_request(c.ua, {:close, System.monotonic_time(:millisecond) + 1000})
+      assert :sys.get_state(c.ua).closing
+      :sys.resume(c.ep)
+      confirm_bye(c, final)
+      assert {:reply, :ok} = :gen_server.receive_response(drain, 1000)
+      refute_received {:sipper_invitation, ^i, :connected}
+    after
+      if Process.alive?(c.ep), do: :sys.resume(c.ep)
+    end
+  end
+
+  @spec accept(map()) :: {Sipper.Invitation.t(), Message.t()}
+  defp accept(c) do
+    i = admission(c, invite(c))
+    assert :ok = Sipper.assign(i, self())
+    assert_receive {:sipper_invitation, ^i, :assigned}
+    answer = <<0, 254, 1>>
+    assert :ok = Sipper.accept(i, answer)
+    assert_receive {:sipper_invitation, ^i, :accepted}
+    final = packet(c, 200)
+    assert final.body == answer
+    assert Message.get(final, "Content-Type") == "application/sdp"
+    assert Message.get(final, "Contact") =~ ":#{c.port}>"
+    {i, final}
+  end
+
+  @spec dialog_request(map(), Message.t(), binary()) :: Message.t()
+  defp dialog_request(c, final, m) do
+    req = method(invite(c), m)
+
+    %{req | request_uri: Sipper.Dialog.remote_target(final)}
+    |> Message.put("Via", Message.get(invite(c, m), "Via"))
+    |> Message.put("To", Message.get(final, "To"))
+    |> Message.put("CSeq", if(m == "ACK", do: "1 ACK", else: "2 BYE"))
+  end
+
+  @spec confirm_bye(map(), Message.t()) :: :ok
+  defp confirm_bye(c, final) do
+    assert {:ok, {@ip, _, raw}} = :gen_udp.recv(c.s, 0, 750)
+
+    case Message.parse!(raw) do
+      ^final ->
+        confirm_bye(c, final)
+
+      %{method: "BYE"} = bye ->
+        assert Message.from_tag(bye) == Message.to_tag(final)
+        assert Message.to_tag(bye) == "caller"
+        assert bye.request_uri == "sip:caller@127.0.0.1:#{c.p}"
+        wire(c, Message.response(bye, 200, "OK"))
+    end
   end
 
   @spec admission(map(), Message.t()) :: Sipper.Invitation.t()

@@ -6,6 +6,8 @@
 
 - Opt in to incoming INVITEs from one pinned loopback UDP peer. Ring or decline
   invitations with bounded dispatch, expiry and cancellation.
+- Assign an incoming call to one owner and supply an opaque SDP answer.
+  Receive ACK, hangup and cleanup outcomes through the account.
 
 ## 0.1.0 - 2026-12-14
 

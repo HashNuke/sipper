@@ -28,6 +28,20 @@ defmodule Sipper.Laws.TrunkTest do
       """
     )
 
+    law(ending_never_connects(ack),
+      ensures: Trunk.after_ack(true, ack) == :bye,
+      proof: ~LEAN"""
+      simp [«ending_never_connects:ensures/1», Elixir.Sipper.Trunk.«after_ack/2»]
+      """
+    )
+
+    law(timeout_never_connects(ending),
+      ensures: Trunk.after_ack(ending, false) == :bye,
+      proof: ~LEAN"""
+      simp [«timeout_never_connects:ensures/1», Elixir.Sipper.Trunk.«after_ack/2»]
+      """
+    )
+
     law(bound_source(same),
       requires: same in [true, false],
       ensures: Trunk.authorized?(true, same) == same,
