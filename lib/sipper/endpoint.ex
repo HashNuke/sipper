@@ -2453,6 +2453,11 @@ defmodule Sipper.Endpoint do
          [{:deliver, _}, {:send_ack, _}] = effects
        )
        when status in [401, 407, 503] do
+    if status == 503 do
+      delay = Sipper.Retry.delay_seconds(Message.get_all(response, "Retry-After"))
+      if delay, do: send(record.pid, {:sipper, record.ref, {:suppress, delay}})
+    end
+
     case acknowledge_challenge(state, record, effects) do
       :ok ->
         state = start_challenge_timer(state, key, record)

@@ -54,6 +54,7 @@ defmodule Sipper.Account do
           calls: %{reference() => map()},
           session_timer: keyword() | atom(),
           bind: %{
+            retired_failures: [reference()],
             profile: :standard | :loopback_lab,
             local_contact: binary(),
             stream_tables: %{pid() => :ets.tid() | nil},
@@ -280,6 +281,7 @@ defmodule Sipper.Account do
             endpoints: endpoints,
             bind:
               config.bind
+              |> Map.put(:retired_failures, [])
               |> Map.put(:local_contact, local_contact(endpoint, config.user))
               |> Map.put(
                 :stream_tables,
@@ -722,7 +724,11 @@ defmodule Sipper.Account do
 
   def handle_call({:close, deadline}, from, state) do
     Process.send_after(self(), :check_drain, deadline, abs: true)
-    state = %{state | closing: %{from: from, deadline: deadline, failed: []}}
+
+    state = %{
+      state
+      | closing: %{from: from, deadline: deadline, failed: state.bind.retired_failures}
+    }
 
     state =
       Enum.reduce(state.calls, state, fn
@@ -1294,6 +1300,11 @@ defmodule Sipper.Account do
   def retired_cleanly?(false, _, _), do: false
   def retired_cleanly?(true, cleanup, private), do: cleanup_complete?(cleanup, private)
 
+  @doc false
+  @spec retain_failure(boolean(), reference(), [reference()]) :: [reference()]
+  def retain_failure(true, _, previous), do: previous
+  def retain_failure(false, ref, previous), do: [ref | previous]
+
   @spec retire_call(t(), reference(), map(), term()) :: t()
   defp retire_call(state, ref, record, reason) do
     Process.demonitor(record.owner_monitor, [:flush])
@@ -1315,9 +1326,15 @@ defmodule Sipper.Account do
     complete = retired_cleanly?(reason == :normal, cleanup, record.private_failure)
 
     state =
-      if state.closing && not complete,
-        do: update_in(state.closing.failed, &[ref | &1]),
-        else: state
+      if state.closing do
+        update_in(state.closing.failed, &retain_failure(complete, ref, &1))
+      else
+        # Keep a bounded record of unresolved private obligations after
+        # their workers exit. Each failure also reaches the observer.
+        update_in(state.bind.retired_failures, fn previous ->
+          retain_failure(is_nil(record.private_failure), ref, previous) |> Enum.take(128)
+        end)
+      end
 
     if state.closing, do: send(self(), :check_drain)
     %{state | calls: Map.delete(state.calls, ref)}

@@ -726,6 +726,224 @@ defmodule Sipper.Protocol.ManagedAccountTest do
     end
   end
 
+  for scenario <- [:stalled_backup, :refused_backup] do
+    @tag :retry_review
+    @tag scenario: scenario
+    test "PRACK remains private and live during #{scenario}", ctx do
+      owner = self()
+
+      first =
+        Peer.start(fn req ->
+          send(owner, {:primary_request, req})
+          nil
+        end)
+
+      {:ok, listener} = :gen_tcp.listen(0, [:binary, active: false, ip: first.ip])
+      {:ok, port} = :inet.port(listener)
+      :ok = :gen_tcp.close(listener)
+
+      srv = fn n ->
+        {:ok, [%{type: :srv, priority: 0, weight: 0, port: n, target: "edge.test", ttl: 30}]}
+      end
+
+      resolver = fn
+        "_sip._udp.voice.example.test", :srv -> srv.(first.port)
+        "_sip._tcp.voice.example.test", :srv -> srv.(port)
+        _, :a -> {:ok, [%{type: :a, address: first.ip, ttl: 30}]}
+        _, _ -> {:error, :nodata}
+      end
+
+      {:ok, ua} = start_discovery(resolver, [])
+      tcp = :sys.get_state(ua).endpoints.tcp
+      responder = spawn_link(fn -> Process.sleep(:infinity) end)
+
+      fallback =
+        spawn_link(fn ->
+          receive do
+            {:sipper_fallback, call, {:decline_needed, _, x, _, _}} ->
+              send(owner, :requested)
+
+              receive do
+                :release ->
+                  send(owner, {:decline, Sipper.answer(ua, call, x, {:decline, "decline"})})
+              end
+          end
+
+          Process.sleep(:infinity)
+        end)
+
+      on_exit(fn ->
+        Process.exit(responder, :kill)
+        Process.exit(fallback, :kill)
+      end)
+
+      {:ok, call} =
+        Sipper.call(ua, "sip:600@voice.example.test",
+          offer: :delayed,
+          reliable: :supported,
+          responder: responder,
+          fallback: fallback,
+          answer_timeout: 1500
+        )
+
+      assert_receive {:primary_request, %{method: "INVITE"} = inv}, 500
+
+      offer =
+        Message.response(inv, 183, "Progress", [
+          {"Contact", "<sip:a@127.0.0.1:#{first.port}>"},
+          {"Require", "100rel"},
+          {"RSeq", "15"}
+        ])
+        |> Message.put_first("To", Message.get(inv, "To") <> ";tag=a")
+        |> Message.set_body("offer", "application/sdp")
+
+      :ok = Peer.send_message(first, offer)
+      assert_receive :requested, 500
+
+      if ctx.scenario == :stalled_backup do
+        :sys.suspend(tcp)
+      else
+        send(fallback, :release)
+        assert_receive {:decline, {:ok, :reserved}}, 500
+      end
+
+      failed =
+        Message.response(inv, 503, "Busy")
+        |> Message.put_first("To", Message.get(inv, "To") <> ";tag=a")
+
+      :ok = Peer.send_message(first, failed)
+      assert_receive {:primary_request, %{method: "ACK"}}, 500
+
+      if ctx.scenario == :stalled_backup do
+        try do
+          send(fallback, :release)
+          assert_receive {:decline, {:ok, :declined}}, 500
+        after
+          :sys.resume(tcp)
+        end
+      end
+
+      assert_receive {:primary_request, %{method: "PRACK", body: "decline"} = prack}, 500
+
+      assert_receive {:sipper_call, ^call,
+                      {:ended, {:failed, %{kind: :transport}}, :final_acked}},
+                     1000
+
+      assert Process.alive?(call.flow)
+      monitor = Process.monitor(call.flow)
+      :ok = Peer.send_message(first, Message.response(prack, 481, "Gone"))
+      assert_receive {:DOWN, ^monitor, :process, _, :normal}, 500
+      ref = call.ref
+      assert {:error, %{kind: :drain_incomplete, incomplete: [^ref]}} = Sipper.close(ua)
+    end
+  end
+
+  @tag :retry_review
+  test "an earlier 180 does not prevent silent B on the authenticated transaction" do
+    variable = "SIPPER_TEST_TIMER_#{System.unique_integer([:positive])}"
+    System.put_env(variable, "fixture")
+    on_exit(fn -> System.delete_env(variable) end)
+
+    credential =
+      Sipper.Credential.new!(
+        scope: :origin,
+        realm: "lab",
+        username: "600",
+        service: "sip:voice.example.test",
+        source: {:env, variable}
+      )
+
+    owner = self()
+
+    first =
+      Peer.start(fn
+        %{method: "INVITE"} = inv ->
+          unless Message.get(inv, "Authorization") do
+            ringing =
+              Message.response(inv, 180, "Ringing")
+              |> Message.put_first("To", Message.get(inv, "To") <> ";tag=ring")
+
+            challenge =
+              Message.response(inv, 401, "Challenge", [
+                {"WWW-Authenticate",
+                 ~s(Digest realm="lab", nonce="same", algorithm=SHA-256, qop="auth")}
+              ])
+
+            {:replies, [ringing, challenge]}
+          end
+
+        _ ->
+          nil
+      end)
+
+    second =
+      Peer.start(fn
+        %{method: "INVITE"} = req ->
+          send(owner, {:backup, req})
+          Message.response(req, 486, "Busy")
+
+        _ ->
+          nil
+      end)
+
+    {:ok, ua} =
+      start_discovery(two_candidate_resolver([first, second]), credentials: [credential], t1: 15)
+
+    {:ok, call} =
+      Sipper.call(ua, "sip:600@voice.example.test", offer: "local", ring_timeout: 3500)
+
+    assert_receive {:sipper_call, ^call, {:progress, "ring", 180}}, 500
+    assert_receive {:backup, req}, 2000
+    assert Message.cseq(req) == {2, "INVITE"}
+    refute Message.get(req, "Authorization")
+
+    assert_receive {:sipper_call, ^call,
+                    {:ended, {:failed, %{status: 486}}, {:unconfirmed, %{kind: :timer_b}}}},
+                   500
+  end
+
+  @tag :retry_review
+  test "a 503 crossing CANCEL suppresses the next probe" do
+    parent = self()
+
+    first =
+      Peer.start(fn
+        %{method: "INVITE"} = inv ->
+          send(parent, {:initial, inv})
+
+          Message.response(inv, 180, "Ringing")
+          |> Message.put_first("To", Message.get(inv, "To") <> ";tag=a")
+
+        %{method: "CANCEL"} = cancel ->
+          send(parent, :cancel)
+          Message.response(cancel, 200, "OK")
+
+        %{method: "OPTIONS"} = req ->
+          Message.response(req, 404, "Wrong")
+
+        _ ->
+          nil
+      end)
+
+    second = Peer.start(fn req -> Message.response(req, 200, "OK") end)
+    {:ok, ua} = start_discovery(two_candidate_resolver([first, second]), [])
+    target = "sip:600@voice.example.test"
+    {:ok, call} = Sipper.call(ua, target, offer: "local")
+    assert_receive {:initial, inv}, 500
+    assert_receive {:sipper_call, ^call, {:progress, "a", 180}}, 500
+    :ok = Sipper.hangup(call)
+    assert_receive :cancel, 500
+
+    final =
+      Message.response(inv, 503, "Busy", [{"Retry-After", "30"}])
+      |> Message.put_first("To", Message.get(inv, "To") <> ";tag=a")
+
+    :ok = Peer.send_message(first, final)
+    assert_receive {:sipper_call, ^call, {:ended, _, _}}, 500
+    {:ok, probe} = Sipper.options(ua, target)
+    assert_receive {:sipper_options, ^probe, {:ok, 200}}, 500
+  end
+
   @tag :invite_retry
   test "private PRACK failure after 503 cannot cancel a reused tag on the next branch" do
     owner = self()
@@ -968,6 +1186,7 @@ defmodule Sipper.Protocol.ManagedAccountTest do
   end
 
   @tag :invite_retry
+  @tag :retry_review
   test "silent B advances but leaves unconfirmed cleanup after the backup final" do
     silent = Peer.start(fn _ -> nil end)
 
@@ -987,6 +1206,11 @@ defmodule Sipper.Protocol.ManagedAccountTest do
 
     assert Message.call_id(hd(Peer.requests(silent))) ==
              Message.call_id(hd(Peer.requests(backup)))
+
+    monitor = Process.monitor(call.flow)
+    assert_receive {:DOWN, ^monitor, :process, _, _}, 500
+    ref = call.ref
+    assert {:error, %Error{kind: :drain_incomplete, incomplete: [^ref]}} = Sipper.close(ua)
   end
 
   test "timer F advances to the next candidate with a fresh branch" do
