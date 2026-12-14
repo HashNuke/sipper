@@ -187,6 +187,13 @@ defmodule Sipper.OfferAnswer do
   @type phase :: :preview | :reliable | :final
   @type description :: {binary(), binary()}
 
+  # RFC 6337 §3.1.1. A later body never replaces the first. Keep
+  # only a mismatch flag even if the original bytes reappear later.
+  @doc false
+  @spec copy_mismatch?(boolean(), boolean()) :: boolean()
+  def copy_mismatch?(true, _), do: true
+  def copy_mismatch?(_, changed), do: changed
+
   # RFC 3261 §13.2.1, RFC 6337 §3.1.1. A preview alone cannot
   # complete the exchange. A later reliable copy promotes the first bytes.
   @doc false

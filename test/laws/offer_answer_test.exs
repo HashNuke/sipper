@@ -5,6 +5,21 @@ defmodule Sipper.Laws.OfferAnswerTest do
   alias Sipper.OfferAnswer
 
   laws "offer answer exchange matching" do
+    law(keep_mismatch(changed),
+      ensures: OfferAnswer.copy_mismatch?(true, changed) == true,
+      proof: ~LEAN"""
+      simp [«keep_mismatch:ensures/1», Elixir.Sipper.OfferAnswer.«copy_mismatch?/2»]
+      """
+    )
+
+    law(record_difference(prior),
+      ensures: OfferAnswer.copy_mismatch?(prior, true) == true,
+      proof: ~LEAN"""
+      simp [«record_difference:ensures/1», Elixir.Sipper.OfferAnswer.«copy_mismatch?/2»]
+      split <;> simp_all
+      """
+    )
+
     # Client.start_dial/5 sets a local pending offer under the INVITE
     # reference. Provisional answers only update the separate early map.
     law(same_local_exchange_applies(id, agreed, pending, answer),

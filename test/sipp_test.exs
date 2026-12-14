@@ -103,42 +103,82 @@ defmodule Sipper.SIPp.RaceTest do
     bytes
   end
 
-  test "SIPp forks share RSeq, recover from a gap and survive a lost PRACK" do
-    {:ok, socket} = :gen_udp.open(0, [:binary, active: false, ip: {127, 0, 0, 1}])
-    {:ok, proxy} = :inet.port(socket)
+  for final_port <- ["40000", "40002"] do
+    @tag final_port: final_port
+    test "SIPp reliable answer survives a lost PRACK, gap and final port #{final_port}", %{
+      final_port: final_port
+    } do
+      {:ok, socket} = :gen_udp.open(0, [:binary, active: false, ip: {127, 0, 0, 1}])
+      {:ok, proxy} = :inet.port(socket)
+      port = free_port()
+
+      sipp =
+        start_sipp("uas_prack_gap.xml", port, [
+          "-nr",
+          "-key",
+          "final_port",
+          final_port,
+          "-key",
+          "relay",
+          Integer.to_string(proxy)
+        ])
+
+      owner = self()
+      relay = spawn_link(fn -> relay_packets(socket, port, owner, nil, false) end)
+      on_exit(fn -> Process.exit(relay, :kill) end)
+
+      {:ok, ua} =
+        Sipper.start_link(account: [aor: "sip:600@127.0.0.1", next_hop: {{127, 0, 0, 1}, proxy}])
+
+      {:ok, call} = Sipper.call(ua, "sip:600@127.0.0.1", offer: "local", reliable: :supported)
+      assert_receive {:prack, first}, 1500
+      assert_receive {:prack, ^first}, 1500
+
+      for {leg, seq} <- [{"a", 7}, {"b", 7}, {"a", 8}, {"a", 9}] do
+        assert_receive {:sipper_call, ^call, {:reliable, ^leg, ^seq}}, 2000
+        bytes = if {leg, seq} == {"a", 7}, do: first, else: next_prack()
+        packet = Message.parse!(bytes, framing: :datagram)
+        assert Message.get_all(packet, "RAck") == ["#{seq} 1 INVITE"]
+        assert Message.to_tag(packet) == leg
+      end
+
+      assert_receive {:sipper_call, ^call,
+                      {:answer, "a", _, :reliable, {"application/sdp", answer}}},
+                     1000
+
+      assert answer =~ "m=audio 40000 RTP/AVP 0"
+      assert_receive {:sipper_call, ^call, {:connected, "a"}}, 2000
+      refute_received {:sipper_call, ^call, {:answer, _, _, _, _}}
+      assert :sys.get_state(call.flow).early["a"].mismatch? == (final_port != "40000")
+      assert_receive {:ack, bytes}, 1500
+      assert_receive {:ack, ^bytes}, 1500
+      refute_received {:sipper_call, _, {:reliable, _, _}}
+      :ok = Sipper.hangup(call)
+      assert_receive {:sipper_call, ^call, {:ended, :local, {:bye, :confirmed, _}}}, 2000
+      assert {0, _} = wait_sipp(sipp, 4000)
+      :ok = Sipper.TestInviteTimers.expire_accepted(ua)
+      assert :ok = Sipper.close(ua)
+    end
+  end
+
+  test "SIPp receives ACK and BYE when the final answer is missing after preview" do
     port = free_port()
-
-    sipp =
-      start_sipp("uas_prack_gap.xml", port, ["-nr", "-key", "relay", Integer.to_string(proxy)])
-
-    owner = self()
-    relay = spawn_link(fn -> relay_packets(socket, port, owner, nil, false) end)
-    on_exit(fn -> Process.exit(relay, :kill) end)
+    peer = start_sipp("uas_missing_answer.xml", port)
 
     {:ok, ua} =
-      Sipper.start_link(account: [aor: "sip:600@127.0.0.1", next_hop: {{127, 0, 0, 1}, proxy}])
+      Sipper.start_link(account: [aor: "sip:600@127.0.0.1", next_hop: {{127, 0, 0, 1}, port}])
 
-    {:ok, call} = Sipper.call(ua, "sip:600@127.0.0.1", offer: "local", reliable: :supported)
-    assert_receive {:prack, first}, 1500
-    assert_receive {:prack, ^first}, 1500
-
-    for {leg, seq} <- [{"a", 7}, {"b", 7}, {"a", 8}, {"a", 9}] do
-      assert_receive {:sipper_call, ^call, {:reliable, ^leg, ^seq}}, 2000
-      bytes = if {leg, seq} == {"a", 7}, do: first, else: next_prack()
-      packet = Message.parse!(bytes, framing: :datagram)
-      assert Message.get_all(packet, "RAck") == ["#{seq} 1 INVITE"]
-      assert Message.to_tag(packet) == leg
-    end
-
-    assert_receive {:sipper_call, ^call, {:connected, "a"}}, 2000
-    assert_receive {:ack, bytes}, 1500
-    assert_receive {:ack, ^bytes}, 1500
-    refute_received {:sipper_call, _, {:reliable, _, _}}
-    :ok = Sipper.hangup(call)
-    assert_receive {:sipper_call, ^call, {:ended, :local, {:bye, :confirmed, _}}}, 2000
-    assert {0, _} = wait_sipp(sipp, 4000)
+    {:ok, call} = Sipper.call(ua, "sip:600@127.0.0.1", offer: @cancel_offer)
+    assert_receive {:sipper_call, ^call, {:answer, "fork-a", _, :preview, _}}, 1000
+    assert {0, _} = wait_sipp(peer, 3000)
     :ok = Sipper.TestInviteTimers.expire_accepted(ua)
-    assert :ok = Sipper.close(ua)
+
+    assert_receive {:sipper_call, ^call,
+                    {:ended, {:failed, %{kind: :missing_answer}}, {:bye, :confirmed, _}}},
+                   1000
+
+    refute_received {:sipper_call, ^call, {:connected, _}}
+    :ok = Sipper.close(ua)
   end
 
   @spec next_prack() :: binary()

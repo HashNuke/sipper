@@ -1649,12 +1649,36 @@ defmodule Sipper.Protocol.ManagedByeTest do
   test "a reserved PRACK decline precedes CANCEL and the crossing final gets an empty ACK", %{
     peer: c
   } do
-    x = early_offer(c, "a")
-    assert {:ok, :reserved} = reply(c, c.f, x, {:decline, "decline"})
+    offer =
+      "v=0\r\no=peer 1 1 IN IP4 127.0.0.1\r\ns=-\r\nc=IN IP4 127.0.0.1\r\nt=0 0\r\nm=audio 40000 RTP/AVP 0\r\n"
+
+    decline =
+      "v=0\r\no=app 2 2 IN IP4 127.0.0.1\r\ns=-\r\nc=IN IP4 127.0.0.1\r\nt=0 0\r\nm=audio 0 RTP/AVP 0\r\n"
+
+    response =
+      Message.response(c.inv, 183, "Progress", [
+        {"Contact", "<sip:a@127.0.0.1:#{c.port}>"},
+        {"Require", "100rel"},
+        {"RSeq", "15"}
+      ])
+      |> Message.put_first("To", Message.get(c.inv, "To") <> ";tag=a")
+      |> Message.set_body(offer, "application/sdp")
+
+    :ok = :gen_udp.send(c.s, @ip, c.src, Message.encode(response))
+    f = c.f
+
+    assert_receive {^f,
+                    {:sipper_fallback, _,
+                     {:decline_needed, "a", x, {"application/sdp", ^offer}, _}}},
+                   500
+
+    assert {:ok, :reserved} = reply(c, c.f, x, {:decline, decline})
     :ok = Sipper.hangup(c.call)
     assert_receive {:sipper_call, _, {:ending, :local}}
     prack = receive_request(c, "PRACK")
-    assert prack.body == "decline"
+    assert prack.body == decline
+    assert Message.get(prack, "Content-Type") == "application/sdp"
+    assert Message.get(prack, "RAck") == "15 1 INVITE"
     respond(c, prack, 200)
     cancel = receive_request(c, "CANCEL")
     respond(c, cancel, 200)

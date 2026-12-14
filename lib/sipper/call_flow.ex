@@ -1753,11 +1753,21 @@ defmodule Sipper.CallFlow do
     end
   end
 
+  @spec answer_mismatch?(map(), OfferAnswer.description() | nil) :: boolean()
+  defp answer_mismatch?(entry, description) do
+    changed =
+      description != nil and entry[:description] != nil and entry.description != description
+
+    OfferAnswer.copy_mismatch?(Map.get(entry, :mismatch?, false), changed)
+  end
+
   @spec stage_answer(t(), binary(), OfferAnswer.phase(), Message.t()) :: {:ok, t()} | :missing
   defp stage_answer(state, leg, phase, response) do
     entry = state.early[leg] || %{exchange: make_ref()}
     description = OfferAnswer.description(response)
     stage = Map.get(entry, :stage, :none)
+
+    mismatch = answer_mismatch?(entry, description)
 
     case OfferAnswer.delivery(stage, phase, description != nil) do
       :deliver ->
@@ -1768,13 +1778,13 @@ defmodule Sipper.CallFlow do
          emit(put_in(state.early[leg], entry), {:answer, leg, entry.exchange, phase, description})}
 
       :confirm ->
-        entry = %{entry | stage: :complete, mismatch?: entry.description != description}
+        entry = %{entry | stage: :complete, mismatch?: mismatch}
 
         {:ok,
          emit(put_in(state.early[leg], entry), {:answer_confirmed, leg, entry.exchange, phase})}
 
       :ignore ->
-        {:ok, state}
+        {:ok, if(mismatch, do: put_in(state.early[leg][:mismatch?], true), else: state)}
 
       :missing ->
         :missing
