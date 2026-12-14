@@ -173,6 +173,30 @@ defmodule Sipper.Integration.AsteriskManagedTest do
     assert_receive {:sipper_call, ^call, {:ended, :local, {:bye, :confirmed, _}}}, 5_000
   end
 
+  test "managed 600 retains the flow after BYE until the accepted INVITE expires" do
+    env = env()
+    {:ok, ua} = Sipper.start_link(account: account(env))
+    endpoint = :sys.get_state(ua).endpoint
+    {:ok, call} = Sipper.call(ua, target(env, "600"), offer: pcmu_offer(1, 40_000))
+    monitor = Process.monitor(call.flow)
+    assert_receive {:sipper_call, ^call, {:connected, _}}, 5_000
+    assert :ok = Sipper.hangup(ua, call)
+    assert_receive {:sipper_call, ^call, {:ended, :local, {:bye, :confirmed, _}}}, 5_000
+
+    # Keep signed requests private. Use the accepted transaction, never
+    # the challenged branch still waiting for Timer D.
+    windows =
+      for {key, %{tx: %{state: :accepted}, timer_refs: %{m: _}}} <-
+            :sys.get_state(endpoint).transactions,
+          do: key
+
+    assert [key] = windows
+    refute_receive {:DOWN, ^monitor, :process, _, _}, 100
+    send(endpoint, {:timer, key, :m})
+    assert_receive {:DOWN, ^monitor, :process, _, :normal}, 1_000
+    assert :ok = Sipper.close(ua)
+  end
+
   test "managed 601 ring expiry completes CANCEL and ACKs the 487" do
     env = env()
     {:ok, ua} = Sipper.start_link(account: account(env))

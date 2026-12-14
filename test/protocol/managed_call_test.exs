@@ -361,10 +361,15 @@ defmodule Sipper.Protocol.ManagedCallTest do
                fallback: fallback
              )
 
-    assert_receive {:offer, ^responder, ^call, {:offer, _l, _exchange, :ack, _o, _d}}, 2_000
+    assert_receive {:offer, ^responder, ^call, {:offer, _l, exchange, :ack, _o, _d}}, 2_000
     assert :ok = Sipper.hangup(ua, call)
     assert_receive {:sipper_call, ^call, {:ended, :local, _}}, 2_000
+    send(responder, {:answer, ua, call, exchange, "too late"})
+    assert_receive {:answer_result, {:error, %Sipper.Error{}}}, 1_000
+    send(call.flow, {:answer_timeout, exchange})
+    assert :sys.get_state(call.flow).phase == :ended
     refute_receive {:sipper_call, ^call, {:connected, _}}, 100
+    assert Enum.count(Peer.requests(peer), &(&1.method == "ACK")) == 1
     assert :ok = Sipper.close(ua)
   end
 
@@ -374,7 +379,7 @@ defmodule Sipper.Protocol.ManagedCallTest do
 
     {:ok, ua} =
       Sipper.Account.start_link(
-        [account: account(peer), t1: 10],
+        [account: Keyword.put(account(peer), :t1, 10)],
         fn _name, _type -> {:error, :nodata} end
       )
 
@@ -382,9 +387,9 @@ defmodule Sipper.Protocol.ManagedCallTest do
     assert_receive {:sipper_call, ^call, {:connected, _}}, 2_000
     assert :ok = Sipper.hangup(ua, call)
     assert_receive {:sipper_call, ^call, {:ended, :local, _}}, 2_000
-    assert Process.alive?(call.flow)
-    Process.sleep(800)
-    refute Process.alive?(call.flow)
+    monitor = Process.monitor(call.flow)
+    refute_receive {:DOWN, ^monitor, :process, _, _}, 100
+    assert_receive {:DOWN, ^monitor, :process, _, :normal}, 1_500
   end
 
   test "close reports drain_incomplete when an INVITE final never arrives" do

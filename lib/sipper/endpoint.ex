@@ -1784,6 +1784,19 @@ defmodule Sipper.Endpoint do
     send(record.pid, {:sipper, record.ref, {:transport_error, reason}})
   end
 
+  # RFC 6026 §7.2. Only the successful INVITE ends on M. A challenged
+  # branch can finish on D with the same operation ref. Send from the
+  # endpoint so all earlier per-dialog ACK results precede this notice.
+  defp run_client_effect(
+         _state,
+         %{managed_invite?: true, tx: %{kind: :client_invite, last_response: %{status: status}}} =
+           record,
+         :terminated
+       )
+       when status in 200..299 do
+    send(record.pid, {:sipper, record.ref, :invite_expired})
+  end
+
   defp run_client_effect(_state, _record, _effect), do: :ok
 
   @spec sync_timers(map()) :: map()

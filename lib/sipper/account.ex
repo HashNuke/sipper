@@ -2162,7 +2162,6 @@ defmodule Sipper.Account do
         candidates: candidates,
         reliable: opts[:reliable] || :disabled,
         session_timer: opts[:session_timer] || state.session_timer,
-        retirement: %{accepted?: false, t1: state.t1, timer: nil},
         deadlines: %{
           setup_timeout: Keyword.get(opts, :setup_timeout, 60_000),
           ring_timeout: Keyword.get(opts, :ring_timeout, :infinity),

@@ -7,8 +7,9 @@ defmodule Sipper.CallFlow do
 
   alias Sipper.{Ack, Call, CallCancellation, Dialog, Endpoint, Error, Message}
 
-  @type phase :: :calling | :confirmed | :ending | :ended
-  @typep invite_ack :: {:ok, Dialog.t()} | :error
+  @type phase :: :calling | :answering | :confirmed | :ending | :ended
+  @typep invite_ack :: {:ok, Dialog.t()} | :error | :deferred
+  @typep invite_window :: :open | :closed
   @type reliable :: :disabled | :supported | :required
   @type session_role :: :local | :remote
 
@@ -47,11 +48,7 @@ defmodule Sipper.CallFlow do
           ending?: boolean(),
           seen_provisional?: boolean(),
           answer: map() | nil,
-          retirement: %{
-            accepted?: boolean(),
-            t1: pos_integer(),
-            timer: reference() | nil
-          },
+          invite_window: invite_window(),
           cancel_timer: reference() | nil,
           cancel_cause: CallCancellation.cause() | nil,
           deadlines: %{
@@ -90,7 +87,7 @@ defmodule Sipper.CallFlow do
             ending?: false,
             seen_provisional?: false,
             answer: nil,
-            retirement: %{accepted?: false, t1: 500, timer: nil},
+            invite_window: :closed,
             cancel_timer: nil,
             cancel_cause: nil,
             deadlines: %{
@@ -251,8 +248,7 @@ defmodule Sipper.CallFlow do
       state
       | dialog: dialog,
         committed: {content_type, bytes},
-        answer: nil,
-        retirement: %{state.retirement | accepted?: true}
+        answer: nil
     }
 
     state = drop_pending(state, ref)
@@ -394,11 +390,18 @@ defmodule Sipper.CallFlow do
         %{invite_ref: ref} = state
       )
       when is_reference(ref) do
+    state = %{state | invite_window: :open}
+
     cond do
       not Map.has_key?(state.pending, ref) -> {:noreply, late_success(state, ack)}
       state.cancel_cause != nil -> {:noreply, cancelled_response(state, ref, response, ack)}
       true -> {:noreply, handle_invite_success(ref, response, ack, state)}
     end
+  end
+
+  def handle_info({:sipper, ref, :invite_expired}, %{invite_ref: ref} = state)
+      when is_reference(ref) do
+    {:noreply, arm_retirement(%{state | invite_window: :closed})}
   end
 
   def handle_info({:sipper, ref, event}, state) do
@@ -643,6 +646,14 @@ defmodule Sipper.CallFlow do
   end
 
   @spec handle_transaction(reference(), map(), term(), t()) :: {:noreply, t()}
+  defp handle_transaction(_ref, %{kind: :fork_bye}, {:response, %{status: status}}, state)
+       when status < 200,
+       do: {:noreply, state}
+
+  defp handle_transaction(ref, %{kind: :fork_bye}, _final_or_failure, state) do
+    {:noreply, state |> drop_pending(ref) |> arm_retirement()}
+  end
+
   defp handle_transaction(
          ref,
          %{kind: :invite},
@@ -917,10 +928,13 @@ defmodule Sipper.CallFlow do
     selected = state.dialog && state.dialog.remote_tag
 
     if Ack.late_action(:fresh, selected, dialog.remote_tag) == :bye do
-      Endpoint.bye(state.endpoint, dialog, credentials: state.opts[:credentials] || [])
+      case Endpoint.bye(state.endpoint, dialog, credentials: state.opts[:credentials] || []) do
+        {:ok, ref} -> put_in(state.pending[ref], %{kind: :fork_bye})
+        {:error, _reason} -> state
+      end
+    else
+      state
     end
-
-    state
   end
 
   @spec handle_change_response(reference(), map(), Message.t(), t()) :: t()
@@ -1344,8 +1358,6 @@ defmodule Sipper.CallFlow do
 
     case CallCancellation.step(phase, event, state.cancel_cause) do
       {:ack_bye, cause} ->
-        state = %{state | retirement: %{state.retirement | accepted?: true}}
-
         case ack do
           {:ok, dialog} ->
             {:noreply, state} = send_bye(%{drop_pending(state, ref) | dialog: dialog}, cause)
@@ -1373,25 +1385,22 @@ defmodule Sipper.CallFlow do
     %{state | deadlines: %{state.deadlines | setup_timer: nil, ring_timer: nil}}
   end
 
+  # RFC 3261 §13.2.2.4. New forks remain possible through the initial
+  # INVITE's Timer M. Each losing leg has an independent BYE transaction.
+  @doc false
+  @spec retirement_action(phase(), invite_window(), boolean()) :: :keep | :retire
+  def retirement_action(:ended, :closed, false), do: :retire
+  def retirement_action(_, _, _), do: :keep
+
   @spec arm_retirement(t()) :: t()
-  defp arm_retirement(%{retirement: %{timer: timer}} = state) when timer != nil, do: state
+  defp arm_retirement(state) do
+    pending_bye? = Enum.any?(state.pending, fn {_, op} -> op.kind == :fork_bye end)
 
-  defp arm_retirement(%{phase: :ended, closing?: true} = state),
-    do: %{state | retirement: %{state.retirement | timer: Process.send_after(self(), :retire, 0)}}
+    if retirement_action(state.phase, state.invite_window, pending_bye?) == :retire,
+      do: send(self(), :retire)
 
-  defp arm_retirement(%{phase: :ended, accepted?: true} = state),
-    do: %{
-      state
-      | retirement: %{
-          state.retirement
-          | timer: Process.send_after(self(), :retire, 64 * state.retirement.t1)
-        }
-    }
-
-  defp arm_retirement(%{phase: :ended} = state),
-    do: %{state | retirement: %{state.retirement | timer: Process.send_after(self(), :retire, 0)}}
-
-  defp arm_retirement(state), do: state
+    state
+  end
 
   @spec close_flow(t()) :: t()
   defp close_flow(%{phase: :confirmed} = state) do
@@ -1413,10 +1422,13 @@ defmodule Sipper.CallFlow do
 
   defp finish(state, cause, cleanup, ref) do
     state = state |> cancel_deadlines() |> retire_cancel_timer()
+    # An already delivered timeout must not replay the ACK merely because
+    # the worker is still alive for a different fork.
+    if state.answer, do: Process.cancel_timer(state.answer.timer)
     cause = state.cancel_cause || cause
     state = emit_ending(state, cause)
     state = emit(state, {:ended, cause, cleanup})
-    state = %{state | phase: :ended}
+    state = %{state | phase: :ended, answer: nil}
     state = arm_retirement(state)
     if ref, do: drop_pending(state, ref), else: state
   end
