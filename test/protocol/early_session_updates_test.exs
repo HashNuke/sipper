@@ -140,15 +140,31 @@ defmodule Sipper.Protocol.EarlySessionUpdatesTest do
       Message.response(ctx.inv, 180, "Ringing", [{"Contact", "<#{ctx.target}>"}])
       |> Message.put_first("To", Message.get(ctx.inv, "To") <> ";tag=a")
 
+    ep = :sys.get_state(ctx.ua).endpoint
+    trace = :trace.session_create(__MODULE__, self(), [])
     :sys.suspend(ctx.call.flow)
 
     try do
+      assert 1 = :trace.function(trace, {:gen_udp, :send, 4}, [{:_, [], [{:return_trace}]}], [])
+      assert 1 = :trace.process(trace, ep, true, [:call, :monotonic_timestamp])
       start = System.monotonic_time(:millisecond)
       wire(ctx, ringing)
       wire(ctx, incoming(ctx, 1, "peer"))
       assert %{status: 504} = packet(ctx)
-      assert_in_delta System.monotonic_time(:millisecond) - start, 460, 150
+      # Measure the completed UDP write independently of observer scheduling.
+      assert_receive {:trace_ts, ^ep, :call, {:gen_udp, :send, [_, _, _, raw]}, _}, 500
+      assert %{status: 504} = Message.parse!(IO.iodata_to_binary(raw))
+      assert_receive {:trace_ts, ^ep, :return_from, {:gen_udp, :send, 4}, :ok, sent}, 500
+      written = System.convert_time_unit(sent, :native, :millisecond)
+      state = :sys.get_state(ep)
+      [record] = for {_, %{request: %{method: "UPDATE"}} = r} <- state.servers, do: r
+      [dialog] = Map.values(state.managed_dialogs)
+      assert record.decision_at == :atomics.get(dialog.retry_window, 1)
+      assert record.decision_at in (start + 460)..(record.started_at + 460)
+      assert written >= record.decision_at
+      assert_in_delta written - start, 460, 150
     after
+      :trace.session_destroy(trace)
       :sys.resume(ctx.call.flow)
     end
 
