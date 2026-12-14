@@ -40,13 +40,16 @@ defmodule Sipper.Protocol.ReinviteAndTargetRefreshTest do
         extra ++ [offer: "initial", answer_timeout: context[:decision] || 5000]
       )
 
-    {inv, ua_port, _} = recv(peer, "INVITE")
+    {inv, ua_port, raw_invite} = recv(peer, "INVITE")
 
     initial =
       success(inv, target) |> Message.put_first("To", Message.get(inv, "To") <> ";tag=winner")
 
     reply(peer, ua_port, initial)
-    recv(peer, "ACK")
+    deadline = System.monotonic_time(:millisecond) + 1000
+    ack = initial_ack(peer, ua_port, raw_invite, deadline)
+    assert Message.call_id(ack) == Message.call_id(inv)
+    assert Message.cseq(ack) == {1, "ACK"}
     assert_receive {:sipper_call, ^call, {:answer, "winner", _, :final, _}}, 1000
     assert_receive {:sipper_call, ^call, {:connected, "winner"}}, 1000
     %{inv: inv, peer: peer, port: ua_port, target: target, call: call, ua: ua}
@@ -895,6 +898,21 @@ defmodule Sipper.Protocol.ReinviteAndTargetRefreshTest do
     {:ok, socket} = :gen_udp.open(0, [:binary, active: false, ip: @ip])
     {:ok, port} = :inet.port(socket)
     {socket, port}
+  end
+
+  # RFC 3261 §17.1.1.2. Timer A can fire before the endpoint processes
+  # the setup 200, especially in the two ACK-loss tests with T1 = 20 ms.
+  @spec initial_ack(:gen_udp.socket(), :inet.port_number(), binary(), integer()) :: Message.t()
+  defp initial_ack(peer, port, invite, deadline) do
+    remaining = deadline - System.monotonic_time(:millisecond)
+    assert remaining > 0
+    assert {:ok, {@ip, ^port, raw}} = :gen_udp.recv(peer, 0, remaining)
+
+    if raw == invite do
+      initial_ack(peer, port, invite, deadline)
+    else
+      assert %Message{method: "ACK"} = Message.parse!(raw)
+    end
   end
 
   @spec recv(:gen_udp.socket(), binary()) :: {Message.t(), :inet.port_number(), binary()}
