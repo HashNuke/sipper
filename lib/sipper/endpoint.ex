@@ -5363,7 +5363,7 @@ defmodule Sipper.Endpoint do
   def remote_cseq(false, previous, _), do: previous
   def remote_cseq(true, _, incoming), do: incoming
 
-  @spec dialog_response(t(), term(), Message.t(), 200 | 400 | 481 | 500) :: t()
+  @spec dialog_response(t(), term(), Message.t(), 200 | 400 | 481 | 500 | 501) :: t()
   defp dialog_response(state, key, request, status) do
     reason = Message.reason_phrase(status)
     response = Message.response(request, status, reason)
