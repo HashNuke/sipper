@@ -1,6 +1,6 @@
 defmodule Sipper.Protocol.AttemptTest do
   use ExUnit.Case, async: true
-  alias Sipper.{Attempt, Error}
+  alias Sipper.{Attempt, Error, Message}
   @ip {127, 0, 0, 1}
   @opts [offer: "opaque"]
 
@@ -159,10 +159,12 @@ defmodule Sipper.Protocol.AttemptTest do
   end
 
   test "closed gate never grants another candidate" do
-    assert Attempt.permission(:withdrawn, true) == :deny
-    assert Attempt.permission(:queued, false) == :deny
-    assert Attempt.permission(:queued, true) == :claim
-    assert Attempt.permission(:authorized, false) == :allow
+    assert Attempt.permission(:withdrawn, true, true) == :deny
+    assert Attempt.permission(:queued, true, false) == :deny
+    assert Attempt.permission(:queued, true, true) == :claim
+    assert Attempt.permission(:authorized, true, false) == :allow
+    assert Attempt.permission(:authorized, false, true) == :cancel
+    assert Attempt.permission(:cancelling, true, true) == :cancel
   end
 
   test "a lost admission reply after the peer receives INVITE cancels by original reference", c do
@@ -305,6 +307,257 @@ defmodule Sipper.Protocol.AttemptTest do
 
       assert {:error, %Error{kind: :admission_unknown}} = result
       assert :ok = Task.await(killer)
+    end
+  end
+
+  @spec whereis_name(atom()) :: :undefined
+  def whereis_name(:slow) do
+    Process.sleep(2000)
+    :undefined
+  end
+
+  test "a nonlocal GenServer name gets a typed error" do
+    assert {:error, %Error{kind: :invalid_option}} =
+             Sipper.call({:newname, :bogus@host}, "sip:600@127.0.0.1", offer: "anonymous")
+  end
+
+  test "a slow local via lookup cannot bypass one second admission" do
+    t =
+      Task.async(fn ->
+        Sipper.call({:via, __MODULE__, :slow}, "sip:600@127.0.0.1", offer: "opaque")
+      end)
+
+    assert {:ok, {:error, %Error{kind: :invalid_option}}} = Task.yield(t, 1400)
+  end
+
+  test "a real pending answer consumed by the worker remains unknown after account loss", c do
+    parent = self()
+
+    responder =
+      spawn(fn ->
+        receive do
+          {:sipper_call, call, {:offer, _, key, :ack, _, _}} ->
+            send(parent, :offer_received)
+
+            receive do
+              :go -> send(parent, {:answer_result, Sipper.answer(call, key, "answer")})
+            end
+        end
+
+        Process.sleep(1000)
+      end)
+
+    fallback = spawn(fn -> Process.sleep(3000) end)
+    attempt = Sipper.prepare_call(c.ua)
+
+    {:ok, _call} =
+      Sipper.submit_call(
+        attempt,
+        c.uri,
+        [offer: :delayed, responder: responder, fallback: fallback],
+        1000
+      )
+
+    {:ok, {@ip, port, raw}} = :gen_udp.recv(c.s, 0, 1000)
+    req = Message.parse!(raw)
+
+    final =
+      req
+      |> Message.response(200, "OK", [{"Contact", "<#{c.uri}>"}])
+      |> Message.put("To", Message.get(req, "To") <> ";tag=one")
+      |> Message.set_body("offer", "application/sdp")
+
+    :ok = :gen_udp.send(c.s, @ip, port, Message.encode(final))
+    assert_receive :offer_received, 500
+    Process.unlink(c.ua)
+    :ok = :sys.suspend(c.ep)
+    send(responder, :go)
+
+    :sys.replace_state(c.ep, fn state ->
+      receive do
+        {:"$gen_call", from, {:ack, _, _, _, _} = command} ->
+          {:reply, {:ok, _}, next} = Sipper.Endpoint.handle_call(command, from, state)
+          next
+      after
+        1000 -> raise "no ack command"
+      end
+    end)
+
+    assert {:ok, {@ip, ^port, "ACK " <> _}} = :gen_udp.recv(c.s, 0, 500)
+    Process.exit(c.ua, :kill)
+    assert_receive {:answer_result, result}, 500
+    assert {:error, %Error{kind: :admission_unknown, stage: :negotiate}} = result
+  end
+
+  test "a 180 after withdrawal triggers CANCEL with account stalled", c do
+    attempt = Sipper.prepare_call(c.ua)
+    {:ok, call} = Sipper.submit_call(attempt, c.uri, [offer: "opaque"], 1000)
+    {:ok, {@ip, port, raw}} = :gen_udp.recv(c.s, 0, 1000)
+    req = Message.parse!(raw)
+    :sys.suspend(c.ua)
+
+    observed =
+      try do
+        {:error, %Error{kind: :admission_unknown}} = Sipper.withdraw(attempt)
+
+        provisional =
+          req
+          |> Message.response(180, "Ringing", [{"Contact", "<#{c.uri}>"}])
+          |> Message.put("To", Message.get(req, "To") <> ";tag=one")
+
+        :ok = :gen_udp.send(c.s, @ip, port, Message.encode(provisional))
+
+        assert Enum.any?(1..100, fn _ ->
+                 Process.sleep(2)
+                 st = :sys.get_state(call.flow)
+                 st.phase == :ending or st.pending[st.invite_ref][:seen_response?]
+               end)
+
+        :gen_udp.recv(c.s, 0, 600)
+      after
+        :sys.resume(c.ua)
+      end
+
+    cancelled = if observed == {:error, :timeout}, do: :gen_udp.recv(c.s, 0, 500), else: observed
+    assert {:ok, {@ip, ^port, "CANCEL " <> _}} = cancelled
+    {:ok, {_, _, bytes}} = cancelled
+    cancel = Message.parse!(bytes)
+    :ok = :gen_udp.send(c.s, @ip, port, Message.encode(Message.response(cancel, 200, "OK")))
+
+    :ok =
+      :gen_udp.send(
+        c.s,
+        @ip,
+        port,
+        Message.encode(Message.response(req, 487, "Request Terminated"))
+      )
+
+    assert {:ok, {@ip, ^port, "ACK " <> _}} = :gen_udp.recv(c.s, 0, 500)
+    assert_receive {:sipper_call, ^call, {:ended, :local, :cancelled}}, 500
+    assert {:ok, {@ip, ^port, "CANCEL " <> _}} = observed
+  end
+
+  for action <- [:owner_loss, :withdraw] do
+    @tag branch: action
+    test "new RFC3263 candidate stays silent after #{action}", c do
+      {:ok, s2} = :gen_udp.open(0, [:binary, ip: @ip, active: false])
+      {:ok, p2} = :inet.port(s2)
+      {:ok, p1} = :inet.port(c.s)
+      resolver = two_candidate_resolver([%{port: p1}, %{port: p2}])
+
+      {:ok, ua} =
+        Sipper.Account.start_link(
+          [account: [aor: "sip:600@voice.example.test", routing: :rfc3263]],
+          resolver
+        )
+
+      ep = :sys.get_state(ua).endpoint
+      parent = self()
+
+      {owner, monitor} =
+        spawn_monitor(fn ->
+          attempt = Sipper.prepare_call(ua)
+
+          {:ok, call} =
+            Sipper.submit_call(attempt, "sip:601@voice.example.test", [offer: "opaque"], 3000)
+
+          send(parent, {:admitted, call})
+
+          receive do
+            :withdraw -> send(parent, Sipper.withdraw(attempt))
+            :owner_loss -> exit(:normal)
+          end
+
+          Process.sleep(1000)
+        end)
+
+      assert_receive {:admitted, _call}, 1000
+      {:ok, {@ip, port, raw}} = :gen_udp.recv(c.s, 0, 1000)
+      req = Message.parse!(raw)
+      :sys.suspend(ua)
+
+      final =
+        req
+        |> Message.response(503, "Busy")
+        |> Message.put("To", Message.get(req, "To") <> ";tag=one")
+
+      :ok = :gen_udp.send(c.s, @ip, port, Message.encode(final))
+      assert {:ok, {@ip, ^port, "ACK " <> _}} = :gen_udp.recv(c.s, 0, 500)
+      :sys.suspend(ep)
+      :sys.resume(ua)
+
+      assert Enum.any?(1..100, fn _ ->
+               Process.sleep(2)
+               {:messages, msgs} = Process.info(ep, :messages)
+               Enum.any?(msgs, &match?({:"$gen_cast", {:queue_invite, _, _, _, _}}, &1))
+             end)
+
+      :sys.suspend(ua)
+
+      try do
+        send(owner, c.branch)
+
+        case c.branch do
+          :owner_loss -> assert_receive {:DOWN, ^monitor, :process, ^owner, :normal}, 500
+          :withdraw -> assert_receive {:error, %Error{kind: :admission_unknown}}, 500
+        end
+
+        :sys.resume(ep)
+        assert {:error, :timeout} = :gen_udp.recv(s2, 0, 200)
+      after
+        :sys.resume(ua)
+      end
+    end
+  end
+
+  @spec two_candidate_resolver([%{port: :inet.port_number()}]) :: Sipper.Discovery.resolver()
+  defp two_candidate_resolver(peers) do
+    srv =
+      peers
+      |> Enum.with_index()
+      |> Enum.map(fn {peer, index} ->
+        %{
+          type: :srv,
+          priority: index * 10,
+          weight: 1,
+          port: peer.port,
+          target: "edge#{index}.example.test",
+          ttl: 60
+        }
+      end)
+
+    addresses =
+      peers
+      |> Enum.with_index()
+      |> Enum.map(fn {_peer, index} ->
+        {{"edge#{index}.example.test", :a}, [%{type: :a, address: {127, 0, 0, 1}, ttl: 60}]}
+      end)
+
+    records =
+      Map.merge(
+        %{
+          {"voice.example.test", :naptr} => [
+            %{
+              type: :naptr,
+              order: 10,
+              preference: 10,
+              flags: "s",
+              services: "SIP+D2U",
+              regexp: "",
+              replacement: "_sip._udp.voice.example.test",
+              ttl: 60
+            }
+          ],
+          {"_sip._udp.voice.example.test", :srv} => srv
+        },
+        Map.new(addresses)
+      )
+
+    fn name, type ->
+      case Map.fetch(records, {name, type}) do
+        {:ok, result} -> {:ok, result}
+        :error -> {:error, :nodata}
+      end
     end
   end
 

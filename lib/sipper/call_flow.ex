@@ -843,6 +843,9 @@ defmodule Sipper.CallFlow do
         state = await_ack_grant(state, dialog.remote_tag, receipt[:peer_grant])
         finish_answer(state, answer, {content_type, bytes}, decline?, dialog)
 
+      {:error, :endpoint_unavailable} ->
+        {:reply, {:error, Error.new(:admission_unknown, :negotiate)}, state}
+
       {:error, :expired_exchange} ->
         expired_primary(state, answer)
 
@@ -1318,7 +1321,7 @@ defmodule Sipper.CallFlow do
         do: put_in(state.pending[ref][:received], received),
         else: state
 
-    handle_info({:sipper, ref, {:response, response}}, state)
+    handle_info({:sipper, ref, {:response, response}}, notice_withdrawal(state))
   end
 
   def handle_info({:retry_ready, endpoint, key, token}, %{endpoint: endpoint} = state) do
@@ -1745,6 +1748,11 @@ defmodule Sipper.CallFlow do
           integer() | nil
         ) ::
           attempt()
+  defp invite_result(state, {:error, :attempt_cancelled}, _) do
+    cause = if Process.alive?(state.owner), do: :local, else: :owner_down
+    {:stopped, cause, state}
+  end
+
   defp invite_result(state, {:error, :withdrawn}, _),
     do: {:error, Error.new(:withdrawn, :admit, correlation: state.call.ref), state}
 

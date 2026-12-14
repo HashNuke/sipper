@@ -12,12 +12,12 @@ defmodule Sipper.Attempt do
             account: pid(),
             owner: pid(),
             ref: reference(),
-            gate: reference(),
-            stop: reference()
+            gate: :atomics.atomics_ref(),
+            stop: :atomics.atomics_ref()
           }
   @type result :: {:ok, Call.t()} | {:error, Error.t()}
   @type withdrawal :: :withdrawn | {:error, Error.t()}
-  @type guard_state :: :queued | :authorized | :withdrawn
+  @type guard_state :: :queued | :authorized | :withdrawn | :cancelling
   @type submission :: {t(), integer() | nil}
   @fresh 0
   @queued 1
@@ -38,29 +38,42 @@ defmodule Sipper.Attempt do
   end
 
   @doc false
+  @spec correlation(t()) :: reference()
+  def correlation(%__MODULE__{ref: ref}), do: ref
+
+  @doc false
+  @spec stop_ref(t()) :: :atomics.atomics_ref()
+  def stop_ref(%__MODULE__{stop: stop}), do: stop
+
+  @doc false
+  @spec owned_by?(t(), pid(), pid()) :: boolean()
+  def owned_by?(%__MODULE__{account: account, owner: owner}, account, owner), do: true
+  def owned_by?(_, _, _), do: false
+
+  @doc false
   @spec submit(t(), binary(), keyword(), integer() | :legacy) :: result()
-  def submit(a, uri, opts, budget) do
+  def submit(attempt, uri, opts, budget) do
     now = System.monotonic_time(:millisecond)
 
     cond do
-      a.owner != self() ->
-        error(a, :not_owner)
+      attempt.owner != self() ->
+        error(attempt, :not_owner)
 
-      :atomics.compare_exchange(a.gate, 1, @fresh, @queued) != :ok ->
-        error(a, :stale_handle)
+      :atomics.compare_exchange(attempt.gate, 1, @fresh, @queued) != :ok ->
+        error(attempt, :stale_handle)
 
       budget != :legacy and budget not in 1..60_000 ->
-        reject(a, :invalid_option)
+        reject(attempt, :invalid_option)
 
-      node(a.account) != node() ->
-        reject(a, :invalid_option)
+      node(attempt.account) != node() ->
+        reject(attempt, :invalid_option)
 
-      not Process.alive?(a.account) ->
-        reject(a, :ua_down)
+      not Process.alive?(attempt.account) ->
+        reject(attempt, :ua_down)
 
       true ->
         {admit, write} = deadlines(now, budget)
-        submit_before({a, write}, uri, opts, admit)
+        submit_before({attempt, write}, uri, opts, admit)
     end
   end
 
@@ -69,61 +82,65 @@ defmodule Sipper.Attempt do
   defp deadlines(now, budget), do: {now + budget, now + budget}
 
   @spec submit_before(submission(), binary(), keyword(), integer()) :: result()
-  defp submit_before({a, _} = submission, uri, opts, deadline) do
+  defp submit_before({attempt, _} = submission, uri, opts, deadline) do
     remaining = max(0, deadline - System.monotonic_time(:millisecond))
 
-    case GenServer.call(a.account, {:submit_call, submission, uri, opts, deadline}, remaining) do
+    case GenServer.call(
+           attempt.account,
+           {:submit_call, submission, uri, opts, deadline},
+           remaining
+         ) do
       {:ok, call} ->
         {:ok, call}
 
       {:error, %Error{} = error} ->
-        :atomics.compare_exchange(a.gate, 1, @queued, @withdrawn)
-        {:error, %{error | correlation: a.ref}}
+        :atomics.compare_exchange(attempt.gate, 1, @queued, @withdrawn)
+        {:error, %{error | correlation: attempt.ref}}
     end
   catch
     :exit, _ ->
-      case withdraw(a) do
-        :withdrawn -> error(a, :withdrawn)
+      case withdraw(attempt) do
+        :withdrawn -> error(attempt, :withdrawn)
         unknown -> unknown
       end
   end
 
   @spec reject(t(), Error.kind()) :: {:error, Error.t()}
-  defp reject(a, kind) do
-    :atomics.compare_exchange(a.gate, 1, @queued, @withdrawn)
-    error(a, kind)
+  defp reject(attempt, kind) do
+    :atomics.compare_exchange(attempt.gate, 1, @queued, @withdrawn)
+    error(attempt, kind)
   end
 
   @spec error(t(), Error.kind()) :: {:error, Error.t()}
-  defp error(a, kind), do: {:error, Error.new(kind, :admit, correlation: a.ref)}
+  defp error(attempt, kind), do: {:error, Error.new(kind, :admit, correlation: attempt.ref)}
 
   @doc false
   @spec withdraw(t()) :: withdrawal()
-  def withdraw(%{owner: owner} = a) when owner != self(), do: error(a, :not_owner)
+  def withdraw(%{owner: owner} = attempt) when owner != self(), do: error(attempt, :not_owner)
 
-  def withdraw(a) do
-    case :atomics.get(a.gate, 1) do
+  def withdraw(attempt) do
+    case :atomics.get(attempt.gate, 1) do
       @withdrawn -> :withdrawn
-      @cancelling -> error(a, :admission_unknown)
-      @authorized -> close_gate(a, @authorized, @cancelling)
-      previous -> close_gate(a, previous, @withdrawn)
+      @cancelling -> error(attempt, :admission_unknown)
+      @authorized -> close_gate(attempt, @authorized, @cancelling)
+      previous -> close_gate(attempt, previous, @withdrawn)
     end
   end
 
   @spec close_gate(t(), integer(), integer()) :: withdrawal()
-  defp close_gate(a, previous, next) do
-    if :atomics.compare_exchange(a.gate, 1, previous, next) == :ok and previous != @fresh do
-      :atomics.put(a.stop, 1, 1)
-      send(a.account, {:withdraw_attempt, a})
+  defp close_gate(attempt, previous, next) do
+    if :atomics.compare_exchange(attempt.gate, 1, previous, next) == :ok and previous != @fresh do
+      :atomics.put(attempt.stop, 1, 1)
+      send(attempt.account, {:withdraw_attempt, attempt})
     end
 
-    withdraw(a)
+    withdraw(attempt)
   end
 
   @doc false
   @spec cancelling?(submission() | nil) :: boolean()
   def cancelling?(nil), do: false
-  def cancelling?({a, _}), do: :atomics.get(a.gate, 1) == @cancelling
+  def cancelling?({attempt, _}), do: :atomics.get(attempt.gate, 1) == @cancelling
 
   @doc false
   @spec cancellation(Sipper.CallCancellation.cause() | nil, boolean()) ::
@@ -133,36 +150,40 @@ defmodule Sipper.Attempt do
 
   @doc false
   @spec queued?(t()) :: boolean()
-  def queued?(a), do: :atomics.get(a.gate, 1) == @queued and Process.alive?(a.owner)
+  def queued?(attempt),
+    do: :atomics.get(attempt.gate, 1) == @queued and Process.alive?(attempt.owner)
 
-  # RFC 3261 §§9.1, 13.2.2.4. Once a transport write may have happened,
+  # RFC 3261 §§9.1, 13.2.2.4. Once attempt transport write may have happened,
   # cancellation must retain the transaction to handle crossing success.
   @doc false
-  @spec permission(guard_state(), boolean()) :: :claim | :allow | :deny
-  def permission(:authorized, _), do: :allow
-  def permission(:queued, true), do: :claim
-  def permission(_, _), do: :deny
+  @spec permission(guard_state(), boolean(), boolean()) :: :claim | :allow | :deny | :cancel
+  def permission(:authorized, true, _), do: :allow
+  def permission(:authorized, false, _), do: :cancel
+  def permission(:cancelling, _, _), do: :cancel
+  def permission(:queued, true, true), do: :claim
+  def permission(_, _, _), do: :deny
 
   @doc false
-  @spec authorize(submission() | nil) :: :ok | {:error, :withdrawn}
+  @spec authorize(submission() | nil) :: :ok | {:error, :withdrawn | :attempt_cancelled}
   def authorize(nil), do: :ok
 
-  def authorize({a, deadline}) do
-    state = gate_state(:atomics.get(a.gate, 1))
+  def authorize({attempt, deadline}) do
+    live = Process.alive?(attempt.owner) and Process.alive?(attempt.account)
+    before_deadline = is_nil(deadline) or System.monotonic_time(:millisecond) < deadline
+    state = gate_state(:atomics.get(attempt.gate, 1))
 
-    live =
-      Process.alive?(a.owner) and Process.alive?(a.account) and
-        (is_nil(deadline) or System.monotonic_time(:millisecond) < deadline)
+    case permission(state, live, before_deadline) do
+      :cancel ->
+        {:error, :attempt_cancelled}
 
-    case permission(state, live) do
       :allow ->
         :ok
 
       :claim ->
-        claim(a)
+        claim(attempt)
 
       :deny ->
-        :atomics.compare_exchange(a.gate, 1, @queued, @withdrawn)
+        :atomics.compare_exchange(attempt.gate, 1, @queued, @withdrawn)
         {:error, :withdrawn}
     end
   end
@@ -170,13 +191,15 @@ defmodule Sipper.Attempt do
   @spec gate_state(integer()) :: guard_state()
   defp gate_state(@queued), do: :queued
   defp gate_state(@authorized), do: :authorized
+  defp gate_state(@cancelling), do: :cancelling
   defp gate_state(_), do: :withdrawn
 
-  @spec claim(t()) :: :ok | {:error, :withdrawn}
-  defp claim(a) do
-    case :atomics.compare_exchange(a.gate, 1, @queued, @authorized) do
+  @spec claim(t()) :: :ok | {:error, :withdrawn | :attempt_cancelled}
+  defp claim(attempt) do
+    case :atomics.compare_exchange(attempt.gate, 1, @queued, @authorized) do
       :ok -> :ok
       @authorized -> :ok
+      @cancelling -> {:error, :attempt_cancelled}
       _ -> {:error, :withdrawn}
     end
   end

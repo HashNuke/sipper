@@ -223,7 +223,7 @@ defmodule Sipper.Account do
 
   @spec resolve_account(GenServer.server(), reference()) ::
           {:ok, pid()} | {:error, Error.t()}
-  defp resolve_account(account, correlation) when is_pid(account) do
+  defp resolve_account(account, correlation) when is_pid(account) and node(account) == node() do
     if Process.alive?(account) do
       {:ok, account}
     else
@@ -242,11 +242,10 @@ defmodule Sipper.Account do
     {:error, Error.new(:invalid_option, :admit, correlation: correlation)}
   end
 
-  @spec call(GenServer.server(), binary(), keyword()) :: {:ok, Call.t()} | {:error, Error.t()}
+  @spec call(pid() | atom(), binary(), keyword()) :: Attempt.result()
   def call(account, uri, opts) do
-    case GenServer.whereis(account) do
-      nil -> {:error, Error.new(:ua_down, :admit)}
-      pid -> Attempt.submit(Attempt.new(pid), uri, opts, :legacy)
+    with {:ok, pid} <- resolve_account(account, make_ref()) do
+      Attempt.submit(Attempt.new(pid), uri, opts, :legacy)
     end
   end
 
@@ -994,7 +993,7 @@ defmodule Sipper.Account do
   def handle_call({:submit_call, {a, _} = submission, uri, opts, deadline}, {owner, _}, state) do
     result =
       cond do
-        owner != a.owner or a.account != self() -> {:error, Error.new(:not_owner, :admit)}
+        not Attempt.owned_by?(a, self(), owner) -> {:error, Error.new(:not_owner, :admit)}
         expired?(deadline) or not Attempt.queued?(a) -> {:error, Error.new(:withdrawn, :admit)}
         state.closing != false -> {:error, Error.new(:closing, :admit)}
         true -> admit_call(uri, opts, owner, state, nil, submission)
@@ -1469,7 +1468,7 @@ defmodule Sipper.Account do
   end
 
   def handle_info({:withdraw_attempt, %Attempt{} = a}, state) do
-    case state.calls[a.ref] do
+    case state.calls[Attempt.correlation(a)] do
       %{attempt: ^a, ended_delivered?: false} = record ->
         {:reply, _, next} = admit_stop(state, record, :local)
         {:noreply, next}
@@ -1882,10 +1881,11 @@ defmodule Sipper.Account do
 
   @spec track_invitation(t(), pid(), Invitation.message()) :: t()
   defp track_invitation(state, _, {:sipper_invitation, i, {:ended, _, outcome}}) do
-    state = update_in(state.bind.invitations, &Map.delete(&1, Invitation.correlation(i)))
+    ref = Invitation.correlation(i)
+    state = update_in(state.bind.invitations, &Map.delete(&1, ref))
 
     if state.closing && outcome == :unconfirmed,
-      do: update_in(state.closing.failed, &[i.ref | &1]),
+      do: update_in(state.closing.failed, &[ref | &1]),
       else: state
   end
 
@@ -3252,7 +3252,7 @@ defmodule Sipper.Account do
 
   @spec call_identity(Attempt.submission() | nil) :: {Attempt.t() | nil, reference(), reference()}
   defp call_identity(nil), do: {nil, make_ref(), :atomics.new(1, [])}
-  defp call_identity({a, _}), do: {a, a.ref, a.stop}
+  defp call_identity({a, _}), do: {a, Attempt.correlation(a), Attempt.stop_ref(a)}
 
   @spec start_call(binary(), keyword(), pid(), t(), integer() | nil, Attempt.submission() | nil) ::
           {:ok, Call.t(), t()} | {:error, Error.t()}

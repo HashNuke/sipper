@@ -2951,7 +2951,8 @@ defmodule Sipper.Endpoint do
          opts
        ) do
     case tracked_write(state, record, message, socket, opts) do
-      {:error, reason} when reason in [:withdrawn, :notify_expired, :expired_exchange] ->
+      {:error, reason}
+      when reason in [:withdrawn, :attempt_cancelled, :notify_expired, :expired_exchange] ->
         {{:error, reason}, state}
 
       {:error, :prack_write} ->

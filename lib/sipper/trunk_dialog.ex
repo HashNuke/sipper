@@ -13,7 +13,7 @@ defmodule Sipper.TrunkDialog do
           bye: reference() | nil
         }
 
-  @spec accept(Endpoint.state(), Trunk.entry(), binary()) ::
+  @spec accept(Endpoint.state(), Trunk.pending(), binary()) ::
           {Invitation.result(), Endpoint.state()}
   def accept(state, entry, body) do
     {result, state} = Endpoint.trunk_response(state, entry.key, 200, body)
@@ -66,7 +66,7 @@ defmodule Sipper.TrunkDialog do
     end
   end
 
-  @spec schedule(Endpoint.state(), Trunk.entry()) :: Endpoint.state()
+  @spec schedule(Endpoint.state(), Trunk.accepted() | Trunk.replay()) :: Endpoint.state()
   defp schedule(state, entry) do
     at = min(now() + entry.life.interval, entry.life.until)
 
@@ -80,7 +80,7 @@ defmodule Sipper.TrunkDialog do
 
   # RFC 3261 §13.3.1.4. The UAS, independently of transaction Timer L,
   # retransmits the same response until ACK or the absolute 64*T1 cutoff.
-  @spec tick(Endpoint.state(), Trunk.entry()) :: Endpoint.state()
+  @spec tick(Endpoint.state(), Trunk.accepted() | Trunk.replay()) :: Endpoint.state()
   def tick(state, %{life: %{acked: true}}), do: state
   def tick(state, %{life: %{bye: ref}}) when is_reference(ref), do: state
 
@@ -177,7 +177,7 @@ defmodule Sipper.TrunkDialog do
     end
   end
 
-  @spec stop(Endpoint.state(), Trunk.entry(), Invitation.reason()) :: Endpoint.state()
+  @spec stop(Endpoint.state(), Trunk.accepted(), Invitation.reason()) :: Endpoint.state()
   def stop(state, entry, reason) do
     entry = ending(state, entry, reason)
 
@@ -189,7 +189,7 @@ defmodule Sipper.TrunkDialog do
   end
 
   # RFC 3261 §§12.2.1, 15.1.1. BYE may only follow ACK or timeout.
-  @spec send_bye(Endpoint.state(), Trunk.entry()) :: Endpoint.state()
+  @spec send_bye(Endpoint.state(), Trunk.accepted()) :: Endpoint.state()
   defp send_bye(state, entry) do
     msg = Dialog.request(entry.life.dialog, "BYE")
 

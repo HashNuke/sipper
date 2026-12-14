@@ -19,6 +19,9 @@
 
 ### Fixed
 
+- Stop new outbound candidates on owner loss, cancel on provisional responses
+  during account stalls and report lost answer replies as uncertain.
+- Reject unsupported account names before bounded call admission.
 - Keep account shutdown bounded while the endpoint installs a listener.
 - Preserve INVITE replay and local hangup confirmation when a peer ends a
   call early or both parties hang up together.

@@ -102,7 +102,7 @@ defmodule Sipper do
 
   @doc "Local reference shared by a prepared attempt and its admitted call, or an invitation."
   @spec correlation(Invitation.t() | Attempt.t() | Call.t()) :: reference()
-  def correlation(%Attempt{ref: ref}), do: ref
+  def correlation(%Attempt{} = attempt), do: Attempt.correlation(attempt)
   def correlation(%Call{ref: ref}), do: ref
   def correlation(%Invitation{} = invitation), do: Invitation.correlation(invitation)
 
@@ -140,10 +140,13 @@ defmodule Sipper do
   @doc """
   Starts a managed outbound call with an application-supplied offer.
 
-  Events arrive as `{:sipper_call, call, event}` at the calling owner. The
-  account admits the operation or returns a local error before sending.
+  Pass a local account PID or registered atom. Events arrive as
+  `{:sipper_call, call, event}` at the calling owner. Admission waits up to
+  one second. A `:withdrawn` error proves no INVITE was authorized.
+  With `:admission_unknown` an INVITE may have been sent. Do not retry
+  automatically. Use `prepare_call/1` for correlation before submission.
   """
-  @spec call(ua(), binary(), keyword()) :: {:ok, Call.t()} | {:error, Error.t()}
+  @spec call(pid() | atom(), binary(), keyword()) :: {:ok, Call.t()} | {:error, Error.t()}
   def call(ua, uri, opts) do
     Account.call(ua, uri, opts)
   end
