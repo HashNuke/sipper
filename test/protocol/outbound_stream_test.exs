@@ -523,4 +523,43 @@ defmodule Sipper.Protocol.OutboundStreamTest do
       await_closed(endpoint, n - 1)
     end
   end
+
+  @tag :queued_close
+  test "a close queued before OPTIONS reselects before dialing" do
+    {ua, b, l, {:gen_tcp, s} = stream} = tcp()
+    grant(stream, "1")
+    assert_receive {:sipper_registration, ^b, {:registered, _}}, 500
+    {:ok, port} = :inet.port(l)
+    [f] = :sys.get_state(b.flow).flows
+    [socket] = Map.values(:sys.get_state(f.endpoint).conns)
+    :sys.suspend(f.endpoint)
+
+    try do
+      send(f.endpoint, {:tcp_closed, socket})
+      :ok = :gen_tcp.close(s)
+      assert {:ok, _} = Sipper.options(ua, "sip:peer@127.0.0.1:#{port}")
+      await_submission(f.endpoint, 100)
+    after
+      :sys.resume(f.endpoint)
+    end
+
+    assert {:ok, fresh} = :gen_tcp.accept(l, 700)
+    assert {:ok, <<"OPTIONS ", _::binary>>} = :gen_tcp.recv(fresh, 0, 700)
+    assert {:error, :timeout} = :gen_tcp.accept(l, 60)
+    :ok
+  end
+
+  @spec await_submission(pid(), non_neg_integer()) :: :ok
+  defp await_submission(_, 0), do: flunk("missing pending submission")
+
+  defp await_submission(ep, n) do
+    {:messages, messages} = Process.info(ep, :messages)
+
+    if Enum.any?(messages, &match?({:"$gen_cast", {:submit_options, _, _, _, _}}, &1)) do
+      :ok
+    else
+      Process.sleep(2)
+      await_submission(ep, n - 1)
+    end
+  end
 end

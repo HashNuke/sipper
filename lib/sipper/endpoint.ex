@@ -793,10 +793,19 @@ defmodule Sipper.Endpoint do
     end
   end
 
+  @spec check_flow_before_dial(binary(), Sipper.RegistrationRoute.t() | nil) ::
+          :ok | {:error, :flow_lost}
+  defp check_flow_before_dial("OPTIONS", %{physical_guard: guard}) do
+    if :atomics.get(guard, 1) == 0, do: :ok, else: {:error, :flow_lost}
+  end
+
+  defp check_flow_before_dial(_, _), do: :ok
+
   @spec submit_request(t(), binary(), binary(), keyword(), pid()) ::
           {:reply, {:ok, reference()} | {:error, term()}, t()}
   defp submit_request(state, method, target, opts, pid) do
     with :ok <- check_write(opts[:options_deadline]),
+         :ok <- check_flow_before_dial(method, opts[:registered_route]),
          {:ok, destination} <- destination(state, target, opts),
          {:ok, state} <- ensure_transport(state, destination, opts) do
       message = build_request(state, method, target, opts)
@@ -1161,6 +1170,7 @@ defmodule Sipper.Endpoint do
       {:ok, record} ->
         record = %{record | timer_refs: Map.delete(record.timer_refs, name)}
         {tx, effects} = Transaction.timer(record.tx, name)
+        {tx, effects} = retransmit_probe(state, record, tx, effects)
         state = apply_client_effects(state, key, %{record | tx: tx}, effects)
         {:noreply, state}
 
@@ -4139,6 +4149,19 @@ defmodule Sipper.Endpoint do
   end
 
   defp update_lost?(_, effect), do: Sipper.Update.lost?(effect)
+
+  # RFC 3261 §17.1.4. A failed Timer E write terminates the transaction.
+  @spec retransmit_probe(t(), map(), Transaction.t(), [Transaction.effect()]) ::
+          {Transaction.t(), [Transaction.effect()]}
+  defp retransmit_probe(state, %{probe_ref: ref} = record, tx, [{:send_request, _} = effect])
+       when is_reference(ref) do
+    case run_client_effect(state, record, effect) do
+      :ok -> {tx, []}
+      {:error, reason} -> Transaction.transport_error(tx, reason)
+    end
+  end
+
+  defp retransmit_probe(_, _, tx, effects), do: {tx, effects}
 
   @spec apply_client_effects(t(), term(), map(), [Sipper.Transaction.effect()]) :: t()
   defp apply_client_effects(state, key, record, effects) do

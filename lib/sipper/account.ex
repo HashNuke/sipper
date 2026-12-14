@@ -1701,6 +1701,9 @@ defmodule Sipper.Account do
   defp handle_event(ref, pending, {:submission_error, :limit}, state),
     do: handle_event(ref, pending, :limit, state)
 
+  defp handle_event(ref, pending, {:submission_error, :flow_lost}, state),
+    do: handle_event(ref, pending, :reselect, state)
+
   defp handle_event(ref, pending, {:submission_error, reason}, state) do
     case send_error({:error, reason}) do
       {:error, %Error{kind: :transport}} = result ->
@@ -1712,14 +1715,14 @@ defmodule Sipper.Account do
     end
   end
 
-  defp handle_event(ref, pending, :stream_ready, state) do
+  defp handle_event(ref, pending, event, state) when event in [:stream_ready, :reselect] do
     # Resume the same attempt, without a second route event or handshake.
     # Account serialization fences an owner DOWN, close or expired deadline.
     attempt = %{
       probe: pending.probe,
       ordinal: pending.ordinal,
       deadline: pending.deadline,
-      stream_ready: true
+      stream_ready: event == :stream_ready
     }
 
     candidates = [hd(pending.tried) | pending.candidates]

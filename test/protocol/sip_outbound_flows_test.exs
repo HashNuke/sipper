@@ -1626,4 +1626,23 @@ defmodule Sipper.Protocol.SipOutboundFlowsTest do
       :sys.resume(b.flow)
     end
   end
+
+  @tag :queued_close
+  test "failed OPTIONS retransmission reports transport before its outer deadline" do
+    {s, uri} = a = edge()
+    {ua, b} = register_edges([a], a, :required)
+    {_, src, _} = p = request(a)
+    grant(p, 60, [{"Require", "outbound"}, {"Flow-Timer", "1"}])
+    assert_receive {:sipper_registration, ^b, {:registered, _}}, 500
+    [f] = :sys.get_state(b.flow).flows
+
+    assert {:ok, {@ip, ^src, <<1::16, 0::16, 0x2112A442::32, _::binary-size(12)>>}} =
+             :gen_udp.recv(s, 0, 1500)
+
+    assert {:ok, probe} = Sipper.options(ua, uri)
+    assert {:ok, {@ip, ^src, <<"OPTIONS ", _::binary>>}} = :gen_udp.recv(s, 0, 500)
+    send(f.endpoint, {:udp_error, :sys.get_state(f.endpoint).socket, :econnrefused})
+    assert_receive {:sipper_registration, ^b, {:lost, _}}, 500
+    assert_receive {:sipper_options, ^probe, {:error, %Error{kind: :transport}}}, 1400
+  end
 end
