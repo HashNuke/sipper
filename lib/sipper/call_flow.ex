@@ -80,7 +80,7 @@ defmodule Sipper.CallFlow do
   @typep early_leg :: %{
            required(:exchange) => reference(),
            optional(:cleanup) => cleanup(),
-           optional(:timer_cause) => bye_cause(),
+           optional(:timer_cause) => {integer(), bye_cause()},
            optional(:refused_timer) => true,
            optional(:session) => session(),
            optional(:peer_grant) => reference(),
@@ -88,6 +88,7 @@ defmodule Sipper.CallFlow do
            optional(:answer_failure) => {:unconfirmed, Error.t()},
            optional(:blocked_ack) => Error.t(),
            optional(:final_received) => integer(),
+           optional(:ack_grant) => {Sipper.SessionTimer.grant(), integer()},
            optional(:prack_answer) => OfferAnswer.early_answer(),
            optional(:route) => {:known, Dialog.t()},
            optional(:progress) => integer(),
@@ -1336,7 +1337,12 @@ defmodule Sipper.CallFlow do
       when phase in [:calling, :answering] do
     entry = state.early[leg] || %{exchange: make_ref()}
     state = put_in(state.early[leg], Map.put(entry, :peer_grant, token))
-    {:noreply, early_grant(state, leg, grant, sent)}
+
+    if entry[:final_received] != nil do
+      {:noreply, put_in(state.early[leg][:ack_grant], {grant, sent})}
+    else
+      {:noreply, early_grant(state, leg, grant, sent)}
+    end
   end
 
   def handle_info({:timer_granted, _, _, _, _, _}, state), do: {:noreply, state}
@@ -2250,7 +2256,12 @@ defmodule Sipper.CallFlow do
          %{phase: :confirmed, dialog: %{remote_tag: leg}} = state
        )
        when gen == {state.invite_ref, state.invite_cseq} do
-    active = not match?({:response, %{status: 422}}, result)
+    active =
+      case result do
+        {:response, response} -> Sipper.SessionTimer.selected_result?(response.status)
+        _ -> true
+      end
+
     {:noreply, refresh_event(state, ref, pending, result, active)}
   end
 
@@ -3496,8 +3507,11 @@ defmodule Sipper.CallFlow do
   end
 
   @spec eligible_success(reference(), Message.t(), invite_ack(), t()) :: t()
-  defp eligible_success(ref, response, {:deferred, received}, state),
-    do: deferred_offer(ref, response, received, state)
+  defp eligible_success(ref, response, {:deferred, received} = receipt, state) do
+    if disqualified?(state, Message.to_tag(response)),
+      do: late_success(state, ref, response, receipt),
+      else: deferred_offer(ref, response, received, state)
+  end
 
   defp eligible_success(ref, response, {:ok, dialog}, state) do
     leg = Message.to_tag(response)
@@ -4360,7 +4374,7 @@ defmodule Sipper.CallFlow do
   defp prack_failed(state, leg, error) do
     selected = state.dialog && state.dialog.remote_tag
 
-    retired = get_in(state.early, [leg, :cleanup]) != nil
+    retired = get_in(state.early, [leg, :cleanup]) != nil or state.early[leg][:timer_cause] != nil
 
     case OfferAnswer.prack_failure(state.phase, selected, leg, retired) do
       :ignore ->
@@ -4844,7 +4858,10 @@ defmodule Sipper.CallFlow do
     cancel_session(entry[:session])
 
     entry =
-      entry |> Map.delete(:session) |> Map.put(:lost, true) |> Map.put_new(:timer_cause, cause)
+      entry
+      |> Map.delete(:session)
+      |> Map.put(:lost, true)
+      |> Map.put_new(:timer_cause, {System.unique_integer([:monotonic]), cause})
 
     state = put_in(state.early[leg], entry)
 
@@ -4919,8 +4936,14 @@ defmodule Sipper.CallFlow do
   @spec start_session(t(), Message.t()) :: t()
   defp start_session(state, response) do
     state = clear_early_timers(state)
-    grant = Sipper.SessionTimer.grant(state.session_timer, state.invite, response)
-    install_session(state, grant, state.early[Message.to_tag(response)][:final_received])
+    entry = state.early[Message.to_tag(response)]
+
+    {grant, received} =
+      entry[:ack_grant] ||
+        {Sipper.SessionTimer.grant(state.session_timer, state.invite, response),
+         entry[:final_received]}
+
+    install_session(state, grant, received)
   end
 
   @spec install_session(t(), :off | {pos_integer(), session_role()}, integer() | nil) :: t()
@@ -5228,12 +5251,18 @@ defmodule Sipper.CallFlow do
   @spec selection_cause(t()) :: bye_cause()
   defp selection_cause(state) do
     case blocked_error(state) do
-      nil ->
-        Enum.find_value(state.early, fn {_, entry} -> entry[:timer_cause] end) ||
-          {:failed, selection_error(state)}
+      nil -> first_timer_failure(state) || {:failed, selection_error(state)}
+      error -> {:failed, error}
+    end
+  end
 
-      error ->
-        {:failed, error}
+  @spec first_timer_failure(t()) :: bye_cause() | nil
+  defp first_timer_failure(state) do
+    failures = for {_, %{timer_cause: failure}} <- state.early, do: failure
+
+    case Enum.min(failures, fn -> nil end) do
+      nil -> nil
+      {_, cause} -> cause
     end
   end
 

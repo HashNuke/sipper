@@ -294,6 +294,10 @@ defmodule Sipper.SessionTimer do
   def callback(false, _), do: :ignore
   def callback(true, event), do: event
 
+  # Selection supersedes the early grant. Only a new grant or dialog loss survives.
+  @spec selected_result?(100..699) :: boolean()
+  def selected_result?(status), do: status in 200..299 or status in [408, 481]
+
   @spec refresh_result(boolean(), 100..699) :: :ignore | :wait | :replace | :retry | :fail
   def refresh_result(true, status) do
     cond do

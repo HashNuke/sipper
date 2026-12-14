@@ -3,6 +3,19 @@ defmodule Sipper.Laws.SessionTimerTest do
   use Lynx.Case
 
   laws "RFC 4028 session interval" do
+    law(selected_refusal(status),
+      requires: status === 405 or status === 501,
+      ensures: Sipper.SessionTimer.selected_result?(status) == false,
+      proof: ~LEAN"""
+      simp [«selected_refusal:requires/1», Lynx.Term.true] at requires
+      by_cases h : status = Lynx.Term.integer 405
+      · subst status; rfl
+      · have h501 := requires h
+        subst status
+        rfl
+      """
+    )
+
     law(retired_attempt(live),
       ensures: Sipper.SessionTimer.accept_result?(false, live) == false,
       proof: ~LEAN"""
