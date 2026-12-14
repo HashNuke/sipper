@@ -1938,4 +1938,62 @@ defmodule Sipper.Protocol.EarlySessionUpdatesTest do
 
   @spec wire(map(), Message.t()) :: :ok
   defp wire(ctx, msg), do: :ok = :gen_udp.send(ctx.s, @ip, ctx.src, Message.encode(msg))
+
+  for origin <- [:application, :automatic], interval <- [130, :off] do
+    @tag early: true,
+         delayed: true,
+         queued_grants: true,
+         origin: origin,
+         interval: interval,
+         extra: [session_timer: [interval: 180]]
+    test "peer grant follows queued #{origin} UPDATE with #{interval} through ACK", ctx do
+      wire(ctx, reliable(ctx, "a", true))
+      assert_receive {:primary, _x}, 500
+      send(ctx.primary, {:answer, "chosen"})
+      assert %{method: "PRACK"} = prack = packet(ctx)
+      wire(ctx, Message.response(prack, 200, "OK"))
+      wait_pracks(ctx, 100)
+
+      if ctx.origin == :automatic do
+        wire(
+          ctx,
+          incoming(ctx, 1, :none)
+          |> Message.add("Supported", "timer")
+          |> Message.add("Session-Expires", "160;refresher=uas")
+        )
+
+        assert %{status: 200} = packet(ctx)
+        wait_early(ctx, :local, 100)
+        Sipper.TestSessionClock.advance_early(ctx.call, "a", 80_000)
+      else
+        assert {:ok, _} = Sipper.update(ctx.call, "a", offer: :none)
+      end
+
+      assert %{method: "UPDATE"} = outbound = packet(ctx)
+      fields = if ctx.interval == :off, do: [], else: [{"Session-Expires", "130;refresher=uac"}]
+      :sys.suspend(ctx.call.flow)
+
+      try do
+        wire(ctx, Message.add(ctx.final, "Session-Expires", "150;refresher=uac"))
+        wire(ctx, Message.response(outbound, 200, "OK", fields))
+
+        wire(
+          ctx,
+          incoming(ctx, 2, :none)
+          |> Message.add("Supported", "timer")
+          |> Message.add("Session-Expires", "120;refresher=uac")
+        )
+
+        assert %{status: 200} = packet(ctx)
+      after
+        :sys.resume(ctx.call.flow)
+      end
+
+      assert %{method: "ACK"} = packet(ctx)
+      assert_receive {:sipper_call, _, {:session, :remote, 120, _}}, 500
+      assert %{role: :remote, interval: 120} = :sys.get_state(ctx.call.flow).session
+      refute_receive {:sipper_call, _, {:session, _, _, _}}, 80
+      refute_received {:sipper_call, _, {:session, :disabled}}
+    end
+  end
 end

@@ -26,6 +26,10 @@ defmodule Sipper.SessionTimer do
   def pending_grant?(_, nil), do: false
   def pending_grant?(_, _), do: true
 
+  @spec wait_for_peer?(reference() | nil, reference()) :: boolean()
+  def wait_for_peer?(nil, _), do: false
+  def wait_for_peer?(expected, token), do: pending_grant?(token, expected)
+
   @spec validate(term()) :: :ok | {:error, Error.t()}
   def validate(:disabled), do: :ok
 

@@ -3,6 +3,13 @@ defmodule Sipper.Laws.SessionTimerTest do
   use Lynx.Case
 
   laws "RFC 4028 session interval" do
+    law(no_peer_grant(token),
+      ensures: Sipper.SessionTimer.wait_for_peer?(nil, token) == false,
+      proof: ~LEAN"""
+      simp [«no_peer_grant:ensures/1», Elixir.Sipper.SessionTimer.«wait_for_peer?/2»]
+      """
+    )
+
     law(grant_applied(token),
       ensures: Sipper.SessionTimer.pending_grant?(token, token) == false,
       proof: ~LEAN"""

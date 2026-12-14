@@ -92,6 +92,7 @@ defmodule Sipper.CallFlow do
            optional(:refused_timer) => true,
            optional(:session) => session(),
            optional(:peer_grant) => reference(),
+           optional(:through_ack) => reference(),
            optional(:session_floor) => non_neg_integer(),
            optional(:answer_failure) => {:unconfirmed, Error.t()},
            optional(:blocked_ack) => Error.t(),
@@ -809,7 +810,7 @@ defmodule Sipper.CallFlow do
            content_type: content_type
          ) do
       {:ok, %{dialog: dialog} = receipt} ->
-        state = apply_ack_grants(state, dialog.remote_tag, receipt[:peer_grant])
+        state = await_ack_grant(state, dialog.remote_tag, receipt[:peer_grant])
         finish_answer(state, answer, {content_type, bytes}, decline?, dialog)
 
       {:error, :expired_exchange} ->
@@ -820,21 +821,13 @@ defmodule Sipper.CallFlow do
     end
   end
 
-  # The endpoint sends each peer grant before replying to the synchronous ACK.
-  # Stop at the token recorded on write so later UPDATEs retain mailbox order.
-  @spec apply_ack_grants(t(), binary(), reference() | nil) :: t()
-  defp apply_ack_grants(state, leg, token) do
-    if Sipper.SessionTimer.pending_grant?(state.early[leg][:peer_grant], token) do
-      receive do
-        {:timer_granted, ^leg, _, _, _, _} = event ->
-          {:noreply, next} = handle_info(event, state)
-          apply_ack_grants(next, leg, token)
-      after
-        0 -> state
-      end
-    else
-      state
-    end
+  # Preserve endpoint mailbox order through the ACK. Earlier UPDATE responses
+  # still own their application results, but cannot publish superseded grants.
+  @spec await_ack_grant(t(), binary(), reference() | nil) :: t()
+  defp await_ack_grant(state, leg, token) do
+    if Sipper.SessionTimer.pending_grant?(state.early[leg][:peer_grant], token),
+      do: put_in(state.early[leg][:through_ack], token),
+      else: state
   end
 
   @spec finish_answer(t(), answer_entry(), {binary(), binary()} | nil, boolean(), Dialog.t()) ::
@@ -1356,7 +1349,13 @@ defmodule Sipper.CallFlow do
     current = state.early[leg][:session_floor] || 0
     state = put_in(state.early[leg][:session_floor], max(floor, current))
     state = put_in(state.early[leg][:peer_grant], token)
-    {:noreply, install_session(state, grant, sent)}
+
+    if Sipper.SessionTimer.wait_for_peer?(state.early[leg][:through_ack], token) do
+      {:noreply, state}
+    else
+      state = update_in(state.early[leg], &Map.delete(&1, :through_ack))
+      {:noreply, install_session(state, grant, sent)}
+    end
   end
 
   def handle_info({:timer_granted, leg, grant, _, sent, token}, %{phase: phase} = state)
@@ -3239,7 +3238,7 @@ defmodule Sipper.CallFlow do
 
     case Endpoint.managed_ack(state.endpoint, ref, response, []) do
       {:ok, %{dialog: dialog} = receipt} ->
-        state = apply_ack_grants(state, dialog.remote_tag, receipt[:peer_grant])
+        state = await_ack_grant(state, dialog.remote_tag, receipt[:peer_grant])
         dialog = carry_sequence(state, dialog)
 
         case OfferAnswer.prack_final(early, mode) do
@@ -5070,18 +5069,25 @@ defmodule Sipper.CallFlow do
   end
 
   @spec install_session(t(), :off | {pos_integer(), session_role()}, integer() | nil) :: t()
-  defp install_session(%{session: %{expires_at: deadline, role: role}} = state, _, received)
+  defp install_session(%{dialog: %{remote_tag: leg}} = state, grant, received) do
+    if state.early[leg][:through_ack],
+      do: state,
+      else: publish_session(state, grant, received)
+  end
+
+  @spec publish_session(t(), :off | {pos_integer(), session_role()}, integer() | nil) :: t()
+  defp publish_session(%{session: %{expires_at: deadline, role: role}} = state, _, received)
        when is_integer(received) and received >= deadline,
        do: expire_session(state, role)
 
-  defp install_session(%{session: nil} = state, :off, _), do: state
+  defp publish_session(%{session: nil} = state, :off, _), do: state
 
-  defp install_session(state, :off, _) do
+  defp publish_session(state, :off, _) do
     cancel_session(state.session)
     emit(%{state | session: nil}, {:session, :disabled})
   end
 
-  defp install_session(state, {interval, role}, received) do
+  defp publish_session(state, {interval, role}, received) do
     cancel_session(state.session)
 
     session = new_session(interval, role, received)
