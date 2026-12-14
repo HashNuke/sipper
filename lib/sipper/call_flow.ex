@@ -2272,7 +2272,7 @@ defmodule Sipper.CallFlow do
   end
 
   defp handle_transaction(ref, %{kind: kind} = pending, {:response, %{status: status}}, state)
-       when kind in [:invite, :bye, :fork_bye] and status in [401, 407] do
+       when kind in [:invite, :bye, :fork_bye, :reinvite, :update] and status in [401, 407] do
     handle_transaction(ref, pending, {:auth_error, challenge_failure(state, status)}, state)
   end
 

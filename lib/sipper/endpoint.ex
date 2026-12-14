@@ -2096,7 +2096,7 @@ defmodule Sipper.Endpoint do
     case state.managed_dialogs[id] do
       %{flow: ^pid, timer: timer} ->
         headers = Sipper.SessionTimer.in_dialog(timer.config, timer.active, timer.floor)
-        Enum.reduce(headers, message, fn {name, value}, msg -> Message.add(msg, name, value) end)
+        Enum.reduce(headers, message, fn {name, value}, msg -> Message.put(msg, name, value) end)
 
       _ ->
         message
@@ -2232,13 +2232,7 @@ defmodule Sipper.Endpoint do
         state = remember_referral(state, record)
         notify_initial_invite(record, ref, message)
 
-        if record.timer_receipt? do
-          send(
-            record.pid,
-            {:timer_bounds, ref, Message.get(message, "Min-SE"),
-             Message.get(message, "Session-Expires")}
-          )
-        end
+        notify_timer_bounds(record)
 
         notify_probe_identity(record, message)
 
@@ -2258,6 +2252,19 @@ defmodule Sipper.Endpoint do
         {{:ok, ref}, apply_client_effects(state, key, %{record | tx: tx}, effects)}
     end
   end
+
+  @spec notify_timer_bounds(map()) :: :ok
+  defp notify_timer_bounds(%{timer_receipt?: true, request: message} = record) do
+    send(
+      record.pid,
+      {:timer_bounds, record.ref, Message.get(message, "Min-SE"),
+       Message.get(message, "Session-Expires")}
+    )
+
+    :ok
+  end
+
+  defp notify_timer_bounds(_), do: :ok
 
   @spec new_binding(map(), boolean()) :: managed_dialog()
   defp new_binding(record, secure) do
@@ -3672,7 +3679,7 @@ defmodule Sipper.Endpoint do
          scope when not is_nil(scope) <- Sipper.Auth.scope(response.status),
          :ok <- check_write(retry_deadline(auth)),
          {:ok, request, counts, challenge} <-
-           sign_retry(state, record, response, Map.put(auth, :live, true)),
+           sign_retry(state, retry_bounds(state, record), response, Map.put(auth, :live, true)),
          :ok <- check_write(retry_deadline(auth)),
          :ok <- check_signed_size(record, request, counts),
          :committed <- commit_retry(state, record, effects, request) do
@@ -3711,6 +3718,7 @@ defmodule Sipper.Endpoint do
       new_record = sync_timers(new_record)
 
       prior = retain_transaction(state.transactions, key, record)
+      notify_timer_bounds(new_record)
       notify_signed(new_record)
 
       state = %{
@@ -3790,6 +3798,14 @@ defmodule Sipper.Endpoint do
         end
     end)
   end
+
+  # RFC 4028 §7.4. The challenge can follow a newer peer minimum.
+  # Keep the original record for transaction ACK and cleanup.
+  @spec retry_bounds(t(), map()) :: map()
+  defp retry_bounds(state, %{timer_receipt?: true} = record),
+    do: %{record | request: add_session_headers(state, record.request, record.pid)}
+
+  defp retry_bounds(_, record), do: record
 
   @spec sign_retry(t(), map(), Message.t(), map()) :: Sipper.Auth.retry_result()
   defp sign_retry(state, record, response, %{holder: nil} = auth) do

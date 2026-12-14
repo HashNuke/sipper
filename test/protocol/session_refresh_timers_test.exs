@@ -1421,6 +1421,110 @@ defmodule Sipper.Protocol.SessionRefreshTimersTest do
     assert {%{method: "BYE"}, _} = packet(ctx)
   end
 
+  for method <- [:update, :reinvite], setup <- [:none, :missing, :proxy, :unknown] do
+    @tag auth_hold: true, operation: method, setup_auth: setup
+    test "#{method} reports #{setup} challenge disposition", ctx do
+      ua = if ctx.setup_auth == :missing, do: ctx.ua, else: timer_account(ctx)
+      auth = if ctx.setup_auth == :none, do: :none, else: :account
+
+      {:ok, call} =
+        Sipper.call(ua, ctx.uri,
+          offer: "opaque",
+          auth: auth,
+          update: true,
+          session_timer: [interval: 180]
+        )
+
+      {inv, src} = packet(ctx)
+      wire(ctx, src, success(ctx, inv, [{"Allow", "UPDATE, INVITE"}]))
+      assert {%{method: "ACK"}, _} = packet(ctx)
+      assert_receive {:sipper_call, ^call, {:connected, _}}, 500
+
+      {:ok, x} =
+        if ctx.operation == :update,
+          do: Sipper.update(call, "a", offer: :none),
+          else: Sipper.reoffer(call, "new")
+
+      {req, _} = packet(ctx)
+
+      {response, kind} =
+        case ctx.setup_auth do
+          :proxy ->
+            {Message.response(req, 407, "Proxy", [
+               {"Proxy-Authenticate", ~s(Digest realm="lab", nonce="test", qop="auth")}
+             ]), :auth_scope}
+
+          :unknown ->
+            {Message.response(req, 401, "Unauthorized", [
+               {"WWW-Authenticate", ~s(Digest realm="other", nonce="test", qop="auth")}
+             ]), :auth_scope}
+
+          _ ->
+            {timer_challenge(req), :auth_required}
+        end
+
+      wire(ctx, src, response)
+      if ctx.operation == :reinvite, do: assert({%{method: "ACK"}, _} = packet(ctx))
+      assert_receive {:sipper_call, ^call, {:change, "a", ^x, {:failed, error}}}, 500
+      assert {error.kind, error.stage, error.status} == {kind, :authenticate, response.status}
+    end
+  end
+
+  for method <- [:update, :reinvite, :refresh] do
+    @tag auth_hold: true, operation: method
+    test "signed #{method} observes the newest dialog floor and role", ctx do
+      {call, inv, src} =
+        established(%{ctx | ua: timer_account(ctx)}, [{"Session-Expires", "120;refresher=uac"}])
+
+      assert_receive {:sipper_call, ^call, {:session, :local, 120, _}}, 500
+
+      case ctx.operation do
+        :update -> {:ok, _} = Sipper.update(call, "a", offer: :none)
+        :reinvite -> {:ok, _} = Sipper.reoffer(call, "approved")
+        :refresh -> Sipper.TestSessionClock.advance(call, 60_000)
+      end
+
+      {first, _} = packet(ctx)
+      reject_interval(ctx, src, first, 150)
+      {req, _} = packet(ctx)
+
+      wire(
+        ctx,
+        src,
+        incoming(ctx, inv, src, 1, [
+          {"Supported", "timer"},
+          {"Session-Expires", "200;refresher=uac"},
+          {"Min-SE", "180"}
+        ])
+      )
+
+      {peer, _} = packet(ctx)
+      assert peer.status == if(ctx.operation == :reinvite, do: 200, else: 491)
+      wire(ctx, src, timer_challenge(req))
+      if ctx.operation == :reinvite, do: assert({%{method: "ACK"}, _} = packet(ctx))
+      {signed, _} = packet(ctx)
+      assert Message.get(signed, "Min-SE") == "180"
+      expected = if ctx.operation == :reinvite, do: "200;refresher=uas", else: "180;refresher=uac"
+      assert Message.get(signed, "Session-Expires") == expected
+      assert Message.get(signed, "Authorization") =~ "Digest"
+
+      response =
+        Message.response(signed, 200, "OK", [
+          {"Contact", "<#{ctx.uri}>"},
+          {"Session-Expires", "180;refresher=uas"}
+        ])
+
+      if ctx.operation == :reinvite do
+        wire(ctx, src, Message.set_body(response, "reply", "application/sdp"))
+        assert {%{method: "ACK"}, _} = packet(ctx)
+      else
+        wire(ctx, src, response)
+      end
+
+      assert_receive {:sipper_call, ^call, {:session, :remote, 180, _}}, 500
+    end
+  end
+
   @spec timer_challenge(Message.t()) :: Message.t()
   defp timer_challenge(req) do
     Message.response(req, 401, "Unauthorized", [
