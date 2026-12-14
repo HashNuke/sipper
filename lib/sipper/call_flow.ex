@@ -1297,6 +1297,7 @@ defmodule Sipper.CallFlow do
            destination: pending[:destination],
            commit_before: pending[:write_deadline] || pending[:cutoff],
            accept_ref: pending[:cutoff] && state.stop_ref,
+           invite_generation: pending[:generation],
            accepting_invite: pending[:cutoff] && {state.invite_ref, pending.generation},
            tls_reference: pending[:tls_reference] || state.tls_reference,
            notify_request: true

@@ -1634,7 +1634,7 @@ defmodule Sipper.Endpoint do
       :ok ->
         record = sync_timers(record)
 
-        state = bind_early_request(state, record)
+        state = bind_early_request(state, record, opts[:invite_generation])
         notify_initial_invite(record, ref, message)
         notify_probe_identity(record, message)
 
@@ -1657,19 +1657,27 @@ defmodule Sipper.Endpoint do
 
   # RFC 3262 §4. A successful PRACK uses the early route. A late
   # PRACK must never replace the confirmed dialog's selected connection.
-  @spec bind_early_request(t(), map()) :: t()
+  @spec bind_early_request(t(), map(), non_neg_integer() | nil) :: t()
   defp bind_early_request(
          %{transport: :tls} = state,
-         %{request: %{method: "PRACK"} = request, notify_request?: true} = record
-       ) do
+         %{request: %{method: "PRACK"} = request, notify_request?: true} = record,
+         generation
+       )
+       when is_integer(generation) do
     id = {Message.call_id(request), Message.from_tag(request), Message.to_tag(request)}
 
-    if Map.has_key?(state.dialogs, id),
-      do: state,
-      else: bind_existing(state, id, record.connection)
+    with false <- Map.has_key?(state.dialogs, id),
+         {_, _, branch, _, _} <- state.managed_dialogs[id],
+         %{request: invite} <- state.transactions[{branch, "INVITE"}],
+         {current, "INVITE"} <- Message.cseq(invite),
+         true <- Sipper.OfferAnswer.current_invite?(current, generation) do
+      bind_existing(state, id, record.connection)
+    else
+      _ -> state
+    end
   end
 
-  defp bind_early_request(state, _), do: state
+  defp bind_early_request(state, _, _), do: state
 
   @spec bind_existing(t(), dialog_id(), :ssl.sslsocket() | nil) :: t()
   defp bind_existing(%{transport: :tls} = state, id, socket) when not is_nil(socket) do
@@ -2967,6 +2975,31 @@ defmodule Sipper.Endpoint do
 
   @spec route_server_request(t(), Message.t(), term()) :: t()
   defp route_server_request(%{handler: {:managed, _}} = state, request, key) do
+    if valid_request_identity?(request) do
+      route_managed_request(state, request, key)
+    else
+      dialog_response(state, key, request, 400)
+    end
+  end
+
+  defp route_server_request(state, request, key),
+    do: notify_handler(state, {:request, request, key})
+
+  # RFC 3261 §§7.3.1, 8.2.2 and 25.1. Only a genuinely absent To tag
+  # can introduce an initial request. Reject ambiguous singleton fields.
+  @spec valid_request_identity?(Message.t()) :: boolean()
+  defp valid_request_identity?(request) do
+    with [_] <- Message.get_all(request, "Call-ID"),
+         [from] <- Message.get_all(request, "From"),
+         [to] <- Message.get_all(request, "To") do
+      Enum.all?([from, to], &Sipper.OfferAnswer.valid_tags?(Message.address_tags(&1)))
+    else
+      _ -> false
+    end
+  end
+
+  @spec route_managed_request(t(), Message.t(), term()) :: t()
+  defp route_managed_request(state, request, key) do
     id = {Message.call_id(request), Message.to_tag(request), Message.from_tag(request)}
 
     policy =
@@ -2995,9 +3028,6 @@ defmodule Sipper.Endpoint do
         state
     end
   end
-
-  defp route_server_request(state, request, key),
-    do: notify_handler(state, {:request, request, key})
 
   @spec schedule_trying(t(), term(), map()) :: t()
   @spec respond_to_cancel(
@@ -3316,9 +3346,9 @@ defmodule Sipper.Endpoint do
   def remote_cseq(false, previous, _), do: previous
   def remote_cseq(true, _, incoming), do: incoming
 
-  @spec dialog_response(t(), term(), Message.t(), 200 | 400 | 500) :: t()
+  @spec dialog_response(t(), term(), Message.t(), 200 | 400 | 481 | 500) :: t()
   defp dialog_response(state, key, request, status) do
-    reason = %{200 => "OK", 400 => "Bad Request", 500 => "Server Internal Error"}[status]
+    reason = Message.reason_phrase(status)
     response = Message.response(request, status, reason)
     {_, state} = respond_to_server(state, key, Map.fetch!(state.servers, key), response)
     state

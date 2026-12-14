@@ -65,7 +65,7 @@ defmodule Sipper.OfferAnswer do
   def early_mode(true, cause, _), do: {:cancelled, cause}
 
   @doc false
-  @spec current_invite?(pos_integer(), pos_integer()) :: boolean()
+  @spec current_invite?(non_neg_integer(), non_neg_integer()) :: boolean()
   def current_invite?(current, original), do: current === original
 
   @doc false

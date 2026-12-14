@@ -1394,7 +1394,15 @@ defmodule Sipper.Protocol.TLSTransportIntegrationTest do
       end
     end
 
-    for scenario <- [:early_route, :scheme, :unknown, :replacement] do
+    for scenario <- [
+          :early_route,
+          :scheme,
+          :unknown,
+          :replacement,
+          :old_prack,
+          :duplicate_tag,
+          :invalid_tag
+        ] do
       @tag dialog_binding: scenario
       test "managed dialog checks #{scenario} before delivery", ctx do
         {:ok, call} =
@@ -1413,6 +1421,37 @@ defmodule Sipper.Protocol.TLSTransportIntegrationTest do
           |> Message.add("Max-Forwards", "70")
 
         case ctx.dialog_binding do
+          :old_prack ->
+            # Inject the delayed cleanup write at the same Endpoint boundary used by CallFlow.
+            endpoint = :sys.get_state(ctx.ua).endpoint
+
+            old =
+              prack
+              |> Message.put_first("Via", "SIP/2.0/TLS ua.example.test;branch=z9hG4bKcleanup")
+              |> Message.put_first("RAck", "15 0 INVITE")
+              |> Message.set_body("decline", "application/sdp")
+
+            assert {:ok, _} =
+                     Endpoint.request_message(endpoint, old,
+                       destination: {{127, 0, 0, 1}, ctx.origin.port},
+                       tls_reference: "voice.example.test",
+                       notify_request: true,
+                       invite_generation: 0
+                     )
+
+            assert_receive {:origin, %{method: "PRACK", body: "decline"}}, 1000
+            TLSPeer.respond(ctx.early, req)
+            assert_receive {:early, %{status: 200}}, 1000
+
+          invalid when invalid in [:duplicate_tag, :invalid_tag] ->
+            tag = if invalid == :duplicate_tag, do: ";tag=a;tag=b", else: ";tag="
+            invalid_req = Message.put_first(req, "To", "<sips:600@ua.example.test>" <> tag)
+            TLSPeer.respond(ctx.origin, invalid_req)
+            assert_receive {:origin, %{status: 400}}, 1000
+            notify = %{invalid_req | method: "NOTIFY"} |> Message.put_first("CSeq", "201 NOTIFY")
+            TLSPeer.respond(ctx.origin, notify)
+            assert_receive {:origin, %{status: 400}}, 1000
+
           :early_route ->
             TLSPeer.respond(ctx.early, req)
             assert_receive {:early, %{status: 200}}, 1000
