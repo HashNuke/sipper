@@ -21,6 +21,13 @@ defmodule Sipper.Laws.ManagedRetirementTest do
       """
     )
 
+    law(recovery_requires_same_leg(a, b),
+      ensures: CallFlow.recovered_ack?(a, b) == (a == b),
+      proof: ~LEAN"""
+      simp [«recovery_requires_same_leg:ensures/2», Elixir.Sipper.CallFlow.«recovered_ack?/2», Erlang.erlang.«==/2», Lynx.Term.true, Lynx.Term.false]
+      """
+    )
+
     law(recovered_without_selection(done),
       ensures: CallFlow.private_recovery?(nil, done) == done,
       proof: ~LEAN"""

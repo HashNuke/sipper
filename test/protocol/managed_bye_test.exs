@@ -1384,6 +1384,73 @@ defmodule Sipper.Protocol.ManagedByeTest do
     assert {"CANCEL", ""} = wire(c, 500)
   end
 
+  @tag timers: [reliable: :supported], first_ack: true
+  test "a failed candidate ACK cannot be recovered by a different leg's BYE", %{peer: c} do
+    for leg <- ["a", "b"] do
+      x = early_offer(c, leg)
+      assert {:ok, :answered} = reply(c, c.r, x, "yes")
+      respond(c, receive_request(c, "PRACK"), 200)
+    end
+
+    fail_first_ack(c)
+    assert_receive {:sipper_call, _, {:ended, {:failed, %{kind: :ack_failed}}, _}}, 500
+    {timer, _} = :sys.get_state(c.call.flow).early["a"].private_ack
+    Process.cancel_timer(timer)
+    success(c, "a", "")
+    success(c, "b", "")
+    assert {"ACK", ""} = wire(c, 500)
+    b = bye(c)
+    assert Message.to_tag(b) == "b"
+    respond(c, b, 200)
+    Process.sleep(40)
+    refute :sys.get_state(c.ua).calls[c.call.ref].ack_recovered?
+    :ok = Sipper.TestInviteTimers.expire_accepted(c.ua)
+    assert {"ACK", ""} = wire(c, 500)
+    assert {"ACK", ""} = wire(c, 500)
+    a = bye(c)
+    assert Message.to_tag(a) == "a"
+    respond(c, a, 200)
+    :ok = Sipper.TestInviteTimers.expire_accepted(c.ua)
+    assert :ok = Sipper.close(c.ua, 1000)
+  end
+
+  @tag timers: [reliable: :supported], first_ack: true
+  test "a lone premature ACK failure preserves reserved PRACK and cause", %{peer: c} do
+    a = early_offer(c, "a")
+    assert {:ok, :reserved} = reply(c, c.f, a, {:decline, "no-a"})
+    fail_first_ack(c)
+
+    assert_receive {:sipper_call, _,
+                    {:ended, {:failed, %{stage: :prack}}, {:unconfirmed, %{stage: :ack}}}},
+                   500
+
+    success(c, "a", "")
+    assert {"ACK", ""} = wire(c, 500)
+    assert {"ACK", ""} = wire(c, 500)
+    assert %{body: "no-a"} = req = receive_request(c, "PRACK")
+    assert Message.cseq(req) == {2, "PRACK"}
+    respond(c, req, 200)
+    req = bye(c)
+    assert Message.cseq(req) == {3, "BYE"}
+    respond(c, req, 200)
+    :ok = Sipper.TestInviteTimers.expire_accepted(c.ua)
+    assert :ok = Sipper.close(c.ua, 1000)
+    refute_received {:sipper_call, _, {:ended, _, _}}
+  end
+
+  @spec fail_first_ack(peer()) :: :ok
+  defp fail_first_ack(c) do
+    ep = :sys.get_state(c.ua).endpoint
+    :sys.suspend(c.call.flow)
+    success(c, "a", "")
+    assert_receipt(ep, {Message.top_via_branch(c.inv), "INVITE"}, 100)
+
+    interrupt_write(c, fn ->
+      :sys.resume(c.call.flow)
+      assert_receive {:sipper_call, _, {:ending, _}}, 500
+    end)
+  end
+
   for outcome <- [200, 481, 403] do
     @outcome outcome
     @tag timers: [reliable: :supported], batch: true

@@ -2731,21 +2731,49 @@ defmodule Sipper.CallFlow do
             retire_early_final(state, ref, dialog, mode)
         end
 
-      {:error, _} when mode == :loser ->
-        send(state.account, {:retrying_ack, state.call.ref, self()})
-        leg = Message.to_tag(response)
-        exchange = state.early[leg].exchange
-
-        state =
-          if state.answers[exchange],
-            do: put_in(state.answers[exchange].mode, :loser),
-            else: state
-
-        deadline = answer_deadline(state, System.monotonic_time(:millisecond), :loser)
-        retry_private_final(state, response, leg, deadline)
-
       {:error, _} ->
-        eligible_success(ref, response, :error, state)
+        retain_failed_final(state, ref, response, mode)
+    end
+  end
+
+  @spec retain_failed_final(t(), reference(), Message.t(), answer_mode()) :: t()
+  defp retain_failed_final(state, ref, response, mode) do
+    leg = Message.to_tag(response)
+    exchange = state.early[leg].exchange
+
+    state =
+      if state.answers[exchange],
+        do: put_in(state.answers[exchange].mode, :loser),
+        else: state
+
+    deadline = answer_deadline(state, System.monotonic_time(:millisecond), :loser)
+    state = retry_private_final(state, response, leg, deadline)
+
+    case mode do
+      :loser ->
+        send(state.account, {:retrying_ack, state.call.ref, self()})
+        state
+
+      _ ->
+        error = Error.new(:ack_failed, :ack)
+
+        cause =
+          case mode do
+            :candidate -> {:failed, error}
+            {:cancelled, original} -> original
+          end
+
+        # A visible failure ends selection. The reserved decline on the
+        # failed leg follows its ACK, even after the visible end.
+        state =
+          Enum.reduce(
+            Map.keys(state.answers) -- [exchange],
+            state,
+            &release_private_answer(&2, &1)
+          )
+
+        state = finish(state, cause, {:unconfirmed, error}, ref)
+        put_in(state.ending[:failed_leg], leg)
     end
   end
 
@@ -3008,8 +3036,10 @@ defmodule Sipper.CallFlow do
   end
 
   @spec recovered_leg(t(), binary() | nil) :: t()
-  defp recovered_leg(%{ending: %{failed_leg: leg}} = state, leg) when is_binary(leg) do
-    send(state.account, {:ack_recovered, state.call.ref, self()})
+  defp recovered_leg(%{ending: %{failed_leg: failed}} = state, leg) do
+    if is_binary(failed) and recovered_ack?(failed, leg),
+      do: send(state.account, {:ack_recovered, state.call.ref, self()})
+
     state
   end
 
@@ -3024,6 +3054,10 @@ defmodule Sipper.CallFlow do
   end
 
   defp recovered_leg(state, _), do: state
+
+  @doc false
+  @spec recovered_ack?(binary(), binary() | nil) :: boolean()
+  def recovered_ack?(failed, completed), do: failed == completed
 
   @doc false
   @spec private_recovery?(Dialog.t() | nil, boolean()) :: boolean()
