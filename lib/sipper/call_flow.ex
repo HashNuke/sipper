@@ -22,7 +22,7 @@ defmodule Sipper.CallFlow do
   @type phase :: :calling | :answering | :confirmed | :ending | :ended
   @typep invite_ack :: {:ok, Dialog.t()} | :error | {:deferred, integer()}
   @typep ack_result :: :ok | {:error, Error.t()}
-  @typep bye_cause :: CallCancellation.cause() | {:failed, Error.t()}
+  @typep bye_cause :: CallCancellation.cause()
   @type cleanup ::
           :no_request
           | :final_acked
@@ -57,7 +57,7 @@ defmodule Sipper.CallFlow do
 
   @typep early_leg :: %{
            required(:exchange) => reference(),
-           optional(:progress) => MapSet.t(integer()),
+           optional(:progress) => integer(),
            optional(:stage) => OfferAnswer.stage(),
            optional(:description) => OfferAnswer.description(),
            optional(:mismatch?) => boolean(),
@@ -615,6 +615,18 @@ defmodule Sipper.CallFlow do
   def handle_info({:sipper_request, ref, request}, state) do
     if ref == state.invite_ref do
       {cseq, _method} = Message.cseq(request)
+      # RFC 3261 §13.2.2.3. A Digest retry replaces the failed early dialogs.
+      state =
+        if cseq == state.invite_cseq do
+          state
+        else
+          %{
+            state
+            | early: %{},
+              pending: Map.reject(state.pending, fn {_, op} -> op.kind == :prack end)
+          }
+        end
+
       {:noreply, %{state | invite: request, invite_cseq: cseq}}
     else
       {:noreply, state}
@@ -641,6 +653,22 @@ defmodule Sipper.CallFlow do
   def handle_info({:sipper, ref, :ack_replay_failed}, %{invite_ref: ref} = state)
       when is_reference(ref) do
     {:noreply, report_private_failure(state, Error.new(:ack_failed, :ack))}
+  end
+
+  # An unusable final was already ACKed and released privately while
+  # another reliable answer remained eligible until the end of Timer M.
+  def handle_info(
+        {:sipper, ref, :invite_expired},
+        %{invite_ref: ref, phase: :calling, invite_window: :open} = state
+      )
+      when is_reference(ref) do
+    {:noreply,
+     finish(
+       %{state | invite_window: :closed},
+       {:failed, Error.new(:missing_answer, :invite)},
+       :no_request,
+       ref
+     )}
   end
 
   def handle_info({:sipper, ref, :invite_expired}, %{invite_ref: ref} = state)
@@ -981,8 +1009,21 @@ defmodule Sipper.CallFlow do
     {:noreply, handle_change_response(ref, pending, response, state)}
   end
 
-  defp handle_transaction(ref, %{kind: :prack} = pending, {:response, response}, state) do
-    {:noreply, handle_prack_response(ref, pending, response, state)}
+  defp handle_transaction(_ref, %{kind: :prack}, {:response, %{status: status}}, state)
+       when status < 200, do: {:noreply, state}
+
+  defp handle_transaction(ref, %{kind: :prack}, {:response, %{status: status}}, state)
+       when status < 300, do: {:noreply, drop_pending(state, ref)}
+
+  defp handle_transaction(ref, %{kind: :prack, leg: leg}, result, state) do
+    opts =
+      case result do
+        {:response, response} -> [status: response.status]
+        _ -> []
+      end
+
+    {:noreply,
+     prack_failed(drop_pending(state, ref), leg, Error.new(:prack_failed, :prack, opts))}
   end
 
   defp handle_transaction(ref, %{kind: :refer} = pending, {:response, response}, state) do
@@ -1010,9 +1051,6 @@ defmodule Sipper.CallFlow do
       :bye ->
         {:noreply,
          finish(state, :local, {:unconfirmed, Error.new(timer_kind(reason), :bye)}, ref)}
-
-      :prack ->
-        {:noreply, finish(state, {:failed, Error.new(:prack_failed, :prack)}, :no_request, ref)}
 
       :refer ->
         {:noreply,
@@ -1099,8 +1137,9 @@ defmodule Sipper.CallFlow do
   defp reliable_sequence(state, response, leg) do
     with true <- state.reliable != :disabled and is_binary(leg),
          [value] <- Message.get_all(response, "RSeq"),
-         true <- Regex.match?(~r/\A[0-9]{1,10}\z/, value),
-         {n, ""} when n in 1..2_147_483_647 <- Integer.parse(value),
+         digits = String.trim_leading(value, "0"),
+         true <- Regex.match?(~r/\A[0-9]{1,10}\z/, digits),
+         {n, ""} <- Integer.parse(digits),
          true <- OfferAnswer.in_order?(get_in(state.early, [leg, :rseq]), n) do
       n
     else
@@ -1112,12 +1151,12 @@ defmodule Sipper.CallFlow do
   defp note_progress(state, leg, response, reliability) do
     entry = state.early[leg] || %{exchange: make_ref()}
     key = response.status
-    seen = Map.get(entry, :progress, MapSet.new())
+    seen = Map.get(entry, :progress)
 
-    if reliability == :preview and MapSet.member?(seen, key) do
+    if reliability == :preview and seen == key do
       state
     else
-      entry = Map.put(entry, :progress, MapSet.put(seen, key))
+      entry = Map.put(entry, :progress, key)
       emit(put_in(state.early[leg], entry), {:progress, leg, response.status})
     end
   end
@@ -1169,7 +1208,7 @@ defmodule Sipper.CallFlow do
     case send_in_dialog(state, request, %{kind: :prack, leg: leg, rseq: rseq}) do
       {:ok, state} ->
         entry =
-          Map.merge(state.early[leg], %{
+          Map.merge(state.early[leg] || %{exchange: make_ref()}, %{
             rseq: rseq,
             local_cseq: Dialog.advance(early_dialog).local_cseq
           })
@@ -1177,7 +1216,7 @@ defmodule Sipper.CallFlow do
         put_in(state.early[leg], entry)
 
       {:error, error} ->
-        finish(state, {:failed, error}, :no_request)
+        prack_failed(state, leg, error)
     end
   end
 
@@ -1297,15 +1336,33 @@ defmodule Sipper.CallFlow do
 
   defp eligible_success(ref, response, {:ok, dialog}, state) do
     leg = Message.to_tag(response)
-    state = state |> drop_pending(ref) |> cancel_deadlines()
-    state = %{state | dialog: carry_sequence(state, dialog)}
+    dialog = carry_sequence(state, dialog)
 
-    case stage_answer(state, leg, :final, response) do
-      :missing ->
-        {:noreply, state} = send_bye(state, {:failed, Error.new(:missing_answer, :invite)})
+    other =
+      Enum.any?(state.early, fn {tag, entry} -> tag != leg and entry[:stage] == :complete end)
+
+    {result, state} =
+      case stage_answer(state, leg, :final, response) do
+        :missing -> {:missing, state}
+        {:ok, updated} -> {:answered, updated}
+      end
+
+    case OfferAnswer.selection(result, other) do
+      :private ->
+        private_bye(state, dialog)
+
+      :fail ->
+        state = state |> drop_pending(ref) |> cancel_deadlines()
+
+        {:noreply, state} =
+          send_bye(%{state | dialog: dialog}, {:failed, Error.new(:missing_answer, :invite)})
+
         state
 
-      {:ok, state} ->
+      :select ->
+        state = state |> drop_pending(ref) |> cancel_deadlines()
+        state = %{state | dialog: dialog}
+
         state = %{
           state
           | phase: :confirmed,
@@ -1313,7 +1370,11 @@ defmodule Sipper.CallFlow do
             allow_update: allow_update?(response)
         }
 
-        state |> emit({:connected, leg}) |> notify_call_id(response) |> start_session(response)
+        state
+        |> release_previews(leg)
+        |> emit({:connected, leg})
+        |> notify_call_id(response)
+        |> start_session(response)
     end
   end
 
@@ -1499,13 +1560,20 @@ defmodule Sipper.CallFlow do
     drop_pending(state, ref)
   end
 
-  @spec handle_prack_response(reference(), map(), Message.t(), t()) :: t()
-  defp handle_prack_response(ref, _pending, response, state) do
-    if response.status in 200..299 do
-      drop_pending(state, ref)
-    else
-      error = Error.new(:prack_failed, :prack, status: response.status)
-      finish(state, {:failed, error}, :no_request, ref)
+  @spec prack_failed(t(), binary(), Error.t()) :: t()
+  defp prack_failed(state, leg, error) do
+    selected = state.dialog && state.dialog.remote_tag
+
+    case OfferAnswer.prack_failure(state.phase, selected, leg) do
+      :ignore ->
+        state
+
+      :cancel ->
+        begin_cancel(state, {:failed, error})
+
+      :bye ->
+        {:noreply, state} = send_bye(state, {:failed, error})
+        state
     end
   end
 
@@ -2006,6 +2074,10 @@ defmodule Sipper.CallFlow do
   defp emit_transfer(state, event), do: emit(state, {:transfer, event})
 
   @spec begin_cancel(t(), CallCancellation.cause()) :: t()
+  defp begin_cancel(%{invite_window: :open, phase: :calling} = state, cause) do
+    finish(state, cause, :no_request, state.invite_ref)
+  end
+
   defp begin_cancel(state, cause) do
     state = state |> cancel_deadlines() |> emit_ending(cause)
     continue_cancel(%{state | phase: :ending, cancel_cause: cause})
@@ -2041,8 +2113,17 @@ defmodule Sipper.CallFlow do
   end
 
   @spec cancelled_response(t(), reference(), Message.t(), invite_ack() | :not_applicable) :: t()
-  defp cancelled_response(state, _ref, %{status: status}, _ack) when status < 200,
-    do: continue_cancel(state)
+  defp cancelled_response(state, _ref, %{status: status} = response, _ack) when status < 200 do
+    leg = Message.to_tag(response)
+
+    state =
+      case reliability(state, response, leg) do
+        n when is_integer(n) -> send_prack(state, response, leg, n)
+        _ -> state
+      end
+
+    continue_cancel(state)
+  end
 
   defp cancelled_response(state, ref, response, ack) do
     event =
@@ -2214,10 +2295,21 @@ defmodule Sipper.CallFlow do
     if ref, do: drop_pending(state, ref), else: state
   end
 
+  @spec release_previews(t(), binary() | nil) :: t()
+  defp release_previews(state, winner) do
+    early =
+      Map.new(state.early, fn {tag, entry} ->
+        {tag, if(tag == winner, do: entry, else: Map.delete(entry, :description))}
+      end)
+
+    %{state | early: early}
+  end
+
   @spec emit_ending(t(), bye_cause() | :remote | :session_expired, ack_result()) :: t()
   defp emit_ending(state, cause, ack_result \\ :ok)
 
   defp emit_ending(%{ending: nil} = state, cause, ack_result) do
+    state = release_previews(state, nil)
     %{emit(state, {:ending, cause}) | ending: %{ack_result: ack_result}}
   end
 

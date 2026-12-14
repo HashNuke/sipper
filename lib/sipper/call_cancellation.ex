@@ -1,7 +1,14 @@
 defmodule Sipper.CallCancellation do
   @moduledoc false
 
-  @type cause :: :setup_timeout | :ring_timeout | :local | :media_failed | :owner_down | :closing
+  @type cause ::
+          :setup_timeout
+          | :ring_timeout
+          | :local
+          | :media_failed
+          | :owner_down
+          | :closing
+          | {:failed, Sipper.Error.t()}
   @type phase :: :calling | :proceeding | :cancelling
   @type event :: :stop | :success | :terminated | :refused
   @type action :: :wait | :cancel | :ack_bye | :cancelled | :final_acked

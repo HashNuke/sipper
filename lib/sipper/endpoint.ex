@@ -1515,7 +1515,7 @@ defmodule Sipper.Endpoint do
           Sipper.Message.t()
         ) :: t()
   defp handle_matching_response(state, key, record, branch, method, response) do
-    if Transaction.matches_client?(record.tx, response) do
+    if Transaction.matches_client?(record.tx, response) and correlated?(record, response) do
       {tx, effects} = Transaction.receive_response_at(record.tx, branch, method, response)
       state = track_early_dialog(state, record, response, effects)
       finish_response(state, key, mark_provisional(record, tx, response), response, effects)
@@ -1523,6 +1523,20 @@ defmodule Sipper.Endpoint do
       state
     end
   end
+
+  @spec correlated?(map(), Message.t()) :: boolean()
+  defp correlated?(%{managed_dialog?: true, request: %{method: "INVITE"} = invite}, response) do
+    Sipper.OfferAnswer.same_invite?(
+      Message.call_id(invite),
+      Message.from_tag(invite),
+      Message.cseq(invite),
+      Message.call_id(response),
+      Message.from_tag(response),
+      Message.cseq(response)
+    )
+  end
+
+  defp correlated?(_, _), do: true
 
   # RFC 3261 §13.2.2.4 preserves sequence state across confirmation.
   # A retransmission must never restore a dialog removed after ACK.

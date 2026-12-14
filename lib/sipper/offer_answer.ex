@@ -33,8 +33,28 @@ defmodule Sipper.OfferAnswer do
   # sequence numbers for the same dialog and initial INVITE CSeq.
   @doc false
   @spec in_order?(pos_integer() | nil, pos_integer()) :: boolean()
-  def in_order?(nil, _), do: true
-  def in_order?(previous, rseq), do: rseq == previous + 1
+  def in_order?(nil, rseq), do: rseq >= 1 and rseq <= 2_147_483_647
+  def in_order?(previous, rseq), do: rseq == previous + 1 and rseq <= 4_294_967_295
+
+  # RFC 3262 §4. Branch and sent-by are checked by the transaction first.
+  @doc false
+  @spec same_invite?(term(), term(), term(), term(), term(), term()) :: boolean()
+  def same_invite?(id, tag, seq, id, tag, seq), do: true
+  def same_invite?(_, _, _, _, _, _), do: false
+
+  # RFC 3262 §4 and RFC 3261 §13.2.2.4. Final responses may cross
+  # outstanding PRACKs from the selected dialog or a different fork.
+  @doc false
+  @spec prack_failure(Sipper.CallFlow.phase(), binary() | nil, binary()) ::
+          :cancel | :bye | :ignore
+  def prack_failure(:confirmed, leg, leg), do: :bye
+  def prack_failure(:calling, _, _), do: :cancel
+  def prack_failure(_, _, _), do: :ignore
+
+  @doc false
+  @spec selection(:missing | :answered, boolean()) :: :private | :fail | :select
+  def selection(:missing, other), do: if(other, do: :private, else: :fail)
+  def selection(:answered, _), do: :select
 
   @type stage :: :none | :preview | :complete
   @type phase :: :preview | :reliable | :final
@@ -251,9 +271,9 @@ defmodule Sipper.OfferAnswer do
     content_type
     |> String.split(";", parts: 2)
     |> hd()
-    |> String.trim()
-    |> String.downcase()
-    |> Kernel.==("application/sdp")
+    |> String.split("/", parts: 2)
+    |> Enum.map(&String.downcase(String.trim(&1)))
+    |> Kernel.==(["application", "sdp"])
   end
 
   @doc "Compares an exchange identity against the pending one."

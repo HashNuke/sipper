@@ -6,20 +6,54 @@ defmodule Sipper.Laws.AnswerStageTest do
   # RFC 6337 §3.1.1. Phase and opaque body presence per dialog.
   laws "initial answer delivery" do
     law(first_sequence(rseq),
-      ensures: OfferAnswer.in_order?(nil, rseq),
+      requires: is_integer(rseq),
+      ensures: OfferAnswer.in_order?(nil, rseq) == (rseq >= 1 and rseq <= 2_147_483_647),
       proof: ~LEAN"""
-      simp [«first_sequence:ensures/1», Elixir.Sipper.OfferAnswer.«in_order?/2»]
+      cases rseq <;> simp [«first_sequence:requires/1», Erlang.erlang.«is_integer/1», Lynx.Term.true, Lynx.Term.false] at requires
+      simp [«first_sequence:ensures/1», Elixir.Sipper.OfferAnswer.«in_order?/2», Erlang.erlang.«==/2»]
+      split <;> simp_all <;> split <;> simp_all
       """
     )
 
     law(next_only(previous, rseq),
       requires: is_integer(previous) and is_integer(rseq),
-      ensures: OfferAnswer.in_order?(previous, rseq) == (rseq == previous + 1),
+      ensures:
+        OfferAnswer.in_order?(previous, rseq) == (rseq == previous + 1 and rseq <= 4_294_967_295),
       proof: ~LEAN"""
       simp only [«next_only:requires/2», Lynx.Term.true,Lynx.Except.andAlso_eq_true] at requires
       cases previous <;> simp [Erlang.erlang.«is_integer/1», Lynx.Term.true, Lynx.Term.false] at requires
       cases rseq <;> simp at requires
       simp [«next_only:ensures/2», Elixir.Sipper.OfferAnswer.«in_order?/2», Erlang.erlang.«==/2»]
+      split <;> simp_all <;> split <;> simp_all
+      """
+    )
+
+    law(identity_matches(id, tag, seq),
+      ensures: OfferAnswer.same_invite?(id, tag, seq, id, tag, seq),
+      proof: ~LEAN"""
+      simp [«identity_matches:ensures/3», Elixir.Sipper.OfferAnswer.«same_invite?/6», Erlang.erlang.«and/2», Lynx.Term.true]
+      """
+    )
+
+    law(failed_selected(leg),
+      ensures: OfferAnswer.prack_failure(:confirmed, leg, leg) == :bye,
+      proof: ~LEAN"""
+      simp [«failed_selected:ensures/1», Elixir.Sipper.OfferAnswer.«prack_failure/3»]
+      """
+    )
+
+    law(during_termination(selected, leg),
+      ensures: OfferAnswer.prack_failure(:ending, selected, leg) == :ignore,
+      proof: ~LEAN"""
+      simp [«during_termination:ensures/2», Elixir.Sipper.OfferAnswer.«prack_failure/3»]
+      """
+    )
+
+    law(unusable_fork(other),
+      ensures: OfferAnswer.selection(:missing, other) == if(other, do: :private, else: :fail),
+      proof: ~LEAN"""
+      simp [«unusable_fork:ensures/1», Elixir.Sipper.OfferAnswer.«selection/2»]
+      split <;> simp_all
       """
     )
 

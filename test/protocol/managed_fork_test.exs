@@ -9,7 +9,29 @@ defmodule Sipper.Protocol.ManagedForkTest do
   setup ctx do
     {:ok, socket} = :gen_udp.open(0, [:binary, active: false, ip: @ip])
     {:ok, port} = :inet.port(socket)
-    {:ok, ua} = Sipper.start_link(account: [aor: "sip:600@127.0.0.1", next_hop: {@ip, port}])
+    account = [aor: "sip:600@127.0.0.1", next_hop: {@ip, port}, t1: 300, t2: 600]
+
+    account =
+      if ctx[:authenticate] do
+        variable = "SIPPER_TEST_EARLY_RETRY_#{System.unique_integer([:positive])}"
+        System.put_env(variable, "fixture")
+        on_exit(fn -> System.delete_env(variable) end)
+
+        credential =
+          Sipper.Credential.new!(
+            scope: :origin,
+            realm: "lab",
+            username: "600",
+            service: "sip:127.0.0.1",
+            source: {:env, variable}
+          )
+
+        Keyword.put(account, :credentials, [credential])
+      else
+        account
+      end
+
+    {:ok, ua} = Sipper.Account.start_link([account: account], fn _, _ -> {:error, :nodata} end)
 
     {:ok, call} =
       Sipper.call(ua, "sip:600@127.0.0.1",
@@ -21,6 +43,187 @@ defmodule Sipper.Protocol.ManagedForkTest do
     invite = Message.parse!(raw, framing: :datagram)
     assert invite.method == "INVITE"
     %{peer: {socket, port, source}, ua: ua, call: call, invite: invite}
+  end
+
+  @spec reliable(map(), binary(), binary()) :: Message.t()
+  defp reliable(ctx, tag, seq) do
+    progress(ctx, tag, 183) |> Message.add("Require", "100rel") |> Message.add("RSeq", seq)
+  end
+
+  for {header, value} <- [
+        {"From", "<sip:wrong@127.0.0.1>;tag=foreign"},
+        {"Call-ID", "foreign"},
+        {"CSeq", "99 INVITE"}
+      ] do
+    @header header
+    @value value
+    @tag reliable: :supported
+    test "ignore a foreign reliable answer with mismatched #{header}", ctx do
+      send_packet(
+        ctx.peer,
+        reliable(ctx, "a", "1")
+        |> Message.put_first(@header, @value)
+        |> Message.set_body("foreign", "application/sdp")
+      )
+
+      assert_quiet(ctx.peer)
+      refute_received {:sipper_call, _, _}
+      send_packet(ctx.peer, reliable(ctx, "a", "1"))
+      expect_packet(ctx.peer, "PRACK", "a")
+    end
+  end
+
+  @tag reliable: :supported
+  @tag :authenticate
+  test "each retry starts a new early exchange with independent RSeq", ctx do
+    send_packet(ctx.peer, reliable(ctx, "a", "1") |> Message.set_body("old", "application/sdp"))
+    {old, _} = expect_packet(ctx.peer, "PRACK", "a")
+    assert_receive {:sipper_call, _, {:answer, "a", x, :reliable, {_, "old"}}}
+
+    challenge =
+      Message.response(ctx.invite, 401, "Unauthorized", [
+        {"WWW-Authenticate", ~s(Digest realm="lab", nonce="abc", qop="auth")}
+      ])
+      |> Message.put_first("To", Message.get(ctx.invite, "To") <> ";tag=auth")
+
+    send_packet(ctx.peer, challenge)
+    expect_packet(ctx.peer, "ACK", "auth")
+    {retry, _} = expect_packet(ctx.peer, "INVITE", nil)
+    assert Message.get(retry, "Authorization")
+    send_packet(ctx.peer, Message.response(old, 481, "Gone"))
+
+    send_packet(
+      ctx.peer,
+      reliable(%{ctx | invite: retry}, "a", "1") |> Message.set_body("new", "application/sdp")
+    )
+
+    {fresh, _} = expect_packet(ctx.peer, "PRACK", "a")
+    assert Message.get(fresh, "RAck") == "1 2 INVITE"
+    assert_receive {:sipper_call, _, {:answer, "a", y, :reliable, {_, "new"}}}
+    refute x == y
+  end
+
+  @tag reliable: :supported
+  test "RSeq may cross the 31-bit initial bound", ctx do
+    for value <- ["2147483647", "2147483648"] do
+      send_packet(ctx.peer, reliable(ctx, "a", value))
+      {req, _} = expect_packet(ctx.peer, "PRACK", "a")
+      assert Message.get(req, "RAck") == value <> " 1 INVITE"
+      send_packet(ctx.peer, Message.response(req, 200, "OK"))
+    end
+  end
+
+  @tag reliable: :supported
+  test "leading zeros do not change RSeq", ctx do
+    send_packet(ctx.peer, reliable(ctx, "a", "00000000001"))
+    {req, _} = expect_packet(ctx.peer, "PRACK", "a")
+    assert Message.get(req, "RAck") == "1 1 INVITE"
+  end
+
+  test "preserve valid MIME separator whitespace in delivered answers", ctx do
+    mime = "application / sdp;foo=bar"
+    send_packet(ctx.peer, success(ctx.peer, ctx.invite, "a") |> Message.set_body("answer", mime))
+    expect_packet(ctx.peer, "ACK", "a")
+    assert_receive {:sipper_call, _, {:answer, "a", _, :final, {^mime, "answer"}}}
+  end
+
+  test "fresh ringing after intervening progress is observable", ctx do
+    for status <- [180, 183, 180] do
+      send_packet(ctx.peer, progress(ctx, "a", status))
+      assert_receive {:sipper_call, _, {:progress, "a", ^status}}
+    end
+  end
+
+  test "selection releases staged bytes for other forks", ctx do
+    send_packet(
+      ctx.peer,
+      progress(ctx, "b", 183) |> Message.set_body("private", "application/sdp")
+    )
+
+    assert_receive {:sipper_call, _, {:answer, "b", _, :preview, _}}
+    send_packet(ctx.peer, success(ctx.peer, ctx.invite, "a"))
+    expect_packet(ctx.peer, "ACK", "a")
+    assert_receive {:sipper_call, _, {:connected, "a"}}
+    refute get_in(:sys.get_state(ctx.call.flow).early, ["b", :description])
+  end
+
+  @tag reliable: :supported
+  test "an unusable fork cannot end another answered early dialog", ctx do
+    send_packet(
+      ctx.peer,
+      reliable(ctx, "a", "1") |> Message.set_body("answer", "application/sdp")
+    )
+
+    {prack, _} = expect_packet(ctx.peer, "PRACK", "a")
+    send_packet(ctx.peer, Message.response(prack, 200, "OK"))
+    assert_receive {:sipper_call, _, {:answer, "a", _, :reliable, _}}
+
+    for leg <- ["b", "a"] do
+      send_packet(ctx.peer, success(ctx.peer, ctx.invite, leg) |> Message.set_body(""))
+      expect_packet(ctx.peer, "ACK", leg)
+      if leg == "b", do: accept_bye(ctx.peer, leg)
+    end
+
+    assert_receive {:sipper_call, _, {:connected, "a"}}, 500
+    refute_received {:sipper_call, _, {:ending, _}}
+  end
+
+  for leg <- ["a", "b"] do
+    @prack_leg leg
+    @tag reliable: :supported
+    test "crossed PRACK failure is scoped to #{leg}", ctx do
+      send_packet(ctx.peer, reliable(ctx, @prack_leg, "1"))
+      {prack, _} = expect_packet(ctx.peer, "PRACK", @prack_leg)
+      send_packet(ctx.peer, success(ctx.peer, ctx.invite, "a"))
+      expect_packet(ctx.peer, "ACK", "a")
+      assert_receive {:sipper_call, _, {:connected, "a"}}
+      send_packet(ctx.peer, Message.response(prack, 481, "Gone"))
+
+      if @prack_leg == "a" do
+        assert_receive {:sipper_call, _, {:ending, {:failed, %{kind: :prack_failed}}}}
+        accept_bye(ctx.peer, "a")
+
+        assert_receive {:sipper_call, _,
+                        {:ended, {:failed, %{kind: :prack_failed}}, {:bye, :confirmed, _}}}
+      else
+        refute_receive {:sipper_call, _, {:ending, _}}
+        assert :ok = Sipper.hangup(ctx.call)
+        accept_bye(ctx.peer, "a")
+      end
+    end
+  end
+
+  @tag reliable: :supported
+  test "PRACK progress cannot resolve its transaction", ctx do
+    send_packet(ctx.peer, reliable(ctx, "a", "1"))
+    {prack, _} = expect_packet(ctx.peer, "PRACK", "a")
+    expect_packet(ctx.peer, "PRACK", "a")
+    send_packet(ctx.peer, Message.response(prack, 100, "Trying"))
+    refute_receive {:sipper_call, _, {:ending, _}}
+    send_packet(ctx.peer, Message.response(prack, 200, "OK"))
+    send_packet(ctx.peer, success(ctx.peer, ctx.invite, "a"))
+    expect_packet(ctx.peer, "ACK", "a")
+    assert_receive {:sipper_call, _, {:connected, "a"}}
+  end
+
+  @tag reliable: :supported
+  test "a reliable response crossing cancellation still gets PRACK", ctx do
+    send_packet(ctx.peer, progress(ctx, "a", 180))
+    assert_receive {:sipper_call, _, {:progress, "a", 180}}
+    assert :ok = Sipper.hangup(ctx.call)
+    assert_receive {:sipper_call, _, {:ending, :local}}
+    {cancel, _} = expect_packet(ctx.peer, "CANCEL", nil)
+    send_packet(ctx.peer, Message.response(cancel, 200, "OK"))
+    send_packet(ctx.peer, reliable(ctx, "a", "1"))
+    {prack, _} = expect_packet(ctx.peer, "PRACK", "a")
+    send_packet(ctx.peer, Message.response(prack, 200, "OK"))
+    send_packet(ctx.peer, success(ctx.peer, ctx.invite, "a"))
+    expect_packet(ctx.peer, "ACK", "a")
+    {bye, _} = expect_packet(ctx.peer, "BYE", "a")
+    assert Message.cseq(bye) == {3, "BYE"}
+    send_packet(ctx.peer, Message.response(bye, 200, "OK"))
+    assert_receive {:sipper_call, _, {:ended, :local, {:bye, :confirmed, _}}}
+    refute_received {:sipper_call, _, _}
   end
 
   test "an RSeq without Require cannot promote a preview or trigger PRACK", ctx do
