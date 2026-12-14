@@ -916,7 +916,8 @@ defmodule Sipper.Protocol.SipOutboundFlowsTest do
     test "expiry retains queued renewal evidence for #{response}", ctx do
       a = edge()
       {_, b} = register_edges([a], a, :required)
-      grant(request(a), 60)
+      {_, old_port, _} = initial = request(a)
+      grant(initial, 60)
       assert_receive {:sipper_registration, ^b, {:registered, _}}, 500
       f = hd(:sys.get_state(b.flow).flows)
       :sys.suspend(f.endpoint)
@@ -952,7 +953,8 @@ defmodule Sipper.Protocol.SipOutboundFlowsTest do
       end
 
       :ok = Sipper.unregister(b)
-      {_, _, zero} = removal = request(a)
+      {_, new_port, zero} = removal = request(a)
+      refute new_port == old_port
       assert Message.cseq(zero) == {3, "REGISTER"}
       reply(removal, 200, [])
       assert_receive {:sipper_registration, ^b, {:ended, :removed}}, 500
@@ -1035,5 +1037,109 @@ defmodule Sipper.Protocol.SipOutboundFlowsTest do
   defp sole_request(probe) do
     [request] = Map.values(probe.requests)
     request
+  end
+
+  for reason <- [:remove, :replacement, :rejection] do
+    @tag udp_again: true, reason: reason
+    test "a successful probe resets backoff independently of #{reason}", ctx do
+      a = edge()
+      {_, b} = register_edges([a], a, :required)
+      {_, src, _} = p = request(a)
+      grant(p, 120)
+      assert_receive {:sipper_registration, ^b, {:flow, 1, g, :up}}, 500
+      f = hd(:sys.get_state(b.flow).flows)
+      send(b.flow, {:timeout, f.renew_timer, {:lease, :renew, 1, f.generation}})
+      reply(request(a), 503, [])
+      assert_receive {:sipper_registration, ^b, {:refresh_failed, _, _}}, 500
+      send(b.flow, {:probe, f.endpoint, 1, g, :ok})
+      send(b.flow, {:probe, f.endpoint, 1, g, :failed})
+      assert_receive {:sipper_registration, ^b, {:lost, _}}, 500
+      current = hd(:sys.get_state(b.flow).flows)
+
+      if ctx.reason == :remove do
+        :ok = Sipper.unregister(b)
+        {_, other, zero} = removal = request(a)
+        refute other == src
+        assert Message.get(zero, "Expires") == "0"
+        reply(removal, 200, [])
+        assert_receive {:sipper_registration, ^b, {:ended, :removed}}, 500
+      else
+        send(b.flow, {:timeout, current.recovery, {:recover, 1, g}})
+        {_, other, _} = retry = request(a)
+        if ctx.reason == :replacement, do: refute(other == src)
+        reply(retry, 430, [])
+        {_, _, zero} = removal = request(a)
+        assert Message.get(zero, "Expires") == "0"
+        reply(removal, 200, [])
+        assert_receive {:sipper_registration, ^b, {:ended, {:failed, %Error{status: 430}}}}, 500
+      end
+    end
+  end
+
+  @tag :udp_again
+  test "last renewal 430 retains the previous grant for cleanup" do
+    a = edge()
+    {_, b} = register_edges([a], a, :required)
+    grant(request(a), 60)
+    assert_receive {:sipper_registration, ^b, {:registered, _}}, 500
+    f = hd(:sys.get_state(b.flow).flows)
+    send(b.flow, {:timeout, f.renew_timer, {:lease, :renew, 1, f.generation}})
+    reply(request(a), 430, [])
+    assert_receive {:sipper_registration, ^b, {:lost, _}}, 500
+    {_, _, zero} = removal = request(a)
+    assert Message.get(zero, "Expires") == "0"
+    reply(removal, 200, [])
+    assert_receive {:sipper_registration, ^b, {:ended, {:failed, %Error{status: 430}}}}, 500
+  end
+
+  @tag :udp_again
+  test "cleanup after Timer F and recovery 439 checks the original bare Contact" do
+    a = edge()
+    {ua, b} = register_edges([a], a, :preferred)
+    {_, _, req} = request(a)
+    original = hd(String.split(Message.get(req, "Contact"), ">")) <> ">"
+    f = hd(:sys.get_state(b.flow).flows)
+    send(f.endpoint, {:timer, {Message.top_via_branch(req), "REGISTER"}, :f})
+    assert_receive {:sipper_registration, ^b, {:flow, 1, g, {:down, _}}}, 500
+    send(b.flow, {:timeout, hd(:sys.get_state(b.flow).flows).recovery, {:recover, 1, g}})
+    reply(request(a), 439, [])
+    reply(request(a), 200, [{"Contact", original}, {"Expires", "60"}])
+    assert_receive {:sipper_registration, ^b, {:ended, {:removal_unconfirmed, _}}}, 500
+    assert {:error, %Error{kind: :drain_incomplete}} = Sipper.close(ua)
+  end
+
+  for status <- [430, 439, 503] do
+    @tag udp_again: true, status: status
+    test "withdrawal waits for committed #{status} before permitting retry", ctx do
+      a = edge()
+      {_, b} = register_edges([a], a, :required)
+      grant(request(a), 60)
+      assert_receive {:sipper_registration, ^b, {:flow, 1, g, :up}}, 500
+      f = hd(:sys.get_state(b.flow).flows)
+      send(b.flow, {:timeout, f.renew_timer, {:lease, :renew, 1, f.generation}})
+      r = request(a)
+      :sys.suspend(f.endpoint)
+
+      try do
+        reply(r, ctx.status, [{"Retry-After", "250"}])
+        Process.sleep(30)
+        send(b.flow, {:probe, f.endpoint, 1, g, :failed})
+        assert_receive {:sipper_registration, ^b, {:lost, _}}, 500
+        send(b.flow, {:timeout, hd(:sys.get_state(b.flow).flows).recovery, {:recover, 1, g}})
+        :sys.get_state(b.flow)
+      after
+        :sys.resume(f.endpoint)
+      end
+
+      if ctx.status == 503 do
+        assert {:error, :timeout} = :gen_udp.recv(elem(a, 0), 0, 100)
+        assert Process.read_timer(hd(:sys.get_state(b.flow).flows).recovery) in 249_000..250_000
+      else
+        {_, _, zero} = removal = request(a)
+        assert Message.get(zero, "Expires") == "0"
+        reply(removal, 200, [])
+        assert_receive {:sipper_registration, ^b, {:ended, {:failed, _}}}, 500
+      end
+    end
   end
 end

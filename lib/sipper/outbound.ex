@@ -45,6 +45,12 @@ defmodule Sipper.Outbound do
   def unnegotiated(_, _), do: :unsupported
 
   @doc false
+  @spec recovery_action(boolean(), boolean()) :: :wait | :stop | :retry
+  def recovery_action(_, true), do: :wait
+  def recovery_action(true, false), do: :stop
+  def recovery_action(false, false), do: :retry
+
+  @doc false
   @spec ping_due?(boolean(), :idle | :pending | :partial | :checking | :finishing) :: boolean()
   def ping_due?(_, :checking), do: false
   def ping_due?(current, _), do: current

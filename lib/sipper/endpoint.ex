@@ -975,7 +975,11 @@ defmodule Sipper.Endpoint do
   defp udp_registration(state, flow, ref, target, opts) do
     case replace_socket(state, opts[:replace_udp]) do
       {:ok, next} ->
-        contact = default_contact_uri(next, opts) <> ";ob"
+        contact =
+          if opts[:expires] == 0,
+            do: opts[:contact],
+            else: default_contact_uri(next, opts) <> ";ob"
+
         send(flow, {:sipper, ref, {:edge_contact, contact}})
         submit_registration(next, flow, ref, target, Keyword.put(opts, :contact, contact))
 

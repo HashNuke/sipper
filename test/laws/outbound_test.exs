@@ -49,6 +49,13 @@ defmodule Sipper.Laws.OutboundTest do
       """
     )
 
+    law(withdrawal_before_retry(stopped),
+      ensures: Outbound.recovery_action(stopped, true) == :wait,
+      proof: ~LEAN"""
+      simp [«withdrawal_before_retry:ensures/1», Elixir.Sipper.Outbound.«recovery_action/2»]
+      """
+    )
+
     law(retry_chunk(delay),
       requires: is_integer(delay) and delay > 86_400_000,
       ensures: Outbound.timer_chunk(delay) == 86_400_000,

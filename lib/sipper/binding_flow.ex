@@ -27,6 +27,10 @@ defmodule Sipper.BindingFlow do
           socket: Sipper.StreamProbe.socket() | nil,
           interval: pos_integer() | nil,
           retry_remaining: non_neg_integer(),
+          retry_due?: boolean(),
+          replace?: boolean(),
+          recovered?: boolean(),
+          contacts: MapSet.t(binary()),
           recovery: reference() | nil,
           failures: non_neg_integer()
         }
@@ -225,17 +229,33 @@ defmodule Sipper.BindingFlow do
   end
 
   defp recover(state, flow) do
-    if stopped?(state) do
-      state
-    else
-      flow =
-        if flow.state == :registered do
-          %{flow | recovery: nil}
-        else
-          %{flow | physical: make_ref(), recovery: nil, state: :new, failure: nil}
-        end
+    withdrawing =
+      Enum.any?(state.pending, fn {_, p} -> p.flow_id == flow.id and p[:withdrawn] == true end)
 
-      refresh_flow(%{state | flows: replace_flow(state.flows, flow)}, flow)
+    case Outbound.recovery_action(stopped?(state), withdrawing) do
+      :stop ->
+        state
+
+      :wait ->
+        %{state | flows: replace_flow(state.flows, %{flow | retry_due?: true})}
+
+      :retry ->
+        flow =
+          if flow.state == :registered do
+            %{flow | recovery: nil}
+          else
+            %{
+              flow
+              | physical: make_ref(),
+                recovery: nil,
+                retry_due?: false,
+                recovered?: true,
+                state: :new,
+                failure: nil
+            }
+          end
+
+        refresh_flow(%{state | flows: replace_flow(state.flows, flow)}, flow)
     end
   end
 
@@ -256,6 +276,7 @@ defmodule Sipper.BindingFlow do
     flow = %{
       flow
       | state: :failed,
+        replace?: true,
         failure: error,
         grant: nil,
         generation: make_ref(),
@@ -288,7 +309,7 @@ defmodule Sipper.BindingFlow do
   defp arm_retry(flow, delay) do
     chunk = Outbound.timer_chunk(delay)
     timer = :erlang.start_timer(chunk, self(), {:recover, flow.id, flow.physical})
-    %{flow | recovery: timer, retry_remaining: delay - chunk}
+    %{flow | recovery: timer, retry_due?: false, retry_remaining: delay - chunk}
   end
 
   @spec schedule_recovery(flow(), boolean(), Error.t()) :: flow()
@@ -465,6 +486,10 @@ defmodule Sipper.BindingFlow do
         socket: nil,
         interval: nil,
         retry_remaining: 0,
+        retry_due?: false,
+        replace?: false,
+        recovered?: false,
+        contacts: MapSet.new(),
         recovery: nil,
         failures: 0
       }
@@ -493,6 +518,10 @@ defmodule Sipper.BindingFlow do
             socket: nil,
             interval: nil,
             retry_remaining: 0,
+            retry_due?: false,
+            replace?: false,
+            recovered?: false,
+            contacts: MapSet.new(),
             recovery: nil,
             failures: 0
           }
@@ -544,7 +573,7 @@ defmodule Sipper.BindingFlow do
 
     opts =
       [
-        replace_udp: flow.state == :new and flow.failures > 0 and expires > 0 and retries == 0,
+        replace_udp: flow.replace? and retries == 0,
         destination: flow.destination,
         from_uri: aor,
         to_uri: aor,
@@ -610,21 +639,60 @@ defmodule Sipper.BindingFlow do
   defp handle_event(ref, pending, {:register_sent, seq, sent}, state) do
     flow = Enum.find(state.flows, &(&1.id == pending.flow_id))
     state = put_in(state.pending[ref].sent_at, sent)
-    %{state | flows: replace_flow(state.flows, %{flow | cseq: seq})}
+
+    contacts =
+      if pending.expires > 0 and pending.identity != nil,
+        do: MapSet.put(flow.contacts, pending.contact),
+        else: flow.contacts
+
+    %{state | flows: replace_flow(state.flows, %{flow | cseq: seq, contacts: contacts})}
   end
 
   defp handle_event(ref, pending, {:edge_contact, contact}, state) do
     flow = Enum.find(state.flows, &(&1.id == pending.flow_id))
     state = put_in(state.pending[ref].contact, contact)
-    %{state | flows: replace_flow(state.flows, %{flow | contact: contact})}
+
+    %{
+      state
+      | flows:
+          replace_flow(state.flows, %{
+            flow
+            | contact: contact,
+              replace?: flow.replace? and pending[:withdrawn] == true
+          })
+    }
   end
 
   # Preserve earlier endpoint sends and Retry-After before its ordered abort
   # acknowledgement, without allowing a fenced 2xx to reactivate the flow.
-  defp handle_event(ref, %{withdrawn: true}, :withdrawn, state) do
+  defp handle_event(ref, %{withdrawn: true} = pending, :withdrawn, state) do
     state = drop_pending(state, ref)
-    if state.retiring, do: maybe_remove(state), else: state
+    flow = Enum.find(state.flows, &(&1.id == pending.flow_id))
+
+    cond do
+      state.retiring ->
+        maybe_remove(state)
+
+      stopped?(state) ->
+        state
+
+      pending[:rejected] == 439 ->
+        unsupported_edge(state, flow, 439, true)
+
+      pending[:rejected] == 430 ->
+        cleanup_edge(state, flow, :failed, Error.new(:sip_final, :register, status: 430))
+
+      flow.retry_due? ->
+        recover(state, flow)
+
+      true ->
+        state
+    end
   end
+
+  defp handle_event(ref, %{withdrawn: true}, {:response, %{status: status}}, state)
+       when status in [430, 439],
+       do: put_in(state.pending[ref][:rejected], status)
 
   defp handle_event(
          _,
@@ -791,8 +859,12 @@ defmodule Sipper.BindingFlow do
   @spec cleanup_confirmed?(t(), map(), Message.t()) :: boolean()
   defp cleanup_confirmed?(state, pending, response) do
     identified = BindingGrant.resolve(response, state.aor, pending.contact, 0, pending.identity)
-    ordinary = BindingGrant.resolve(response, state.aor, pending.contact, 0, nil)
-    Outbound.cleanup_confirmed?(identified, ordinary)
+    flow = Enum.find(state.flows, &(&1.id == pending.flow_id))
+
+    Enum.all?(MapSet.put(flow.contacts, pending.contact), fn contact ->
+      ordinary = BindingGrant.resolve(response, state.aor, contact, 0, nil)
+      Outbound.cleanup_confirmed?(identified, ordinary)
+    end)
   end
 
   @spec handle_success(t(), flow() | nil, Message.t(), map()) :: t()
@@ -915,6 +987,8 @@ defmodule Sipper.BindingFlow do
     if flow.expiry_timer, do: Process.cancel_timer(flow.expiry_timer)
     if flow.renew_timer, do: Process.cancel_timer(flow.renew_timer)
 
+    down = flow.state == :failed
+
     flow = %{
       flow
       | state: phase,
@@ -929,7 +1003,7 @@ defmodule Sipper.BindingFlow do
     }
 
     state = %{state | flows: replace_flow(state.flows, %{flow | failure: error})}
-    flow_event(state, flow, {:down, error})
+    if down, do: state, else: flow_event(state, flow, {:down, error})
   end
 
   @spec finish_cleanup(t(), flow(), Error.t() | nil) :: t()
@@ -1140,14 +1214,18 @@ defmodule Sipper.BindingFlow do
         do: state,
         else: %{state | possible: MapSet.put(state.possible, flow.id)}
 
-    state = retire_edge(state, flow, :failed, error)
-    if last, do: emit(state, {:lost, error})
-    settle_edges(state)
+    if MapSet.member?(state.possible, flow.id) do
+      cleanup_edge(state, flow, :failed, error)
+    else
+      state = retire_edge(state, flow, :failed, error)
+      if last, do: emit(state, {:lost, error})
+      settle_edges(state)
+    end
   end
 
   defp mark_failed(%{outbound: policy} = state, %{state: :new} = flow, error)
        when policy != nil do
-    if MapSet.member?(state.possible, flow.id) and flow.failures > 0 do
+    if MapSet.member?(state.possible, flow.id) and flow.recovered? do
       cleanup_edge(state, flow, :failed, error)
     else
       flow = %{flow | state: :failed, failures: flow.failures + 1, failure: error}
