@@ -472,9 +472,15 @@ defmodule Sipper.CallFlow do
 
   @spec private_command(t(), {:command, Call.t(), command()}, GenServer.from()) :: t()
   defp private_command(state, command, from) do
-    {:reply, result, state} = execute_command(command, from, state)
-    GenServer.reply(from, result)
-    state
+    case execute_command(command, from, state) do
+      {:reply, result, next} ->
+        GenServer.reply(from, result)
+        next
+
+      {:stop, :normal, result, _} ->
+        GenServer.reply(from, result)
+        exit(:normal)
+    end
   end
 
   @spec private_timeout(t(), reference()) :: t()
@@ -582,6 +588,16 @@ defmodule Sipper.CallFlow do
     {authorized?, reason} = authorize_command(action, caller, current, call, state)
 
     if authorized? do
+      dispatch_command(action, caller, state)
+    else
+      {:reply, {:error, Error.new(reason, command_stage(action))}, state}
+    end
+  end
+
+  @spec dispatch_command(command(), pid(), t()) ::
+          {:reply, result(), t()} | {:stop, :normal, result(), t()}
+  defp dispatch_command(action, caller, state) do
+    if Process.alive?(state.endpoint) do
       Process.put(:sipper_command_caller, caller)
 
       try do
@@ -589,14 +605,21 @@ defmodule Sipper.CallFlow do
       catch
         :exit, reason ->
           if Process.alive?(state.endpoint), do: exit(reason)
-          {:stop, :normal, stopped} = stop_without_endpoint(state)
-          {:stop, :normal, {:error, Error.new(:ua_down, command_stage(action))}, stopped}
+          lost_command(state, action, :submitted)
       after
         Process.delete(:sipper_command_caller)
       end
     else
-      {:reply, {:error, Error.new(reason, command_stage(action))}, state}
+      lost_command(state, action, :lookup)
     end
+  end
+
+  @spec lost_command(t(), command(), :lookup | :submitted) ::
+          {:stop, :normal, {:error, Error.t()}, t()}
+  defp lost_command(state, action, phase) do
+    {:stop, :normal, stopped} = stop_without_endpoint(state)
+    error = Error.new(Sipper.Account.admission_loss(phase), command_stage(action))
+    {:stop, :normal, {:error, error}, stopped}
   end
 
   @spec authorize_command(command(), pid(), Call.t() | nil, Call.t(), t()) ::

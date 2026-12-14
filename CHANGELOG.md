@@ -19,6 +19,8 @@
 
 ### Fixed
 
+- Report uncertain delivery when the account disappears after dispatching
+  a PRACK, re-INVITE or UPDATE answer.
 - Preserve supervised owner correlation on uncertain assignment and return
   typed command errors after the child exits.
 - Stop new outbound candidates on owner loss, cancel on provisional responses

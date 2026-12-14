@@ -14,11 +14,11 @@ defmodule Sipper.Laws.AttemptTest do
       """
     )
 
-    law(withdrawal_fences(live),
-      requires: live in [true, false],
-      ensures: Attempt.permission(:withdrawn, true, live) == :deny,
+    law(withdrawal_fences(live, before_deadline),
+      requires: live in [true, false] and before_deadline in [true, false],
+      ensures: Attempt.permission(:withdrawn, live, before_deadline) == :deny,
       proof: ~LEAN"""
-      simp [«withdrawal_fences:ensures/1», Elixir.Sipper.Attempt.«permission/3»]
+      simp [«withdrawal_fences:ensures/2», Elixir.Sipper.Attempt.«permission/3»]
       """
     )
 
@@ -30,12 +30,12 @@ defmodule Sipper.Laws.AttemptTest do
       """
     )
 
-    law(expiry_fences(state),
-      requires: state in [:queued, :withdrawn],
-      ensures: Attempt.permission(state, true, false) == :deny,
+    law(expiry_fences(state, live),
+      requires: state in [:queued, :withdrawn] and live in [true, false],
+      ensures: Attempt.permission(state, live, false) == :deny,
       proof: ~LEAN"""
-      simp [«expiry_fences:requires/1», Lynx.Term.true] at requires
-      simp [«expiry_fences:ensures/1», Elixir.Sipper.Attempt.«permission/3»]
+      simp [«expiry_fences:requires/2», Lynx.Term.true] at requires
+      simp [«expiry_fences:ensures/2», Elixir.Sipper.Attempt.«permission/3»]
       split <;> simp_all
       """
     )

@@ -330,63 +330,83 @@ defmodule Sipper.Protocol.AttemptTest do
     assert {:ok, {:error, %Error{kind: :invalid_option}}} = Task.yield(t, 1400)
   end
 
-  test "a real pending answer consumed by the worker remains unknown after account loss", c do
-    parent = self()
+  for {mode, method} <- [{:ack, "ACK"}, {:prack, "PRACK"}] do
+    @tag mode: mode, method: method
+    test "lost #{method} reply remains unknown after the peer receives the answer", c do
+      mode = c.mode
+      method = c.method
+      parent = self()
 
-    responder =
-      spawn(fn ->
-        receive do
-          {:sipper_call, call, {:offer, _, key, :ack, _, _}} ->
-            send(parent, :offer_received)
+      responder =
+        spawn(fn ->
+          receive do
+            {:sipper_call, call, {:offer, _, key, ^mode, _, _}} ->
+              send(parent, :offer_received)
 
-            receive do
-              :go -> send(parent, {:answer_result, Sipper.answer(call, key, "answer")})
-            end
-        end
+              receive do
+                :go -> send(parent, {:answer_result, Sipper.answer(call, key, "answer")})
+              end
+          end
 
-        Process.sleep(1000)
+          Process.sleep(:infinity)
+        end)
+
+      fallback = spawn(fn -> Process.sleep(:infinity) end)
+
+      on_exit(fn ->
+        Process.exit(responder, :kill)
+        Process.exit(fallback, :kill)
       end)
 
-    fallback = spawn(fn -> Process.sleep(3000) end)
-    attempt = Sipper.prepare_call(c.ua)
+      attempt = Sipper.prepare_call(c.ua)
 
-    {:ok, _call} =
-      Sipper.submit_call(
-        attempt,
-        c.uri,
-        [offer: :delayed, responder: responder, fallback: fallback],
-        1000
-      )
+      {:ok, _call} =
+        Sipper.submit_call(
+          attempt,
+          c.uri,
+          [offer: :delayed, reliable: :supported, responder: responder, fallback: fallback],
+          1000
+        )
 
-    {:ok, {@ip, port, raw}} = :gen_udp.recv(c.s, 0, 1000)
-    req = Message.parse!(raw)
+      {:ok, {@ip, port, raw}} = :gen_udp.recv(c.s, 0, 1000)
+      req = Message.parse!(raw)
 
-    final =
-      req
-      |> Message.response(200, "OK", [{"Contact", "<#{c.uri}>"}])
-      |> Message.put("To", Message.get(req, "To") <> ";tag=one")
-      |> Message.set_body("offer", "application/sdp")
+      {status, extra} =
+        case mode do
+          :ack -> {200, []}
+          :prack -> {183, [{"Require", "100rel"}, {"RSeq", "15"}]}
+        end
 
-    :ok = :gen_udp.send(c.s, @ip, port, Message.encode(final))
-    assert_receive :offer_received, 500
-    Process.unlink(c.ua)
-    :ok = :sys.suspend(c.ep)
-    send(responder, :go)
+      final =
+        req
+        |> Message.response(status, Message.reason_phrase(status), [
+          {"Contact", "<#{c.uri}>"} | extra
+        ])
+        |> Message.put("To", Message.get(req, "To") <> ";tag=one")
+        |> Message.set_body("offer", "application/sdp")
 
-    :sys.replace_state(c.ep, fn state ->
-      receive do
-        {:"$gen_call", from, {:ack, _, _, _, _} = command} ->
-          {:reply, {:ok, _}, next} = Sipper.Endpoint.handle_call(command, from, state)
-          next
-      after
-        1000 -> raise "no ack command"
-      end
-    end)
+      :ok = :gen_udp.send(c.s, @ip, port, Message.encode(final))
+      assert_receive :offer_received, 500
+      Process.unlink(c.ua)
+      :ok = :sys.suspend(c.ep)
+      send(responder, :go)
 
-    assert {:ok, {@ip, ^port, "ACK " <> _}} = :gen_udp.recv(c.s, 0, 500)
-    Process.exit(c.ua, :kill)
-    assert_receive {:answer_result, result}, 500
-    assert {:error, %Error{kind: :admission_unknown, stage: :negotiate}} = result
+      :sys.replace_state(c.ep, fn state ->
+        receive do
+          {:"$gen_call", from, command} when elem(command, 0) in [:ack, :request_message] ->
+            {:reply, {:ok, _}, next} = Sipper.Endpoint.handle_call(command, from, state)
+            next
+        after
+          1000 -> raise "missing answer command"
+        end
+      end)
+
+      assert {:ok, {@ip, ^port, answer}} = :gen_udp.recv(c.s, 0, 500)
+      assert %{method: ^method, body: "answer"} = Message.parse!(answer)
+      Process.exit(c.ua, :kill)
+      assert_receive {:answer_result, result}, 500
+      assert {:error, %Error{kind: :admission_unknown, stage: :negotiate}} = result
+    end
   end
 
   test "a 180 after withdrawal triggers CANCEL with account stalled", c do
