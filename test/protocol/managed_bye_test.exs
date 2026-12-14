@@ -1318,6 +1318,22 @@ defmodule Sipper.Protocol.ManagedByeTest do
     assert_receive {:DOWN, ^monitor, :process, _, :normal}, 1000
   end
 
+  @tag timers: [reliable: :supported, session_timer: []], timer_size: true
+  test "PRACK reservation counts timer at the UDP byte boundary", %{peer: c} do
+    a = early_offer(c, "a")
+    assert {:ok, :answered} = reply(c, c.r, a, :binary.copy("a", 500))
+    assert {:ok, {@ip, _, raw}} = :gen_udp.recv(c.s, 0, 500)
+    respond(c, Message.parse!(raw), 200)
+    b = early_offer(c, "b")
+    exact = :binary.copy("b", 1300 - byte_size(raw) + 500)
+    assert {:error, %{kind: :limit, stage: :prack}} = reply(c, c.f, b, {:decline, exact <> "x"})
+    assert {:ok, :reserved} = reply(c, c.f, b, {:decline, exact})
+    :ok = Sipper.hangup(c.call)
+    assert {:ok, {@ip, _, packet}} = :gen_udp.recv(c.s, 0, 500)
+    assert byte_size(packet) == 1300
+    assert %{method: "PRACK", body: ^exact} = Message.parse!(packet)
+  end
+
   @tag timers: [reliable: :supported]
   test "oversized PRACK does not consume the exchange", %{peer: c} do
     x = early_offer(c, "a")

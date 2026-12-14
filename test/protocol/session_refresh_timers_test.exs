@@ -1064,7 +1064,19 @@ defmodule Sipper.Protocol.SessionRefreshTimersTest do
     assert {%{method: "UPDATE"}, _} = packet(ctx)
   end
 
-  for reason <- [:unavailable, 405, 501, :rejected, :missing, :retry, :crossed, :preview_missing] do
+  for reason <- [
+        :unavailable,
+        405,
+        501,
+        :rejected,
+        :missing,
+        :retry,
+        :crossed,
+        :preview_missing,
+        :cross180,
+        :cross481,
+        :cross_invalid
+      ] do
     @tag fallback: reason
     test "automatic re-INVITE uses only the approved pair for #{reason}", ctx do
       body = {"application/sdp;profile=opaque", <<0, 255, 1, 13, 10>>}
@@ -1109,7 +1121,7 @@ defmodule Sipper.Protocol.SessionRefreshTimersTest do
           req
         end
 
-      if ctx.fallback == :crossed do
+      if ctx.fallback in [:crossed, :cross180, :cross481, :cross_invalid] do
         wire(
           ctx,
           src,
@@ -1121,6 +1133,10 @@ defmodule Sipper.Protocol.SessionRefreshTimersTest do
 
         assert {%{status: 200}, _} = packet(ctx)
         assert_receive {:sipper_call, ^call, {:session, :remote, 180, _}}, 500
+      end
+
+      if ctx.fallback == :cross180 do
+        wire(ctx, src, Message.response(req, 180, "Ringing"))
       end
 
       if ctx.fallback == :preview_missing do
@@ -1142,14 +1158,31 @@ defmodule Sipper.Protocol.SessionRefreshTimersTest do
         ])
 
       case ctx.fallback do
-        :rejected -> wire(ctx, src, Message.response(req, 405, "Unavailable"))
-        kind when kind in [:missing, :preview_missing] -> wire(ctx, src, final)
-        _ -> wire(ctx, src, Message.set_body(final, "new", "application/sdp"))
+        :cross481 ->
+          wire(ctx, src, Message.response(req, 481, "Gone"))
+
+        :cross_invalid ->
+          wire(
+            ctx,
+            src,
+            final
+            |> Message.put_first("Session-Expires", "240;refresher=uas")
+            |> Message.set_body("new", "application/sdp")
+          )
+
+        :rejected ->
+          wire(ctx, src, Message.response(req, 405, "Unavailable"))
+
+        kind when kind in [:missing, :preview_missing] ->
+          wire(ctx, src, final)
+
+        _ ->
+          wire(ctx, src, Message.set_body(final, "new", "application/sdp"))
       end
 
       assert {%{method: "ACK"}, _} = packet(ctx)
 
-      if ctx.fallback in [:missing, :rejected, :preview_missing] do
+      if ctx.fallback in [:missing, :rejected, :preview_missing, :cross481, :cross_invalid] do
         assert {%{method: "BYE"} = bye, _} = packet(ctx)
         refute_receive {:sipper_call, ^call, {:ended, _, _}}, 60
         wire(ctx, src, Message.response(bye, 200, "OK"))

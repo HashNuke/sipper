@@ -694,7 +694,9 @@ defmodule Sipper.CallFlow do
 
   @spec reserve_answer(t(), answer_entry(), {binary(), binary()}) :: {:reply, result(), t()}
   defp reserve_answer(state, %{prack: n} = answer, prepared) do
-    request = prack_request(answer.prack_dialog, n, prepared)
+    request =
+      prack_request(answer.prack_dialog, n, prepared)
+      |> Sipper.SessionTimer.advertise(state.session_timer)
 
     fits =
       not Map.has_key?(answer, :fallback) and Endpoint.prack_fits?(answer.prack_endpoint, request)
@@ -2154,11 +2156,12 @@ defmodule Sipper.CallFlow do
 
   @spec handle_transaction(reference(), map(), term(), t()) :: {:noreply, t()}
   defp handle_transaction(ref, %{refresh: generation} = pending, event, state) do
-    current =
-      state.phase == :confirmed and state.session != nil and
-        state.session.generation == generation
-
-    {:noreply, refresh_event(state, ref, pending, event, current)}
+    # A superseded grant cannot authorize a retry. The in-flight INVITE
+    # still owns its provisional answers, final response and failure cleanup.
+    current = state.session != nil and state.session.generation == generation
+    outstanding = pending.kind == :reinvite and not match?({:response, %{status: 422}}, event)
+    active = state.phase == :confirmed and (current or outstanding)
+    {:noreply, refresh_event(state, ref, pending, event, active)}
   end
 
   defp handle_transaction(ref, %{kind: kind} = pending, {:response, %{status: status}}, state)
