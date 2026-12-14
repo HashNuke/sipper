@@ -1063,6 +1063,22 @@ defmodule Sipper.Account do
 
   @impl true
   @spec handle_info(term(), t()) :: {:noreply, t()} | {:stop, :normal, t()}
+  # Serialize eligibility with Retry-After updates from other operations.
+  def handle_info({:call_routes, ref, flow, token, routes}, state) do
+    case state.calls[ref] do
+      %{flow: ^flow, ending_delivered?: false} when state.closing == false ->
+        send(flow, {:resolved_call, token, available_routes(routes, state)})
+
+      %{flow: ^flow} ->
+        send(flow, {:resolved_call, token, {:stopped, :closing}})
+
+      _ ->
+        :ok
+    end
+
+    {:noreply, state}
+  end
+
   def handle_info({:start_probe, correlation}, state) do
     case find_pending(state, correlation) do
       {:ok, key, pending} ->
@@ -1954,26 +1970,38 @@ defmodule Sipper.Account do
       service = discovery_service(uri, proxy)
       config = Map.take(state, [:resolver, :supported])
       ip = state.bind.ip
-      endpoints = state.endpoints
 
       lookup = fn deadline ->
-        reachable_routes(discovery_candidates(service, config, deadline), ip, endpoints)
+        reachable_routes(discovery_candidates(service, config, deadline), ip)
       end
 
       {:ok, [], lookup}
     end
   end
 
-  @spec reachable_routes({:ok, [map()]} | {:error, Error.t()}, :inet.ip_address(), %{
-          transport() => pid()
-        }) ::
+  @spec available_routes(nonempty_list(map()), t()) ::
           {:ok, pid(), nonempty_list(map())} | {:error, Error.t()}
-  defp reachable_routes({:error, _} = error, _, _), do: error
+  defp available_routes(routes, state) do
+    now = System.monotonic_time(:millisecond)
 
-  defp reachable_routes({:ok, routes}, ip, endpoints) do
+    case Retry.filter(routes, state.suppressed, now) do
+      [] ->
+        delay = Retry.wait_seconds(routes, state.suppressed, now)
+        {:error, Error.new(:no_route, :route, retry_after: delay)}
+
+      [first | _] = eligible ->
+        {:ok, Map.fetch!(state.endpoints, first.transport), eligible}
+    end
+  end
+
+  @spec reachable_routes({:ok, [map()]} | {:error, Error.t()}, :inet.ip_address()) ::
+          {:ok, nonempty_list(map())} | {:error, Error.t()}
+  defp reachable_routes({:error, _} = error, _), do: error
+
+  defp reachable_routes({:ok, routes}, ip) do
     case Enum.filter(routes, &bind_allows?(ip, &1.address)) do
       [] -> {:error, Error.new(:unreachable_bind, :route)}
-      [first | _] = reachable -> {:ok, Map.fetch!(endpoints, first.transport), reachable}
+      reachable -> {:ok, reachable}
     end
   end
 

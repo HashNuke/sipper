@@ -939,6 +939,55 @@ defmodule Sipper.Protocol.TLSTransportIntegrationTest do
     {ua, listener}
   end
 
+  @tag :invite_dial
+  test "a refused TLS dial advances the INVITE to the next verified SRV address", ctx do
+    {:ok, closed} = :gen_tcp.listen(0, [:binary, ip: {127, 0, 0, 1}])
+    {:ok, port} = :inet.port(closed)
+    parent = self()
+
+    peer =
+      TLSPeer.start(
+        fn request ->
+          send(parent, {:backup, request})
+
+          if request.method == "INVITE" do
+            Message.response(request, 486, "Busy")
+            |> Message.put_first("To", Message.get(request, "To") <> ";tag=busy")
+          end
+        end,
+        ctx.cert,
+        ctx.key
+      )
+
+    on_exit(fn -> TLSPeer.stop(peer) end)
+    :gen_tcp.close(closed)
+
+    resolver =
+      sips_resolver(%{
+        {"_sips._tcp.voice.example.test", :srv} => [
+          srv(0, port, "first.test"),
+          srv(1, peer.port, "second.test")
+        ],
+        {"first.test", :a} => [a_record()],
+        {"second.test", :a} => [a_record()]
+      })
+
+    {:ok, ua} =
+      Account.start_link(
+        [account: discovery_tls_account(ctx.ca), advertised: {"ua.example.test", 5091}],
+        resolver
+      )
+
+    target = "sips:601@voice.example.test"
+    {:ok, call} = Sipper.call(ua, target, offer: "local", setup_timeout: 2000)
+    assert_receive {:backup, %{method: "INVITE", request_uri: ^target, body: "local"} = inv}, 1500
+    assert_receive {:backup, %{method: "ACK"} = ack}, 500
+    assert Message.top_via_branch(inv) == Message.top_via_branch(ack)
+    assert_receive {:sipper_call, ^call, {:ended, _, :final_acked}}, 500
+    assert TLSPeer.sni(peer) == "voice.example.test"
+    :ok = Sipper.close(ua)
+  end
+
   test "a refused TLS target fails over to the next secure destination", %{
     cert: cert,
     key: key,

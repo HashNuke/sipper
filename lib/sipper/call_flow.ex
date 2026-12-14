@@ -20,7 +20,7 @@ defmodule Sipper.CallFlow do
 
   @answer_timeout 5_000
 
-  @type lookup :: (integer() -> {:ok, pid(), nonempty_list(map())} | {:error, Error.t()})
+  @type lookup :: (integer() -> {:ok, nonempty_list(map())} | {:error, Error.t()})
   @type phase :: :calling | :answering | :confirmed | :ending | :ended
   @typep invite_ack :: {:ok, Dialog.t()} | :error | {:deferred, integer()}
   @typep ack_result :: :ok | {:error, Error.t()}
@@ -282,6 +282,19 @@ defmodule Sipper.CallFlow do
     result = await_route(state, worker, monitor)
     Process.demonitor(monitor, [:flush])
     Process.exit(worker, :kill)
+
+    case result do
+      {:ok, routes} -> select_route(state, routes, deadline)
+      other -> dispatch_route(state, other, deadline)
+    end
+  end
+
+  @spec select_route(t(), nonempty_list(map()), integer()) ::
+          {:ok, t()} | {:error, Error.t()} | {:stopped | :uncertain, CallCancellation.cause()}
+  defp select_route(state, routes, deadline) do
+    token = make_ref()
+    send(state.account, {:call_routes, state.call.ref, self(), token, routes})
+    result = await_route(state, token, nil)
     dispatch_route(state, result, deadline)
   end
 
@@ -289,7 +302,9 @@ defmodule Sipper.CallFlow do
            {:ok, pid(), nonempty_list(map())}
            | {:error, Error.t()}
            | {:stopped, CallCancellation.cause()}
-  @spec await_route(t(), pid(), reference()) :: route_result()
+  @spec await_route(t(), pid(), reference()) ::
+          {:ok, nonempty_list(map())} | {:error, Error.t()} | {:stopped, CallCancellation.cause()}
+  @spec await_route(t(), reference(), nil) :: route_result()
   defp await_route(state, worker, monitor) do
     stop = state.stop_ref
     endpoint = state.monitors.endpoint
@@ -311,7 +326,7 @@ defmodule Sipper.CallFlow do
       {:call_deadline, :setup} ->
         {:stopped, :setup_timeout}
 
-      {:DOWN, ^monitor, :process, _, _} ->
+      {:DOWN, ^monitor, :process, _, _} when is_reference(monitor) ->
         {:error, Error.new(:dns_unavailable, :route)}
 
       {:DOWN, ref, :process, _, _} when ref in [endpoint, account] ->
@@ -1081,8 +1096,24 @@ defmodule Sipper.CallFlow do
         headers: reliable_headers(state) ++ timer_headers(state)
       ] ++ extra
 
-    invite_result(state, submit_invite(state, request_opts), deadline)
+    result = submit_invite(state, request_opts)
+
+    if advance_dial?(result, match?([_, _ | _], state.candidates)) do
+      case select_route(state, tl(state.candidates), deadline) do
+        {:error, %Error{kind: :no_route}} -> invite_result(state, result, deadline)
+        next -> next
+      end
+    else
+      invite_result(state, result, deadline)
+    end
   end
+
+  # RFC 3263 §4.3. Only a definite failure before the write gate
+  # qualifies here. TLS policy and handshake failures are terminal.
+  @doc false
+  @spec advance_dial?(submission(), boolean()) :: boolean()
+  def advance_dial?({:error, {:dial, :closed}}, true), do: true
+  def advance_dial?(_, _), do: false
 
   @typep submission ::
            {:ok, reference()}
@@ -1260,7 +1291,7 @@ defmodule Sipper.CallFlow do
         {:error, {kind, :dial}}
 
       {:sipper, ^ref, {:transport_error, reason}} ->
-        {:error, reason}
+        {:error, {:dial, reason}}
 
       {:stop_call, ^stop, cause} ->
         {:stopped, cause}

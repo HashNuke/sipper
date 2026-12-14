@@ -25,6 +25,48 @@ defmodule Sipper.Protocol.ManagedTCPSubmissionTest do
     }
   end
 
+  @tag :invite_dial
+  test "a refused TCP dial consumes one destination before sending to the next", ctx do
+    {ip, port} = ctx.destination
+    {:ok, closed} = :gen_tcp.listen(0, [:binary, ip: ip])
+    {:ok, first} = :inet.port(closed)
+    :gen_tcp.close(closed)
+
+    resolver = fn
+      "_sip._tcp.voice.example.test", :srv ->
+        {:ok,
+         [
+           %{type: :srv, priority: 0, weight: 0, port: first, target: "first.test", ttl: 30},
+           %{type: :srv, priority: 1, weight: 0, port: port, target: "second.test", ttl: 30}
+         ]}
+
+      _, :a ->
+        {:ok, [%{type: :a, address: ip, ttl: 30}]}
+
+      _, _ ->
+        {:error, :nodata}
+    end
+
+    account = [aor: "sip:600@voice.example.test", routing: :rfc3263, transport: :tcp]
+    {:ok, ua} = Account.start_link([account: account], resolver)
+    target = "sip:601@voice.example.test;transport=tcp"
+    {:ok, call} = Sipper.call(ua, target, offer: "local", setup_timeout: 2000)
+    assert {:ok, peer} = :gen_tcp.accept(ctx.listener, 1000)
+    assert {:ok, raw} = :gen_tcp.recv(peer, 0, 1000)
+    invite = Message.parse!(raw)
+    assert invite.request_uri == target
+    assert invite.body == "local"
+
+    response =
+      Message.response(invite, 486, "Busy")
+      |> Message.put_first("To", Message.get(invite, "To") <> ";tag=busy")
+
+    :ok = :gen_tcp.send(peer, Message.encode(response))
+    assert {:ok, "ACK " <> _} = :gen_tcp.recv(peer, 0, 1000)
+    assert_receive {:sipper_call, ^call, {:ended, _, :final_acked}}, 1000
+    :ok = Sipper.close(ua)
+  end
+
   test "a short account drain releases a backpressured managed stream", ctx do
     {:ok, call} = Sipper.call(ctx.ua, ctx.target, offer: "local")
     {:ok, peer} = :gen_tcp.accept(ctx.listener, 1000)
