@@ -731,7 +731,8 @@ defmodule Sipper.Protocol.ManagedAccountTest do
         :refused_backup,
         :lost_responder,
         :claimed_write,
-        :stalled_prack
+        :stalled_prack,
+        :prack_first
       ] do
     @tag :retry_review
     @tag scenario: scenario
@@ -811,7 +812,7 @@ defmodule Sipper.Protocol.ManagedAccountTest do
           send(fallback, :release)
           assert_receive {:decline, {:ok, :reserved}}, 500
 
-        scenario when scenario in [:claimed_write, :stalled_prack] ->
+        scenario when scenario in [:claimed_write, :stalled_prack, :prack_first] ->
           :sys.replace_state(ua, &put_in(&1.endpoints.tcp, owner))
 
         _ ->
@@ -826,26 +827,48 @@ defmodule Sipper.Protocol.ManagedAccountTest do
       assert_receive {:primary_request, %{method: "ACK"}}, 500
 
       case ctx.scenario do
-        scenario when scenario in [:claimed_write, :stalled_prack] ->
+        scenario when scenario in [:claimed_write, :stalled_prack, :prack_first] ->
           assert_receive {:"$gen_cast", {:prepare_invite, dial, _, _, flow}}, 500
           send(flow, {:sipper, dial, :stream_ready})
-          assert_receive {:"$gen_cast", {:queue_invite, gate, _, _, ^flow}}, 500
+          assert_receive {:"$gen_cast", {:queue_invite, gate, _, opts, ^flow}}, 500
           {:ok, write_listener} = :gen_tcp.listen(0, [:binary, active: false, ip: first.ip])
           {:ok, write_port} = :inet.port(write_listener)
           {:ok, socket} = :gen_tcp.connect(first.ip, write_port, [:binary, active: false])
           {:ok, remote} = :gen_tcp.accept(write_listener, 500)
-          send(flow, {:writing_invite, gate, socket, socket})
+          send(opts[:write_guard] || flow, {:writing_invite, gate, socket, socket})
           :ok = :atomics.compare_exchange(gate, 1, 0, 1)
           :sys.replace_state(ua, &put_in(&1.endpoints.tcp, tcp))
-          :ok = Sipper.hangup(call)
-          assert_receive {:sipper_call, ^call, {:ending, :local}}, 500
 
-          if scenario == :stalled_prack do
+          unless scenario == :prack_first do
+            :ok = Sipper.hangup(call)
+            assert_receive {:sipper_call, ^call, {:ending, :local}}, 500
+          end
+
+          if scenario in [:stalled_prack, :prack_first] do
             udp = :sys.get_state(ua).endpoint
             :sys.suspend(udp)
 
             try do
               send(fallback, :release)
+
+              if scenario == :prack_first do
+                assert Enum.any?(1..50, fn _ ->
+                         Process.sleep(5)
+                         {:messages, messages} = Process.info(udp, :messages)
+
+                         Enum.any?(
+                           messages,
+                           &match?(
+                             {:"$gen_call", _, {:request_message, %{method: "PRACK"}, _, _}},
+                             &1
+                           )
+                         )
+                       end)
+
+                :ok = Sipper.hangup(call)
+                assert_receive {:sipper_call, ^call, {:ending, :local}}, 500
+              end
+
               assert {:error, :closed} = :gen_tcp.recv(remote, 0, 800)
             after
               :sys.resume(udp)
@@ -881,7 +904,7 @@ defmodule Sipper.Protocol.ManagedAccountTest do
       assert_receive {:sipper_call, ^call, {:ended, cause, cleanup}}, 1000
 
       case ctx.scenario do
-        scenario when scenario in [:claimed_write, :stalled_prack] ->
+        scenario when scenario in [:claimed_write, :stalled_prack, :prack_first] ->
           assert {:local, {:unconfirmed, _}} = {cause, cleanup}
 
         :lost_responder ->

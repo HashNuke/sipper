@@ -153,9 +153,11 @@ defmodule Sipper.Endpoint do
     Process.alive?(flow) and :atomics.compare_exchange(gate, 1, 0, 1) == :ok
   end
 
-  defp claim_write(gate, %{pid: flow, connection: connection}, state) do
+  defp claim_write(gate, %{pid: flow, connection: connection} = record, state) do
     tcp = :ets.lookup_element(state.stream_registry, connection, 2)
-    send(flow, {:writing_invite, gate, connection, tcp})
+    notification = {:writing_invite, gate, connection, tcp}
+    send(flow, notification)
+    if guard = record[:write_guard], do: send(guard, notification)
     Process.alive?(flow) and :atomics.compare_exchange(gate, 1, 0, 1) == :ok
   end
 
@@ -1930,7 +1932,7 @@ defmodule Sipper.Endpoint do
     if commit_allowed?(System.monotonic_time(:millisecond), opts[:commit_before]) and
          Sipper.Call.may_send?(opts[:accept_ref], :accept) and
          current_acceptance?(state, opts[:accepting_invite]) and
-         claim_write(opts[:write_gate], record, state) do
+         claim_write(opts[:write_gate], Map.put(record, :write_guard, opts[:write_guard]), state) do
       case write_request(state, record, message, socket) do
         {:error, _} when message.method == "PRACK" and record.notify_request? ->
           {:error, :prack_write}

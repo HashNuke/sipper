@@ -1305,13 +1305,75 @@ defmodule Sipper.CallFlow do
     case await_setup(state, :dial, ref, nil) do
       {state, :ready} ->
         ready = Keyword.merge(opts, stream_ready: true, accept_ref: state.stop_ref)
-        gate = Endpoint.queue_invite(state.endpoint, state.uri, ready)
-        await_setup(state, :submit, gate, nil)
+        submit_stream(state, ready)
 
       result ->
         Endpoint.abort_async(state.endpoint, ref)
         result
     end
+  end
+
+  # A fallback can already be blocked in its own endpoint when the
+  # administrator or owner stops the call. Watch the attempt independently.
+  @spec submit_stream(t(), keyword()) :: {t(), submission()}
+  defp submit_stream(state, opts) do
+    guard =
+      if map_size(state.answers) > 0 do
+        flow = self()
+        endpoint = state.endpoint
+        stop = state.stop_ref
+        cutoff = invite_write_deadline(state)
+        spawn(fn -> monitor_submission(flow, endpoint, stop, cutoff) end)
+      end
+
+    ready = Keyword.put(opts, :write_guard, guard)
+    gate = Endpoint.queue_invite(state.endpoint, state.uri, ready)
+    result = await_setup(state, :submit, gate, nil)
+    if guard, do: send(guard, :done)
+    result
+  end
+
+  @spec monitor_submission(pid(), pid(), reference(), integer() | nil) :: :ok
+  defp monitor_submission(flow, endpoint, stop, cutoff) do
+    monitor = Process.monitor(flow)
+
+    receive do
+      {:writing_invite, gate, socket, tcp} ->
+        wait_for_stop({endpoint, gate, socket, tcp}, stop, cutoff)
+
+      {:DOWN, ^monitor, :process, _, _} ->
+        :ok
+
+      :done ->
+        :ok
+    end
+  end
+
+  @typep claimed_write ::
+           {pid(), reference(), :ssl.sslsocket() | :gen_tcp.socket(), :gen_tcp.socket()}
+  @spec wait_for_stop(claimed_write(), reference(), integer() | nil) :: :ok
+  defp wait_for_stop(write, stop, cutoff) do
+    receive do
+      :done -> :ok
+      {:DOWN, _, :process, _, _} -> retire_claim(write)
+    after
+      10 ->
+        if Call.may_send?(stop, :accept) and
+             Endpoint.commit_allowed?(System.monotonic_time(:millisecond), cutoff) do
+          wait_for_stop(write, stop, cutoff)
+        else
+          Process.sleep(500)
+          retire_claim(write)
+        end
+    end
+  end
+
+  @spec retire_claim(claimed_write()) :: :ok
+  defp retire_claim({endpoint, gate, socket, tcp}) do
+    if :atomics.compare_exchange(gate, 1, 1, 4) == :ok,
+      do: Endpoint.retire_stream(endpoint, socket, tcp)
+
+    :ok
   end
 
   @spec withdraw(t(), reference(), CallCancellation.cause()) :: {t(), submission()}
@@ -1337,8 +1399,7 @@ defmodule Sipper.CallFlow do
           receive do
           after
             max(0, deadline - System.monotonic_time(:millisecond)) ->
-              if :atomics.compare_exchange(gate, 1, 1, 4) == :ok,
-                do: Endpoint.retire_stream(endpoint, socket, tcp)
+              retire_claim({endpoint, gate, socket, tcp})
           end
         end)
 
@@ -3596,6 +3657,10 @@ defmodule Sipper.CallFlow do
       if state.dialog,
         do: cleanup,
         else: attempt_cleanup(state.discovery.previous_cleanup, cleanup)
+
+    if state.discovery.previous_cleanup != nil and match?({:unconfirmed, _}, cleanup) do
+      report_private_failure(state, elem(cleanup, 1))
+    end
 
     state = emit(state, {:ended, cause, cleanup_result(state.ending.ack_result, cleanup)})
     state = %{state | phase: :ended, answers: Map.new(private)}
