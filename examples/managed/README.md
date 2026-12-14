@@ -1,7 +1,7 @@
 # A supervised call owner
 
-This small Mix project depends on the checkout by path. Run its independent
-UDP peer from the repository root with the following commands.
+This small Mix project depends on the checkout by path. Run its scripted
+loopback UDP peer from the repository root with the following commands.
 
 ```sh
 cd examples/managed
@@ -26,7 +26,7 @@ offer come from the application.
   {TrunkExample.Owner, {account, self(), {:outbound, target, offer}}})
 ```
 
-The owner reports `{:trunk, ref, :prepared}` before submitting. Use
+The owner reports `{:trunk, ref, {:prepared, owner}}` before submitting. Use
 `Sipper.call(account, target, offer: offer)` when the ordinary one-second
 admission wait is sufficient. The example uses an attempt because it
 needs correlation before the reply and a one-second limit through
@@ -62,23 +62,32 @@ receive do
     case DynamicSupervisor.start_child(supervisor,
            {TrunkExample.Owner, {account, self(), {:incoming, invitation, meta}}}) do
       {:ok, child} ->
-        case Sipper.assign(invitation, child) do
-          :ok -> {:ok, child}
-          {:error, error} -> {:error, error}
-        end
+        TrunkExample.Owner.assign(owners, invitation, child)
 
       {:error, _} ->
-        Sipper.decline(invitation, :busy)
+        {Sipper.decline(invitation, :busy), owners}
     end
+
+  {:sipper_invitation, invitation, {:ended, reason, cleanup}} ->
+    remaining = TrunkExample.Owner.retire(owners, invitation)
+    {{:settled, reason, cleanup}, remaining}
 end
 ```
 
-Keep the returned owner PID by `meta.attempt`. After assignment the owner
-reports `{:reserve, {type, bytes}}`. Reserve application resources before
-calling `TrunkExample.Owner.accept(owner, answer)`. The owner retains the
-invitation. Only the matching ACK produces `:connected`. A timeout on
-assignment or acceptance can leave delivery uncertain. Do not retry
-automatically. An unassigned child exits at the decision deadline.
+Initialize `owners` to `%{}` and carry the second element of each result
+into the next receive. Assignment records the PID by `meta.attempt`.
+Keep it even on `:admission_unknown`. The dispatcher handles terminal
+events until assignment. A definite rejection retires the child silently.
+A delayed account relay can deliver assignment after the local deadline,
+so the child waits for ordered events or account loss.
+
+When the owner reports `{:trunk, ref, {:reserve, {type, bytes}}}`, reserve
+application resources before calling
+`TrunkExample.Owner.accept(Map.fetch!(owners, ref), answer)`. Only the
+matching ACK produces `:connected`. Remove the entry on settlement.
+The administrator should also monitor the account before listening and
+settle any unassigned attempts as unconfirmed on account loss. A command
+to a retired PID returns `:stale_handle`. Never replay an uncertain command.
 
 ## Cleanup
 

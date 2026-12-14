@@ -19,6 +19,8 @@
 
 ### Fixed
 
+- Preserve supervised owner correlation on uncertain assignment and return
+  typed command errors after the child exits.
 - Stop new outbound candidates on owner loss, cancel on provisional responses
   during account stalls and report lost answer replies as uncertain.
 - Reject unsupported account names before bounded call admission.

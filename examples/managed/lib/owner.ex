@@ -9,6 +9,24 @@ defmodule TrunkExample.Owner do
   @type mode ::
           {:outbound, binary(), binary()} | {:incoming, Invitation.t(), Invitation.admission()}
   @type args :: {pid(), pid(), mode()}
+  @type owners :: %{reference() => pid()}
+  @typep reason ::
+           Invitation.reason()
+           | Sipper.CallCancellation.cause()
+           | :session_expired
+           | :account_lost
+           | :withdrawn
+  @type outcome :: reason() | :timeout
+  @type cleanup :: Sipper.CallFlow.cleanup() | Invitation.outcome()
+  @type report ::
+          {:prepared, pid()}
+          | :uncertain
+          | {:reserve, description()}
+          | {:description, binary(), :preview | :final, description()}
+          | :connected
+          | {:connected, binary(), description() | nil}
+          | {:release, outcome()}
+          | {:settled, outcome(), cleanup()}
   @typep description :: {binary(), binary()}
   @typep state :: %{
            app: pid(),
@@ -26,11 +44,47 @@ defmodule TrunkExample.Owner do
   @spec start_link(args()) :: GenServer.on_start()
   def start_link(args), do: GenServer.start_link(__MODULE__, args)
 
+  @doc "Keep the pending child until assignment or a dispatcher terminal event."
+  @spec assign(owners(), Invitation.t(), pid()) :: {Invitation.result(), owners()}
+  def assign(owners, invitation, child) do
+    pending = Map.put(owners, Sipper.correlation(invitation), child)
+
+    case Sipper.assign(invitation, child) do
+      :ok ->
+        {:ok, pending}
+
+      {:error, %Error{kind: :admission_unknown}} = error ->
+        {error, pending}
+
+      {:error, _} = error ->
+        GenServer.cast(child, :unassigned)
+        {error, owners}
+    end
+  end
+
+  @doc "Retire a pending child when the dispatcher receives the terminal event."
+  @spec retire(owners(), Invitation.t()) :: owners()
+  def retire(owners, invitation) do
+    {child, remaining} = Map.pop(owners, Sipper.correlation(invitation))
+    if child, do: GenServer.cast(child, :unassigned)
+    remaining
+  end
+
   @spec hangup(pid()) :: :ok | {:error, Error.t()} | :withdrawn
-  def hangup(owner), do: GenServer.call(owner, :hangup)
+  def hangup(owner), do: command(owner, :hangup, :bye)
 
   @spec accept(pid(), binary()) :: Invitation.result()
-  def accept(owner, answer), do: GenServer.call(owner, {:accept, answer})
+  def accept(owner, answer), do: command(owner, {:accept, answer}, :invite)
+
+  # Allow the account's five-second command wait to finish first.
+  @spec command(pid(), :hangup | {:accept, binary()}, :bye | :invite) ::
+          Invitation.result() | :withdrawn
+  defp command(owner, action, stage) do
+    GenServer.call(owner, action, 7000)
+  catch
+    :exit, {:noproc, _} -> {:error, Error.new(:stale_handle, stage)}
+    :exit, _ -> {:error, Error.new(:admission_unknown, stage)}
+  end
 
   @impl true
   @spec init(args()) :: {:ok, state(), {:continue, mode()}}
@@ -60,115 +114,121 @@ defmodule TrunkExample.Owner do
 
   @impl true
   @spec handle_continue(mode(), state()) :: result()
-  def handle_continue({:incoming, _, meta}, s) do
-    Process.send_after(self(), :assignment_deadline, meta.deadline, abs: true)
-    {:noreply, s}
-  end
+  def handle_continue({:incoming, _, _}, state), do: {:noreply, state}
 
-  def handle_continue({:outbound, target, offer}, s) do
-    report(s, :prepared)
+  def handle_continue({:outbound, target, offer}, state) do
+    report(state, {:prepared, self()})
 
-    case Sipper.submit_call(s.handle, target, [offer: offer], 1000) do
+    case Sipper.submit_call(state.handle, target, [offer: offer], 1000) do
       {:ok, call} ->
-        {:noreply, %{s | handle: call}}
+        {:noreply, %{state | handle: call}}
 
       {:error, %Error{kind: :admission_unknown}} ->
-        report(s, :uncertain)
-        {:noreply, s}
+        report(state, :uncertain)
+        {:noreply, state}
 
       {:error, %Error{kind: :withdrawn}} ->
-        settle(s, :withdrawn, :no_request)
+        settle(state, :withdrawn, :no_request)
 
       {:error, %Error{kind: :ua_down}} ->
-        settle(s, :account_lost, :no_request)
+        settle(state, :account_lost, :no_request)
 
       {:error, error} ->
-        settle(s, {:failed, error}, :no_request)
+        settle(state, {:failed, error}, :no_request)
     end
   end
 
   @impl true
   @spec handle_call(:hangup | {:accept, binary()}, GenServer.from(), state()) ::
           {:reply, :ok | :withdrawn | {:error, Error.t()}, state()}
-  def handle_call(_, {caller, _}, %{app: app} = s) when caller != app,
-    do: {:reply, {:error, Error.new(:not_owner, :admit)}, s}
+  def handle_call(_, {caller, _}, %{app: app} = state) when caller != app,
+    do: {:reply, {:error, Error.new(:not_owner, :admit)}, state}
 
-  def handle_call({:accept, body}, _, %{handle: %Invitation{} = i} = s),
-    do: {:reply, Sipper.accept(i, body), s}
+  def handle_call({:accept, body}, _, %{handle: %Invitation{} = i} = state),
+    do: {:reply, Sipper.accept(i, body), state}
 
-  def handle_call({:accept, _}, _, s),
-    do: {:reply, {:error, Error.new(:invalid_option, :invite)}, s}
+  def handle_call({:accept, _}, _, state),
+    do: {:reply, {:error, Error.new(:invalid_option, :invite)}, state}
 
-  def handle_call(:hangup, _, %{handle: %Attempt{} = a} = s), do: {:reply, Sipper.withdraw(a), s}
-  def handle_call(:hangup, _, s), do: {:reply, Sipper.hangup(s.handle), s}
+  def handle_call(:hangup, _, %{handle: %Attempt{} = a} = state),
+    do: {:reply, Sipper.withdraw(a), state}
+
+  def handle_call(:hangup, _, state), do: {:reply, Sipper.hangup(state.handle), state}
+
+  @impl true
+  @spec handle_cast(:unassigned, state()) :: result()
+  def handle_cast(:unassigned, %{incoming: nil} = state), do: {:noreply, state}
+  def handle_cast(:unassigned, state), do: {:stop, :normal, state}
 
   @impl true
   @spec handle_info(term(), state()) :: result()
-  def handle_info({:DOWN, m, :process, _, _}, %{account_monitor: m} = s),
-    do: settle(s, :account_lost, :unconfirmed)
+  def handle_info({:DOWN, m, :process, _, _}, %{account_monitor: m, incoming: meta} = state)
+      when is_map(meta),
+      do: {:stop, :normal, state}
 
-  def handle_info({:DOWN, m, :process, _, _}, %{app_monitor: m} = s), do: {:stop, :normal, s}
+  def handle_info({:DOWN, m, :process, _, _}, %{account_monitor: m} = state),
+    do: settle(state, :account_lost, :unconfirmed)
 
-  def handle_info({:sipper_call, call, event}, %{handle: %Attempt{}} = s) do
-    if Sipper.correlation(call) == s.ref,
-      do: event(%{s | handle: call}, event),
-      else: {:noreply, s}
+  def handle_info({:DOWN, m, :process, _, _}, %{app_monitor: m} = state),
+    do: {:stop, :normal, state}
+
+  def handle_info({:sipper_call, call, event}, %{handle: %Attempt{}} = state) do
+    if Sipper.correlation(call) == state.ref,
+      do: event(%{state | handle: call}, event),
+      else: {:noreply, state}
   end
 
-  def handle_info({:sipper_call, call, event}, %{handle: call} = s), do: event(s, event)
+  def handle_info({:sipper_call, call, event}, %{handle: call} = state), do: event(state, event)
 
-  def handle_info({:sipper_invitation, i, :assigned}, %{handle: i, incoming: meta} = s)
+  def handle_info({:sipper_invitation, i, :assigned}, %{handle: i, incoming: meta} = state)
       when is_map(meta) do
-    report(s, {:reserve, meta.offer})
-    {:noreply, %{s | incoming: nil}}
+    report(state, {:reserve, meta.offer})
+    {:noreply, %{state | incoming: nil}}
   end
 
-  def handle_info({:sipper_invitation, i, event}, %{handle: i} = s), do: event(s, event)
+  def handle_info({:sipper_invitation, i, event}, %{handle: i} = state), do: event(state, event)
 
-  def handle_info(:assignment_deadline, %{incoming: meta} = s) when is_map(meta),
-    do: settle(s, :timeout, :unconfirmed)
-
-  def handle_info(_, s), do: {:noreply, s}
+  def handle_info(_, state), do: {:noreply, state}
 
   @spec event(state(), term()) :: result()
-  defp event(s, {:ending, reason}), do: {:noreply, release(s, reason)}
-  defp event(s, {:ended, reason, cleanup}), do: settle(s, reason, cleanup)
-  defp event(%{released: true} = s, _), do: {:noreply, s}
+  defp event(state, {:ending, reason}), do: {:noreply, release(state, reason)}
+  defp event(state, {:ended, reason, cleanup}), do: settle(state, reason, cleanup)
+  defp event(%{released: true} = state, _), do: {:noreply, state}
 
-  defp event(s, {:answer, leg, _, stage, description}) do
-    report(s, {:description, leg, stage, description})
-    {:noreply, put_in(s.previews[leg], description)}
+  defp event(state, {:answer, leg, _, stage, description}) do
+    report(state, {:description, leg, stage, description})
+    {:noreply, put_in(state.previews[leg], description)}
   end
 
   # A final may confirm the provisional answer without sending its bytes again.
-  defp event(s, {:connected, leg}) do
-    report(s, {:connected, leg, s.previews[leg]})
-    {:noreply, %{s | connected: true, previews: %{}}}
+  defp event(state, {:connected, leg}) do
+    report(state, {:connected, leg, state.previews[leg]})
+    {:noreply, %{state | connected: true, previews: %{}}}
   end
 
-  defp event(s, :connected) do
-    report(s, :connected)
-    {:noreply, %{s | connected: true}}
+  defp event(state, :connected) do
+    report(state, :connected)
+    {:noreply, %{state | connected: true}}
   end
 
-  defp event(s, _), do: {:noreply, s}
+  defp event(state, _), do: {:noreply, state}
 
-  @spec release(state(), term()) :: state()
-  defp release(%{released: true} = s, _), do: s
+  @spec release(state(), reason()) :: state()
+  defp release(%{released: true} = state, _), do: state
 
-  defp release(s, reason) do
-    report(s, {:release, outcome(reason, s.connected)})
-    %{s | released: true, previews: %{}}
+  defp release(state, reason) do
+    report(state, {:release, outcome(reason, state.connected)})
+    %{state | released: true, previews: %{}}
   end
 
-  @spec settle(state(), term(), term()) :: {:stop, :normal, state()}
-  defp settle(s, reason, cleanup) do
-    s = release(s, reason)
-    report(s, {:settled, outcome(reason, s.connected), cleanup})
-    {:stop, :normal, s}
+  @spec settle(state(), reason(), cleanup()) :: {:stop, :normal, state()}
+  defp settle(state, reason, cleanup) do
+    state = release(state, reason)
+    report(state, {:settled, outcome(reason, state.connected), cleanup})
+    {:stop, :normal, state}
   end
 
-  @spec outcome(term(), boolean()) :: term()
+  @spec outcome(reason(), boolean()) :: outcome()
   defp outcome({:failed, %Error{status: 486}}, _), do: :busy
   defp outcome({:failed, %Error{status: 603}}, _), do: :declined
   defp outcome({:failed, %Error{status: 408}}, _), do: :timeout
@@ -180,9 +240,9 @@ defmodule TrunkExample.Owner do
   defp outcome(:local, false), do: :cancelled
   defp outcome(reason, _), do: reason
 
-  @spec report(state(), term()) :: :ok
-  defp report(s, event) do
-    send(s.app, {:trunk, s.ref, event})
+  @spec report(state(), report()) :: :ok
+  defp report(state, event) do
+    send(state.app, {:trunk, state.ref, event})
     :ok
   end
 end

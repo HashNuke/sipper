@@ -53,8 +53,9 @@ is unverified. This profile excludes proxies and public carrier traffic.
 | SIP Outbound | Register through approved edges with automatic renewal. UDP uses STUN and streams use CRLF keepalives. Recover failed flows independently and reuse live flows and compatible Service-Route entries for new requests. |
 | Blind transfer | Pin one peer for verified TLS or loopback lab UDP. Enable `transfer: true` on the call. Outgoing `Sipper.refer(call, target)` requires a confirmed dialog, a matching live Outbound GRUU, the remote GRUU and peer `tdialog` support. REFER acceptance and target outcome arrive separately. A configured `refer_owner` can accept or decline a matched referral. Attended transfer remains disabled. |
 
-Asterisk exercises authenticated calls, registration and refresh. SIPp
-covers dialog changes, forks and cancellation races. Independent DNS, UDP,
+Asterisk originates incoming calls and exercises authenticated outbound
+calls, registration and refresh. SIPp checks the outbound caller identity,
+dialog changes, forks and cancellation races. Independent DNS, UDP,
 TCP and TLS peers exercise routing, flow recovery and transfer. These
 checks cover the client profiles above. Carrier interoperability depends
 on the provider's configuration.

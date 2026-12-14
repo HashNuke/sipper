@@ -21,9 +21,9 @@ defmodule TrunkExample.OwnerTest do
                      500
     end
 
-    reply(c, client, invite, 200, "b", "b")
+    reply(c, client, invite, 200, "a", "a")
     assert {^client, %{method: "ACK"}} = packet(c)
-    assert_receive {:trunk, ^ref, {:connected, "b", {"application/sdp", "b"}}}, 500
+    assert_receive {:trunk, ^ref, {:connected, "a", {"application/sdp", "a"}}}, 500
     Owner.hangup(owner)
     assert_receive {:trunk, ^ref, {:release, :local}}, 500
     assert {^client, %{method: "BYE"} = bye} = packet(c)
@@ -57,30 +57,13 @@ defmodule TrunkExample.OwnerTest do
 
   test "rejection requires no subsequent call events", c do
     start_supervised!({Owner, {c.ua, self(), {:outbound, c.uri, ""}}})
-    assert_receive {:trunk, ref, :prepared}, 500
+    assert_receive {:trunk, ref, {:prepared, _}}, 500
     assert_receive {:trunk, ^ref, {:settled, {:failed, _}, :no_request}}, 500
     assert {:error, :timeout} = :gen_udp.recv(c.s, 0, 100)
   end
 
   test "assign an incoming owner, reserve before answer, release on remote BYE", c do
-    {:ok, target} = Sipper.listen(c.ua, self(), {@ip, c.port})
-
-    request =
-      Message.request("INVITE", "sip:600@127.0.0.1:#{target}")
-      |> Message.add("Via", "SIP/2.0/UDP 127.0.0.1:#{c.port};branch=z9hG4bKstart;rport")
-      |> Message.add("From", "<#{c.uri}>;tag=a")
-      |> Message.add("To", "<sip:600@127.0.0.1>")
-      |> Message.add("CSeq", "1 INVITE")
-      |> Message.add("Call-ID", "inbound-test")
-      |> Message.add("Max-Forwards", "70")
-      |> Message.add("Contact", "<#{c.uri}>")
-      |> Message.set_body("offer", "application/sdp")
-
-    :ok = :gen_udp.send(c.s, @ip, target, Message.encode(request))
-    assert {_, %{status: 100}} = packet(c)
-    assert_receive {:sipper_incoming, i, meta}, 500
-    ref = Sipper.correlation(i)
-    owner = start_supervised!({Owner, {c.ua, self(), {:incoming, i, meta}}})
+    {target, request, i, ref, owner} = incoming(c, 3000)
     :ok = Sipper.assign(i, owner)
     assert_receive {:trunk, ^ref, {:reserve, {"application/sdp", "offer"}}}, 500
     Owner.accept(owner, "answer")
@@ -122,7 +105,7 @@ defmodule TrunkExample.OwnerTest do
 
     try do
       start_supervised!({Owner, {c.ua, self(), {:outbound, c.uri, "offer"}}})
-      assert_receive {:trunk, ref, :prepared}, 500
+      assert_receive {:trunk, ref, {:prepared, _}}, 500
       assert_receive {:trunk, ^ref, {:settled, :withdrawn, :no_request}}, 1800
     after
       :sys.resume(c.ua)
@@ -131,10 +114,130 @@ defmodule TrunkExample.OwnerTest do
     assert {:error, :timeout} = :gen_udp.recv(c.s, 0, 100)
   end
 
+  test "a command after the owner has stopped leaves the administrator alive", c do
+    {owner, ref, client, invite} = originate(c)
+    down = Process.monitor(owner)
+    reply(c, client, invite, 486, "a", nil)
+    assert_receive {:trunk, ^ref, {:settled, :busy, _}}, 500
+    assert_receive {:DOWN, ^down, :process, ^owner, :normal}, 500
+    assert {:error, %Sipper.Error{kind: :stale_handle}} = Owner.hangup(owner)
+    assert {:error, %Sipper.Error{kind: :stale_handle}} = Owner.accept(owner, "late")
+  end
+
+  @tag timeout: 12_000
+  test "a stalled account makes hangup uncertain without exiting the administrator", c do
+    {owner, ref, client, invite} = originate(c)
+    reply(c, client, invite, 180, "a", nil)
+    :sys.suspend(c.ua)
+
+    try do
+      assert {:error, %Sipper.Error{kind: :admission_unknown}} = Owner.hangup(owner)
+    after
+      :sys.resume(c.ua)
+    end
+
+    assert_receive {:trunk, ^ref, {:release, :cancelled}}, 500
+    assert {^client, %{method: "CANCEL"} = cancel} = packet(c)
+    reply(c, client, cancel, 200, "a", nil)
+    reply(c, client, invite, 487, "a", nil)
+    assert {^client, %{method: "ACK"}} = packet(c)
+    assert_receive {:trunk, ^ref, {:settled, :cancelled, :cancelled}}, 500
+  end
+
+  test "dispatcher retains settlement on cancellation before assignment", c do
+    {target, request, invitation, ref, owner} = incoming(c, 500)
+    down = Process.monitor(owner)
+    cancel(c, target, request)
+    assert_receive {:sipper_invitation, ^invitation, {:ended, :cancelled, :final_sent}}, 500
+
+    assert {{:error, %Sipper.Error{kind: :stale_handle}}, %{}} =
+             Owner.assign(%{}, invitation, owner)
+
+    assert_receive {:DOWN, ^down, :process, ^owner, :normal}, 800
+    refute_received {:trunk, ^ref, _}
+  end
+
+  test "ordered assignment and cancellation can arrive after decision expiry", c do
+    {target, request, invitation, ref, owner} = incoming(c, 400)
+    :sys.suspend(c.ua)
+
+    try do
+      assert :ok = Sipper.assign(invitation, owner)
+      cancel(c, target, request)
+      refute_receive {:trunk, ^ref, _}, 550
+    after
+      :sys.resume(c.ua)
+    end
+
+    assert_receive {:trunk, ^ref, {:reserve, _}}, 500
+    assert_receive {:trunk, ^ref, {:settled, :cancelled, :final_sent}}, 500
+  end
+
+  test "dispatcher can retire an uncertain unassigned child silently", c do
+    {_, _, invitation, ref, owner} = incoming(c, 500)
+    monitor = Process.monitor(owner)
+    assert_receive {:sipper_invitation, ^invitation, {:ended, :expired, :final_sent}}, 1000
+    assert %{} == Owner.retire(%{ref => owner}, invitation)
+    assert_receive {:DOWN, ^monitor, :process, ^owner, :normal}, 500
+    refute_received {:trunk, ^ref, _}
+  end
+
+  test "uncertain assignment retains the child for a late reserve", c do
+    {_, _, invitation, ref, owner} = incoming(c, 4000)
+    endpoint = :sys.get_state(c.ua).endpoint
+    :sys.suspend(endpoint)
+
+    try do
+      assert {{:error, %Sipper.Error{kind: :admission_unknown}}, %{^ref => ^owner}} =
+               Owner.assign(%{}, invitation, owner)
+    after
+      :sys.resume(endpoint)
+    end
+
+    assert_receive {:trunk, ^ref, {:reserve, _}}, 500
+    assert :ok = Owner.accept(owner, "answer")
+    assert {_, %{status: 200, body: "answer"}} = packet(c)
+  end
+
+  @spec cancel(map(), :inet.port_number(), Message.t()) :: :ok
+  defp cancel(c, target, request) do
+    cancel =
+      %{request | method: "CANCEL"} |> Message.put("CSeq", "1 CANCEL") |> Message.set_body("")
+
+    :ok = :gen_udp.send(c.s, @ip, target, Message.encode(cancel))
+    assert {_, %{status: 200}} = packet(c)
+    assert {_, %{status: 487}} = packet(c)
+    :ok
+  end
+
+  @spec incoming(map(), pos_integer()) ::
+          {:inet.port_number(), Message.t(), Sipper.Invitation.t(), reference(), pid()}
+  defp incoming(c, timeout) do
+    {:ok, target} = Sipper.listen(c.ua, self(), {@ip, c.port}, decision_timeout: timeout)
+
+    request =
+      Message.request("INVITE", "sip:600@127.0.0.1:#{target}")
+      |> Message.add("Via", "SIP/2.0/UDP 127.0.0.1:#{c.port};branch=z9hG4bKstart;rport")
+      |> Message.add("From", "<#{c.uri}>;tag=a")
+      |> Message.add("To", "<sip:600@127.0.0.1>")
+      |> Message.add("CSeq", "1 INVITE")
+      |> Message.add("Call-ID", "inbound-test")
+      |> Message.add("Max-Forwards", "70")
+      |> Message.add("Contact", "<#{c.uri}>")
+      |> Message.set_body("offer", "application/sdp")
+
+    :ok = :gen_udp.send(c.s, @ip, target, Message.encode(request))
+    assert {_, %{status: 100}} = packet(c)
+    assert_receive {:sipper_incoming, i, meta}, 500
+    ref = Sipper.correlation(i)
+    owner = start_supervised!({Owner, {c.ua, self(), {:incoming, i, meta}}})
+    {target, request, i, ref, owner}
+  end
+
   @spec originate(map()) :: {pid(), reference(), :inet.port_number(), Message.t()}
   defp originate(c) do
     owner = start_supervised!({Owner, {c.ua, self(), {:outbound, c.uri, "offer"}}})
-    assert_receive {:trunk, ref, :prepared}, 1000
+    assert_receive {:trunk, ref, {:prepared, ^owner}}, 1000
     {client, invite} = packet(c)
     assert invite.method == "INVITE"
     {owner, ref, client, invite}
