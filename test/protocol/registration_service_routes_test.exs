@@ -381,4 +381,62 @@ defmodule Sipper.Protocol.RegistrationServiceRoutesTest do
     {^port, _} = receive_request(ctx, "ACK")
     assert_receive {:sipper_call, ^call, {:ended, _, _}}, 500
   end
+
+  for routes <- [[], ["<sip:initial.example.test;lr>"], ["<sip:replacement.example.test;lr>"]] do
+    @tag queued_renewal: true, routes: routes
+    test "an unsent OPTIONS observes the latest grant #{inspect(routes)}", ctx do
+      port = grant(ctx, ["<sip:initial.example.test;lr>"])
+      renew(ctx)
+      {^port, req} = receive_request(ctx, "REGISTER")
+      b = ctx.b
+      [f] = :sys.get_state(b.flow).flows
+
+      headers =
+        [{"Contact", Message.get(req, "Contact")}, {"Expires", "120"}, {"Require", "outbound"}] ++
+          Enum.map(ctx.routes, &{"Service-Route", &1})
+
+      :sys.suspend(b.flow)
+
+      probe =
+        try do
+          :ok =
+            :gen_udp.send(
+              ctx.s,
+              @ip,
+              port,
+              Message.encode(Message.response(req, 200, "OK", headers))
+            )
+
+          await_response(b.flow, 100)
+          :sys.suspend(f.endpoint)
+
+          assert {:ok, probe} = Sipper.options(ctx.ua, ctx.target)
+          :sys.resume(b.flow)
+          assert_receive {:sipper_registration, ^b, {:refreshed, _}}, 500
+          probe
+        after
+          :sys.resume(b.flow)
+          :sys.resume(f.endpoint)
+        end
+
+      {^port, options} = receive_request(ctx, "OPTIONS")
+      assert Message.get_all(options, "Route") == ctx.routes
+      :ok = :gen_udp.send(ctx.s, @ip, port, Message.encode(Message.response(options, 200, "OK")))
+      assert_receive {:sipper_options, ^probe, {:ok, 200}}, 500
+    end
+  end
+
+  @spec await_response(pid(), non_neg_integer()) :: :ok
+  defp await_response(_, 0), do: flunk("renewal not delivered")
+
+  defp await_response(flow, n) do
+    {:messages, messages} = Process.info(flow, :messages)
+
+    if Enum.any?(messages, &match?({:sipper, _, {:response, _}}, &1)) do
+      :ok
+    else
+      Process.sleep(2)
+      await_response(flow, n - 1)
+    end
+  end
 end

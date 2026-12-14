@@ -798,9 +798,13 @@ defmodule Sipper.Endpoint do
   end
 
   @spec check_flow_before_dial(binary(), Sipper.RegistrationRoute.t() | nil) ::
-          :ok | {:error, :flow_lost}
-  defp check_flow_before_dial("OPTIONS", %{physical_guard: guard}) do
-    if :atomics.get(guard, 1) == 0, do: :ok, else: {:error, :flow_lost}
+          :ok | {:error, :flow_lost | :transport}
+  defp check_flow_before_dial("OPTIONS", %{stop: stop} = route) do
+    cond do
+      :atomics.get(stop, 1) != 0 -> {:error, :transport}
+      Sipper.RegistrationRoute.live?(route) -> :ok
+      true -> {:error, :flow_lost}
+    end
   end
 
   defp check_flow_before_dial(_, _), do: :ok
@@ -2434,6 +2438,9 @@ defmodule Sipper.Endpoint do
       {:error, :options_deadline} ->
         {{:error, :options_deadline}, state}
 
+      {:error, :flow_lost} ->
+        {{:error, :flow_lost}, state}
+
       {:error, _reason} ->
         {tx, effects} = Transaction.transport_error(tx, :send_failed)
         {{:ok, ref}, apply_client_effects(state, key, %{record | tx: tx}, effects)}
@@ -2875,7 +2882,7 @@ defmodule Sipper.Endpoint do
   # Timer A belongs to the INVITE transaction. Its pinned socket outlives
   # the registration lease, even if a replacement REGISTER has succeeded.
   @spec check_association(t(), map(), port() | :ssl.sslsocket() | nil, :new | :retransmit) ::
-          :ok | {:error, :transport}
+          :ok | {:error, :transport | :flow_lost}
   defp check_association(
          %{transport: :udp} = state,
          %{managed_invite?: true} = record,
@@ -2888,12 +2895,17 @@ defmodule Sipper.Endpoint do
   end
 
   defp check_association(state, record, socket, kind) do
-    Sipper.RegistrationRoute.writable(
-      record[:registered_route],
-      kind,
+    route = record[:registered_route]
+
+    same_socket =
       record.original_socket == state.socket and
-        record[:registered_route][:socket] == (socket || state.conns[record[:conn_key]])
-    )
+        route[:socket] == (socket || state.conns[record[:conn_key]])
+
+    if kind == :new and is_reference(record.probe_ref) and same_socket do
+      check_flow_before_dial("OPTIONS", route)
+    else
+      Sipper.RegistrationRoute.writable(route, kind, same_socket)
+    end
   end
 
   @spec write_request(
