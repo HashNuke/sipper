@@ -129,13 +129,27 @@ defmodule Sipper.Endpoint do
   @doc false
   @spec ack_fits?(GenServer.server(), reference(), Message.t(), keyword()) :: boolean()
   def ack_fits?(endpoint, ref, response, opts) do
-    GenServer.call(endpoint, {:ack_fits, ref, response, opts})
+    GenServer.call(endpoint, {:ack_fits, ref, response, opts}, 32_000)
+  catch
+    :exit, _ -> false
   end
 
   @spec ack(GenServer.server(), reference(), Sipper.Message.t(), keyword()) ::
           {:ok, map()} | {:error, atom() | {:transport_error, term()}}
   def ack(endpoint, invite_ref, response, opts) do
     GenServer.call(endpoint, {:ack, invite_ref, response, opts, self()}, 5_000)
+  end
+
+  # Keep the caller alive through the maximum 31.5 s decision window.
+  # Bound automatic cleanup too, so a timed-out request cannot commit later.
+  @doc false
+  @spec managed_ack(GenServer.server(), reference(), Message.t(), keyword()) ::
+          {:ok, map()} | {:error, atom() | {:transport_error, term()}}
+  def managed_ack(endpoint, invite_ref, response, opts) do
+    opts = Keyword.put_new(opts, :commit_before, System.monotonic_time(:millisecond) + 31_500)
+    GenServer.call(endpoint, {:ack, invite_ref, response, opts, self()}, 32_000)
+  catch
+    :exit, _ -> {:error, :endpoint_unavailable}
   end
 
   @spec bye(GenServer.server(), Sipper.Dialog.t(), keyword()) ::
@@ -2016,10 +2030,18 @@ defmodule Sipper.Endpoint do
   # transaction user can still owe answers for 2xx already delivered.
   @spec ack_context(t(), reference(), pid()) :: {:ok, map()} | :error
   defp ack_context(state, ref, caller) do
-    case state.owed_answers[ref] do
-      %{pid: ^caller} = entry -> {:ok, entry}
-      nil -> Map.fetch(state.by_ref, ref)
-      _ -> :error
+    case state.owed_answers[ref] || state.by_ref[ref] do
+      %{managed_dialog?: true, pid: ^caller} = record ->
+        if Process.alive?(caller), do: {:ok, record}, else: :error
+
+      %{managed_dialog?: true} ->
+        :error
+
+      nil ->
+        :error
+
+      record ->
+        {:ok, record}
     end
   end
 

@@ -12,14 +12,14 @@ defmodule Sipper.CallFlow do
   @type phase :: :calling | :answering | :confirmed | :ending | :ended
   @typep invite_ack :: {:ok, Dialog.t()} | :error | {:deferred, integer()}
   @typep ack_result :: :ok | {:error, Error.t()}
-  @typep bye_cause :: CallCancellation.cause() | :media_failed | :closing | {:failed, Error.t()}
-  @typep cleanup ::
-           :no_request
-           | :final_acked
-           | :remote_bye
-           | :cancelled
-           | {:bye, :confirmed | :gone, :unchallenged | :retried}
-           | {:failed | :unconfirmed, Error.t()}
+  @typep bye_cause :: CallCancellation.cause() | :media_failed | {:failed, Error.t()}
+  @type cleanup ::
+          :no_request
+          | :final_acked
+          | :remote_bye
+          | :cancelled
+          | {:bye, :confirmed | :gone, :unchallenged | :retried}
+          | {:failed | :unconfirmed, Error.t()}
   @typep invite_window :: :open | :closed
   @type reliable :: :disabled | :supported | :required
   @type session_role :: :local | :remote
@@ -71,7 +71,6 @@ defmodule Sipper.CallFlow do
           account: pid() | nil,
           monitors: %{account: reference() | nil, responder: reference() | nil},
           ending: %{ack_result: ack_result()} | nil,
-          seen_provisional?: boolean(),
           answers: %{reference() => answer_entry()},
           invite_window: invite_window(),
           cancel_timer: reference() | nil,
@@ -111,7 +110,6 @@ defmodule Sipper.CallFlow do
             account: nil,
             monitors: %{account: nil, responder: nil},
             ending: nil,
-            seen_provisional?: false,
             answers: %{},
             invite_window: :closed,
             cancel_timer: nil,
@@ -144,7 +142,7 @@ defmodule Sipper.CallFlow do
   def command(account, %Call{account: pinned, flow: flow} = call, action)
       when (is_pid(account) or is_atom(account)) and is_pid(pinned) and is_pid(flow) do
     if GenServer.whereis(account) == pinned and Process.alive?(pinned) and Process.alive?(flow) do
-      timeout = if action == :hangup, do: 65_000, else: 5_000
+      timeout = if action == :hangup or match?({:answer, _, _}, action), do: 65_000, else: 5_000
       GenServer.call(flow, {:command, call, action}, timeout)
     else
       {:error, Error.new(:stale_handle, command_stage(action))}
@@ -414,7 +412,7 @@ defmodule Sipper.CallFlow do
     deadline =
       if answer.mode == :candidate, do: answer.deadline - state.opts[:t1], else: answer.deadline
 
-    case Endpoint.ack(state.endpoint, state.invite_ref, answer.response,
+    case Endpoint.managed_ack(state.endpoint, state.invite_ref, answer.response,
            commit_before: deadline,
            body: bytes,
            content_type: content_type
@@ -1017,7 +1015,6 @@ defmodule Sipper.CallFlow do
 
   @spec handle_provisional(reference(), map(), Message.t(), t()) :: t()
   defp handle_provisional(ref, pending, response, state) do
-    state = %{state | seen_provisional?: true}
     leg = Message.to_tag(response)
     state = emit(state, {:progress, leg, response.status})
 
@@ -1151,8 +1148,7 @@ defmodule Sipper.CallFlow do
           %{
             state
             | phase: :answering,
-              answers: Map.put(state.answers, exchange, entry),
-              seen_provisional?: true
+              answers: Map.put(state.answers, exchange, entry)
           }
         end
     end
@@ -1167,12 +1163,7 @@ defmodule Sipper.CallFlow do
   defp notify_answerer(_pid, _call, _event), do: :ok
 
   @spec handle_invite_success(reference(), Message.t(), invite_ack(), t()) :: t()
-  defp handle_invite_success(
-         ref,
-         response,
-         {:deferred, received} = receipt,
-         %{offer: :delayed} = state
-       ) do
+  defp handle_invite_success(ref, response, receipt, state) do
     now = System.monotonic_time(:millisecond)
 
     case state.deadlines.limit do
@@ -1190,11 +1181,15 @@ defmodule Sipper.CallFlow do
         )
 
       _ ->
-        deferred_offer(ref, response, received, state)
+        eligible_success(ref, response, receipt, state)
     end
   end
 
-  defp handle_invite_success(ref, response, ack, state) do
+  @spec eligible_success(reference(), Message.t(), invite_ack(), t()) :: t()
+  defp eligible_success(ref, response, {:deferred, received}, state),
+    do: deferred_offer(ref, response, received, state)
+
+  defp eligible_success(ref, response, ack, state) do
     case ack do
       {:ok, dialog} ->
         leg = Message.to_tag(response)
@@ -1538,7 +1533,9 @@ defmodule Sipper.CallFlow do
 
   @spec automatic_decline(t(), answer_entry(), {binary(), binary()} | nil) :: t()
   defp automatic_decline(state, answer, body) do
-    case Endpoint.ack(state.endpoint, state.invite_ref, answer.response, decline_options(body)) do
+    opts = decline_options(body)
+
+    case Endpoint.managed_ack(state.endpoint, state.invite_ref, answer.response, opts) do
       {:ok, %{dialog: dialog}} ->
         {:reply, _, state} = finish_answer(state, answer, body, true, dialog)
         state
@@ -2074,8 +2071,7 @@ defmodule Sipper.CallFlow do
     :exit, _reason -> finish(state, :closing, {:unconfirmed, Error.new(:ua_down, :bye)})
   end
 
-  defp close_flow(%{seen_provisional?: false} = state),
-    do: finish(state, :closing, :cancelled)
+  defp close_flow(%{phase: :answering} = state), do: abandon_answers(state, :closing)
 
   defp close_flow(state), do: begin_cancel(state, :closing)
 

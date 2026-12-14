@@ -6,7 +6,7 @@ defmodule Sipper.Protocol.ManagedRetirementTest do
   @ip {127, 0, 0, 1}
   @type peer :: {:gen_udp.socket(), :inet.port_number(), :inet.port_number()}
 
-  setup do
+  setup ctx do
     {:ok, socket} = :gen_udp.open(0, [:binary, active: false, ip: @ip])
     {:ok, port} = :inet.port(socket)
 
@@ -16,7 +16,9 @@ defmodule Sipper.Protocol.ManagedRetirementTest do
         account: [aor: "sip:600@127.0.0.1", next_hop: {@ip, port}]
       )
 
-    {:ok, call} = Sipper.call(ua, "sip:600@127.0.0.1", offer: "local-offer")
+    {:ok, call} =
+      Sipper.call(ua, "sip:600@127.0.0.1", [offer: "local-offer"] ++ (ctx[:timers] || []))
+
     {:ok, {@ip, source, raw}} = :gen_udp.recv(socket, 0, 1_000)
     invite = Message.parse!(raw, framing: :datagram)
     assert invite.method == "INVITE"
@@ -137,6 +139,105 @@ defmodule Sipper.Protocol.ManagedRetirementTest do
     refute_receive {:DOWN, ^monitor, :process, _, _}, 50
     end_winner(ctx)
     assert_receive {:DOWN, ^monitor, :process, _, :normal}, 500
+  end
+
+  @tag timers: [ring_timeout: 150]
+  test "a local offer cannot connect after ringing expired behind a suspended flow", ctx do
+    :sys.suspend(ctx.call.flow)
+
+    try do
+      progress =
+        Message.response(ctx.invite, 180, "Ringing")
+        |> Message.put_first("To", Message.get(ctx.invite, "To") <> ";tag=a")
+
+      send_packet(ctx.peer, progress)
+      Process.sleep(280)
+      send_packet(ctx.peer, success(ctx.peer, ctx.invite, "a"))
+      expect_packet(ctx.peer, "ACK", "a")
+    after
+      :sys.resume(ctx.call.flow)
+    end
+
+    accept_bye(ctx.peer, "a")
+    assert_receive {:sipper_call, _, {:ended, :ring_timeout, {:bye, :confirmed, _}}}, 500
+    refute_received {:sipper_call, _, {:connected, _}}
+  end
+
+  test "drain releases an unresponsive endpoint within the administrative budget", ctx do
+    ep = :sys.get_state(ctx.ua).endpoint
+    watch = Process.monitor(ep)
+    :ok = :sys.suspend(ep)
+    ref = ctx.call.ref
+
+    try do
+      start = System.monotonic_time(:millisecond)
+      result = Sipper.close(ctx.ua, 120)
+      assert System.monotonic_time(:millisecond) - start < 600
+      assert {:error, %{kind: :drain_incomplete, incomplete: [^ref]}} = result
+      assert_receive {:DOWN, ^watch, _, _, _}, 300
+    after
+      if Process.alive?(ep), do: :sys.resume(ep)
+    end
+  end
+
+  test "drain latches cancellation until the first provisional", ctx do
+    peer =
+      Task.async(fn ->
+        assert_quiet(ctx.peer)
+        send_packet(ctx.peer, Message.response(ctx.invite, 100, "Trying"))
+        {cancel, _} = expect_packet(ctx.peer, "CANCEL", nil)
+        assert Message.top_via_branch(cancel) == Message.top_via_branch(ctx.invite)
+        send_packet(ctx.peer, Message.response(cancel, 200, "OK"))
+        assert_quiet(ctx.peer)
+
+        final =
+          Message.response(ctx.invite, 487, "Request Terminated")
+          |> Message.put_first("To", Message.get(ctx.invite, "To") <> ";tag=a")
+
+        send_packet(ctx.peer, final)
+        expect_packet(ctx.peer, "ACK", "a")
+      end)
+
+    assert :ok = Sipper.close(ctx.ua, 1200)
+    Task.await(peer)
+    assert_receive {:sipper_call, _, {:ended, :closing, :cancelled}}, 500
+  end
+
+  for leg <- [:winner, :private], outcome <- [:refusal, :timeout] do
+    @leg leg
+    @outcome outcome
+    test "drain reports #{@leg} BYE #{@outcome} after retirement", ctx do
+      {_, ep, key} = confirm(ctx)
+
+      peer =
+        Task.async(fn ->
+          {bye, _} = expect_packet(ctx.peer, "BYE", "a")
+
+          req =
+            if @leg == :private do
+              send_packet(ctx.peer, Message.response(bye, 200, "OK"))
+              send_packet(ctx.peer, success(ctx.peer, ctx.invite, "b"))
+              expect_packet(ctx.peer, "ACK", "b")
+              {private, _} = expect_packet(ctx.peer, "BYE", "b")
+              private
+            else
+              bye
+            end
+
+          expire(ep, key)
+
+          case @outcome do
+            :refusal -> send_packet(ctx.peer, Message.response(req, 403, "Forbidden"))
+            :timeout -> send(ep, {:timer, {Message.top_via_branch(req), "BYE"}, :f})
+          end
+        end)
+
+      ref = ctx.call.ref
+      result = Sipper.close(ctx.ua, 1000)
+      Task.await(peer)
+      assert {:error, %{kind: :drain_incomplete, incomplete: [^ref]}} = result
+      assert_receive {:sipper_call, _, {:ended, :closing, _}}, 500
+    end
   end
 
   for budget <- [100, 1_100] do
@@ -281,7 +382,7 @@ defmodule Sipper.Protocol.ManagedRetirementTest do
     :ok = :gen_udp.send(socket, @ip, source, Message.encode(message))
   end
 
-  @spec expect_packet(peer(), binary(), binary()) :: {Message.t(), binary()}
+  @spec expect_packet(peer(), binary(), binary() | nil) :: {Message.t(), binary()}
   defp expect_packet({socket, _, source}, method, tag) do
     assert {:ok, {@ip, ^source, bytes}} = :gen_udp.recv(socket, 0, 400)
     packet = Message.parse!(bytes, framing: :datagram)

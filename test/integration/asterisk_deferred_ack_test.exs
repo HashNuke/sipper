@@ -117,6 +117,37 @@ defmodule Sipper.Integration.AsteriskDeferredAckTest do
     assert :ok = Sipper.close(c.ua)
   end
 
+  test "600 drain sends the reserved decline immediately and waits for BYE", c do
+    send(c.fallback, {:reserve, c.call, c.exchange})
+    assert_receive {:reserved, {:ok, :reserved}}, 500
+    :ok = Sipper.TestInviteTimers.expire_accepted(c.ua)
+    assert :ok = Sipper.close(c.ua, 1500)
+    assert_receive {:sipper_call, _, {:ended, :closing, {:bye, :confirmed, _}}}, 500
+    refute_received {:sipper_call, _, {:connected, _}}
+  end
+
+  @tag timers: [answer_timeout: 7000]
+  test "600 delayed decision survives an endpoint stall exceeding five seconds", c do
+    send(c.fallback, {:reserve, c.call, c.exchange})
+    assert_receive {:reserved, {:ok, :reserved}}, 500
+    ep = :sys.get_state(c.ua).endpoint
+    :ok = :sys.suspend(ep)
+
+    try do
+      send(c.responder, {:answer, c.call, c.exchange})
+      Process.sleep(5150)
+    after
+      :sys.resume(ep)
+    end
+
+    assert_receive {:answer_result, {:ok, :connected}}, 700
+    assert_receive {:sipper_call, _, {:connected, _}}, 500
+    assert :ok = Sipper.hangup(c.ua, c.call)
+    assert_receive {:sipper_call, _, {:ended, :local, {:bye, :confirmed, _}}}, 2000
+    :ok = Sipper.TestInviteTimers.expire_accepted(c.ua)
+    assert :ok = Sipper.close(c.ua)
+  end
+
   @tag separate_owner: true
   test "600 owner death while answering consumes the reserved decline and confirms BYE", c do
     send(c.fallback, {:reserve, c.call, c.exchange})

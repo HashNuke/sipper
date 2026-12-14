@@ -384,8 +384,17 @@ defmodule Sipper.Protocol.ManagedCallTest do
     assert :sys.get_state(call.flow).phase == :ended
     refute_receive {:sipper_call, ^call, {:connected, _}}, 100
     assert Enum.count(Peer.requests(peer), &(&1.method == "ACK")) == 1
-    :ok = Sipper.TestInviteTimers.expire_accepted(ua)
-    assert :ok = Sipper.close(ua)
+    ref = call.ref
+    assert {:unconfirmed, %{kind: :answer_unavailable}} = :sys.get_state(ua).calls[ref].cleanup
+
+    closer =
+      Task.async(fn ->
+        Process.sleep(100)
+        Sipper.TestInviteTimers.expire_accepted(ua)
+      end)
+
+    assert {:error, %{kind: :drain_incomplete, incomplete: [^ref]}} = Sipper.close(ua, 1000)
+    assert :ok = Task.await(closer)
   end
 
   test "a second delayed fork cannot displace the first pending answer" do
@@ -869,23 +878,23 @@ defmodule Sipper.Protocol.ManagedCallTest do
         send(parent, {:owner_started, result})
       end)
 
-    assert_receive {:owner_started, {:ok, _call}}, 1_000
+    assert_receive {:owner_started, {:ok, call}}, 1_000
     Process.exit(owner, :kill)
     Process.sleep(200)
     assert Enum.any?(Peer.requests(peer), &(&1.method == "CANCEL"))
-    assert :ok = Sipper.close(ua)
+    ref = call.ref
+    assert {:error, %{kind: :drain_incomplete, incomplete: [^ref]}} = Sipper.close(ua, 150)
   end
 
-  test "account close ends a live call with closing" do
-    previous = Process.flag(:trap_exit, true)
-    on_exit(fn -> Process.flag(:trap_exit, previous) end)
+  test "close before any response reports the outstanding INVITE at the bound" do
     peer = Peer.start(fn _request -> nil end)
     {:ok, ua} = Sipper.start_link(account: account(peer))
-    assert {:ok, _call} = Sipper.call(ua, "sip:600@127.0.0.1", offer: @offer)
-    assert :ok = Sipper.close(ua)
-
-    assert_receive {:sipper_call, _event_call, {:ending, :closing}}, 1_000
-    assert_receive {:sipper_call, _event_call, {:ended, :closing, _}}, 1_000
+    assert {:ok, call} = Sipper.call(ua, "sip:600@127.0.0.1", offer: @offer)
+    ref = call.ref
+    assert {:error, %{kind: :drain_incomplete, incomplete: [^ref]}} = Sipper.close(ua, 100)
+    assert_receive {:sipper_call, ^call, {:ending, :closing}}, 500
+    refute_receive {:sipper_call, ^call, {:ended, _, _}}, 80
+    assert Enum.map(Peer.requests(peer), & &1.method) == ["INVITE"]
   end
 
   defp account(peer), do: [aor: "sip:600@127.0.0.1", next_hop: {peer.ip, peer.port}]

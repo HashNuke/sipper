@@ -1061,7 +1061,7 @@ defmodule Sipper.Account do
                {:cleanup_failed, ref, Error.new(kind, stage, status: status)}}
             )
 
-        {:noreply, put_in(state.calls[ref].private_failure, kind)}
+        {:noreply, put_in(state.calls[ref].private_failure, {:error, kind})}
 
       _ ->
         {:noreply, state}
@@ -1111,6 +1111,14 @@ defmodule Sipper.Account do
     {:stop, :normal, %{state | calls: %{}}}
   end
 
+  @doc false
+  @spec cleanup_complete?(Sipper.CallFlow.cleanup() | nil, nil | {:error, atom()}) :: boolean()
+  def cleanup_complete?(_, {:error, _}), do: false
+  def cleanup_complete?({:failed, _}, _), do: false
+  def cleanup_complete?({:unconfirmed, _}, _), do: false
+  def cleanup_complete?(nil, _), do: false
+  def cleanup_complete?(_, nil), do: true
+
   @spec retire_call(t(), reference(), map(), term()) :: t()
   defp retire_call(state, ref, record, reason) do
     Process.demonitor(record.owner_monitor, [:flush])
@@ -1121,9 +1129,15 @@ defmodule Sipper.Account do
         state
       else
         error = Error.new(:ua_down, :invite)
-        state = relay_call_event(state, ref, {:ended, {:failed, error}, {:unconfirmed, error}})
-        if state.closing, do: update_in(state.closing.failed, &[ref | &1]), else: state
+        relay_call_event(state, ref, {:ended, {:failed, error}, {:unconfirmed, error}})
       end
+
+    complete = reason == :normal and cleanup_complete?(record.cleanup, record.private_failure)
+
+    state =
+      if state.closing && not complete,
+        do: update_in(state.closing.failed, &[ref | &1]),
+        else: state
 
     if state.closing, do: send(self(), :check_drain)
     %{state | calls: Map.delete(state.calls, ref)}

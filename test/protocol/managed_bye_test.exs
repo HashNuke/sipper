@@ -508,6 +508,26 @@ defmodule Sipper.Protocol.ManagedByeTest do
     end
   end
 
+  test "queued accepting ACK cannot outlive its flow", %{peer: c} do
+    x = offer(c)
+    ep = :sys.get_state(c.ua).endpoint
+    watch = Process.monitor(c.call.flow)
+    :sys.suspend(ep)
+
+    try do
+      send(c.r, {:reply, c.ua, c.call, x, "accept"})
+      Process.sleep(80)
+      assert {:message_queue_len, n} = Process.info(ep, :message_queue_len)
+      assert n > 0
+      Process.exit(c.call.flow, :kill)
+      assert_receive {:DOWN, ^watch, _, _, :killed}
+    after
+      :sys.resume(ep)
+    end
+
+    assert :timeout = wire(c, 150)
+  end
+
   @tag auth: true
   test "old Timer D preserves the challenged retry's early sequence", %{peer: c} do
     key = {Message.top_via_branch(c.inv), "INVITE"}

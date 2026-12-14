@@ -43,10 +43,12 @@ defmodule Sipper.SIPp.RaceTest do
 
     {:ok, call} = Sipper.call(ua, "sip:600@127.0.0.1", offer: "local-offer")
     assert_receive {:sipper_call, ^call, {:connected, "fork-a"}}, 3_000
-    {status, _output} = wait_sipp(sipp, 4_000)
-    assert status == 0
-    refute_receive {:sipper_call, ^call, {:connected, _}}, 50
-    refute_receive {:sipper_call, ^call, {:ending, _}}, 50
+    refute_receive {:sipper_call, ^call, {:connected, _}}, 100
+    refute_receive {:sipper_call, ^call, {:ending, _}}, 100
+    assert :ok = Sipper.hangup(ua, call)
+    assert_receive {:sipper_call, ^call, {:ended, :local, {:bye, :confirmed, _}}}, 2000
+    assert {0, _output} = wait_sipp(sipp, 4_000)
+    :ok = Sipper.TestInviteTimers.expire_accepted(ua)
     assert :ok = Sipper.close(ua)
   end
 
