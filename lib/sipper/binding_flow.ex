@@ -173,13 +173,18 @@ defmodule Sipper.BindingFlow do
     if stopped?(state) or RegistrationPolicy.live?(now(), deadline) do
       state
     else
-      :atomics.put(state.stop_ref, 1, 1)
-      flow = %{flow | grant: nil, expires_at: nil, generation: make_ref()}
-      emit(%{state | flows: [flow]}, {:expired, map_size(state.pending) > 0})
+      expire_grant(state, flow, map_size(state.pending) > 0)
     end
   end
 
   defp expire_due(state), do: state
+
+  @spec expire_grant(t(), flow(), boolean()) :: t()
+  defp expire_grant(state, flow, pending) do
+    :atomics.put(state.stop_ref, 1, 1)
+    flow = %{flow | grant: nil, expires_at: nil, generation: make_ref()}
+    emit(%{state | flows: replace_flow(state.flows, flow)}, {:expired, pending})
+  end
 
   @spec now() :: integer()
   defp now, do: System.monotonic_time(:millisecond)
@@ -473,13 +478,36 @@ defmodule Sipper.BindingFlow do
         mark_failed(state, flow, Error.new(error, :register))
 
       {:grant, expires} ->
-        deadline = pending.sent_at + expires * 1000
+        commit_grant(state, flow, pending.sent_at + expires * 1000, expires)
+    end
+  end
 
-        if RegistrationPolicy.live?(now(), deadline) do
-          activate(state, flow, deadline, expires)
-        else
-          mark_failed(state, flow, Error.new(:invalid_expiry, :register))
-        end
+  # RFC 3261 §§10.2.4 and 10.3. A replacement supersedes the
+  # prior grant. Validation itself can straddle the prior deadline.
+  @spec commit_grant(t(), flow(), integer(), pos_integer()) :: t()
+  defp commit_grant(state, flow, deadline, expires) do
+    instant = now()
+
+    prior =
+      cond do
+        is_nil(flow.expires_at) -> :initial
+        state.outbound != nil or RegistrationPolicy.live?(instant, flow.expires_at) -> :live
+        true -> :expired
+      end
+
+    case RegistrationPolicy.activation(prior, RegistrationPolicy.live?(instant, deadline)) do
+      :cleanup ->
+        state = %{state | possible: MapSet.put(state.possible, flow.id)}
+        expire_grant(state, flow, true)
+
+      :lose when is_nil(state.outbound) ->
+        expire_grant(state, flow, false)
+
+      :activate ->
+        activate(state, flow, deadline, expires)
+
+      _ ->
+        mark_failed(state, flow, Error.new(:invalid_expiry, :register))
     end
   end
 

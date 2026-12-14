@@ -13,6 +13,23 @@ defmodule Sipper.Laws.RegistrationPolicyTest do
       """
     )
 
+    law(expired_generation(replacement_live),
+      requires: is_boolean(replacement_live),
+      ensures: RegistrationPolicy.activation(:expired, replacement_live) == :cleanup,
+      proof: ~LEAN"""
+      simp [«expired_generation:ensures/1», Elixir.Sipper.RegistrationPolicy.«activation/2»]
+      """
+    )
+
+    law(expired_replacement(now),
+      requires: is_integer(now),
+      ensures: RegistrationPolicy.activation(:live, RegistrationPolicy.live?(now, now)) == :lose,
+      proof: ~LEAN"""
+      cases now <;> simp [«expired_replacement:requires/1», Erlang.erlang.«is_integer/1», Lynx.Term.true,Lynx.Term.false] at requires
+      simp [«expired_replacement:ensures/1», Elixir.Sipper.RegistrationPolicy.«live?/2», Elixir.Sipper.RegistrationPolicy.«activation/2»]
+      """
+    )
+
     law(first_failure(pending),
       requires: is_integer(pending),
       ensures:

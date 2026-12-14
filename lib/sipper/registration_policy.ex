@@ -4,6 +4,14 @@ defmodule Sipper.RegistrationPolicy do
   """
 
   @doc false
+  @spec activation(:initial | :live | :expired, boolean()) ::
+          :activate | :reject | :lose | :cleanup
+  def activation(:expired, _), do: :cleanup
+  def activation(:live, false), do: :lose
+  def activation(:initial, false), do: :reject
+  def activation(_, true), do: :activate
+
+  @doc false
   @spec write?(boolean(), boolean(), boolean()) :: boolean()
   def write?(_, _, false), do: false
   def write?(true, false, _), do: false
