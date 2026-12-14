@@ -107,9 +107,50 @@ defmodule Sipper.Protocol.ManagedForkTest do
     end
   end
 
+  for mode <- [:expired, :closed] do
+    @tag :retry_commit
+    @tag authenticate: true, extra: [ring_timeout: 400], mode: mode
+    test "an undecided 180 fences retry when #{mode}", ctx do
+      endpoint = :sys.get_state(ctx.ua).endpoint
+      socket = :sys.get_state(endpoint).socket
+      :sys.suspend(ctx.call.flow)
+
+      try do
+        send_packet(ctx.peer, progress(ctx, "ring", 180))
+        if ctx.mode == :expired, do: Process.sleep(480)
+
+        challenge =
+          Message.response(ctx.invite, 401, "Unauthorized", [
+            {"WWW-Authenticate",
+             ~s(Digest realm="lab", nonce="abc", algorithm=SHA-256, qop="auth")}
+          ])
+          |> Message.put_first("To", Message.get(ctx.invite, "To") <> ";tag=auth")
+
+        send_packet(ctx.peer, challenge)
+        expect_packet(ctx.peer, "ACK", "auth")
+        if ctx.mode == :closed, do: :gen_udp.close(socket)
+        assert_quiet(ctx.peer)
+      after
+        :sys.resume(ctx.call.flow)
+      end
+
+      case ctx.mode do
+        :closed ->
+          assert_receive {:sipper_call, _,
+                          {:ended, {:failed, %{kind: :transport}}, :final_acked}},
+                         500
+
+        :expired ->
+          assert_receive {:sipper_call, _, {:ended, :ring_timeout, :final_acked}}, 500
+      end
+
+      assert_quiet(ctx.peer)
+    end
+  end
+
   @tag :retry_commit
   @tag authenticate: true
-  test "a failed initial retry write cannot arm Timer A", ctx do
+  test "a failed challenge ACK cannot arm Timer A", ctx do
     endpoint = :sys.get_state(ctx.ua).endpoint
     socket = :sys.get_state(endpoint).socket
     {_, port, _} = ctx.peer
@@ -133,7 +174,10 @@ defmodule Sipper.Protocol.ManagedForkTest do
              Message.cseq(record.request) == {2, "INVITE"}
            end)
 
-    assert_receive {:sipper_call, _, {:ended, {:failed, %{kind: :transport}}, _}}, 500
+    assert_receive {:sipper_call, _,
+                    {:ended, {:failed, %{kind: :transport}},
+                     {:unconfirmed, %{kind: :ack_failed, stage: :ack}}}},
+                   500
   end
 
   @tag :retry_commit

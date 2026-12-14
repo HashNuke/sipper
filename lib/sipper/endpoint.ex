@@ -796,6 +796,28 @@ defmodule Sipper.Endpoint do
     end
   end
 
+  def handle_info({:retry_ready, key, token, ready}, state) do
+    case state.transactions[key] do
+      %{retry_wait: {^token, timer, started}} = waiting ->
+        Process.cancel_timer(timer)
+        elapsed = System.monotonic_time(:millisecond) - started
+        record = Map.delete(waiting, :retry_wait)
+        record = update_in(record.tx.timers.d, &max(0, &1 - elapsed))
+        response = record.tx.last_response
+        effects = [{:deliver, response}]
+
+        if ready and Process.alive?(record.pid) and
+             delivery_allowed?(state, record, record.connection) do
+          {:noreply, finish_response(state, key, record, response, effects)}
+        else
+          {:noreply, apply_client_effects(state, key, record, effects)}
+        end
+
+      _ ->
+        {:noreply, state}
+    end
+  end
+
   def handle_info({:timer, key, name}, state) do
     case Map.fetch(state.transactions, key) do
       {:ok, record} ->
@@ -2307,6 +2329,7 @@ defmodule Sipper.Endpoint do
 
       %{record | tx: tx, provisional: true}
       |> Map.put(:provisional_at, now)
+      |> Map.put(:ring_seen, response.status == 180 or Map.get(record, :ring_seen, false))
     else
       %{record | tx: tx}
     end
@@ -2352,6 +2375,36 @@ defmodule Sipper.Endpoint do
           {state, updated} = replay_pending(state, record, ack_key, {ack, destination}, count)
           apply_client_effects(state, key, updated, [])
       end
+    end
+  end
+
+  # A prior 180 must pass CallFlow's RSeq check before it can shorten the
+  # deadline. ACK the old branch now. The ordered message carries no SIP
+  # bytes and the endpoint remains free to service PRACK or cancellation.
+  defp finish_response(state, _key, %{retry_wait: _} = record, _response, effects) do
+    _ = acknowledge_challenge(state, record, effects)
+    state
+  end
+
+  defp finish_response(
+         state,
+         key,
+         %{managed_invite?: true, ring_seen: true, auth: %{retry_window: window}} = record,
+         %{status: status},
+         [{:deliver, _}, {:send_ack, _}] = effects
+       )
+       when status in [401, 407] and is_reference(window) do
+    case acknowledge_challenge(state, record, effects) do
+      :ok ->
+        token = make_ref()
+        now = System.monotonic_time(:millisecond)
+        deadline = retry_deadline(record.auth)
+        timer = Process.send_after(self(), {:retry_ready, key, token, false}, deadline, abs: true)
+        send(record.pid, {:retry_ready, self(), key, token})
+        store_invite(state, Map.put(record, :retry_wait, {token, timer, now}))
+
+      {:error, _} ->
+        apply_client_effects(state, key, record, [{:transport_error, :challenge_ack}])
     end
   end
 
@@ -2631,8 +2684,9 @@ defmodule Sipper.Endpoint do
       :withdrawn ->
         {:retried, apply_client_effects(state, key, record, [{:deliver, response}])}
 
-      :failed ->
-        {:retried, apply_client_effects(state, key, record, [{:transport_error, :retry_write}])}
+      failure when failure in [:failed, :challenge_ack] ->
+        reason = if failure == :failed, do: :retry_write, else: :challenge_ack
+        {:retried, apply_client_effects(state, key, record, [{:transport_error, reason}])}
 
       {:error, :auth_unavailable} ->
         finish_retry(state, key, record, effects, :auth_unavailable)
@@ -2664,7 +2718,7 @@ defmodule Sipper.Endpoint do
   # RFC 3261 §§17.1.1.2 and 22.2. Finish the old transaction ACK
   # before starting a new branch. No new timers until its write succeeds.
   @spec commit_retry(t(), map(), [Transaction.effect()], Message.t()) ::
-          :committed | :withdrawn | :failed
+          :committed | :withdrawn | :failed | :challenge_ack
   defp commit_retry(state, record, effects, request) do
     with :ok <- acknowledge_challenge(state, record, effects),
          true <- Sipper.Call.may_send?(record[:stop_ref], :retry),
@@ -2673,7 +2727,7 @@ defmodule Sipper.Endpoint do
          false <- result == {:error, :options_deadline} do
       retry_result(result)
     else
-      {:error, _} -> :failed
+      {:error, _} -> :challenge_ack
       _ -> :withdrawn
     end
   end

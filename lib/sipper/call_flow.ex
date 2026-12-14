@@ -893,6 +893,11 @@ defmodule Sipper.CallFlow do
     handle_info({:sipper, ref, {:response, response}}, state)
   end
 
+  def handle_info({:retry_ready, endpoint, key, token}, %{endpoint: endpoint} = state) do
+    send(endpoint, {:retry_ready, key, token, state.phase == :calling})
+    {:noreply, state}
+  end
+
   def handle_info({:sipper, ref, event}, state) do
     case Map.fetch(state.pending, ref) do
       :error -> {:noreply, state}
@@ -1015,7 +1020,7 @@ defmodule Sipper.CallFlow do
 
   def handle_info({:DOWN, ref, :process, _pid, _reason}, %{monitors: %{responder: ref}} = state)
       when is_reference(ref),
-      do: process_loss(:responder, check_answerers(state))
+      do: process_loss(:responder, state)
 
   def handle_info(_message, state), do: {:noreply, state}
 
@@ -1396,6 +1401,11 @@ defmodule Sipper.CallFlow do
     end
   end
 
+  @doc false
+  @spec retry_cleanup(:challenge_ack | :retry_write, Error.t()) :: cleanup()
+  def retry_cleanup(:retry_write, _), do: :final_acked
+  def retry_cleanup(:challenge_ack, error), do: {:unconfirmed, error}
+
   @spec handle_transaction(reference(), map(), term(), t()) :: {:noreply, t()}
   defp handle_transaction(ref, %{kind: kind} = pending, {:response, %{status: status}}, state)
        when kind in [:invite, :bye, :fork_bye] and status in [401, 407] do
@@ -1467,6 +1477,13 @@ defmodule Sipper.CallFlow do
        when not is_nil(cause) do
     error = Error.new(timer_kind(reason), :invite)
     {:noreply, finish(state, cause, {:unconfirmed, error}, ref)}
+  end
+
+  defp handle_transaction(ref, %{kind: :invite}, {:transport_error, reason}, state)
+       when reason in [:challenge_ack, :retry_write] do
+    cleanup = retry_cleanup(reason, Error.new(:ack_failed, :ack))
+    cause = state.cancel_cause || {:failed, Error.new(:transport, :invite)}
+    {:noreply, finish(release_losers(state), cause, cleanup, ref)}
   end
 
   defp handle_transaction(
@@ -2983,6 +3000,8 @@ defmodule Sipper.CallFlow do
   @spec process_loss(:account | :owner | :responder, t()) ::
           {:noreply, t()} | {:stop, :normal, t()}
   defp process_loss(source, state) do
+    state = if source == :responder, do: check_answerers(state), else: state
+
     case CallCancellation.loss(source, state.phase) do
       :stop -> stop_without_endpoint(state)
       :keep -> {:noreply, state}

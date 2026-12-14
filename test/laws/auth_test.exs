@@ -35,6 +35,13 @@ defmodule Sipper.Laws.AuthTest do
       """
     )
 
+    law(retry_after_ack(reason),
+      ensures: Sipper.CallFlow.retry_cleanup(:retry_write, reason) == :final_acked,
+      proof: ~LEAN"""
+      simp [«retry_after_ack:ensures/1», Elixir.Sipper.CallFlow.«retry_cleanup/2»]
+      """
+    )
+
     law(retry_write_error(reason),
       ensures: Sipper.Endpoint.retry_result({:error, reason}) == :failed,
       proof: ~LEAN"""
