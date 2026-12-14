@@ -6,6 +6,14 @@ defmodule Sipper.Laws.ReferralTest do
   # RFC 3515 §§2.4.5–7. Only a terminated notification with
   # successful sipfrag can complete an accepted action.
   laws "REFER evidence" do
+    law(reserve_terminal_slot(full),
+      requires: is_boolean(full),
+      ensures: Sipper.Notifier.capacity?(true, full) == true,
+      proof: ~LEAN"""
+      simp [«reserve_terminal_slot:ensures/1», Elixir.Sipper.Notifier.«capacity?/2», Erlang.erlang.«==/2»]
+      """
+    )
+
     law(expired_grant(seconds),
       requires: is_integer(seconds) and seconds == 0,
       ensures: Sipper.Notifier.terminate?(seconds) == true,

@@ -168,7 +168,7 @@ defmodule Sipper.IncomingRefer do
   end
 
   @spec relation(Message.t()) :: id() | nil
-  defp relation(req) do
+  def relation(req) do
     with [value] <- Message.get_all(req, "Target-Dialog"),
          [id | params] <- Message.split_unquoted(value, ?;),
          true <- Address.parameters_valid?(["" | params]),

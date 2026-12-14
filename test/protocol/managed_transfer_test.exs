@@ -1502,4 +1502,192 @@ defmodule Sipper.Protocol.ManagedTransferTest do
     {_, update} = packet(ctx.s)
     assert Message.get(update, "Subscription-State") == "terminated;reason=timeout"
   end
+
+  @tag commit_cases: true, receiver: true
+  test "an UPDATE transaction lost on 481 must prevent referral commitment", ctx do
+    t = request_decision(ctx)
+    assert {:ok, _} = Sipper.update(ctx.call, "leg", offer: :none)
+    {_, %{method: "UPDATE"} = up} = packet(ctx.s)
+    inc = :sys.get_state(ctx.ua).bind.incoming[t.ref]
+    :sys.suspend(ctx.call.flow)
+
+    try do
+      wire(ctx.s, ctx.src, Message.response(up, 481, "No such dialog"))
+
+      assert Enum.any?(1..40, fn _ ->
+               Process.sleep(3)
+               :sys.get_state(inc.endpoint).managed_dialogs[inc.relation].lost
+             end)
+
+      result = Sipper.accept_refer(t, offer: "other")
+
+      events =
+        for _ <- 1..3 do
+          case :gen_udp.recv(ctx.s, 0, 50) do
+            {:ok, {_, _, raw}} ->
+              m = Message.parse!(raw)
+              {m.method || m.status, Message.cseq(m), m.body}
+
+            {:error, :timeout} ->
+              nil
+          end
+        end
+
+      assert match?([{s, _, _}, nil, nil] when s in [403, 603], events), inspect({result, events})
+    after
+      :sys.resume(ctx.call.flow)
+    end
+  end
+
+  @tag commit_cases: true, receiver: true
+  test "wrong-source incoming request cannot consume authorized REFER", ctx do
+    {:ok, other} = :gen_udp.open(0, [:binary, active: false, ip: @ip])
+    req = incoming(ctx)
+    wire(other, ctx.src, req)
+    {_, %{status: 403}} = packet(other)
+    wire(ctx.s, ctx.src, req)
+    assert_receive {:sipper_refer, _, {:requested, _, _, _}}, 200
+  end
+
+  @tag commit_cases: true, receiver: true, t1: 1500
+  test "terminal status still has a slot after a progress update at capacity", ctx do
+    {t, _, inv, first} = accept_transfer(ctx)
+
+    for seq <- 8..38 do
+      deliver(ctx, subscribe(ctx, first, seq, 60), 200)
+      assert {_, %{method: "NOTIFY"}} = packet(ctx.s)
+    end
+
+    final(ctx, inv, 180)
+
+    event =
+      receive do
+        {:sipper_transfer, ^t, ended} -> ended
+      after
+        30 -> :none
+      end
+
+    final(ctx, inv, 486)
+
+    events =
+      for _ <- 1..3 do
+        case :gen_udp.recv(ctx.s, 0, 60) do
+          {:ok, {_, _, raw}} ->
+            m = Message.parse!(raw)
+            {m.method || m.status, Message.cseq(m), m.body}
+
+          {:error, :timeout} ->
+            nil
+        end
+      end
+
+    assert Enum.any?(events, &match?({"NOTIFY", _, "SIP/2.0 486 Busy Here\r\n"}, &1)),
+           inspect({event, events})
+  end
+
+  @tag commit_cases: true, receiver: true, t1: 1500
+  test "unsubscription can use reserved terminal capacity", ctx do
+    {_, _, _, first} = accept_transfer(ctx)
+
+    for seq <- 8..38 do
+      deliver(ctx, subscribe(ctx, first, seq, 60), 200)
+      assert {_, %{method: "NOTIFY"}} = packet(ctx.s)
+    end
+
+    deliver(ctx, subscribe(ctx, first, 39, 0), 200)
+    assert {_, %{method: "NOTIFY"} = terminal} = packet(ctx.s)
+    assert Message.get(terminal, "Subscription-State") == "terminated;reason=timeout"
+  end
+
+  @tag commit_cases: true, receiver: true
+  test "remaining seconds in a delayed NOTIFY reflect actual write time", ctx do
+    {t, _, inv, first} = accept_transfer(ctx)
+    wire(ctx.s, ctx.src, Message.response(first, 200, "OK"))
+    deliver(ctx, subscribe(ctx, first, 8, 4), 200)
+    {_, current} = packet(ctx.s)
+    wire(ctx.s, ctx.src, Message.response(current, 200, "OK"))
+    entry = :sys.get_state(ctx.ua).transfers[t.ref]
+    parent = self()
+    count = :atomics.new(1, [])
+
+    :sys.replace_state(entry.endpoint, fn state ->
+      %{
+        state
+        | id_source: fn ->
+            if :atomics.add_get(count, 1, 1) == 1 do
+              send(parent, :building)
+
+              receive do
+                :proceed -> :ok
+              after
+                2000 -> :ok
+              end
+            end
+
+            state.id_source.()
+          end
+      }
+    end)
+
+    final(ctx, inv, 180)
+    assert_receive :building, 500
+    Process.sleep(1150)
+    send(entry.endpoint, :proceed)
+    {_, update} = packet(ctx.s)
+    assert Message.get(update, "Subscription-State") == "active;expires=2"
+  end
+
+  @tag commit_cases: true, receiver: true
+  test "a declined REFER keeps the UDP transaction on its original registered association", ctx do
+    t = request_decision(ctx)
+    assert :ok = Sipper.decline_refer(t)
+    {_, %{status: 603}} = packet(ctx.s)
+    fresh = rotate(ctx)
+
+    replays =
+      for port <- [fresh, ctx.src] do
+        wire(ctx.s, port, incoming(ctx))
+        tag = if port == fresh, do: :new, else: :original
+
+        case :gen_udp.recv(ctx.s, 0, 35) do
+          {:ok, {_, reply_from, raw}} ->
+            {tag, Message.parse!(raw).status, reply_from == ctx.src}
+
+          {:error, :timeout} ->
+            {tag, :timeout}
+        end
+      end
+
+    assert replays == [{:new, :timeout}, {:original, 603, true}]
+  end
+
+  @tag commit_cases: true, receiver: true
+  test "a failed re-INVITE 481 already ACKed must prevent referral commitment", ctx do
+    t = request_decision(ctx)
+    assert {:ok, _} = Sipper.reoffer(ctx.call, "second")
+    {_, %{method: "INVITE"} = up} = packet(ctx.s)
+    :sys.suspend(ctx.call.flow)
+
+    try do
+      wire(ctx.s, ctx.src, Message.response(up, 481, "No such dialog"))
+      assert {_, %{method: "ACK"}} = packet(ctx.s)
+      result = Sipper.accept_refer(t, offer: "other")
+
+      events =
+        for _ <- 1..3 do
+          case :gen_udp.recv(ctx.s, 0, 50) do
+            {:ok, {_, _, raw}} ->
+              m = Message.parse!(raw)
+              {m.method || m.status, Message.cseq(m), m.body}
+
+            {:error, :timeout} ->
+              nil
+          end
+        end
+
+      assert match?([{s, _, _}, nil, nil] when s in [403, 603], events), inspect({result, events})
+    after
+      :sys.resume(ctx.call.flow)
+    end
+  end
 end

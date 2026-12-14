@@ -13,6 +13,7 @@ defmodule Sipper.Endpoint do
            contact: binary() | nil,
            identity: Sipper.Gruu.source() | nil,
            gruu_seen: boolean(),
+           transfer_peer: request_source() | nil,
            transfer_local: binary() | nil,
            update?: boolean(),
            timer: Sipper.SessionTimer.negotiation(),
@@ -1183,7 +1184,7 @@ defmodule Sipper.Endpoint do
     {flow, stop, owner, original} = inc.reservation
     binding = state.managed_dialogs[inc.relation]
 
-    with %{flow: related, transfer_local: local} <- binding,
+    with %{flow: related, transfer_local: local, lost: false} <- binding,
          %{remote_target: remote} <- state.dialogs[inc.relation],
          true <-
            related == inc.call.flow and local == inc.plan.local and remote == inc.plan.remote,
@@ -1198,7 +1199,14 @@ defmodule Sipper.Endpoint do
   @spec pin_notifier(t(), Notifier.t()) :: t()
   defp pin_notifier(%{transport: :udp} = state, n) do
     pin = %{socket: state.socket, port: state.port, monitor: n.channel}
-    update_in(state.routing.udp_dialogs, &Map.put_new(&1, n.dialog.call_id, pin))
+
+    case state.routing.udp_dialogs[n.dialog.call_id] do
+      %{retiring: _, socket: socket} when socket == state.socket ->
+        put_in(state.routing.udp_dialogs[n.dialog.call_id], pin)
+
+      _ ->
+        state
+    end
   end
 
   defp pin_notifier(state, _), do: state
@@ -1225,14 +1233,15 @@ defmodule Sipper.Endpoint do
     {req, next, event} = Notifier.request(n, code, timeout)
 
     with true <- Notifier.live?(plan, n.gate),
-         :ok <- if(map_size(n.pending) < 32 or next.terminal, do: :ok, else: :limit),
+         :ok <-
+           if(Notifier.capacity?(next.terminal, map_size(n.pending) >= 32), do: :ok, else: :limit),
          {{:ok, ref}, updated} <- do_request_message(state, req, opts, self(), route.destination) do
       n = put_in(next.pending[ref], event)
       if not timeout and code in 101..199, do: notify_owner(n, {:progress, code})
       put_in(updated.routing.notifiers[n.channel], n)
     else
       {{:error, :notify_expired}, _} -> send_notify(state, n, n.latest, true)
-      :limit -> finish_notifier(state, n, Subscription.failure(:limit, :notify))
+      :limit -> put_in(state.routing.notifiers[n.channel], %{n | deferred: true, latest: code})
       false -> finish_notifier(state, n, Subscription.failure(:no_gruu, :notify))
       _ -> finish_notifier(state, n, Subscription.failure(:transport, :notify))
     end
@@ -1280,8 +1289,16 @@ defmodule Sipper.Endpoint do
         else: {:done, Subscription.failure(:no_gruu, :notify)}
 
     case result do
-      :keep -> update_in(state.routing.notifiers[n.channel].pending, &Map.delete(&1, ref))
-      {:done, event} -> finish_notifier(state, n, event)
+      :keep ->
+        next = %{n | pending: Map.delete(n.pending, ref)}
+        state = put_in(state.routing.notifiers[n.channel], next)
+
+        if next.deferred and not next.terminal,
+          do: send_notify(state, next, next.latest, false),
+          else: state
+
+      {:done, event} ->
+        finish_notifier(state, n, event)
     end
   end
 
@@ -2751,7 +2768,7 @@ defmodule Sipper.Endpoint do
     message = Sipper.Gruu.refresh(message, source)
     message = if opts[:timer_receipt], do: add_session_headers(state, message, pid), else: message
     message = Sipper.SessionTimer.advertise(message, opts[:session_timer] || :disabled)
-    message = prepare_message(message, state)
+    message = prepare_message(message, state) |> stamp_notification(state, opts[:notifier])
     encoded = IO.iodata_to_binary(Message.encode(message))
 
     parsed = Message.parse(encoded, framing: :datagram)
@@ -2767,6 +2784,19 @@ defmodule Sipper.Endpoint do
 
       _ ->
         {{:error, :limit}, state}
+    end
+  end
+
+  @spec stamp_notification(Message.t(), t(), reference() | nil) :: Message.t()
+  defp stamp_notification(message, _, nil), do: message
+
+  defp stamp_notification(message, state, channel) do
+    if Message.get(message, "Subscription-State") == "active" do
+      deadline = state.routing.notifiers[channel].deadline
+      remaining = max(0, div(deadline - System.monotonic_time(:millisecond), 1000))
+      Message.put(message, "Subscription-State", "active;expires=#{remaining}")
+    else
+      message
     end
   end
 
@@ -2958,6 +2988,7 @@ defmodule Sipper.Endpoint do
       contact: Message.get(record.request, "Contact"),
       identity: record.identity,
       gruu_seen: Sipper.Gruu.marked?(Dialog.remote_target(record.request)),
+      transfer_peer: record[:registered_route][:destination],
       transfer_local: Dialog.remote_target(record.request),
       update?: Sipper.Update.supported?(record.request),
       timer: Sipper.SessionTimer.negotiation(record.session_timer),
@@ -4758,6 +4789,17 @@ defmodule Sipper.Endpoint do
        else: state
   end
 
+  defp retire_update(state, %{reinvite: %Dialog{} = d, pid: flow}, effects) do
+    id = {d.call_id, d.local_tag, d.remote_tag}
+
+    if state.managed_dialogs[id][:flow] == flow and Enum.any?(effects, &Sipper.Update.lost?/1) do
+      invalidate_refer_dialog(state, flow, id)
+      put_in(state.managed_dialogs[id].lost, true)
+    else
+      state
+    end
+  end
+
   defp retire_update(state, _, _), do: state
 
   @spec update_lost?(map(), Transaction.effect()) :: boolean()
@@ -5101,7 +5143,8 @@ defmodule Sipper.Endpoint do
         state
 
       :reject ->
-        response = Message.response(request, 481, "Call/Transaction Does Not Exist")
+        code = if request.method == "REFER" and state.transport == :udp, do: 403, else: 481
+        response = Message.response(request, code, Message.reason_phrase(code))
 
         send_response(
           state,
@@ -5149,6 +5192,20 @@ defmodule Sipper.Endpoint do
     case Enum.find(state.routing.notifiers, fn {_, n} -> n.dialog.call_id == id end) do
       nil -> transaction_source(state, req, source, match)
       {_, n} -> if n.inc.source == source, do: :deliver, else: :reject
+    end
+  end
+
+  defp incoming_action(
+         %{transport: :udp, handler: {:managed, _}} = state,
+         %{method: "REFER"} = req,
+         source,
+         :error
+       ) do
+    id = IncomingRefer.relation(req)
+
+    case state.managed_dialogs[id] do
+      %{transfer_peer: peer} when not is_nil(peer) and peer != source -> :reject
+      _ -> :deliver
     end
   end
 
@@ -5219,6 +5276,18 @@ defmodule Sipper.Endpoint do
     end
   end
 
+  @spec pin_refer_transaction(t(), Message.t()) :: t()
+  defp pin_refer_transaction(
+         %{transport: :udp, handler: {:managed, _}} = state,
+         %{method: "REFER"} = req
+       ) do
+    ref = make_ref()
+    pin = %{socket: state.socket, port: state.port, monitor: ref, retiring: ref}
+    update_in(state.routing.udp_dialogs, &Map.put_new(&1, Message.call_id(req), pin))
+  end
+
+  defp pin_refer_transaction(state, _), do: state
+
   @spec start_server(
           t(),
           Sipper.Message.t(),
@@ -5272,6 +5341,7 @@ defmodule Sipper.Endpoint do
     }
 
     state = %{state | servers: Map.put(state.servers, key, record)}
+    state = pin_refer_transaction(state, request)
 
     state =
       if request.method == "INVITE" do

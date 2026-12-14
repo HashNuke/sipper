@@ -11,6 +11,7 @@ defmodule Sipper.Notifier do
     :deadline,
     :timer,
     :remote_seq,
+    deferred: false,
     latest: 100,
     pending: %{},
     terminal: false
@@ -24,6 +25,7 @@ defmodule Sipper.Notifier do
           deadline: integer(),
           timer: reference(),
           remote_seq: non_neg_integer(),
+          deferred: boolean(),
           latest: 100..699,
           pending: %{reference() => Transfer.event() | nil},
           terminal: boolean()
@@ -83,6 +85,10 @@ defmodule Sipper.Notifier do
   end
 
   # RFC 6665 §§4.2.1.4 and 4.2.2. The effective lease cannot grow.
+  @spec capacity?(boolean(), boolean()) :: boolean()
+  def capacity?(true, _), do: true
+  def capacity?(false, full), do: not full
+
   @spec terminate?(non_neg_integer()) :: boolean()
   def terminate?(0), do: true
   def terminate?(_), do: false
@@ -99,9 +105,6 @@ defmodule Sipper.Notifier do
       seq <= n.remote_seq ->
         500
 
-      map_size(n.pending) >= 32 ->
-        503
-
       not is_integer(expires) ->
         400
 
@@ -110,6 +113,9 @@ defmodule Sipper.Notifier do
 
       Dialog.remote_target(req) != n.dialog.remote_target ->
         481
+
+      not capacity?(terminate?(expires), map_size(n.pending) >= 32) ->
+        503
 
       true ->
         deadline = Sipper.Referral.expiry(n.deadline, received + expires * 1000)
@@ -130,12 +136,10 @@ defmodule Sipper.Notifier do
 
   @spec request(t(), 100..699, boolean()) :: {Message.t(), t(), Transfer.event() | nil}
   def request(n, code, timeout) do
-    remaining = max(0, div(n.deadline - System.monotonic_time(:millisecond), 1000))
-
     {state, result} =
       cond do
         timeout -> {"terminated;reason=timeout", Subscription.failure(:notify_timeout, :notify)}
-        code < 200 -> {"active;expires=#{remaining}", nil}
+        code < 200 -> {"active", nil}
         code < 300 -> {"terminated;reason=noresource", {:ended, :succeeded}}
         true -> {"terminated;reason=noresource", Subscription.failure(:sip_final, :notify, code)}
       end
@@ -148,7 +152,14 @@ defmodule Sipper.Notifier do
       |> Message.add("Subscription-State", state)
       |> Message.add("Contact", "<#{n.inc.plan.local}>")
 
-    {msg, %{n | latest: code, terminal: result != nil, dialog: Dialog.advance(n.dialog)}, result}
+    {msg,
+     %{
+       n
+       | latest: code,
+         deferred: false,
+         terminal: result != nil,
+         dialog: Dialog.advance(n.dialog)
+     }, result}
   end
 
   @spec result(t(), reference(), term()) :: :keep | {:done, Transfer.event()}
