@@ -119,7 +119,7 @@ defmodule Sipper.Protocol.EarlySessionUpdatesTest do
   @tag early: true, receipt: true
   test "an UPDATE success missing its answer retires the leg before worker delivery", ctx do
     ready_leg(ctx)
-    {:ok, _} = Sipper.update(ctx.call, "a", offer: "outgoing")
+    {:ok, x} = Sipper.update(ctx.call, "a", offer: "outgoing")
     req = packet(ctx)
     :sys.suspend(ctx.call.flow)
 
@@ -130,6 +130,10 @@ defmodule Sipper.Protocol.EarlySessionUpdatesTest do
     after
       :sys.resume(ctx.call.flow)
     end
+
+    assert_receive {:sipper_call, _,
+                    {:change, "a", ^x, {:failed, %Error{kind: :missing_answer}}}},
+                   500
   end
 
   @tag early: true, receipt: true, extra: [ring_timeout: 460, answer_timeout: 1650]
@@ -185,7 +189,7 @@ defmodule Sipper.Protocol.EarlySessionUpdatesTest do
     @tag early: true, endpoint_order: true, failure: status
     test "a refresh after #{status} cannot race a stalled worker", ctx do
       ready_leg(ctx)
-      {:ok, _} = Sipper.update(ctx.call, "a", offer: :none)
+      {:ok, x} = Sipper.update(ctx.call, "a", offer: :none)
       req = packet(ctx)
       :sys.suspend(ctx.call.flow)
 
@@ -195,6 +199,13 @@ defmodule Sipper.Protocol.EarlySessionUpdatesTest do
         assert %{status: 481} = packet(ctx)
       after
         :sys.resume(ctx.call.flow)
+      end
+
+      assert_receive {:sipper_call, _, {:change, "a", ^x, {:failed, error}}}, 500
+
+      case ctx.failure do
+        :timeout -> assert %Error{kind: :timer_f} = error
+        status -> assert %Error{kind: :change_rejected, status: ^status} = error
       end
     end
   end
