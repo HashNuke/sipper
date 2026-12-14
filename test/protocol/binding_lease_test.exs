@@ -112,6 +112,58 @@ defmodule Sipper.Protocol.BindingLeaseTest do
     end
   end
 
+  for outcome <- [:timeout, :duplicate, :replaced] do
+    @tag outcome: outcome
+    test "expiry retains only unresolved earlier refresh evidence after #{outcome}", ctx do
+      grant(ctx, ctx.req, "1")
+      assert_receive {:sipper_registration, _, {:registered, _}}, 500
+      :ok = Sipper.refresh(ctx.b)
+      assert_receive {:request, req, _}, 500
+
+      if ctx.outcome == :timeout do
+        send(
+          :sys.get_state(ctx.ua).endpoint,
+          {:timer, {Message.top_via_branch(req), "REGISTER"}, :f}
+        )
+      else
+        ours = Message.get(req, "Contact") <> ";expires=60"
+
+        Peer.send_message(
+          ctx.peer,
+          Message.response(req, 200, "OK", [{"Contact", ours <> ", " <> ours}])
+        )
+      end
+
+      assert_receive {:sipper_registration, _, {:refresh_failed, _, _}}, 500
+
+      if ctx.outcome == :replaced do
+        :ok = Sipper.refresh(ctx.b)
+        assert_receive {:request, replacement, _}, 500
+        grant(ctx, replacement, "1")
+        assert_receive {:sipper_registration, _, {:refreshed, _}}, 500
+      end
+
+      assert_receive {:sipper_registration, _, {:lost, :expired}}, 1500
+      assert_receive {:sipper_registration, _, {:ended, :expired}}, 500
+
+      if ctx.outcome == :replaced do
+        refute_receive {:request, _, _}, 100
+        assert :ok = Sipper.close(ctx.ua, 500)
+      else
+        assert {:error, %Error{kind: :busy}} = Sipper.register(ctx.ua)
+        zero = receive_zero("3 REGISTER")
+        assert Message.get(zero, "Expires") == "0"
+        Peer.send_message(ctx.peer, Message.response(zero, 403, "Refused"))
+        ref = ctx.b.ref
+
+        assert {:error, %Error{kind: :drain_incomplete, incomplete: [^ref]}} =
+                 Sipper.close(ctx.ua, 500)
+      end
+
+      refute_received {:sipper_registration, _, _}
+    end
+  end
+
   test "an old expiry cannot end a newer grant", ctx do
     grant(ctx, ctx.req, "1")
     assert_receive {:sipper_registration, _, {:registered, _}}, 500

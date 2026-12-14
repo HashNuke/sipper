@@ -47,6 +47,14 @@ defmodule Sipper.Laws.RegistrationPolicyTest do
       """
     )
 
+    law(possible_grant_requires_cleanup(pending),
+      requires: is_boolean(pending),
+      ensures: RegistrationPolicy.cleanup?(pending, true) == true,
+      proof: ~LEAN"""
+      simp [«possible_grant_requires_cleanup:ensures/1», Elixir.Sipper.RegistrationPolicy.«cleanup?/2»]
+      """
+    )
+
     law(first_failure(pending),
       requires: is_integer(pending),
       ensures:

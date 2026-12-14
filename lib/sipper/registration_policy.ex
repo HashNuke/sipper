@@ -4,6 +4,11 @@ defmodule Sipper.RegistrationPolicy do
   """
 
   @doc false
+  @spec cleanup?(boolean(), boolean()) :: boolean()
+  def cleanup?(_, true), do: true
+  def cleanup?(pending, false), do: pending
+
+  @doc false
   @spec uncertain(boolean()) :: :cleanup | :reject
   def uncertain(true), do: :cleanup
   def uncertain(false), do: :reject

@@ -173,7 +173,13 @@ defmodule Sipper.BindingFlow do
     if stopped?(state) or RegistrationPolicy.live?(now(), deadline) do
       state
     else
-      expire_grant(state, flow, map_size(state.pending) > 0)
+      cleanup =
+        RegistrationPolicy.cleanup?(
+          map_size(state.pending) > 0,
+          MapSet.member?(state.possible, flow.id)
+        )
+
+      expire_grant(state, flow, cleanup)
     end
   end
 
@@ -510,6 +516,7 @@ defmodule Sipper.BindingFlow do
   # prior grant. Validation itself can straddle the prior deadline.
   @spec commit_grant(t(), flow(), integer(), pos_integer()) :: t()
   defp commit_grant(state, flow, deadline, expires) do
+    state = %{state | possible: MapSet.delete(state.possible, flow.id)}
     instant = now()
 
     prior =
