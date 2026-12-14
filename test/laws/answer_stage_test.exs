@@ -35,17 +35,45 @@ defmodule Sipper.Laws.AnswerStageTest do
       """
     )
 
-    law(failed_selected(leg),
-      ensures: OfferAnswer.prack_failure(:confirmed, leg, leg) == :bye,
+    law(failed_cleanup_persists(error, next),
+      ensures: OfferAnswer.combine_cleanup({:failed, error}, next) == {:failed, error},
       proof: ~LEAN"""
-      simp [«failed_selected:ensures/1», Elixir.Sipper.OfferAnswer.«prack_failure/3»]
+      simp [«failed_cleanup_persists:ensures/2», Elixir.Sipper.OfferAnswer.«combine_cleanup/2»]
+      """
+    )
+
+    law(retired_prack(phase, selected, leg),
+      ensures: OfferAnswer.prack_failure(phase, selected, leg, true) == :ignore,
+      proof: ~LEAN"""
+      simp [«retired_prack:ensures/3», Elixir.Sipper.OfferAnswer.«prack_failure/4»]
+      """
+    )
+
+    law(reject_foreign_tag(id, tag, seq, left, right),
+      requires: left != right,
+      ensures:
+        not OfferAnswer.same_prack?(
+          OfferAnswer.same_invite?(id, tag, seq, id, tag, seq),
+          left,
+          right
+        ),
+      proof: ~LEAN"""
+      simp [«reject_foreign_tag:requires/5»,«reject_foreign_tag:ensures/5», Elixir.Sipper.OfferAnswer.«same_prack?/3», Elixir.Sipper.OfferAnswer.«same_invite?/6»,Erlang.erlang.«and/2», Erlang.erlang.«==/2», Erlang.erlang.«not/1», Erlang.erlang.«/=/2», Lynx.Term.true,Lynx.Term.false] at *
+      split <;> simp_all
+      """
+    )
+
+    law(failed_selected(leg),
+      ensures: OfferAnswer.prack_failure(:confirmed, leg, leg, false) == :bye,
+      proof: ~LEAN"""
+      simp [«failed_selected:ensures/1», Elixir.Sipper.OfferAnswer.«prack_failure/4»]
       """
     )
 
     law(during_termination(selected, leg),
-      ensures: OfferAnswer.prack_failure(:ending, selected, leg) == :ignore,
+      ensures: OfferAnswer.prack_failure(:ending, selected, leg, false) == :ignore,
       proof: ~LEAN"""
-      simp [«during_termination:ensures/2», Elixir.Sipper.OfferAnswer.«prack_failure/3»]
+      simp [«during_termination:ensures/2», Elixir.Sipper.OfferAnswer.«prack_failure/4»]
       """
     )
 

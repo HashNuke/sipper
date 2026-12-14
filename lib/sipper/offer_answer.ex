@@ -42,14 +42,28 @@ defmodule Sipper.OfferAnswer do
   def same_invite?(id, tag, seq, id, tag, seq), do: true
   def same_invite?(_, _, _, _, _, _), do: false
 
+  @doc false
+  @spec same_prack?(boolean(), binary() | nil, binary() | nil) :: boolean()
+  def same_prack?(true, left, right), do: left == right
+  def same_prack?(_, _, _), do: false
+
+  @doc false
+  @spec combine_cleanup(Sipper.CallFlow.cleanup() | nil, Sipper.CallFlow.cleanup()) ::
+          Sipper.CallFlow.cleanup()
+  def combine_cleanup({:failed, _} = failure, _), do: failure
+  def combine_cleanup(_, {:failed, _} = failure), do: failure
+  def combine_cleanup({:unconfirmed, _} = pending, _), do: pending
+  def combine_cleanup(_, latest), do: latest
+
   # RFC 3262 §4 and RFC 3261 §13.2.2.4. Final responses may cross
   # outstanding PRACKs from the selected dialog or a different fork.
   @doc false
-  @spec prack_failure(Sipper.CallFlow.phase(), binary() | nil, binary()) ::
+  @spec prack_failure(Sipper.CallFlow.phase(), binary() | nil, binary(), boolean()) ::
           :cancel | :bye | :ignore
-  def prack_failure(:confirmed, leg, leg), do: :bye
-  def prack_failure(:calling, _, _), do: :cancel
-  def prack_failure(_, _, _), do: :ignore
+  def prack_failure(_, _, _, true), do: :ignore
+  def prack_failure(:confirmed, leg, leg, false), do: :bye
+  def prack_failure(:calling, _, _, false), do: :cancel
+  def prack_failure(_, _, _, _), do: :ignore
 
   @doc false
   @spec selection(:missing | :answered, boolean()) :: :private | :fail | :select

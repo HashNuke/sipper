@@ -57,6 +57,7 @@ defmodule Sipper.CallFlow do
 
   @typep early_leg :: %{
            required(:exchange) => reference(),
+           optional(:cleanup) => cleanup(),
            optional(:progress) => integer(),
            optional(:stage) => OfferAnswer.stage(),
            optional(:description) => OfferAnswer.description(),
@@ -656,7 +657,7 @@ defmodule Sipper.CallFlow do
      finish(
        %{state | invite_window: :closed},
        {:failed, Error.new(:missing_answer, :invite)},
-       :no_request,
+       no_winner_cleanup(state),
        ref
      )}
   end
@@ -870,6 +871,7 @@ defmodule Sipper.CallFlow do
     case Endpoint.request_message(
            state.endpoint,
            request,
+           dialog_target: pending[:dialog_target],
            tls_reference: state.tls_reference,
            notify_request: true
          ) do
@@ -935,6 +937,8 @@ defmodule Sipper.CallFlow do
        do: {:noreply, state}
 
   defp handle_transaction(ref, %{kind: :fork_bye, leg: leg}, result, state) do
+    state = note_disposition(state, leg, result)
+
     state =
       case private_bye_error(result) do
         nil -> recovered_leg(state, leg)
@@ -1183,7 +1187,12 @@ defmodule Sipper.CallFlow do
     cseq = state.invite_cseq
     request = Message.add(request, "RAck", "#{rseq} #{cseq} INVITE")
 
-    case send_in_dialog(state, request, %{kind: :prack, leg: leg, rseq: rseq}) do
+    case send_in_dialog(state, request, %{
+           kind: :prack,
+           leg: leg,
+           rseq: rseq,
+           dialog_target: Dialog.routing(early_dialog).destination
+         }) do
       {:ok, state} ->
         entry =
           Map.merge(state.early[leg] || %{exchange: make_ref()}, %{
@@ -1193,8 +1202,8 @@ defmodule Sipper.CallFlow do
 
         put_in(state.early[leg], entry)
 
-      {:error, error} ->
-        prack_failed(state, leg, error)
+      {:error, _error} ->
+        prack_failed(state, leg, Error.new(:prack_failed, :prack))
     end
   end
 
@@ -1316,8 +1325,8 @@ defmodule Sipper.CallFlow do
     leg = Message.to_tag(response)
     dialog = carry_sequence(state, dialog)
 
-    other =
-      Enum.any?(state.early, fn {tag, entry} -> tag != leg and entry[:stage] == :complete end)
+    # A fork can arrive without provisional progress until Timer M.
+    other = state.invite_window == :open
 
     {result, state} =
       case stage_answer(state, leg, :final, response) do
@@ -1327,7 +1336,14 @@ defmodule Sipper.CallFlow do
 
     case OfferAnswer.selection(result, other) do
       :private ->
-        private_bye(state, dialog)
+        entry = state.early[leg] || %{exchange: make_ref()}
+
+        entry =
+          entry
+          |> Map.delete(:description)
+          |> Map.put(:cleanup, {:unconfirmed, Error.new(:drain_incomplete, :bye)})
+
+        private_bye(put_in(state.early[leg], entry), dialog)
 
       :fail ->
         state = state |> drop_pending(ref) |> cancel_deadlines()
@@ -1406,6 +1422,23 @@ defmodule Sipper.CallFlow do
   defp private_bye_error({:timeout, _}), do: Error.new(:timer_f, :bye)
   defp private_bye_error(_), do: Error.new(:transport, :bye)
 
+  @spec note_disposition(t(), binary(), term()) :: t()
+  defp note_disposition(state, leg, result) do
+    case state.early[leg] do
+      %{cleanup: _} ->
+        outcome =
+          case result do
+            {:response, response} -> bye_disposition(response.status)
+            _ -> {:unconfirmed, private_bye_error(result)}
+          end
+
+        put_in(state.early[leg].cleanup, outcome)
+
+      _ ->
+        state
+    end
+  end
+
   @spec private_bye(t(), Dialog.t()) :: t()
   defp private_bye(state, dialog) do
     case Endpoint.managed_bye(state.endpoint, dialog, credentials: state.opts[:credentials] || []) do
@@ -1413,7 +1446,10 @@ defmodule Sipper.CallFlow do
         put_in(state.pending[ref], %{kind: :fork_bye, leg: dialog.remote_tag})
 
       {:error, _reason} ->
-        state |> report_private_failure(Error.new(:transport, :bye)) |> arm_retirement()
+        state
+        |> note_disposition(dialog.remote_tag, :transport)
+        |> report_private_failure(Error.new(:transport, :bye))
+        |> arm_retirement()
     end
   end
 
@@ -1542,7 +1578,9 @@ defmodule Sipper.CallFlow do
   defp prack_failed(state, leg, error) do
     selected = state.dialog && state.dialog.remote_tag
 
-    case OfferAnswer.prack_failure(state.phase, selected, leg) do
+    retired = get_in(state.early, [leg, :cleanup]) != nil
+
+    case OfferAnswer.prack_failure(state.phase, selected, leg, retired) do
       :ignore ->
         state
 
@@ -2051,9 +2089,17 @@ defmodule Sipper.CallFlow do
   @spec emit_transfer(t(), term()) :: t()
   defp emit_transfer(state, event), do: emit(state, {:transfer, event})
 
+  @spec no_winner_cleanup(t()) :: cleanup()
+  defp no_winner_cleanup(state) do
+    Enum.reduce(state.early, nil, fn
+      {_, %{cleanup: outcome}}, acc -> OfferAnswer.combine_cleanup(acc, outcome)
+      _, acc -> acc
+    end) || {:unconfirmed, Error.new(:drain_incomplete, :bye)}
+  end
+
   @spec begin_cancel(t(), CallCancellation.cause()) :: t()
   defp begin_cancel(%{invite_window: :open, phase: :calling} = state, cause) do
-    finish(state, cause, :no_request, state.invite_ref)
+    finish(state, cause, no_winner_cleanup(state), state.invite_ref)
   end
 
   defp begin_cancel(state, cause) do

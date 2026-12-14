@@ -930,7 +930,19 @@ defmodule Sipper.Endpoint do
   defp message_destination(state, message, opts) do
     case URI.parse(message.request_uri) do
       %URI{scheme: "sips"} when state.transport != :tls -> {:error, :sips_not_supported}
-      _ -> destination_or_error(opts[:destination] || resolve_message_destination(state, message))
+      _ -> routed_destination(state, message, opts)
+    end
+  end
+
+  @spec routed_destination(t(), Message.t(), keyword()) ::
+          {:ok, {:inet.ip_address(), :inet.port_number()}} | {:error, atom()}
+  defp routed_destination(state, message, opts) do
+    case opts[:dialog_target] do
+      nil ->
+        destination_or_error(opts[:destination] || resolve_message_destination(state, message))
+
+      target ->
+        resolve_uri(state, target)
     end
   end
 
@@ -1541,18 +1553,41 @@ defmodule Sipper.Endpoint do
   end
 
   @spec correlated?(map(), Message.t()) :: boolean()
-  defp correlated?(%{managed_dialog?: true, request: %{method: "INVITE"} = invite}, response) do
-    Sipper.OfferAnswer.same_invite?(
-      Message.call_id(invite),
-      Message.from_tag(invite),
-      Message.cseq(invite),
-      Message.call_id(response),
-      Message.from_tag(response),
-      Message.cseq(response)
+  defp correlated?(%{managed_dialog?: true, request: %{method: "INVITE"} = invite}, response),
+    do: same_request?(invite, response)
+
+  defp correlated?(%{notify_request?: true, request: %{method: "PRACK"} = request}, response) do
+    Sipper.OfferAnswer.same_prack?(
+      same_request?(request, response),
+      Message.to_tag(request),
+      Message.to_tag(response)
     )
   end
 
   defp correlated?(_, _), do: true
+
+  # RFC 3261 §§7.3.1 and 25.1. Reject ambiguous identities before
+  # mutating a managed transaction, including duplicate singleton fields.
+  @spec same_request?(Message.t(), Message.t()) :: boolean()
+  defp same_request?(request, response) do
+    with [cseq] <- Message.get_all(response, "CSeq"),
+         true <- Regex.match?(~r/\A[0-9]+[ \t]+[A-Za-z]+\z/, cseq),
+         true <-
+           Enum.all?(["Call-ID", "To", "From"], fn h ->
+             match?([_], Message.get_all(response, h))
+           end) do
+      Sipper.OfferAnswer.same_invite?(
+        Message.call_id(request),
+        Message.from_tag(request),
+        Message.cseq(request),
+        Message.call_id(response),
+        Message.from_tag(response),
+        Message.cseq(response)
+      )
+    else
+      _ -> false
+    end
+  end
 
   # RFC 3261 §13.2.2.4 preserves sequence state across confirmation.
   # A retransmission must never restore a dialog removed after ACK.

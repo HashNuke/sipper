@@ -226,6 +226,160 @@ defmodule Sipper.Protocol.ManagedForkTest do
     refute_received {:sipper_call, _, _}
   end
 
+  test "a queued valid final promotes its preview after an unanswered sibling", ctx do
+    send_packet(
+      ctx.peer,
+      progress(ctx, "a", 183) |> Message.set_body("answer-a", "application/sdp")
+    )
+
+    assert_receive {:sipper_call, _, {:answer, "a", x, :preview, _}}
+    :sys.suspend(ctx.call.flow)
+
+    try do
+      send_packet(ctx.peer, success(ctx.peer, ctx.invite, "b") |> Message.set_body(""))
+      send_packet(ctx.peer, success(ctx.peer, ctx.invite, "a"))
+      expect_packet(ctx.peer, "ACK", "b")
+      expect_packet(ctx.peer, "ACK", "a")
+    after
+      :sys.resume(ctx.call.flow)
+    end
+
+    accept_bye(ctx.peer, "b")
+    assert_receive {:sipper_call, _, {:answer_confirmed, "a", ^x, :final}}
+    assert_receive {:sipper_call, _, {:connected, "a"}}
+    refute_received {:sipper_call, _, {:ending, _}}
+  end
+
+  @tag reliable: :supported
+  test "a retired fork cannot fail PRACK for a viable sibling", ctx do
+    send_packet(
+      ctx.peer,
+      reliable(ctx, "a", "1") |> Message.set_body("answer", "application/sdp")
+    )
+
+    {a, _} = expect_packet(ctx.peer, "PRACK", "a")
+    send_packet(ctx.peer, Message.response(a, 200, "OK"))
+    send_packet(ctx.peer, reliable(ctx, "b", "1"))
+    {b, _} = expect_packet(ctx.peer, "PRACK", "b")
+    send_packet(ctx.peer, success(ctx.peer, ctx.invite, "b") |> Message.set_body(""))
+    expect_packet(ctx.peer, "ACK", "b")
+    accept_bye(ctx.peer, "b")
+    send_packet(ctx.peer, Message.response(b, 481, "Gone"))
+    send_packet(ctx.peer, success(ctx.peer, ctx.invite, "a") |> Message.set_body(""))
+    expect_packet(ctx.peer, "ACK", "a")
+    assert_receive {:sipper_call, _, {:connected, "a"}}
+    refute_received {:sipper_call, _, {:ending, _}}
+  end
+
+  for status <- [200, 403] do
+    @bye_status status
+    @tag reliable: :supported
+    test "without a winner Timer M preserves BYE #{@bye_status}", ctx do
+      send_packet(
+        ctx.peer,
+        reliable(ctx, "a", "1") |> Message.set_body("answer", "application/sdp")
+      )
+
+      {a, _} = expect_packet(ctx.peer, "PRACK", "a")
+      send_packet(ctx.peer, Message.response(a, 200, "OK"))
+      send_packet(ctx.peer, success(ctx.peer, ctx.invite, "b") |> Message.set_body(""))
+      expect_packet(ctx.peer, "ACK", "b")
+      {bye, _} = expect_packet(ctx.peer, "BYE", "b")
+      send_packet(ctx.peer, Message.response(bye, @bye_status, "Final"))
+      assert_quiet(ctx.peer)
+      :ok = Sipper.TestInviteTimers.expire_accepted(ctx.ua)
+      assert_receive {:sipper_call, _, {:ended, {:failed, %{kind: :missing_answer}}, cleanup}}
+
+      if @bye_status == 200 do
+        assert {:bye, :confirmed, _} = cleanup
+      else
+        assert {:failed, %{status: 403}} = cleanup
+      end
+    end
+  end
+
+  @tag reliable: :supported
+  test "invalid CSeq cannot supply an answer", ctx do
+    rel = reliable(ctx, "a", "1") |> Message.set_body("wrong", "application/sdp")
+
+    for bad <- [Message.put_first(rel, "CSeq", "+1 INVITE"), Message.add(rel, "CSeq", "2 INVITE")] do
+      send_packet(ctx.peer, bad)
+      assert_quiet(ctx.peer)
+    end
+
+    refute_received {:sipper_call, _, _}
+  end
+
+  @tag reliable: :supported
+  test "foreign PRACK finals cannot consume the real result", ctx do
+    send_packet(ctx.peer, reliable(ctx, "a", "1"))
+    {req, _} = expect_packet(ctx.peer, "PRACK", "a")
+    send_packet(ctx.peer, success(ctx.peer, ctx.invite, "a"))
+    expect_packet(ctx.peer, "ACK", "a")
+    assert_receive {:sipper_call, _, {:connected, "a"}}
+
+    for {header, value, status} <- [
+          {"CSeq", "9 PRACK", 481},
+          {"From", "<sip:b@127.0.0.1>;tag=foreign", 481},
+          {"Call-ID", "foreign", 481},
+          {"To", "<sip:b@127.0.0.1>;tag=foreign", 200}
+        ] do
+      send_packet(
+        ctx.peer,
+        Message.response(req, status, "Final") |> Message.put_first(header, value)
+      )
+
+      refute_receive {:sipper_call, _, {:ending, _}}, 40
+    end
+
+    send_packet(ctx.peer, Message.response(req, 481, "Gone"))
+    accept_bye(ctx.peer, "a")
+    assert_receive {:sipper_call, _, {:ended, {:failed, %{kind: :prack_failed}}, _}}
+  end
+
+  @tag reliable: :supported
+  test "PRACK follows a loose Record-Route to a different port", ctx do
+    {:ok, s} = :gen_udp.open(0, [:binary, active: false, ip: @ip])
+    {:ok, port} = :inet.port(s)
+    proxy = {s, port, elem(ctx.peer, 2)}
+    route = "<sip:127.0.0.1:#{port};lr>"
+    send_packet(ctx.peer, reliable(ctx, "a", "1") |> Message.add("Record-Route", route))
+    {req, _} = expect_packet(proxy, "PRACK", "a")
+    assert req.request_uri == target(ctx.peer, "a")
+    assert Message.get(req, "Route") == route
+    assert_quiet(ctx.peer)
+  end
+
+  @tag reliable: :supported
+  test "an unsendable PRACK reports its own failure and cancels", ctx do
+    send_packet(
+      ctx.peer,
+      reliable(ctx, "a", "1") |> Message.put_first("Contact", "<sips:a@127.0.0.1:9999>")
+    )
+
+    assert_receive {:sipper_call, _, {:ending, {:failed, %{kind: :prack_failed, stage: :prack}}}}
+    expect_packet(ctx.peer, "CANCEL", nil)
+  end
+
+  test "an unannounced valid fork can still win after an empty final", ctx do
+    send_packet(ctx.peer, success(ctx.peer, ctx.invite, "b") |> Message.set_body(""))
+    expect_packet(ctx.peer, "ACK", "b")
+    accept_bye(ctx.peer, "b")
+    send_packet(ctx.peer, success(ctx.peer, ctx.invite, "a"))
+    expect_packet(ctx.peer, "ACK", "a")
+    assert_receive {:sipper_call, _, {:connected, "a"}}
+    refute_received {:sipper_call, _, {:ending, _}}
+  end
+
+  test "hangup while another fork may arrive keeps a confirmed private BYE", ctx do
+    send_packet(ctx.peer, success(ctx.peer, ctx.invite, "b") |> Message.set_body(""))
+    expect_packet(ctx.peer, "ACK", "b")
+    accept_bye(ctx.peer, "b")
+    assert_quiet(ctx.peer)
+    assert :ok = Sipper.hangup(ctx.call)
+    assert_receive {:sipper_call, _, {:ended, :local, {:bye, :confirmed, _}}}
+  end
+
   test "an RSeq without Require cannot promote a preview or trigger PRACK", ctx do
     preview =
       progress(ctx, "a", 183)
@@ -399,14 +553,16 @@ defmodule Sipper.Protocol.ManagedForkTest do
       {_, raw} = expect_packet(ctx.peer, "ACK", "a")
       accept_bye(ctx.peer, "a")
 
+      send_packet(ctx.peer, final)
+      assert {_, ^raw} = expect_packet(ctx.peer, "ACK", "a")
+      assert_quiet(ctx.peer)
+      :ok = Sipper.TestInviteTimers.expire_accepted(ctx.ua)
+
       assert_receive {:sipper_call, _,
                       {:ended, {:failed, %{kind: :missing_answer}}, {:bye, :confirmed, _}}},
                      500
 
       refute_received {:sipper_call, _, {:connected, _}}
-      send_packet(ctx.peer, final)
-      assert {_, ^raw} = expect_packet(ctx.peer, "ACK", "a")
-      assert_quiet(ctx.peer)
     end
   end
 
