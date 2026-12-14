@@ -458,9 +458,13 @@ defmodule Sipper.CallFlow do
   @spec expired_primary(t(), answer_entry()) :: {:reply, result(), t()}
   defp expired_primary(state, answer) do
     state =
-      if Call.may_send?(state.stop_ref, :accept) and Map.has_key?(answer, :fallback),
-        do: timeout_answer(state, answer),
-        else: state
+      if Call.may_send?(state.stop_ref, :accept) and
+           OfferAnswer.inline_reserve?(
+             Map.has_key?(answer, :prack),
+             Map.has_key?(answer, :fallback)
+           ),
+         do: timeout_answer(state, answer),
+         else: state
 
     {:reply, {:error, Error.new(:expired_exchange, :negotiate)}, state}
   end

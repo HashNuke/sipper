@@ -45,6 +45,12 @@ defmodule Sipper.OfferAnswer do
   def failure_kind(_, _), do: :sip_final
 
   @typep cause :: Sipper.CallCancellation.cause()
+  # The PRACK cutoff message runs in order with already queued INVITE finals.
+  @doc false
+  @spec inline_reserve?(boolean(), boolean()) :: boolean()
+  def inline_reserve?(true, _reserved), do: false
+  def inline_reserve?(false, reserved), do: reserved
+
   @doc false
   @spec early_eligible?(Sipper.CallFlow.phase(), boolean()) :: boolean()
   def early_eligible?(:answering, _), do: false

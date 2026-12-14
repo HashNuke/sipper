@@ -1306,28 +1306,38 @@ defmodule Sipper.Protocol.ManagedByeTest do
     assert_receive {:sipper_call, _, {:ended, _, {:unconfirmed, %{kind: :prack_failed}}}}, 500
   end
 
-  @tag timers: [reliable: :supported]
-  test "an acceptance queued before the sibling final keeps the reserve private", %{peer: c} do
-    a = early_offer(c, "a")
-    assert {:ok, :reserved} = reply(c, c.f, a, {:decline, "no-a"})
-    ep = :sys.get_state(c.ua).endpoint
-    :sys.suspend(c.call.flow)
+  for timing <- [:before_cutoff, :after_cutoff] do
+    @tag timers: [reliable: :supported, answer_timeout: 750], timing: timing
+    test "an acceptance queued before the sibling final keeps the reserve private #{timing}", %{
+      peer: c,
+      timing: timing
+    } do
+      a = early_offer(c, "a")
+      assert {:ok, :reserved} = reply(c, c.f, a, {:decline, "no-a"})
+      ep = :sys.get_state(c.ua).endpoint
+      cutoff = :sys.get_state(c.call.flow).answers[a].deadline - 400
+      :sys.suspend(c.call.flow)
 
-    try do
-      send(c.r, {:reply, c.ua, c.call, a, "yes-a"})
-      Process.sleep(50)
-      success(c, "b", "second")
-      assert_receipt(ep, {Message.top_via_branch(c.inv), "INVITE"}, 100)
-    after
-      :sys.resume(c.call.flow)
+      try do
+        send(c.r, {:reply, c.ua, c.call, a, "yes-a"})
+        Process.sleep(180)
+        success(c, "b", "second")
+        assert_receipt(ep, {Message.top_via_branch(c.inv), "INVITE"}, 100)
+        assert System.monotonic_time(:millisecond) < cutoff
+
+        if timing == :after_cutoff,
+          do: Process.sleep(max(0, cutoff + 25 - System.monotonic_time(:millisecond)))
+      after
+        :sys.resume(c.call.flow)
+      end
+
+      assert_receive {:out, {:error, %{kind: :expired_exchange}}}, 500
+      assert_receive {_, {:sipper_fallback, _, {:decline_needed, "b", b, _, _}}}, 500
+      prack = receive_request(c, "PRACK")
+      assert prack.body == "no-a"
+      respond(c, prack, 200)
+      connect_and_end_b(c, b)
     end
-
-    assert_receive {:out, {:error, %{kind: :expired_exchange}}}, 500
-    assert_receive {_, {:sipper_fallback, _, {:decline_needed, "b", b, _, _}}}, 500
-    prack = receive_request(c, "PRACK")
-    assert prack.body == "no-a"
-    respond(c, prack, 200)
-    connect_and_end_b(c, b)
   end
 
   @tag timers: [reliable: :supported]
