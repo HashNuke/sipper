@@ -618,40 +618,77 @@ defmodule Sipper.Protocol.SecureSipRoutingTest do
     assert :ok = Sipper.close(ua)
   end
 
-  @tag handoff: true
-  test "a claimed but stalled TLS write reports ending and bounds uncertain cleanup", ctx do
-    {:ok, ua} = Sipper.start_link(account: ctx.account, advertised: @advertised)
-    endpoint = :sys.get_state(ua).endpoint
-    true = :erlang.suspend_process(ctx.peer.pid)
+  for pause <- [:sender, :both, :forced, :endpoint_loss, :flow_loss] do
+    @tag handoff: true, pause: pause
+    test "a claimed TLS write is fenced on shutdown with #{pause}", ctx do
+      {:ok, ua} = Sipper.start_link(account: ctx.account, advertised: @advertised)
+      if ctx.pause == :endpoint_loss, do: Process.unlink(ua)
+      endpoint = :sys.get_state(ua).endpoint
+      true = :erlang.suspend_process(ctx.peer.pid)
 
-    {:ok, call} =
-      Sipper.call(ua, "sips:601@voice.example.test", offer: "local", setup_timeout: 700)
+      {:ok, call} =
+        Sipper.call(ua, "sips:601@voice.example.test", offer: "local", setup_timeout: 700)
 
-    await_dial(endpoint)
-    true = :erlang.suspend_process(call.flow)
-    true = :erlang.resume_process(ctx.peer.pid)
-    wait_for(fn -> map_size(:sys.get_state(endpoint).conns) == 1 end)
-    [socket] = Map.values(:sys.get_state(endpoint).conns)
-    # Pinned OTP 28 ssl_api.hrl payload_sender. No production tuple access.
-    sender = elem(socket, 3)
-    true = :erlang.suspend_process(sender)
-    true = :erlang.resume_process(call.flow)
+      await_dial(endpoint)
+      true = :erlang.suspend_process(call.flow)
+      true = :erlang.resume_process(ctx.peer.pid)
+      wait_for(fn -> map_size(:sys.get_state(endpoint).conns) == 1 end)
+      [socket] = Map.values(:sys.get_state(endpoint).conns)
+      # Pinned OTP 28 ssl_api.hrl payload_sender. No production tuple access.
+      sender = elem(socket, 3)
+      true = :erlang.suspend_process(sender)
+      controller = elem(socket, 2)
+      if ctx.pause == :both, do: :erlang.suspend_process(controller)
+      true = :erlang.resume_process(call.flow)
 
-    try do
-      wait_for(fn ->
-        match?({:message_queue_len, n} when n > 0, Process.info(sender, :message_queue_len))
-      end)
+      try do
+        wait_for(fn ->
+          match?({:message_queue_len, n} when n > 0, Process.info(sender, :message_queue_len))
+        end)
 
-      assert_receive {:sipper_call, ^call, {:ending, :setup_timeout}}, 1000
+        cond do
+          ctx.pause == :flow_loss ->
+            Process.exit(call.flow, :kill)
+            assert_receive {:sipper_call, ^call, {:ended, _, {:unconfirmed, _}}}, 1000
 
-      assert_receive {:sipper_call, ^call,
-                      {:ended, :setup_timeout, {:unconfirmed, %Error{stage: :invite}}}},
-                     1500
-    after
-      if Process.alive?(sender), do: :erlang.resume_process(sender)
+          ctx.pause == :endpoint_loss ->
+            monitor = Process.monitor(call.flow)
+            Process.exit(endpoint, :kill)
+            assert_receive {:DOWN, ^monitor, :process, _, _}, 1000
+
+          ctx.pause == :forced ->
+            assert {:error, %Error{kind: :drain_incomplete}} = Sipper.close(ua, 150)
+
+          true ->
+            assert_receive {:sipper_call, ^call, {:ending, :setup_timeout}}, 1000
+
+            assert_receive {:sipper_call, ^call,
+                            {:ended, :setup_timeout, {:unconfirmed, %Error{stage: :invite}}}},
+                           1500
+        end
+      after
+        if Process.alive?(sender), do: :erlang.resume_process(sender)
+
+        if ctx.pause == :both do
+          Process.sleep(100)
+          if Process.alive?(controller), do: :erlang.resume_process(controller)
+        end
+      end
+
+      refute_receive {:wire, _}, 250
+
+      if ctx.pause in [:both, :sender, :flow_loss] do
+        assert :sys.get_state(endpoint).conns == %{}
+        assert MapSet.size(:sys.get_state(endpoint).tls_sockets) == 0
+        assert {:ok, next} = Sipper.call(ua, "sips:602@voice.example.test", offer: "local")
+
+        assert_receive {:wire, %{method: "INVITE", request_uri: "sips:602@voice.example.test"}},
+                       1500
+
+        assert_receive {:sipper_call, ^next, {:ended, _, :final_acked}}, 1000
+        assert :ok = Sipper.close(ua)
+      end
     end
-
-    refute_receive {:wire, _}, 250
   end
 
   @tag handoff: true

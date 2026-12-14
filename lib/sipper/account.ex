@@ -55,6 +55,7 @@ defmodule Sipper.Account do
           session_timer: keyword() | atom(),
           bind: %{
             local_contact: binary(),
+            tls_registry: :ets.tid() | nil,
             ip: :inet.ip_address(),
             port: :inet.port_number(),
             advertised: {binary(), :inet.port_number()} | nil,
@@ -279,6 +280,7 @@ defmodule Sipper.Account do
             bind:
               config.bind
               |> Map.put(:local_contact, local_contact(endpoint, config.user))
+              |> Map.put(:tls_registry, Endpoint.tls_registry(endpoints[:tls]))
               |> Map.put(
                 :observer_monitor,
                 config.bind.observer && Process.monitor(config.bind.observer)
@@ -1172,6 +1174,7 @@ defmodule Sipper.Account do
 
   @spec finish_drain(t(), [reference()]) :: {:stop, :normal, t()}
   defp finish_drain(state, refs) do
+    if refs != [], do: Endpoint.close_transports(state.bind.tls_registry)
     Enum.each(state.calls, fn {_, record} -> Process.exit(record.flow, :kill) end)
 
     shutdown =
@@ -1222,6 +1225,7 @@ defmodule Sipper.Account do
       if record.ended_delivered? and reason == :normal do
         state
       else
+        Endpoint.abort_flow_write(state.bind.tls_registry, state.endpoints[:tls], record.flow)
         error = Error.new(:ua_down, :invite)
         relay_call_event(state, ref, {:ended, {:failed, error}, {:unconfirmed, error}})
       end

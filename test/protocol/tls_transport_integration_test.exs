@@ -722,25 +722,39 @@ defmodule Sipper.Protocol.TLSTransportIntegrationTest do
     key: key,
     ca: ca
   } do
+    owner = self()
+
     peer =
-      TLSPeer.start(fn request -> Message.response(request, 200, "OK") end, cert, key,
-        close_after: true
-      )
+      TLSPeer.start(
+        fn request ->
+          send(owner, {:received, self()})
+
+          receive do
+            :reply -> Message.response(request, 200, "OK")
+          after
+            3000 -> nil
+          end
+        end,
+        cert,
+        key, close_after: true)
 
     {:ok, endpoint} = Endpoint.start_link(transport: :tls, tls: [cacertfile: ca])
     opts = [destination: {{127, 0, 0, 1}, peer.port}, tls_reference: "voice.example.test"]
 
     {:ok, ref1} = Endpoint.request(endpoint, "OPTIONS", "sips:600@voice.example.test", opts)
+    assert_receive {:received, peer_pid}, 3000
     {key, old_socket} = endpoint_connection(endpoint)
+    send(peer_pid, :reply)
     assert_receive {:sipper, ^ref1, {:response, %{status: 200}}}, 3_000
     wait_until(fn -> map_size(:sys.get_state(endpoint).conns) == 0 end)
 
     {:ok, ref2} = Endpoint.request(endpoint, "OPTIONS", "sips:600@voice.example.test", opts)
+    assert_receive {:received, ^peer_pid}, 3000
+    send(peer_pid, :reply)
     assert_receive {:sipper, ^ref2, {:response, %{status: 200}}}, 3_000
     new_socket = Map.fetch!(:sys.get_state(endpoint).conns, key)
 
     send(endpoint, {:ssl_closed, old_socket})
-    Process.sleep(50)
     assert Map.fetch!(:sys.get_state(endpoint).conns, key) == new_socket
     assert :ok = GenServer.stop(endpoint)
   end

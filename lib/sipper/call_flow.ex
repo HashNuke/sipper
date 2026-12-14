@@ -1077,6 +1077,7 @@ defmodule Sipper.CallFlow do
 
       {:DOWN, monitor, :process, _, _} when monitor in [endpoint, account] ->
         outcome = if Endpoint.withdraw_invite(gate), do: :stopped, else: :uncertain
+        if outcome == :uncertain, do: fence_write(state, gate)
         {outcome, {:failed, Error.new(:ua_down, :invite)}}
     end
   end
@@ -1088,45 +1089,38 @@ defmodule Sipper.CallFlow do
       {:stopped, cause}
     else
       emit_ending(state, cause)
-      await_write(state.monitors.endpoint, gate, cause)
+      await_write(state, gate, cause)
     end
   end
 
-  @spec await_write(reference(), reference(), CallCancellation.cause()) :: submission()
-  defp await_write(endpoint, gate, cause) do
+  @spec await_write(t(), reference(), CallCancellation.cause()) :: submission()
+  defp await_write(state, gate, cause) do
+    endpoint = state.monitors.endpoint
+
     receive do
-      {:invite_submission, ^gate, {:ok, ref}} -> {:sent, ref, cause}
-      {:invite_submission, ^gate, {:error, _}} -> {:uncertain, cause}
-      {:DOWN, ^endpoint, :process, _, _} -> {:uncertain, cause}
+      {:invite_submission, ^gate, {:ok, ref}} ->
+        {:sent, ref, cause}
+
+      {:invite_submission, ^gate, {:error, _}} ->
+        {:uncertain, cause}
+
+      {:DOWN, ^endpoint, :process, _, _} ->
+        fence_write(state, gate)
+        {:uncertain, cause}
     after
       500 ->
-        receive do
-          {:writing_invite, ^gate, socket} -> stop_stalled_write(socket)
-        after
-          0 -> :ok
-        end
-
+        fence_write(state, gate)
         {:uncertain, cause}
     end
   end
 
-  # OTP may queue close_notify behind the stalled payload. Shut down
-  # the transport write side first, with a bound on the controller wait.
-  @spec stop_stalled_write(:ssl.sslsocket()) :: :ok
-  defp stop_stalled_write(socket) do
-    {pid, ref} =
-      spawn_monitor(fn ->
-        :ssl.shutdown(socket, :write)
-        :ssl.close(socket, 0)
-      end)
-
+  @spec fence_write(t(), reference()) :: :ok
+  defp fence_write(state, gate) do
     receive do
-      {:DOWN, ^ref, :process, ^pid, _} -> :ok
+      {:writing_invite, ^gate, socket, tcp} ->
+        Endpoint.retire_tls(state.endpoint, socket, tcp)
     after
-      250 ->
-        Process.demonitor(ref, [:flush])
-        Process.exit(pid, :kill)
-        :ok
+      0 -> :ok
     end
   end
 

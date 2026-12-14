@@ -15,6 +15,7 @@ defmodule Sipper.Endpoint do
             advertised: nil,
             tls_pool_id: nil,
             tls_dials: %{},
+            tls_registry: nil,
             port: nil,
             conns: %{},
             listen_socket: nil,
@@ -38,6 +39,45 @@ defmodule Sipper.Endpoint do
             tls: [],
             tls_reference: nil,
             tls_sockets: MapSet.new()
+
+  # The account must be able to fence a blocked sender without waiting
+  # for the endpoint mailbox or the TLS controller to make progress.
+  @doc false
+  @spec tls_registry(pid() | nil) :: :ets.tid() | nil
+  def tls_registry(nil), do: nil
+  def tls_registry(endpoint), do: GenServer.call(endpoint, :tls_registry)
+
+  @doc false
+  @spec close_transports(:ets.tid() | nil) :: :ok
+  def close_transports(nil), do: :ok
+
+  def close_transports(table) do
+    Enum.each(:ets.tab2list(table), fn {_, tcp, _} -> :gen_tcp.close(tcp) end)
+  rescue
+    ArgumentError -> :ok
+  end
+
+  @doc false
+  @spec abort_flow_write(:ets.tid() | nil, pid() | nil, pid()) :: :ok
+  def abort_flow_write(nil, _, _), do: :ok
+
+  def abort_flow_write(table, endpoint, flow) when is_pid(endpoint) do
+    Enum.each(:ets.match_object(table, {:_, :_, flow}), fn {socket, tcp, _} ->
+      retire_tls(endpoint, socket, tcp)
+    end)
+  rescue
+    ArgumentError -> :ok
+  end
+
+  # Fence the payload even if both OTP TLS processes are stalled. The
+  # ordinary socket-loss path retires only this connection generation.
+  @doc false
+  @spec retire_tls(pid(), :ssl.sslsocket(), :gen_tcp.socket()) :: :ok
+  def retire_tls(endpoint, socket, tcp) do
+    :gen_tcp.close(tcp)
+    send(endpoint, {:ssl_closed, socket})
+    :ok
+  end
 
   @spec start_link(keyword()) :: GenServer.on_start()
   def start_link(opts \\ []) do
@@ -90,11 +130,12 @@ defmodule Sipper.Endpoint do
   @spec withdraw_invite(reference()) :: boolean()
   def withdraw_invite(gate), do: :atomics.compare_exchange(gate, 1, 0, 2) == :ok
 
-  @spec claim_write(reference() | nil, map()) :: boolean()
-  defp claim_write(nil, _), do: true
+  @spec claim_write(reference() | nil, map(), t()) :: boolean()
+  defp claim_write(nil, _, _), do: true
 
-  defp claim_write(gate, %{pid: flow, connection: connection}) do
-    send(flow, {:writing_invite, gate, connection})
+  defp claim_write(gate, %{pid: flow, connection: connection}, state) do
+    tcp = :ets.lookup_element(state.tls_registry, connection, 2)
+    send(flow, {:writing_invite, gate, connection, tcp})
     Process.alive?(flow) and :atomics.compare_exchange(gate, 1, 0, 1) == :ok
   end
 
@@ -282,6 +323,7 @@ defmodule Sipper.Endpoint do
   defp start_tls(ip, port, opts) do
     state = %__MODULE__{
       transport: :tls,
+      tls_registry: :ets.new(:sipper_tls_transports, [:set, :protected]),
       ip: ip,
       advertised: Keyword.get(opts, :advertised),
       tls_pool_id: Keyword.get(opts, :tls_pool_id),
@@ -424,6 +466,8 @@ defmodule Sipper.Endpoint do
 
   @impl true
   @spec handle_call(term(), GenServer.from(), t()) :: {:reply, term(), t()} | {:noreply, t()}
+  def handle_call(:tls_registry, _from, state), do: {:reply, state.tls_registry, state}
+
   def handle_call(:local_port, _from, %{transport: transport} = state)
       when transport in [:tcp, :tls] do
     {:reply, state.listen_port || state.port, state}
@@ -780,7 +824,7 @@ defmodule Sipper.Endpoint do
   def handle_info({:tls_dialed, ref, result}, state) do
     case Map.pop(state.tls_dials, ref) do
       {nil, _} ->
-        if match?({:ok, _}, result), do: :ssl.close(elem(result, 1))
+        with {:ok, {socket, _}} <- result, do: :ssl.close(socket, 0)
         {:noreply, state}
 
       {dial, rest} ->
@@ -906,7 +950,8 @@ defmodule Sipper.Endpoint do
   # handshake and hands off a passive connection. It never writes SIP.
   @typep tls_key ::
            {{:inet.ip_address(), :inet.port_number()}, {binary() | nil, reference() | nil}}
-  @typep tls_result :: {:ok, :ssl.sslsocket()} | {:error, term()}
+  @typep tls_connection :: {:ssl.sslsocket(), :gen_tcp.socket()}
+  @typep tls_result :: {:ok, tls_connection()} | {:error, term()}
   @spec begin_tls_dial(t(), {:inet.ip_address(), :inet.port_number()}, keyword(), pid()) ::
           {:reply, {:ok, reference()}, t()}
   defp begin_tls_dial(state, destination, opts, account) do
@@ -936,13 +981,13 @@ defmodule Sipper.Endpoint do
 
   # Register the passive socket before ownership changes, so either the
   # worker's exit or the endpoint's cancellation path can always close it.
-  @spec transfer_socket(:ssl.sslsocket(), pid(), reference()) :: tls_result()
-  defp transfer_socket(socket, endpoint, ref) do
+  @spec transfer_socket(tls_connection(), pid(), reference()) :: tls_result()
+  defp transfer_socket({socket, _} = connection, endpoint, ref) do
     send(endpoint, {:tls_handoff, ref, socket})
 
     receive do
       {:transfer, ^ref} ->
-        with :ok <- :ssl.controlling_process(socket, endpoint), do: {:ok, socket}
+        with :ok <- :ssl.controlling_process(socket, endpoint), do: {:ok, connection}
     end
   end
 
@@ -1040,11 +1085,13 @@ defmodule Sipper.Endpoint do
 
   defp dial_tls(_key, _config), do: {:error, :tls_identity_required}
 
-  @spec install_tls(t(), tls_key(), :ssl.sslsocket()) :: {:ok, t()} | {:error, term()}
-  defp install_tls(state, key, socket) do
+  @spec install_tls(t(), tls_key(), tls_connection()) :: {:ok, t()} | {:error, term()}
+  defp install_tls(state, key, {socket, tcp}) do
     with false <- Map.has_key?(state.conns, key),
          {:ok, {_, local_port}} <- :ssl.sockname(socket),
          :ok <- :ssl.setopts(socket, active: true) do
+      true = :ets.insert(state.tls_registry, {socket, tcp, nil})
+
       {:ok,
        %{
          state
@@ -1068,7 +1115,7 @@ defmodule Sipper.Endpoint do
           list(),
           integer() | nil
         ) ::
-          {:ok, :ssl.sslsocket()} | {:error, term()}
+          tls_result()
   defp open_tls(ip, port, bind_ip, tls_opts, deadline) do
     limit = System.monotonic_time(:millisecond) + 5_000
     cutoff = min(deadline || limit, limit)
@@ -1077,8 +1124,8 @@ defmodule Sipper.Endpoint do
     case :gen_tcp.connect(ip, port, tcp_opts, remaining_ms(cutoff)) do
       {:ok, tcp} ->
         case :ssl.connect(tcp, tls_opts, remaining_ms(cutoff)) do
-          {:ok, _socket} = ok ->
-            ok
+          {:ok, socket} ->
+            {:ok, {socket, tcp}}
 
           {:error, reason} ->
             :gen_tcp.close(tcp)
@@ -1470,7 +1517,7 @@ defmodule Sipper.Endpoint do
          socket,
          opts
        ) do
-    case initial_write(state, record, message, socket, opts) do
+    case tracked_write(state, record, message, socket, opts) do
       {:error, :expired_exchange} ->
         {{:error, :expired_exchange}, state}
 
@@ -1514,12 +1561,30 @@ defmodule Sipper.Endpoint do
     end
   end
 
+  # Publish the claimant before checking liveness. An abnormal flow exit
+  # must fence its own pending INVITE without closing unrelated services.
+  @spec tracked_write(t(), map(), Message.t(), term(), keyword()) :: :ok | {:error, term()}
+  defp tracked_write(state, record, message, socket, opts) do
+    if opts[:write_gate] do
+      table = state.tls_registry
+      true = :ets.update_element(table, record.connection, {3, record.pid})
+
+      try do
+        initial_write(state, record, message, socket, opts)
+      after
+        :ets.update_element(table, record.connection, {3, nil})
+      end
+    else
+      initial_write(state, record, message, socket, opts)
+    end
+  end
+
   @spec initial_write(t(), map(), Message.t(), term(), keyword()) :: :ok | {:error, term()}
   defp initial_write(state, record, message, socket, opts) do
     if commit_allowed?(System.monotonic_time(:millisecond), opts[:commit_before]) and
          Sipper.Call.may_send?(opts[:accept_ref], :accept) and
          current_acceptance?(state, opts[:accepting_invite]) and
-         claim_write(opts[:write_gate], record) do
+         claim_write(opts[:write_gate], record, state) do
       case write_request(state, record, message, socket) do
         {:error, _} when message.method == "PRACK" and record.notify_request? ->
           {:error, :prack_write}
@@ -3213,6 +3278,8 @@ defmodule Sipper.Endpoint do
 
   @spec fail_tcp_socket(t(), port() | :ssl.sslsocket(), term()) :: t()
   defp fail_tcp_socket(state, socket, reason) do
+    if state.tls_registry, do: :ets.delete(state.tls_registry, socket)
+
     destination =
       Enum.find_value(state.conns, fn {destination, conn} ->
         if conn == socket, do: destination

@@ -54,10 +54,10 @@ def read_message(tls, buffer):
             match = re.search(rb"Content-Length:\s*(\d+)", head, re.IGNORECASE)
             length = int(match.group(1)) if match else 0
             if len(rest) >= length:
-                return head, rest[length:], True
+                return head, rest[:length], rest[length:], True
         data = tls.recv(4096)
         if not data:
-            return None, buffer, False
+            return None, b"", buffer, False
         buffer += data
 
 
@@ -82,7 +82,7 @@ for _ in range(connections):
     buffer = b""
 
     for _ in range(per_connection):
-        message, buffer, ok = read_message(tls, buffer)
+        message, body, buffer, ok = read_message(tls, buffer)
         if not ok:
             break
 
@@ -101,9 +101,12 @@ for _ in range(connections):
             assert headers[b"cseq"].endswith(b" " + method)
             if method == b"INVITE":
                 invite = headers
+                assert headers[b"content-type"] == b"application/sdp"
+                assert body == b"local"
                 assert target == b"sips:601@voice.example.test"
                 assert headers[b"contact"] == b"<sips:600@ua.example.test:5091>"
             else:
+                assert body == b""
                 assert headers[b"call-id"] == invite[b"call-id"]
                 if mode == "cancel":
                     assert headers[b"via"] == invite[b"via"]
