@@ -152,11 +152,18 @@ defmodule Sipper.Test.TLSPeer do
           connections: 0,
           snis: [],
           close_after: Keyword.get(opts, :close_after, false),
+          refuse_new: Keyword.get(opts, :refuse_new, false),
           closed_once: false
         })
       end)
 
     %{pid: pid, port: port, certfile: certfile, keyfile: keyfile}
+  end
+
+  @spec respond(t(), Message.t()) :: :ok
+  def respond(peer, response) do
+    send(peer.pid, {:respond, response})
+    :ok
   end
 
   @spec requests(t()) :: [Message.t()]
@@ -214,6 +221,7 @@ defmodule Sipper.Test.TLSPeer do
           {:ok, transport_socket} ->
             case :ssl.handshake(transport_socket, 5_000) do
               {:ok, socket} ->
+                maybe_close_listener(listen, state.refuse_new)
                 state = connection_info(socket, state)
                 session(socket, listen, handler, state)
 
@@ -232,6 +240,10 @@ defmodule Sipper.Test.TLSPeer do
         end
     end
   end
+
+  @spec maybe_close_listener(term(), boolean()) :: :ok
+  defp maybe_close_listener(listen, true), do: :ssl.close(listen)
+  defp maybe_close_listener(_, false), do: :ok
 
   @spec connection_info(term(), map()) :: map()
   defp connection_info(socket, state) do
@@ -259,6 +271,10 @@ defmodule Sipper.Test.TLSPeer do
   @spec session(term(), term(), handler(), map()) :: :ok
   defp session(socket, listen, handler, state) do
     receive do
+      {:respond, response} ->
+        :ok = :ssl.send(socket, Message.encode(response))
+        session(socket, listen, handler, state)
+
       {key, from, ref} ->
         send(from, {ref, reply(key, state)})
         session(socket, listen, handler, state)

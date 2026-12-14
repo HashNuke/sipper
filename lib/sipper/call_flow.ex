@@ -1995,6 +1995,17 @@ defmodule Sipper.CallFlow do
     state
   end
 
+  defp recovered_leg(%{phase: :ended, dialog: nil} = state, leg) do
+    blocked = get_in(state.early, [leg, :blocked_ack]) != nil
+    done = match?({:bye, _, _}, no_winner_cleanup(state))
+
+    if SecureRoute.recovered?(blocked, done) do
+      send(state.account, {:ack_recovered, state.call.ref, self()})
+    end
+
+    state
+  end
+
   defp recovered_leg(state, _), do: state
 
   @spec late_success(t(), reference(), Message.t(), invite_ack()) :: t()

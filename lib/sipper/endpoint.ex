@@ -2089,17 +2089,13 @@ defmodule Sipper.Endpoint do
         {state, record}
 
       {:error, reason} ->
-        failure =
-          case SecureRoute.failure(reason, :ack_failed) do
-            :ack_failed -> :error
-            kind -> {:blocked, kind}
-          end
+        failure = SecureRoute.ack_failure(is_map(record.tls_route), reason)
 
         if not Map.has_key?(record.failed_offers, key) do
           send(record.pid, {:sipper, record.ref, {:invite_ack, response, failure}})
         end
 
-        record = put_in(record.failed_offers[key], response)
+        record = put_in(record.failed_offers[key], SecureRoute.retry_source(reason, response))
         {state, put_in(record.deferred_acks[key], {:pending, count})}
     end
   end

@@ -4,6 +4,44 @@ defmodule Sipper.Laws.SecureSipRoutingTest do
 
   alias Sipper.SecureRoute
 
+  laws "private secure fork recovery" do
+    law(unusable_route_is_not_frozen(response),
+      ensures: SecureRoute.retry_source(:secure_route_required, response) == nil,
+      proof: ~LEAN"""
+      simp [«unusable_route_is_not_frozen:ensures/1», Elixir.Sipper.SecureRoute.«retry_source/2»]
+      """
+    )
+
+    law(verified_route_is_frozen(response),
+      ensures: SecureRoute.retry_source(:tls_handshake, response) == response,
+      proof: ~LEAN"""
+      simp [«verified_route_is_frozen:ensures/1», Elixir.Sipper.SecureRoute.«retry_source/2»]
+      """
+    )
+
+    law(failed_transport_isolated(reason),
+      ensures:
+        SecureRoute.ack_failure(true, {:transport_error, reason}) == {:blocked, :transport},
+      proof: ~LEAN"""
+      simp [«failed_transport_isolated:ensures/1», Elixir.Sipper.SecureRoute.«ack_failure/2»]
+      """
+    )
+
+    law(selected_cleanup_is_independent(done),
+      ensures: SecureRoute.recovered?(false, done) == false,
+      proof: ~LEAN"""
+      simp [«selected_cleanup_is_independent:ensures/1», Elixir.Sipper.SecureRoute.«recovered?/2»]
+      """
+    )
+
+    law(all_private_legs_required(done),
+      ensures: SecureRoute.recovered?(true, done) == done,
+      proof: ~LEAN"""
+      simp [«all_private_legs_required:ensures/1», Elixir.Sipper.SecureRoute.«recovered?/2»]
+      """
+    )
+  end
+
   laws "secure dialog failure classification" do
     law(completed_setup_protects_bye(ending),
       ensures: SecureRoute.finish_setup?(false, ending) == false,

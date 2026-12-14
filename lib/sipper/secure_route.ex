@@ -8,6 +8,20 @@ defmodule Sipper.SecureRoute do
           socket: {:inet.ip_address(), :inet.port_number()} | nil
         }
 
+  # Freeze the received target only once route validation succeeded.
+  @spec retry_source(term(), Message.t()) :: Message.t() | nil
+  def retry_source(:secure_route_required, _), do: nil
+  def retry_source(_, response), do: response
+
+  @spec ack_failure(boolean(), term()) :: :error | {:blocked, Sipper.Error.kind()}
+  def ack_failure(true, {:transport_error, _}), do: {:blocked, :transport}
+  def ack_failure(true, reason), do: {:blocked, failure(reason, :ack_failed)}
+  def ack_failure(false, _), do: :error
+
+  @spec recovered?(boolean(), boolean()) :: boolean()
+  def recovered?(false, _), do: false
+  def recovered?(true, done), do: done
+
   @spec failure(term(), Sipper.Error.kind()) :: Sipper.Error.kind()
   def failure({:tls_identity, _}, _), do: :tls_identity
   def failure({:tls_handshake, _}, _), do: :tls_handshake
