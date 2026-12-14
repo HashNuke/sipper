@@ -11,18 +11,130 @@ with Membrane or your preferred media stack. Register with a SIP peer, place
 calls, cancel while ringing, and end established calls. Sipper handles Digest
 authentication, retransmissions, dialogs, and when an SDP offer or answer is due.
 
-## Highlights
+## Install and make a call
 
-- **Authenticated registration** with refresh and explicit removal.
-- **Opt-in incoming calls** from one direct loopback UDP peer.
-- **Outbound call control** with ringing, cancellation, and hangup.
-- **SIP transaction handling** with retransmission, timeout, and fork handling.
-- **Media stack of your choice** with SDP bytes passed through to your application.
-- **Tested with independent SIP peers** including Asterisk and SIPp.
+Use Elixir 1.19 or later. To follow this guide, add your Sipper checkout
+to the consuming application's Mix dependencies and run `mix deps.get`.
 
-See the [supervised owner example](examples/managed/README.md) for a
-runnable loopback consumer. It handles incoming assignment, provisional
-answers on two outbound forks, cancellation and account loss.
+```elixir
+{:sipper, path: "../sipper"}
+```
+
+The published dependency `{:sipper, "~> 0.1.0"}` supports managed outbound
+calls. The one-second admission bound, prepared attempts, incoming listener
+and raw response adapter described here are newer than 0.1.0.
+
+**Start one managed account per identity.** Use `Sipper.start_link/1` from
+a linked owner or supervise the account with an explicit administrator.
+The same account handles outbound calls and optional inbound invitations.
+Use [Sipper.Client](docs/low-level.md) when you need individual transactions.
+
+### Try it with Asterisk
+
+From this checkout, use the [local Docker lab](https://github.com/HashNuke/sipper/blob/main/dev/asterisk/README.md).
+The runner leases one loopback account and supplies its credentials only
+to the test process. No carrier or media pipeline is needed.
+
+```sh
+scripts/asterisk start
+scripts/asterisk status
+scripts/asterisk example-test test/first_call_test.exs
+```
+
+The [standalone test](https://github.com/HashNuke/sipper/blob/main/examples/managed/test/first_call_test.exs)
+uses [TrunkExample.Lab](https://github.com/HashNuke/sipper/blob/main/examples/managed/lib/lab.ex)
+for the account, destination and a fixed PCMU offer. It calls extension
+600 on 127.0.0.1:15060. The application supplies the SDP bytes and
+receives the peer's answer. Sipper does no media processing.
+
+The lab builds these account options from the leased environment.
+Only the credential locator goes into the child specification.
+The loopback profile permits the fixture's MD5 challenge.
+
+```elixir
+user = System.fetch_env!("SIPPER_ASTERISK_USER")
+peer = "127.0.0.1:15060"
+credential = Sipper.Credential.new!(
+  scope: :origin, service: "sip:#{peer}", realm: "asterisk",
+  username: user, source: {:env, "SIPPER_ASTERISK_PASSWORD"}
+)
+options = [aor: "sip:#{user}@#{peer}", registrar: "sip:#{peer}",
+           next_hop: {{127, 0, 0, 1}, 15060}, profile: :loopback_lab,
+           credentials: [credential]]
+```
+
+Here is the single-leg call in ExUnit. The test process owns the call
+and administers the supervised account. In an application, use a long-lived
+admin PID and a temporary owner for each call.
+
+```elixir
+account = start_supervised!({Sipper, admin: self(), account: options})
+monitor = Sipper.monitor(account)
+
+try do
+  offer = TrunkExample.Lab.offer()
+  {:ok, call} = Sipper.call(account, "sip:600@#{peer}", offer: offer)
+  assert_receive {:sipper_call, ^call, {:answer, leg, _, _, {"application/sdp", bytes}}}, 5000
+  assert byte_size(bytes) > 0
+  assert_receive {:sipper_call, ^call, {:connected, ^leg}}, 5000
+  :ok = Sipper.hangup(call)
+  assert_receive {:sipper_call, ^call, {:ending, :local}}, 2000
+  assert_receive {:sipper_call, ^call, {:ended, :local, {:bye, :confirmed, _}}}, 5000
+after
+  :ok = Sipper.close(account, 40_000)
+  assert_receive {:DOWN, ^monitor, :process, ^account, :normal}, 2000
+end
+```
+
+### Ownership and failure
+
+`Sipper.call/3` waits up to one second for admission. A returned handle
+identifies the call while it rings. Use `Sipper.correlation(call)` to
+match late events against the error's correlation reference. Local
+validation errors reject the command. A `:withdrawn` error proves no
+INVITE was authorized. On `:admission_unknown`, keep listening for settlement
+or account loss. Never retry automatically.
+
+For correlation before submission, use `Sipper.prepare_call(account)`,
+`Sipper.correlation(attempt)` and `Sipper.submit_call(attempt, target,
+[offer: offer], 1000)`. The budget extends through authorization of the
+first write. Only the creator can submit or withdraw. It can call
+`Sipper.withdraw(attempt)` before submission or after the call returns.
+A synchronous timeout attempts withdrawal. After authorization, withdrawal
+requests cancellation and reports uncertainty.
+
+Use the [supervised owner](https://github.com/HashNuke/sipper/blob/main/examples/managed/README.md)
+for multiple forks, remote BYE and account loss. Keep each answer by leg.
+Release resources once on `:ending` and record cleanup on `:ended`. If
+the monitored PID goes down first, cleanup is unconfirmed. Keep references
+from a `:drain_incomplete` error. A replacement account needs a new monitor.
+
+### Register only when needed
+
+Startup sends no REGISTER. The lab accepts authenticated calls to 600
+without registration. If the peer needs a contact binding, run this
+while the account is open, from the process that will own the binding.
+
+```elixir
+{:ok, binding} = Sipper.register(account, refresh: :manual)
+assert_receive {:sipper_registration, ^binding, {:registered, grant}}, 5000
+assert grant.expires > 0
+:ok = Sipper.refresh(binding)
+assert_receive {:sipper_registration, ^binding, {:refreshed, _}}, 5000
+:ok = Sipper.unregister(binding)
+assert_receive {:sipper_registration, ^binding, {:ended, :removed}}, 5000
+```
+
+### Receive on the same account
+
+The admin pins a peer such as `{{127, 0, 0, 1}, 15060}` with
+`Sipper.listen(account, dispatcher, peer_address, [])`. The result
+includes the existing UDP port. The dispatcher can ring,
+decline or assign the invitation to a supervised owner. That owner uses
+`Sipper.accept(invitation, answer_bytes)`, waits for the ACK-driven
+`:connected` event and keeps the invitation for `Sipper.hangup/1`.
+Use `Sipper.answer(call, exchange, body)` for a pending offer on a call.
+Registration alone leaves incoming calls disabled.
 
 ## Protocol support
 
@@ -63,129 +175,6 @@ on the provider's configuration.
 The [standalone Morse application](https://github.com/HashNuke/sipper/blob/main/dev/morse/README.md#managed-call) checks
 decoded audio across a bridged call. The demonstration has seen intermittent
 timing and decoding misses.
-
-## Quick start
-
-Add Sipper to your Mix project's dependencies. It requires Elixir 1.19 or later.
-
-```elixir
-{:sipper, "~> 0.1.0"}
-```
-
-### Check your SIP peer
-
-In `iex -S mix`, use a local SIP account to send OPTIONS. Set
-`SIPPER_ASTERISK_USER` and `SIPPER_ASTERISK_PASSWORD` before starting IEx.
-The [Asterisk setup](https://github.com/HashNuke/sipper/blob/main/dev/asterisk/README.md) describes the local peer.
-
-```elixir
-alias Sipper.Client
-
-user = System.fetch_env!("SIPPER_ASTERISK_USER")
-password = System.fetch_env!("SIPPER_ASTERISK_PASSWORD")
-peer = "127.0.0.1:15060"
-credentials = [username: user, password: password]
-
-{:ok, client} = Client.start_link(ip: {127, 0, 0, 1})
-
-{:ok, ref} =
-  Client.options(client, "sip:600@#{peer}",
-    from_uri: "sip:#{user}@#{peer}",
-    user: user,
-    credentials: credentials
-  )
-
-{:ok, %{status: 200}} = Client.await(ref)
-```
-
-### Register with a SIP peer
-
-When the peer requires registration, use the same client and credentials
-before dialing.
-
-```elixir
-{:ok, registration} =
-  Client.register(client,
-    aor: "sip:#{user}@#{peer}",
-    registrar: "sip:#{peer}",
-    user: user,
-    credentials: credentials
-  )
-```
-
-Use `Client.refresh/3` to renew the contact and `Client.unregister/3` to
-remove it. To see the call and registration flows run as tests, start the
-fixture with `scripts/asterisk start` and run `scripts/asterisk test` from this
-repository.
-
-### Place a call
-
-Pass the SDP offer produced by your application’s media stack as `offer_sdp`.
-`dial/3` completes the initial SIP handshake and returns the peer’s answer.
-Give `answer_sdp` to your media stack to start the audio.
-
-```elixir
-{:ok, %{dialog: dialog, answer: answer_sdp}} =
-  Client.dial(client, "sip:600@#{peer}",
-    from_uri: "sip:#{user}@#{peer}",
-    user: user,
-    credentials: credentials,
-    body: offer_sdp
-  )
-```
-
-The raw client leaves late responses in the calling process’s mailbox.
-A local timeout returns the INVITE reference and the result of attempting
-CANCEL. A 200 can still arrive. Keep the reference, use `Client.await_event/2`
-to receive later responses and ACK each new successful dialog with
-`Client.ack/3`. Send BYE for every unwanted dialog. The endpoint replays
-a cached ACK for duplicate successes. Keep application messages outside
-the `{:sipper, ref, event}` envelope because an unexpected event can end
-the wait without cancelling the INVITE.
-
-When the call is finished, end the dialog.
-
-```elixir
-{:ok, ref} = Client.bye(client, dialog, credentials: credentials)
-{:ok, %{status: 200}} = Client.await(ref)
-```
-
-## Moving a script to a supervised account
-
-`Sipper.Client` keeps the low-level endpoint PID and sends
-`{:sipper, ref, event}`. The default wait is five seconds. A local wait
-timeout returns `{:error, :timeout}`. A transaction timeout received by
-`Client.await/2` returns `{:ok, {:timeout, reason}}`. Registration returns
-a snapshot. A delayed offer can return
-`{:needs_answer, %{ref: ref, response: response, offer: bytes}}` from
-`Client.dial/3`. Supply the application answer with
-`Client.answer(client, ref, response, answer_bytes)` to send the ACK.
-
-For new calls, supervise one account per identity with an explicit local
-administrator. Give each unnamed child a distinct supervisor ID. For example,
-the following probe uses a peer that accepts unauthenticated OPTIONS.
-
-```elixir
-account = [aor: "sip:600@127.0.0.1", next_hop: {{127, 0, 0, 1}, 15060}]
-child = {Sipper, name: :desk_phone, account: account, admin: self()}
-{:ok, supervisor} = Supervisor.start_link([child], strategy: :one_for_one)
-ua = Process.whereis(:desk_phone)
-monitor = Sipper.monitor(ua)
-{:ok, probe} = Sipper.options(ua, "sip:600@127.0.0.1", auth: :none)
-
-receive do
-  {:sipper_options, ^probe, result} -> result
-  {:DOWN, ^monitor, :process, ^ua, _reason} -> :account_stopped
-end
-```
-
-Startup sends no REGISTER. Configure scoped `Sipper.Credential` entries
-with environment locators when authentication is required. Keep passwords
-out of supervisor arguments. The consumer owns the call and media lifecycle.
-See the [managed example](https://github.com/HashNuke/sipper/blob/main/dev/morse/README.md#managed-call) for answer
-delivery and hangup. Keep each existing dialog on its original endpoint.
-Let the managed account send its own ACKs. Drain with `Sipper.close(ua)`
-before `Supervisor.stop(supervisor)` and monitor the new PID after a restart.
 
 ## Development
 

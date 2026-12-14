@@ -4,6 +4,7 @@
 
 ### Added
 
+- Run a first managed call with the Asterisk lab and follow the low-level migration guide.
 - Use `Sipper.Client.await_response/2` to distinguish a local wait timeout from
   transaction expiry. The existing raw waits keep their original results.
 - Use named managed options and events. Omitting the `offer:` option on UPDATE returns an error.

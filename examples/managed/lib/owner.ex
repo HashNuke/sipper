@@ -12,12 +12,11 @@ defmodule TrunkExample.Owner do
   @type owners :: %{reference() => pid()}
   @typep reason ::
            Invitation.reason()
-           | Sipper.CallCancellation.cause()
-           | :session_expired
+           | Call.cause()
            | :account_lost
            | :withdrawn
   @type outcome :: reason() | :timeout
-  @type cleanup :: Sipper.CallFlow.cleanup() | Invitation.outcome()
+  @type cleanup :: Call.cleanup() | Invitation.outcome()
   @type report ::
           {:prepared, pid()}
           | :uncertain
@@ -27,7 +26,7 @@ defmodule TrunkExample.Owner do
           | {:connected, binary(), description() | nil}
           | {:release, outcome()}
           | {:settled, outcome(), cleanup()}
-  @typep description :: {binary(), binary()}
+  @typep description :: Sipper.Exchange.description()
   @typep state :: %{
            app: pid(),
            app_monitor: reference(),

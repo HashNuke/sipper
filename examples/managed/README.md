@@ -1,5 +1,10 @@
 # A supervised call owner
 
+Run `scripts/asterisk example-test test/first_call_test.exs` from the repository
+root with the shared Asterisk lab running for a managed call and manual
+registration. The runner leases a loopback account. The default tests
+use independent peers and exclude Asterisk.
+
 This small Mix project depends on the checkout by path. Run its scripted
 loopback UDP peer from the repository root with the following commands.
 

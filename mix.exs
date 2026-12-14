@@ -15,11 +15,11 @@ defmodule Sipper.MixProject do
         licenses: ["Apache-2.0"],
         links: %{"GitHub" => @source_url},
         authors: ["Akash Manohar John"],
-        files: ~w(lib mix.exs README.md CHANGELOG.md LICENSE NOTICE)
+        files: ~w(lib docs mix.exs README.md CHANGELOG.md LICENSE NOTICE)
       ],
       docs: [
         main: "readme",
-        extras: ["README.md", "CHANGELOG.md"],
+        extras: ["README.md", "docs/low-level.md", "CHANGELOG.md"],
         source_ref: "v#{@version}"
       ],
       elixir: "~> 1.19",

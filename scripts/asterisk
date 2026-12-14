@@ -22,7 +22,7 @@ ready() {
 exec 8>"$state/server.lock"
 case ${1:-} in
   start|stop) flock -n -x 8 || { echo 'Asterisk fixture in use' >&2; exit 1; } ;;
-  test|audio|media-test|managed-audio|status) flock -s 8 ;;
+  test|example-test|audio|media-test|managed-audio|status) flock -s 8 ;;
 esac
 
 case ${1:-} in
@@ -67,7 +67,7 @@ ACCOUNT
     ;;
   stop) docker rm -f "$name" ;;
   status) cli 'core show version'; cli 'pjsip show transports'; ready ;;
-  test|audio|media-test|managed-audio)
+  test|example-test|audio|media-test|managed-audio)
     action=$1
     shift
     ready || { echo 'Start the shared fixture with scripts/asterisk start' >&2; exit 1; }
@@ -81,7 +81,10 @@ ACCOUNT
       : "${SIPPER_ASTERISK_PASSWORD:?Missing lab credentials}"
       export SIPPER_ASTERISK_PASSWORD
       cd "$root"
-      if [[ "$action" == media-test ]]; then
+      if [[ "$action" == example-test ]]; then
+        cd examples/managed
+        mix test --only asterisk "$@"
+      elif [[ "$action" == media-test ]]; then
         cd dev/morse/managed
         mix test --only asterisk "$@"
       elif [[ "$action" == audio || "$action" == managed-audio ]]; then
@@ -100,5 +103,5 @@ ACCOUNT
     echo 'All 16 Asterisk accounts are busy' >&2
     exit 1
     ;;
-  *) echo 'Usage: scripts/asterisk {start|status|test [mix test args]|audio|managed-audio|media-test|stop}' >&2; exit 2 ;;
+  *) echo 'Usage: scripts/asterisk {start|status|test [mix test args]|example-test|audio|managed-audio|media-test|stop}' >&2; exit 2 ;;
 esac
