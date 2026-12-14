@@ -62,6 +62,22 @@ defmodule Sipper.OfferAnswer do
   def awaiting_ack?(:completed, false), do: true
   def awaiting_ack?(_, false), do: false
 
+  # An accepted transaction can contain an ACKed, unusable sibling.
+  # A still-deferred final must reach the worker before primary consent.
+  @doc false
+  @spec prack_window?(Sipper.Transaction.state(), boolean()) :: boolean()
+  def prack_window?(:proceeding, _), do: true
+  def prack_window?(:accepted, pending), do: if(pending, do: false, else: true)
+  def prack_window?(_, _), do: false
+
+  # RFC 3262 §3. A local offer can still receive a new answer on
+  # another fork. Preserve known delayed-offer siblings independently.
+  @doc false
+  @spec premature_mode(boolean(), boolean()) :: :loser | :terminate
+  def premature_mode(true, _), do: :loser
+  def premature_mode(false, true), do: :loser
+  def premature_mode(false, false), do: :terminate
+
   @doc false
   @spec private_prack?(Sipper.CallFlow.phase(), boolean()) :: boolean()
   def private_prack?(:ended, _), do: true

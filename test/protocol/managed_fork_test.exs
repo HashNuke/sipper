@@ -1030,6 +1030,36 @@ defmodule Sipper.Protocol.ManagedForkTest do
     end
   end
 
+  @tag reliable: :supported, crossing: true
+  test "a final received before an SDP PRACK write cannot select that leg", ctx do
+    :sys.suspend(ctx.call.flow)
+
+    try do
+      send_packet(
+        ctx.peer,
+        reliable(ctx, "a", "9") |> Message.set_body("answer-a", "application/sdp")
+      )
+
+      send_packet(ctx.peer, success(ctx.peer, ctx.invite, "a"))
+      expect_packet(ctx.peer, "ACK", "a")
+    after
+      :sys.resume(ctx.call.flow)
+    end
+
+    {prack, _} = expect_packet(ctx.peer, "PRACK", "a")
+    assert Message.get(prack, "RAck") == "9 1 INVITE"
+    send_packet(ctx.peer, Message.response(prack, 200, "OK"))
+    {bye, _} = expect_packet(ctx.peer, "BYE", "a")
+    assert Message.cseq(bye) == {3, "BYE"}
+    send_packet(ctx.peer, Message.response(bye, 200, "OK"))
+    send_packet(ctx.peer, success(ctx.peer, ctx.invite, "b"))
+    expect_packet(ctx.peer, "ACK", "b")
+    assert_receive {:sipper_call, _, {:connected, "b"}}, 500
+    refute_received {:sipper_call, _, {:connected, "a"}}
+    :ok = Sipper.hangup(ctx.call)
+    accept_bye(ctx.peer, "b")
+  end
+
   @tag reliable: :supported
   test "PRACK progress cannot resolve its transaction", ctx do
     send_packet(ctx.peer, reliable(ctx, "a", "1"))

@@ -1384,6 +1384,55 @@ defmodule Sipper.Protocol.ManagedByeTest do
     assert {"CANCEL", ""} = wire(c, 500)
   end
 
+  @tag timers: [reliable: :supported], crossing: true
+  test "a pending sibling remains answerable after premature ACK and private PRACK failure", %{
+    peer: c
+  } do
+    a = early_offer(c, "a")
+    assert {:ok, :reserved} = reply(c, c.f, a, {:decline, "no-a"})
+    b = early_offer(c, "b")
+    success(c, "a", "")
+    assert {"ACK", ""} = wire(c, 500)
+    lost_prack = receive_request(c, "PRACK")
+    assert lost_prack.body == "no-a"
+    lost = bye(c)
+    assert {:ok, :answered} = reply(c, c.r, b, "yes-b")
+    b_prack = receive_request(c, "PRACK")
+    respond(c, lost_prack, 481)
+    respond(c, lost, 200)
+    respond(c, b_prack, 200)
+    success(c, "b", "")
+    assert {"ACK", ""} = wire(c, 500)
+    assert_receive {:sipper_call, _, {:connected, "b"}}, 500
+    refute_received {:sipper_call, _, {:ending, _}}
+    :ok = Sipper.hangup(c.call)
+    respond(c, bye(c), 200)
+  end
+
+  @tag timers: [reliable: :supported], crossing: true
+  test "a premature final preserves a sibling already answered in PRACK", %{peer: c} do
+    a = early_offer(c, "a")
+    assert {:ok, :reserved} = reply(c, c.f, a, {:decline, "no-a"})
+    b = early_offer(c, "b")
+    assert {:ok, :answered} = reply(c, c.r, b, "yes-b")
+    respond(c, receive_request(c, "PRACK"), 200)
+    success(c, "a", "")
+    assert {"ACK", ""} = wire(c, 500)
+    prack = receive_request(c, "PRACK")
+    assert prack.body == "no-a"
+    respond(c, prack, 200)
+    lost = bye(c)
+    assert Message.to_tag(lost) == "a"
+    assert Message.cseq(lost) == {3, "BYE"}
+    respond(c, lost, 200)
+    success(c, "b", "")
+    assert {"ACK", ""} = wire(c, 500)
+    assert_receive {:sipper_call, _, {:connected, "b"}}, 500
+    refute_received {:sipper_call, _, {:ending, _}}
+    :ok = Sipper.hangup(c.call)
+    respond(c, bye(c), 200)
+  end
+
   @tag timers: [reliable: :supported]
   test "a final crossing an unanswered PRACK cannot select or repeat CSeq", %{peer: c} do
     x = early_offer(c, "a")

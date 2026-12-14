@@ -84,6 +84,8 @@ defmodule Sipper.CallFlow do
            optional(:last_mismatch) => Sipper.Exchange.t(),
            optional(:gap) => pos_integer() | nil,
            optional(:rseq) => pos_integer(),
+           optional(:sdp_due) => pos_integer(),
+           optional(:premature) => true,
            optional(:local_cseq) => pos_integer()
          }
 
@@ -784,18 +786,18 @@ defmodule Sipper.CallFlow do
     |> Enum.filter(fn {_, entry} ->
       OfferAnswer.release_pending?(scope, Map.has_key?(entry, :prack))
     end)
-    |> Enum.reduce(state, fn {key, entry}, acc ->
-      loser = %{entry | mode: :loser}
-      acc = put_in(acc.answers[key], loser)
+    |> Enum.reduce(state, fn {key, _}, acc -> release_private_answer(acc, key) end)
+  end
 
-      case decline_body(loser[:fallback]) do
-        nil ->
-          acc
+  @spec release_private_answer(t(), reference()) :: t()
+  defp release_private_answer(state, key) do
+    loser = %{state.answers[key] | mode: :loser}
+    state = put_in(state.answers[key], loser)
 
-        body ->
-          automatic_decline(acc, loser, body)
-      end
-    end)
+    case decline_body(loser[:fallback]) do
+      nil -> state
+      body -> automatic_decline(state, loser, body)
+    end
   end
 
   @spec dispatch(command(), t()) :: {:reply, result(), t()}
@@ -971,6 +973,25 @@ defmodule Sipper.CallFlow do
       when is_reference(ref) do
     error = get_in(state.early, [elem(key, 2), :blocked_ack]) || Error.new(:ack_failed, :ack)
     {:noreply, report_private_failure(state, error)}
+  end
+
+  def handle_info(
+        {:sipper, ref, {:prack_written, cseq, leg, n}},
+        %{invite_ref: ref, invite_cseq: cseq, early: early} = state
+      ) do
+    case early[leg] do
+      %{sdp_due: ^n} = entry -> {:noreply, put_in(state.early[leg], Map.delete(entry, :sdp_due))}
+      _ -> {:noreply, state}
+    end
+  end
+
+  def handle_info({:sipper, _, {:prack_written, _, _, _}}, state), do: {:noreply, state}
+
+  def handle_info({:sipper, ref, {:received_final, leg}}, %{invite_ref: ref} = state) do
+    case state.early[leg] do
+      %{sdp_due: _} -> {:noreply, put_in(state.early[leg][:premature], true)}
+      _ -> {:noreply, state}
+    end
   end
 
   # A fresh managed success has already been ACKed or failed at receipt.
@@ -1980,7 +2001,8 @@ defmodule Sipper.CallFlow do
 
     current = OfferAnswer.current_invite?({state.invite_ref, state.invite_cseq}, generation)
 
-    if OfferAnswer.private_prack?(state.phase, current) do
+    if OfferAnswer.private_prack?(state.phase, current) or
+         get_in(state.early, [leg, :premature]) == true do
       {:noreply, state |> report_private_failure(error) |> arm_retirement()}
     else
       {:noreply, prack_failed(state, leg, error)}
@@ -2234,6 +2256,7 @@ defmodule Sipper.CallFlow do
     # RFC 3262 §4 orders received responses independently of PRACK transport.
     entry = state.early[leg] || %{exchange: make_ref()}
     admitted = Map.merge(entry, %{rseq: rseq, gap: OfferAnswer.remaining_gap(entry[:gap], rseq)})
+    admitted = if description, do: Map.put(admitted, :sdp_due, rseq), else: admitted
     state = put_in(state.early[leg], admitted)
 
     case OfferAnswer.prack_action(state.offer, previous, description != nil) do
@@ -2578,7 +2601,7 @@ defmodule Sipper.CallFlow do
   # RFC 6337 §3.1.2. The final cannot introduce another offer on this leg.
   @spec early_final(t(), reference(), Message.t(), OfferAnswer.early_answer()) :: t()
   defp early_final(state, ref, response, early) do
-    mode = final_mode(state, ref, early)
+    mode = final_mode(state, ref, early, Message.to_tag(response))
 
     case Endpoint.managed_ack(state.endpoint, ref, response, []) do
       {:ok, %{dialog: dialog}} ->
@@ -2618,21 +2641,16 @@ defmodule Sipper.CallFlow do
   @spec retire_early_final(t(), reference(), Dialog.t(), :loser | {:cancelled, bye_cause()}) ::
           t()
   defp retire_early_final(state, ref, dialog, mode) do
+    state = retire_attempt(state, ref, mode)
+
     state =
-      case mode do
-        :loser ->
-          state
-
-        {:cancelled, cause} ->
-          state =
-            state
-            |> drop_pending(ref)
-            |> retire_cancel_timer()
-            |> cancel_deadlines()
-            |> emit_ending(cause)
-
-          %{state | phase: :ending, cancel_cause: cause}
-      end
+      if mode == :loser,
+        do:
+          put_in(
+            state.early[dialog.remote_tag][:cleanup],
+            {:unconfirmed, Error.new(:drain_incomplete, :bye)}
+          ),
+        else: state
 
     entry = state.early[dialog.remote_tag]
 
@@ -2645,8 +2663,33 @@ defmodule Sipper.CallFlow do
         do: put_in(state.answers[entry.exchange][:bye_after], {dialog, mode}),
         else: state
 
-    state = if OfferAnswer.visible_retirement?(mode), do: release_losers(state), else: state
-    if waiting, do: state, else: finish_early_bye(state, dialog, mode)
+    cond do
+      waiting and mode == :loser ->
+        release_private_answer(state, entry.exchange)
+
+      waiting ->
+        release_losers(state)
+
+      OfferAnswer.visible_retirement?(mode) ->
+        finish_early_bye(release_losers(state), dialog, mode)
+
+      true ->
+        finish_early_bye(state, dialog, mode)
+    end
+  end
+
+  @spec retire_attempt(t(), reference(), :loser | {:cancelled, bye_cause()}) :: t()
+  defp retire_attempt(state, _, :loser), do: state
+
+  defp retire_attempt(state, ref, {:cancelled, cause}) do
+    state =
+      state
+      |> drop_pending(ref)
+      |> retire_cancel_timer()
+      |> cancel_deadlines()
+      |> emit_ending(cause)
+
+    %{state | phase: :ending, cancel_cause: cause}
   end
 
   @spec resume_bye(t(), answer_entry()) :: t()
@@ -2662,8 +2705,8 @@ defmodule Sipper.CallFlow do
     state
   end
 
-  @spec final_mode(t(), reference(), OfferAnswer.early_answer()) :: answer_mode()
-  defp final_mode(state, ref, early) do
+  @spec final_mode(t(), reference(), OfferAnswer.early_answer(), binary()) :: answer_mode()
+  defp final_mode(state, ref, early, leg) do
     now = System.monotonic_time(:millisecond)
 
     eligibility =
@@ -2679,7 +2722,26 @@ defmodule Sipper.CallFlow do
       end
 
     eligible = OfferAnswer.early_eligible?(state.phase, Map.has_key?(state.pending, ref))
-    OfferAnswer.early_mode(eligible, state.cancel_cause, eligibility)
+    mode = OfferAnswer.early_mode(eligible, state.cancel_cause, eligibility)
+
+    if state.phase == :calling and state.early[leg][:premature] do
+      case premature_mode(state, leg) do
+        :loser -> :loser
+        :terminate -> {:cancelled, {:failed, Error.new(:protocol, :prack)}}
+      end
+    else
+      mode
+    end
+  end
+
+  @spec premature_mode(t(), binary()) :: :loser | :terminate
+  defp premature_mode(state, leg) do
+    sibling =
+      Enum.any?(state.early, fn {tag, entry} ->
+        is_binary(tag) and tag != leg and entry[:cleanup] == nil and entry[:premature] == nil
+      end)
+
+    OfferAnswer.premature_mode(state.offer != :delayed, sibling)
   end
 
   @spec handle_invite_success(reference(), Message.t(), invite_ack(), t()) :: t()
@@ -2718,9 +2780,13 @@ defmodule Sipper.CallFlow do
     other = state.invite_window == :open
 
     {result, state} =
-      case stage_answer(state, leg, :final, response) do
-        :missing -> {:missing, state}
-        {:ok, updated} -> {:answered, updated}
+      if get_in(state.early, [leg, :premature]) && premature_mode(state, leg) == :loser do
+        {:missing, state}
+      else
+        case stage_answer(state, leg, :final, response) do
+          :missing -> {:missing, state}
+          {:ok, updated} -> {:answered, updated}
+        end
       end
 
     case OfferAnswer.selection(result, other) do

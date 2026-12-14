@@ -1987,6 +1987,7 @@ defmodule Sipper.Endpoint do
       :ok ->
         record = sync_timers(record)
 
+        notify_prack_write(record, opts[:invite_generation])
         state = bind_early_request(state, record, opts[:invite_generation])
         state = remember_referral(state, record)
         notify_initial_invite(record, ref, message)
@@ -2068,6 +2069,23 @@ defmodule Sipper.Endpoint do
 
   # RFC 3262 §4. A successful PRACK uses the early route. A late
   # PRACK must never replace the confirmed dialog's selected connection.
+  # The same endpoint serializes INVITE final receipt and PRACK writes.
+  # Preserve that ordering even when a worker is stalled in a synchronous call.
+  @spec notify_prack_write(map(), {reference(), non_neg_integer()} | nil) :: :ok
+  defp notify_prack_write(%{request: %{method: "PRACK"} = request, pid: pid}, {ref, cseq}) do
+    case Sipper.Responder.receipt(request) do
+      {_, {n, ^cseq, "INVITE"}} ->
+        send(pid, {:sipper, ref, {:prack_written, cseq, Message.to_tag(request), n}})
+
+      _ ->
+        :ok
+    end
+
+    :ok
+  end
+
+  defp notify_prack_write(_, _), do: :ok
+
   @spec bind_early_request(t(), map(), {reference(), non_neg_integer()} | nil) :: t()
   defp bind_early_request(
          %{transport: :tls} = state,
@@ -2105,9 +2123,11 @@ defmodule Sipper.Endpoint do
 
   defp current_acceptance?(state, {ref, cseq}) do
     case state.by_ref[ref] do
-      %{request: request, tx: %{state: :proceeding}} ->
+      %{request: request, tx: %{state: phase}, deferred_acks: pending} ->
         {current, _} = Message.cseq(request)
-        Sipper.OfferAnswer.current_invite?(current, cseq)
+
+        Sipper.OfferAnswer.current_invite?(current, cseq) and
+          Sipper.OfferAnswer.prack_window?(phase, map_size(pending) > 0)
 
       _ ->
         false
@@ -2688,6 +2708,15 @@ defmodule Sipper.Endpoint do
     end
   end
 
+  @spec notify_final_receipt(t(), map(), Message.t()) :: :ok
+  defp notify_final_receipt(state, record, response) do
+    if record.managed_invite? and is_nil(Sipper.Ack.cached(state.acks, response)) do
+      send(record.pid, {:sipper, record.ref, {:received_final, Message.to_tag(response)}})
+    end
+
+    :ok
+  end
+
   @spec finish_response(t(), term(), map(), Sipper.Message.t(), [Sipper.Transaction.effect()]) ::
           t()
   # RFC 6026 §7.2. The transaction delivers each success to the user agent.
@@ -2701,6 +2730,8 @@ defmodule Sipper.Endpoint do
          [{:deliver, response}]
        )
        when status in 200..299 do
+    notify_final_receipt(state, record, response)
+
     if record.defer_ack do
       {state, record} = deferred_success(state, record, response)
       apply_client_effects(state, key, record, [])
