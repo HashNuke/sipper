@@ -445,6 +445,19 @@ defmodule Sipper.Protocol.ManagedByeTest do
 
   @tag auth: true
   test "old Timer D preserves the challenged retry's early sequence", %{peer: c} do
+    key = {Message.top_via_branch(c.inv), "INVITE"}
+    c = authenticated_retry(c)
+    early_options(c)
+    ep = :sys.get_state(c.ua).endpoint
+    send(ep, {:timer, key, :d})
+    refute :sys.get_state(ep).transactions[key]
+    select_a(c, offer(c))
+    request_status(c, remote_bye(c, "a", "stale"), 500)
+    end_a(c)
+  end
+
+  @spec authenticated_retry(peer()) :: peer()
+  defp authenticated_retry(c) do
     challenge =
       Message.response(c.inv, 401, "Unauthorized", [
         {"WWW-Authenticate", ~s(Digest realm="lab", nonce="abc", qop="auth")}
@@ -457,15 +470,75 @@ defmodule Sipper.Protocol.ManagedByeTest do
     retry = Message.parse!(bytes, framing: :datagram)
     assert retry.method == "INVITE"
     assert Message.get(retry, "Authorization")
-    key = {Message.top_via_branch(c.inv), "INVITE"}
-    c = %{c | inv: retry}
-    early_options(c)
-    ep = :sys.get_state(c.ua).endpoint
-    send(ep, {:timer, key, :d})
-    refute :sys.get_state(ep).transactions[key]
+    %{c | inv: retry}
+  end
+
+  @tag auth: true
+  test "status hides signed requests retained after M", %{peer: c} do
+    c = authenticated_retry(c)
     select_a(c, offer(c))
-    request_status(c, remote_bye(c, "a", "stale"), 500)
+    y = second(c)
+    ep = :sys.get_state(c.ua).endpoint
+    send(ep, {:timer, {Message.top_via_branch(c.inv), "INVITE"}, :m})
+    assert map_size(:sys.get_state(ep).owed_answers) == 1
+
+    leak =
+      :binary.match(
+        :erlang.term_to_binary(:sys.get_status(ep)),
+        Message.get(c.inv, "Authorization")
+      ) != :nomatch
+
+    refute leak
+    respond(c, decline_b(c, y), 200)
     end_a(c)
+  end
+
+  for {method, status} <- [{"INVITE", 405}, {"INFO", 501}] do
+    @method method
+    @status status
+    test "method policy precedes stale sequence for #{@method}", %{peer: c} do
+      early_options(c)
+      if @method == "INVITE", do: select_a(c, offer(c))
+      req = remote_bye(c, "a", "stale")
+
+      request_status(
+        c,
+        Message.put_first(%{req | method: @method}, "CSeq", "10 #{@method}"),
+        @status
+      )
+    end
+  end
+
+  for restored <- [true, false] do
+    @restored restored
+    test "M resolves a failed private ACK replay with transport restored #{@restored}", %{peer: c} do
+      select_a(c, offer(c))
+      y = second(c)
+      assert {:ok, :declined} = reply(c, c.f, y, {:decline, "no-b"})
+      assert {:ok, {_, _, ack}} = :gen_udp.recv(c.s, 0, 500)
+      respond(c, bye(c), 200)
+      ep = :sys.get_state(c.ua).endpoint
+      key = {Message.top_via_branch(c.inv), "INVITE"}
+      ack_key = Sipper.Ack.key(Message.parse!(ack, framing: :datagram))
+      cached = :sys.get_state(ep).acks[ack_key]
+      assert {msg, _} = cached
+      :sys.replace_state(ep, &put_in(&1.acks[ack_key], {msg, {@ip, 0}}))
+      success(c, "b", "second")
+      assert :timeout = wire(c, 80)
+      assert {:pending, 1} = :sys.get_state(ep).transactions[key].deferred_acks[ack_key]
+      if @restored, do: :sys.replace_state(ep, &put_in(&1.acks[ack_key], cached))
+      send(ep, {:timer, key, :m})
+
+      if @restored do
+        assert {:ok, {_, _, ^ack}} = :gen_udp.recv(c.s, 0, 500)
+      else
+        assert_receive {:sipper_account, _, {:cleanup_failed, _, %{kind: :ack_failed}}}, 500
+      end
+
+      assert :sys.get_state(ep).acks == %{}
+      assert :sys.get_state(ep).owed_answers == %{}
+      end_a(c)
+    end
   end
 
   for cause <- [:refusal, :expiry] do
@@ -526,6 +599,15 @@ defmodule Sipper.Protocol.ManagedByeTest do
   defp request_status(c, req, status) do
     :ok = :gen_udp.send(c.s, @ip, c.src, Message.encode(req))
     assert {:ok, {_, _, bytes}} = :gen_udp.recv(c.s, 0, 500)
+
+    bytes =
+      if req.method == "INVITE" and Message.parse!(bytes, framing: :datagram).status == 100 do
+        assert {:ok, {_, _, final}} = :gen_udp.recv(c.s, 0, 500)
+        final
+      else
+        bytes
+      end
+
     assert Message.parse!(bytes, framing: :datagram).status == status
     bytes
   end

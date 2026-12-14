@@ -33,6 +33,13 @@ defmodule Sipper.Laws.ManagedByeTest do
       """
     )
 
+    law(rejected_method_bypasses_sequence(previous),
+      ensures: Sipper.Endpoint.sequence_state("INVITE", previous) == :dispatch,
+      proof: ~LEAN"""
+      simp [«rejected_method_bypasses_sequence:ensures/1», Elixir.Sipper.Endpoint.«sequence_state/2»]
+      """
+    )
+
     law(retire_own_early(branch),
       ensures: Sipper.Endpoint.retire_early?(branch, branch, false),
       proof: ~LEAN"""

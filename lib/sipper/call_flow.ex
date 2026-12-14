@@ -586,6 +586,11 @@ defmodule Sipper.CallFlow do
     end
   end
 
+  def handle_info({:sipper, ref, :ack_replay_failed}, %{invite_ref: ref} = state)
+      when is_reference(ref) do
+    {:noreply, report_private_failure(state, Error.new(:ack_failed, :ack))}
+  end
+
   def handle_info({:sipper, ref, :invite_expired}, %{invite_ref: ref} = state)
       when is_reference(ref) do
     {:noreply, arm_retirement(%{state | invite_window: :closed})}

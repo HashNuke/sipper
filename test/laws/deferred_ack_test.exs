@@ -16,6 +16,14 @@ defmodule Sipper.Laws.DeferredAckTest do
       """
     )
 
+    law(replay_failed_writes(ack, destination, count),
+      requires: is_integer(count) and count > 0,
+      ensures: Ack.replay_count({ack, destination}, {:pending, count}) == count,
+      proof: ~LEAN"""
+      simp [«replay_failed_writes:ensures/3», Elixir.Sipper.Ack.«replay_count/2»]
+      """
+    )
+
     law(discard_completed(ack, destination, pending),
       ensures: Ack.outstanding({ack, destination}, pending) == 0,
       proof: ~LEAN"""

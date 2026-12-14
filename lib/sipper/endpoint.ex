@@ -652,6 +652,7 @@ defmodule Sipper.Endpoint do
       | tls: :redacted,
         transactions: redact_records(state.transactions),
         by_ref: redact_records(state.by_ref),
+        owed_answers: %{},
         servers: redact_records(state.servers),
         acks: redact_acks(state.acks)
     }
@@ -1614,6 +1615,7 @@ defmodule Sipper.Endpoint do
     if Map.has_key?(record, :tx) do
       apply_client_effects(state, {record.tx.branch, "INVITE"}, record, [])
     else
+      record = finish_replay(state, record, key)
       state = %{state | acks: Map.delete(state.acks, key)}
 
       if map_size(record.deferred_acks) == 0 do
@@ -1642,6 +1644,37 @@ defmodule Sipper.Endpoint do
       {:error, _} -> put_in(record.deferred_acks[key], {:pending, count})
     end
   end
+
+  # RFC 3261 §13.2.2.4. Retry any failed cached writes once before
+  # discarding the exact ACK. Report failure before notifying retirement.
+  @spec finish_replay(t(), map(), Sipper.Ack.key()) :: map()
+  defp finish_replay(state, record, key) do
+    cached = state.acks[key]
+
+    case Sipper.Ack.replay_count(cached, record.deferred_acks[key]) do
+      0 ->
+        record
+
+      count ->
+        record = replay_pending(state, record, key, cached, count)
+
+        if Map.has_key?(record.deferred_acks, key) do
+          send(record.pid, {:sipper, record.ref, :ack_replay_failed})
+        end
+
+        %{record | deferred_acks: Map.delete(record.deferred_acks, key)}
+    end
+  end
+
+  @spec finish_replays(t(), map()) :: map()
+  defp finish_replays(
+         state,
+         %{managed_dialog?: true, defer_ack: true, tx: %{state: :terminated}} = record
+       ) do
+    Enum.reduce(Map.keys(record.deferred_acks), record, &finish_replay(state, &2, &1))
+  end
+
+  defp finish_replays(_, record), do: record
 
   @spec acknowledge_offer(t(), map(), Message.t()) :: t()
   defp acknowledge_offer(state, record, response) do
@@ -1857,6 +1890,7 @@ defmodule Sipper.Endpoint do
 
   @spec apply_client_effects(t(), term(), map(), [Sipper.Transaction.effect()]) :: t()
   defp apply_client_effects(state, key, record, effects) do
+    record = finish_replays(state, record)
     Enum.each(effects, fn effect -> run_client_effect(state, record, effect) end)
 
     case record.tx.state do
@@ -2416,8 +2450,11 @@ defmodule Sipper.Endpoint do
 
     case Map.fetch(state.managed_dialogs, id) do
       {:ok, {flow, previous, _}} ->
-        case unsupported_requirements(request) do
-          [] -> managed_request(state, event, id, flow, previous)
+        with {:check, seq} <- sequence_state(request.method, previous),
+             [] <- unsupported_requirements(request) do
+          managed_request(state, event, id, flow, seq)
+        else
+          :dispatch -> dispatch_handler(state, event)
           tags -> respond_unsupported(state, request, key, tags)
         end
 
@@ -2427,6 +2464,16 @@ defmodule Sipper.Endpoint do
   end
 
   defp notify_handler(state, event), do: dispatch_handler(state, event)
+
+  # RFC 3261 §§8.2.1, 12.2.2. The account rejects other methods before
+  # checking any dialog state.
+  @doc false
+  @spec sequence_state(binary(), non_neg_integer() | nil) ::
+          :dispatch | {:check, non_neg_integer() | nil}
+  def sequence_state("BYE", previous), do: {:check, previous}
+  def sequence_state("OPTIONS", previous), do: {:check, previous}
+  def sequence_state("NOTIFY", previous), do: {:check, previous}
+  def sequence_state(_, _), do: :dispatch
 
   @typep dialog_id :: {binary() | nil, binary() | nil, binary() | nil}
 
