@@ -1313,6 +1313,145 @@ defmodule Sipper.Protocol.SessionRefreshTimersTest do
     assert_receive {:sipper_call, ^call, {:session, :local, 120, _}}, 500
   end
 
+  for method <- [:update, :reinvite, :refresh] do
+    @tag timer_auth: method
+    test "#{method} retains sequence and scoped challenge budget across 422", ctx do
+      ua = timer_account(ctx)
+
+      {call, _, src} = established(%{ctx | ua: ua}, [{"Session-Expires", "120;refresher=uac"}])
+      assert_receive {:sipper_call, ^call, {:session, :local, 120, _}}, 500
+
+      case ctx.timer_auth do
+        :update -> {:ok, _} = Sipper.update(call, "a", offer: :none)
+        :reinvite -> {:ok, _} = Sipper.reoffer(call, "approved")
+        :refresh -> Sipper.TestSessionClock.advance(call, 60_000)
+      end
+
+      {req, _} = packet(ctx)
+
+      wire(
+        ctx,
+        src,
+        Message.response(req, 401, "Unauthorized", [
+          {"WWW-Authenticate", ~s(Digest realm="lab", nonce="test1", qop="auth")}
+        ])
+      )
+
+      if ctx.timer_auth == :reinvite, do: assert({%{method: "ACK"}, _} = packet(ctx))
+      {signed, _} = packet(ctx)
+      assert signed.method == req.method
+      assert Message.get(signed, "Authorization") =~ "Digest"
+      assert Message.cseq(signed) == {3, req.method}
+      assert signed.body == req.body
+      reject_interval(ctx, src, signed, 150)
+      {retry, _} = packet(ctx)
+      assert Message.cseq(retry) == {4, req.method}
+      refute Message.get(retry, "Authorization")
+      assert Message.get(retry, "Min-SE") == "150"
+
+      wire(
+        ctx,
+        src,
+        Message.response(retry, 401, "Unauthorized", [
+          {"WWW-Authenticate", ~s(Digest realm="lab", nonce="test2", stale=true, qop="auth")}
+        ])
+      )
+
+      if ctx.timer_auth == :reinvite, do: assert({%{method: "ACK"}, _} = packet(ctx))
+      {last, _} = packet(ctx)
+      assert Message.cseq(last) == {5, req.method}
+      assert Message.get(last, "Authorization") =~ "test2"
+
+      response =
+        Message.response(last, 200, "OK", [
+          {"Contact", "<#{ctx.uri}>"},
+          {"Session-Expires", "150;refresher=uas"}
+        ])
+
+      if ctx.timer_auth == :reinvite do
+        wire(ctx, src, Message.set_body(response, "answer", "application/sdp"))
+        assert {%{method: "ACK"}, _} = packet(ctx)
+      else
+        wire(ctx, src, response)
+      end
+
+      assert_receive {:sipper_call, ^call, {:session, :remote, 150, _}}, 500
+      :ok = Sipper.hangup(call)
+      assert {%{method: "BYE"} = bye, _} = packet(ctx)
+      assert Message.cseq(bye) == {6, "BYE"}
+    end
+  end
+
+  @tag :defer_auth
+  test "a deferred 422 cannot reopen a rejected challenge", ctx do
+    {call, inv, src} =
+      established(%{ctx | ua: timer_account(ctx)}, [{"Session-Expires", "120;refresher=uac"}])
+
+    Sipper.TestSessionClock.advance(call, 60_000)
+    assert {%{method: "UPDATE"} = first, _} = packet(ctx)
+    wire(ctx, src, timer_challenge(first))
+    assert {%{method: "UPDATE"} = signed, _} = packet(ctx)
+    assert Message.get(signed, "Authorization") =~ "Digest"
+    req = incoming(ctx, inv, src, 1, [])
+    :sys.suspend(call.flow)
+
+    try do
+      reject_interval(ctx, src, signed, 150)
+
+      wire(
+        ctx,
+        src,
+        %{req | method: "INVITE"}
+        |> Message.put_first("CSeq", "1 INVITE")
+        |> Message.set_body("offer", "application/sdp")
+      )
+
+      assert {%{status: 100}, _} = packet(ctx)
+    after
+      :sys.resume(call.flow)
+    end
+
+    assert_receive {:sipper_call, ^call, {:offer, "a", x, _, _, _}}, 500
+    :ok = Sipper.reject(call, x, :unacceptable)
+    assert {%{status: 488}, _} = packet(ctx)
+    wire(ctx, src, %{req | method: "ACK"} |> Message.put_first("CSeq", "1 ACK"))
+
+    assert {%{method: "UPDATE"} = retry, _} = packet(ctx)
+    wire(ctx, src, timer_challenge(retry))
+    assert {%{method: "BYE"}, _} = packet(ctx)
+  end
+
+  @spec timer_challenge(Message.t()) :: Message.t()
+  defp timer_challenge(req) do
+    Message.response(req, 401, "Unauthorized", [
+      {"WWW-Authenticate", ~s(Digest realm="lab", nonce="test1", qop="auth")}
+    ])
+  end
+
+  @spec timer_account(map()) :: pid()
+  defp timer_account(ctx) do
+    variable = "SIPPER_TEST_TIMER_#{System.unique_integer([:positive])}"
+    System.put_env(variable, "lab-only")
+    on_exit(fn -> System.delete_env(variable) end)
+    {:ok, port} = :inet.port(ctx.s)
+
+    credential =
+      Sipper.Credential.new!(
+        scope: :origin,
+        realm: "lab",
+        username: "caller",
+        service: "sip:127.0.0.1:#{port}",
+        source: {:env, variable}
+      )
+
+    {:ok, ua} =
+      Sipper.start_link(
+        account: Keyword.merge(ctx.account, credentials: [credential], profile: :loopback_lab)
+      )
+
+    ua
+  end
+
   @spec established(map(), [{binary(), binary()}]) ::
           {Sipper.Call.t(), Message.t(), :inet.port_number()}
   defp established(ctx, fields) do

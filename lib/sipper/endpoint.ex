@@ -2176,7 +2176,15 @@ defmodule Sipper.Endpoint do
       provisional: false,
       cancel_ref: nil,
       transport: if(socket, do: :tcp, else: state.transport),
-      auth: auth_context(opts),
+      auth: change_auth(state, opts, pid, destination),
+      change_opts:
+        Keyword.take(opts, [
+          :reinvite,
+          :update_dialog,
+          :refresh_guard,
+          :early_generation,
+          :private_finals
+        ]),
       options_deadline: opts[:options_deadline],
       options_owner: opts[:options_owner],
       probe_ref: opts[:probe_ref],
@@ -3589,6 +3597,23 @@ defmodule Sipper.Endpoint do
 
   defp finish_offers(state, record), do: {state, record}
 
+  @spec change_auth(t(), keyword(), pid(), tuple()) :: map() | nil
+  defp change_auth(state, opts, pid, destination) do
+    case opts[:reinvite] || opts[:update_dialog] do
+      nil ->
+        auth_context(opts)
+
+      dialog ->
+        dialog = current_target(state, dialog, pid)
+        next = Dialog.routing(dialog).destination
+
+        opts
+        |> Keyword.put(:authorized_hop, opts[:prack_hop])
+        |> cleanup_options(dialog, next, destination)
+        |> auth_context()
+    end
+  end
+
   @spec auth_context(keyword()) :: map() | nil
   defp auth_context(opts) do
     case opts[:credentials] do
@@ -3609,7 +3634,8 @@ defmodule Sipper.Endpoint do
           attempts: attempts,
           counts: counts,
           signed: %{},
-          rejected: MapSet.new()
+          dialog: opts[:update_dialog] != nil or opts[:reinvite] != nil,
+          rejected: opts[:auth_rejected] || MapSet.new()
         }
     end
   end
@@ -3618,6 +3644,7 @@ defmodule Sipper.Endpoint do
           {:retried, t()} | :no_retry
   defp authenticate_retry(state, key, record, response, effects) do
     with %{attempts: attempts} = auth when not is_nil(auth) <- record.auth,
+         true <- current_dialog_write?(state, record.change_opts, record.pid),
          :ok <- check_write(record.options_deadline),
          true <- registration_open?(record),
          true <- active_request?(state, record),
@@ -3626,7 +3653,8 @@ defmodule Sipper.Endpoint do
          true <- Message.final_response?(response),
          scope when not is_nil(scope) <- Sipper.Auth.scope(response.status),
          :ok <- check_write(retry_deadline(auth)),
-         {:ok, request, counts, challenge} <- sign_retry(state, record, response, auth),
+         {:ok, request, counts, challenge} <-
+           sign_retry(state, record, response, Map.put(auth, :live, true)),
          :ok <- check_write(retry_deadline(auth)),
          :ok <- check_signed_size(record, request, counts),
          :committed <- commit_retry(state, record, effects, request) do
@@ -3643,7 +3671,8 @@ defmodule Sipper.Endpoint do
       new_ref = record.ref
       new_key = {Message.top_via_branch(request), request.method}
 
-      if record.notify_request?, do: notify_retry(record.pid, new_ref, request)
+      if record.notify_request? and not auth.dialog,
+        do: notify_retry(record.pid, new_ref, request)
 
       rejected = MapSet.put(auth.rejected, challenge_key)
 
@@ -3783,6 +3812,12 @@ defmodule Sipper.Endpoint do
   end
 
   @spec notify_signed(map()) :: :ok
+  defp notify_signed(%{auth: %{dialog: true} = auth} = record) do
+    {seq, _} = Message.cseq(record.request)
+    send(record.pid, {:dialog_signed, record.ref, seq, auth.attempts, auth.rejected})
+    :ok
+  end
+
   defp notify_signed(%{managed_invite?: true} = record) do
     send(
       record.pid,
@@ -3822,7 +3857,12 @@ defmodule Sipper.Endpoint do
   defp check_signed_size(record, request, counts) do
     bytes = IO.iodata_length(Message.encode(request))
 
-    if signed_fits?(record.managed_invite?, record.options_deadline, record.transport, bytes) do
+    if signed_fits?(
+         record.managed_invite? or record.auth.dialog,
+         record.options_deadline,
+         record.transport,
+         bytes
+       ) do
       :ok
     else
       if record.managed_invite? do
@@ -3927,7 +3967,10 @@ defmodule Sipper.Endpoint do
       :terminated ->
         Enum.each(record.timer_refs, fn {_name, {_ms, ref}} -> Process.cancel_timer(ref) end)
         state = %{state | transactions: Map.delete(state.transactions, key)}
-        if record[:reinvite], do: send(record.pid, {:client_complete, record.ref})
+
+        if record[:reinvite] && active_request?(state, record),
+          do: send(record.pid, {:client_complete, record.ref})
+
         state = purge_invite_acks(state, record)
 
         if active_request?(state, record) do

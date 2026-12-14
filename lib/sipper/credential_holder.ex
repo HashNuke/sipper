@@ -95,7 +95,15 @@ defmodule Sipper.CredentialHolder do
     Sipper.RegistrationPolicy.sign?(:atomics.get(guard, 1) == 1, removal, live)
   end
 
+  defp signing_open?("UPDATE", progress),
+    do: update_allowed?(progress[:dialog] == true, progress[:live] == true)
+
   defp signing_open?(method, _), do: method in ["OPTIONS", "INVITE", "BYE"]
+
+  @doc false
+  @spec update_allowed?(boolean(), boolean()) :: boolean()
+  def update_allowed?(false, _), do: false
+  def update_allowed?(true, live), do: live
 
   @doc false
   @spec eligible?(boolean(), Credential.service_key(), Credential.service_key() | nil) ::

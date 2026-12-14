@@ -71,6 +71,8 @@ defmodule Sipper.CallFlow do
           generation: reference(),
           clock: (-> integer()),
           retry_count: 0..2,
+          auth_attempts: non_neg_integer(),
+          rejected: MapSet.t({Sipper.Auth.scope(), binary()}),
           fallback: boolean(),
           timers: %{optional(Sipper.SessionTimer.tick()) => reference()}
         }
@@ -1033,6 +1035,19 @@ defmodule Sipper.CallFlow do
     end
   end
 
+  def handle_info({:dialog_signed, ref, seq, attempts, rejected}, state) do
+    case state.pending[ref] do
+      %{leg: leg} = pending ->
+        pending = Map.merge(pending, %{auth_attempts: attempts, rejected: rejected})
+        state = put_in(state.pending[ref], pending)
+        state = remember_refresh_auth(state, pending)
+        {:noreply, advance_signed(state, leg, seq)}
+
+      _ ->
+        {:noreply, state}
+    end
+  end
+
   def handle_info({:sipper_request, ref, request}, state) do
     if ref == state.invite_ref do
       {cseq, _method} = Message.cseq(request)
@@ -1903,6 +1918,43 @@ defmodule Sipper.CallFlow do
     end
   end
 
+  @spec remember_refresh_auth(t(), map()) :: t()
+  defp remember_refresh_auth(
+         %{session: %{generation: token}} = state,
+         %{refresh: token} = pending
+       ) do
+    update_in(
+      state.session,
+      &%{&1 | auth_attempts: pending.auth_attempts, rejected: pending.rejected}
+    )
+  end
+
+  defp remember_refresh_auth(state, _), do: state
+
+  @spec advance_signed(t(), binary(), pos_integer()) :: t()
+  defp advance_signed(%{dialog: %{remote_tag: leg}} = state, leg, seq),
+    do: update_in(state.dialog.local_cseq, &max(&1, seq))
+
+  defp advance_signed(state, leg, seq) do
+    if state.early[leg],
+      do: update_in(state.early[leg][:local_cseq], &max(&1 || 0, seq)),
+      else: state
+  end
+
+  @spec change_auth(t(), map()) :: keyword()
+  defp change_auth(state, %{kind: kind} = pending) when kind in [:update, :reinvite] do
+    [
+      credentials: state.opts[:credentials],
+      credential_holder: state.opts[:credential_holder],
+      auth_profile: state.opts[:auth_profile],
+      auth_progress: {pending[:auth_attempts] || 0, %{}},
+      auth_rejected: pending[:rejected] || MapSet.new(),
+      stop_ref: state.stop_ref
+    ]
+  end
+
+  defp change_auth(_, _), do: []
+
   @spec refresh_guard(t(), map()) :: nil | {:peer, reference() | nil}
   defp refresh_guard(state, pending) do
     if pending[:refresh] || pending[:early_refresh],
@@ -1935,7 +1987,7 @@ defmodule Sipper.CallFlow do
         pending[:cutoff] && {pending.generation, pending.leg, private_finals(state)},
       tls_reference: pending[:tls_reference] || state.tls_reference,
       notify_request: true
-    ]
+    ] ++ change_auth(state, pending)
   end
 
   @spec private_finals(t()) :: MapSet.t(binary())
@@ -2209,6 +2261,14 @@ defmodule Sipper.CallFlow do
     error = Error.new(kind, :authenticate, status: status)
     handle_transaction(ref, pending, {:auth_error, error}, state)
   end
+
+  defp handle_transaction(ref, %{kind: kind} = pending, {:auth_error, error}, state)
+       when kind in [:update, :reinvite],
+       do: {:noreply, commit_failure(state, pending, error, ref)}
+
+  defp handle_transaction(ref, %{kind: kind} = pending, reason, state)
+       when kind in [:update, :reinvite] and reason in [:auth_unavailable, :limit],
+       do: {:noreply, commit_failure(state, pending, Error.new(reason, :authenticate), ref)}
 
   defp handle_transaction(ref, %{kind: :invite} = pending, :auth_unavailable, state) do
     error = Error.new(:auth_unavailable, :authenticate)
@@ -3899,7 +3959,7 @@ defmodule Sipper.CallFlow do
 
     operation =
       pending
-      |> Map.take([:exchange, :write_deadline, :early_refresh])
+      |> Map.take([:exchange, :write_deadline, :early_refresh, :auth_attempts, :rejected])
       |> Map.put(:timer_retries, count)
 
     current = drop_pending(state, ref)
@@ -4076,7 +4136,16 @@ defmodule Sipper.CallFlow do
   defp retry_change(state, ref, pending, count) do
     operation =
       pending
-      |> Map.take([:exchange, :write_deadline, :seen, :stage, :description, :refresh])
+      |> Map.take([
+        :exchange,
+        :write_deadline,
+        :seen,
+        :stage,
+        :description,
+        :refresh,
+        :auth_attempts,
+        :rejected
+      ])
       |> Map.put(:timer_retries, count)
 
     current = drop_pending(state, ref)
@@ -4317,7 +4386,9 @@ defmodule Sipper.CallFlow do
 
   defp refresh_event(state, ref, %{kind: :update} = pending, {:response, %{status: status}}, true)
        when status in [405, 501] do
-    operation = Map.take(pending, [:refresh, :write_deadline, :timer_retries])
+    operation =
+      Map.take(pending, [:refresh, :write_deadline, :timer_retries, :auth_attempts, :rejected])
+
     fallback_refresh(drop_pending(state, ref), status, operation)
   end
 
@@ -4811,6 +4882,8 @@ defmodule Sipper.CallFlow do
       generation: make_ref(),
       clock: &session_now/0,
       retry_count: 0,
+      auth_attempts: 0,
+      rejected: MapSet.new(),
       fallback: false,
       timers: %{}
     }
@@ -4872,7 +4945,9 @@ defmodule Sipper.CallFlow do
     operation = %{
       refresh: state.session.generation,
       write_deadline: state.session.expires_at,
-      timer_retries: state.session.retry_count
+      timer_retries: state.session.retry_count,
+      auth_attempts: state.session.auth_attempts,
+      rejected: state.session.rejected
     }
 
     if state.allow_update and state.opts[:update] == true and not state.session.fallback do
