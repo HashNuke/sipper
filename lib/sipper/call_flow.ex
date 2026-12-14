@@ -1157,6 +1157,8 @@ defmodule Sipper.CallFlow do
 
     case CallCancellation.step(phase, event, state.cancel_cause) do
       {:ack_bye, cause} ->
+        state = %{state | retirement: %{state.retirement | accepted?: true}}
+
         case ack do
           {:ok, dialog} ->
             {:noreply, state} = send_bye(%{drop_pending(state, ref) | dialog: dialog}, cause)
