@@ -3,6 +3,13 @@ defmodule Sipper.Laws.SessionTimerTest do
   use Lynx.Case
 
   laws "RFC 4028 session interval" do
+    law(refusal_on_exhaustion(reason),
+      ensures: Sipper.SessionTimer.exhaustion(true, reason) == :interval_refused,
+      proof: ~LEAN"""
+      simp [«refusal_on_exhaustion:ensures/1», Elixir.Sipper.SessionTimer.«exhaustion/2»]
+      """
+    )
+
     law(required_without_method(mode),
       ensures: Sipper.SessionTimer.allowed?(mode, :local, false) == (mode != :required),
       proof: ~LEAN"""

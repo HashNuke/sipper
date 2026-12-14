@@ -1394,6 +1394,9 @@ defmodule Sipper.Protocol.ManagedByeTest do
     assert {"ACK", "no"} = wire(c, 500)
     respond(c, bye(c), 200)
 
+    refute_receive {:sipper_call, _, {:ended, _, _}}, 40
+    :ok = Sipper.TestInviteTimers.expire_accepted(c.ua)
+
     assert_receive {:sipper_call, _,
                     {:ended, {:failed, %{kind: :interval_refused}}, {:bye, :confirmed, _}}},
                    500
@@ -1401,6 +1404,16 @@ defmodule Sipper.Protocol.ManagedByeTest do
 
   @tag timers: [session_timer: [mode: :required], update: true], timer_grant: true
   test "a delayed grant is published only after the application answers", %{peer: c} do
+    success(c, "other", "offer")
+    fallback = c.f
+
+    assert_receive {^fallback, {:sipper_fallback, _, {:decline_needed, "other", refused, _, _}}},
+                   500
+
+    assert {:ok, :declined} = reply(c, c.f, refused, {:decline, "no"})
+    assert {"ACK", "no"} = wire(c, 500)
+    respond(c, bye(c), 200)
+
     m =
       Message.response(c.inv, 200, "OK", [
         {"Contact", "<sip:a@127.0.0.1:#{c.port}>"},

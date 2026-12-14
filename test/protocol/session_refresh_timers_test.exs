@@ -111,18 +111,21 @@ defmodule Sipper.Protocol.SessionRefreshTimersTest do
     assert {:error, :timeout} = :gen_udp.recv(ctx.s, 0, 50)
   end
 
-  for minima <- [
-        [],
-        ["90"],
-        ["91", "100"],
-        ["120x"],
-        ["-1"],
-        ["120;"],
-        ["120;bad="],
-        ["120;x=1;X=2"],
-        ["120;y=\"open"],
-        ["120;a=bad space"]
-      ] do
+  @invalid_params ["[1]", "[127.0.0.1]", "[fe80::a%eth0]", <<34, 127, 34>>, <<34, 255, 34>>]
+  for minima <-
+        Enum.map(@invalid_params, &["120;x=" <> &1]) ++
+          [
+            [],
+            ["90"],
+            ["91", "100"],
+            ["120x"],
+            ["-1"],
+            ["120;"],
+            ["120;bad="],
+            ["120;x=1;X=2"],
+            ["120;y=\"open"],
+            ["120;a=bad space"]
+          ] do
     @tag minima: minima, retry: true
     test "422 refuses unusable minima #{inspect(minima)}", ctx do
       {:ok, call} = Sipper.call(ctx.ua, ctx.uri, offer: "opaque", session_timer: [interval: 90])
@@ -223,19 +226,21 @@ defmodule Sipper.Protocol.SessionRefreshTimersTest do
     assert Message.get(retry, "Min-SE") == "4294967297"
   end
 
-  for fields <- [
-        [],
-        [{"Require", "timer"}],
-        [{"Session-Expires", "90"}],
-        [{"Session-Expires", "89;refresher=uac"}],
-        [{"Session-Expires", "181;refresher=uas"}],
-        [{"Session-Expires", "120;refresher=uac;REFRESHER=uas"}],
-        [{"Session-Expires", "120;refresher=uac"}, {"x", "120;refresher=uac"}],
-        [{"Session-Expires", "120;refresher=unknown"}],
-        [{"Session-Expires", "120;refresher=\"uas\""}],
-        [{"Session-Expires", "bad;refresher=uac"}],
-        [{"Session-Expires", "120;refresher=uac;bad="}]
-      ] do
+  for fields <-
+        Enum.map(@invalid_params, &[{"Session-Expires", "120;refresher=uas;x=" <> &1}]) ++
+          [
+            [],
+            [{"Require", "timer"}],
+            [{"Session-Expires", "90"}],
+            [{"Session-Expires", "89;refresher=uac"}],
+            [{"Session-Expires", "181;refresher=uas"}],
+            [{"Session-Expires", "120;refresher=uac;REFRESHER=uas"}],
+            [{"Session-Expires", "120;refresher=uac"}, {"x", "120;refresher=uac"}],
+            [{"Session-Expires", "120;refresher=unknown"}],
+            [{"Session-Expires", "120;refresher=\"uas\""}],
+            [{"Session-Expires", "bad;refresher=uac"}],
+            [{"Session-Expires", "120;refresher=uac;bad="}]
+          ] do
     @tag grant: true, fields: fields
     test "an unusable required grant #{inspect(fields)} retires after ACK", ctx do
       {:ok, call} =
@@ -250,12 +255,79 @@ defmodule Sipper.Protocol.SessionRefreshTimersTest do
       assert {%{method: "BYE"} = bye, _} = packet(ctx)
       wire(ctx, src, Message.response(bye, 200, "OK"))
 
+      refute_receive {:sipper_call, ^call, {:ended, _, _}}, 40
+      :ok = Sipper.TestInviteTimers.expire_accepted(ctx.ua)
+
       assert_receive {:sipper_call, ^call,
                       {:ended, {:failed, %Error{kind: :interval_refused}}, {:bye, :confirmed, _}}},
                      500
 
       refute_received {:sipper_call, ^call, {:connected, _}}
       refute_received {:sipper_call, ^call, {:session, _, _, _}}
+    end
+  end
+
+  for prior <- [:none, :prack, :ringing] do
+    @tag prior: prior, timer_fork: true
+    test "a refused timer permits a sibling after #{prior}", ctx do
+      {:ok, call} =
+        Sipper.call(ctx.ua, ctx.uri,
+          offer: "opaque",
+          reliable: :supported,
+          session_timer: [mode: :required]
+        )
+
+      {inv, src} = packet(ctx)
+      final = success(ctx, inv, [])
+
+      if ctx.prior != :none do
+        wire(
+          ctx,
+          src,
+          %{final | status: 180, reason: "Ringing"}
+          |> Message.put_first("To", Message.get(inv, "To") <> ";tag=b")
+          |> Message.set_body("", "application/sdp")
+        )
+      end
+
+      prack =
+        if ctx.prior == :prack do
+          wire(
+            ctx,
+            src,
+            %{final | status: 183, reason: "Progress"}
+            |> Message.put_first("Require", "100rel")
+            |> Message.put_first("RSeq", "1")
+          )
+
+          assert {%{method: "PRACK"} = request, _} = packet(ctx)
+          request
+        end
+
+      wire(ctx, src, final)
+      assert {%{method: "ACK"}, _} = packet(ctx)
+      assert {%{method: "BYE"} = bye, _} = packet(ctx)
+      wire(ctx, src, Message.response(bye, 200, "OK"))
+      if prack, do: wire(ctx, src, Message.response(prack, 481, "Gone"))
+
+      if ctx.prior == :ringing do
+        refute_receive {:sipper_call, ^call, {:ended, _, _}}, 40
+        :ok = Sipper.TestInviteTimers.expire_accepted(ctx.ua)
+
+        assert_receive {:sipper_call, ^call,
+                        {:ended, {:failed, %Error{kind: :interval_refused}},
+                         {:bye, :confirmed, _}}},
+                       500
+      else
+        sibling =
+          success(ctx, inv, [{"Session-Expires", "120;refresher=uas"}])
+          |> Message.put_first("To", Message.get(inv, "To") <> ";tag=b")
+
+        wire(ctx, src, sibling)
+        assert {%{method: "ACK"}, _} = packet(ctx)
+        assert_receive {:sipper_call, ^call, {:connected, "b"}}, 500
+        assert_receive {:sipper_call, ^call, {:session, :remote, 120, _}}, 500
+      end
     end
   end
 

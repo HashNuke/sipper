@@ -147,7 +147,14 @@ defmodule Sipper.SessionTimer do
     digits = Message.trim_ows(value)
 
     with true <- Regex.match?(~r/\A[0-9]+\z/, digits),
-         params when is_map(params) <- Enum.reduce_while(rest, %{}, &parameter/2) do
+         true <- Sipper.Address.parameters_valid?(["" | rest]) do
+      params =
+        Map.new(rest, fn field ->
+          [raw | tail] = :binary.split(field, "=")
+          key = Message.ascii_downcase(Message.trim_ows(raw))
+          {key, if(tail != [], do: Message.trim_ows(hd(tail)))}
+        end)
+
       {String.to_integer(digits), params}
     else
       _ -> :error
@@ -156,31 +163,8 @@ defmodule Sipper.SessionTimer do
 
   defp parse(_), do: :error
 
-  @token ~r/\A[a-zA-Z0-9.!%*_+`'~-]+\z/
-  @quoted ~r/\A"(?:[\x09\x20\x21\x23-\x5b\x5d-\xff]|\\[\x00-\x09\x0b\x0c\x0e-\x7f])*"\z/
-  @spec parameter(binary(), params()) :: {:cont, params()} | {:halt, :error}
-  defp parameter(field, params) do
-    [raw | tail] = :binary.split(field, "=")
-    key = Message.ascii_downcase(Message.trim_ows(raw))
-    value = if tail != [], do: Message.trim_ows(hd(tail))
-
-    if Regex.match?(@token, key) and not Map.has_key?(params, key) and valid_value?(value),
-      do: {:cont, Map.put(params, key, value)},
-      else: {:halt, :error}
-  end
-
-  @spec valid_value?(binary() | nil) :: boolean()
-  defp valid_value?(nil), do: true
-
-  defp valid_value?("[" <> rest) do
-    with true <- String.ends_with?(rest, "]"),
-         ip = binary_part(rest, 0, byte_size(rest) - 1),
-         {:ok, _} <- :inet.parse_ipv6_address(:binary.bin_to_list(ip)) do
-      true
-    else
-      _ -> false
-    end
-  end
-
-  defp valid_value?(value), do: Regex.match?(@token, value) or Regex.match?(@quoted, value)
+  # RFC 4028 §7.2. Failure is final only when the selection window closes.
+  @spec exhaustion(boolean(), atom()) :: atom()
+  def exhaustion(true, _), do: :interval_refused
+  def exhaustion(false, reason), do: reason
 end

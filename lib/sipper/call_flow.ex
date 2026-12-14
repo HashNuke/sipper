@@ -1159,7 +1159,7 @@ defmodule Sipper.CallFlow do
     {:noreply,
      finish(
        close_window(state),
-       {:failed, blocked_error(state) || Error.new(:missing_answer, :invite)},
+       {:failed, blocked_error(state) || selection_error(state)},
        no_winner_cleanup(state),
        ref
      )}
@@ -1199,7 +1199,8 @@ defmodule Sipper.CallFlow do
   def handle_info(
         {:reschedule_session, generation},
         %{phase: :confirmed, session: %{generation: generation}} = state
-      ), do: {:noreply, schedule_session(state)}
+      ),
+      do: {:noreply, schedule_session(state)}
 
   def handle_info({:refresh, generation}, state) do
     if state.phase == :confirmed and state.session != nil and
@@ -2844,7 +2845,8 @@ defmodule Sipper.CallFlow do
     gap =
       Enum.any?(state.early, fn {_, entry} -> entry[:gap] != nil and entry[:cleanup] == nil end)
 
-    case OfferAnswer.expiry(gap, deadline) do
+    case exhaustion(state, OfferAnswer.expiry(gap, deadline)) do
+      :interval_refused -> {:failed, Error.new(:interval_refused, :session)}
       :sequence_gap -> {:failed, Error.new(:sequence_gap, :prack)}
       cause -> cause
     end
@@ -2953,10 +2955,10 @@ defmodule Sipper.CallFlow do
     leg = Message.to_tag(response)
     mode = if state.early[leg][:lost], do: :loser, else: final_mode(state, ref, early, leg)
 
-    mode =
+    {state, mode} =
       if mode == :candidate and invalid_grant?(state, response),
-        do: refused_mode(state, leg),
-        else: mode
+        do: {refuse_grant(state, leg), :loser},
+        else: {state, mode}
 
     case Endpoint.managed_ack(state.endpoint, ref, response, []) do
       {:ok, %{dialog: dialog}} ->
@@ -3203,30 +3205,27 @@ defmodule Sipper.CallFlow do
   defp invalid_grant?(state, response),
     do: Sipper.SessionTimer.grant(state.session_timer, state.invite, response) == :invalid
 
-  @spec refused_mode(t(), binary()) :: :loser | {:cancelled, bye_cause()}
-  defp refused_mode(state, leg) do
-    sibling =
-      Enum.any?(state.early, fn {tag, entry} ->
-        is_binary(tag) and tag != leg and entry[:cleanup] == nil and entry[:lost] == nil and
-          entry[:premature] == nil
-      end)
+  # A later 2xx can establish a dialog that sent no provisional response.
+  @spec refuse_grant(t(), binary()) :: t()
+  defp refuse_grant(state, leg) do
+    entry = state.early[leg] || %{exchange: make_ref()}
 
-    if sibling, do: :loser, else: {:cancelled, {:failed, Error.new(:interval_refused, :session)}}
+    retired =
+      entry
+      |> Map.delete(:description)
+      |> Map.merge(%{
+        lost: true,
+        refused_timer: true,
+        cleanup: {:unconfirmed, Error.new(:drain_incomplete, :bye)}
+      })
+
+    put_in(state.early[leg], retired)
   end
 
   @spec select_grant(t(), reference(), Message.t(), invite_ack()) :: t()
   defp select_grant(state, ref, response, receipt) do
     if invalid_grant?(state, response) do
-      leg = Message.to_tag(response)
-
-      case refused_mode(state, leg) do
-        :loser ->
-          state = put_in(state.early[leg][:lost], true)
-          late_success(state, ref, response, receipt)
-
-        {:cancelled, cause} = mode ->
-          state |> retire_attempt(ref, mode) |> cancelled_success(response, receipt, cause)
-      end
+      state |> refuse_grant(Message.to_tag(response)) |> late_success(ref, response, receipt)
     else
       eligible_success(ref, response, receipt, state)
     end
@@ -4548,6 +4547,23 @@ defmodule Sipper.CallFlow do
 
   @spec emit_transfer(t(), term()) :: t()
   defp emit_transfer(state, event), do: emit(state, {:transfer, event})
+
+  @spec selection_error(t()) :: Error.t()
+  defp selection_error(state) do
+    case exhaustion(state, :missing_answer) do
+      :interval_refused -> Error.new(:interval_refused, :session)
+      :missing_answer -> Error.new(:missing_answer, :invite)
+    end
+  end
+
+  @spec exhaustion(t(), atom()) :: atom()
+  defp exhaustion(state, reason) do
+    refused =
+      state.phase == :calling and
+        Enum.any?(state.early, fn {_, entry} -> entry[:refused_timer] == true end)
+
+    Sipper.SessionTimer.exhaustion(refused, reason)
+  end
 
   @spec blocked_error(t()) :: Error.t() | nil
   defp blocked_error(state),
