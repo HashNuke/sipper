@@ -877,10 +877,7 @@ defmodule Sipper.Protocol.TLSTransportIntegrationTest do
       {:ok, ua} =
         Account.start_link([account: discovery_tls_account(ca), observer: self()], resolver)
 
-      assert {:ok, probe} = Sipper.options(ua, "sips:600@voice.example.test")
-      correlation = Sipper.Probe.correlation(probe)
-      assert_receive {:route, ^correlation, :tls, 1}, 3000
-      assert_receive {:sipper_options, ^probe, result}, 3000
+      {result, correlation} = observe_tls_writes(ua, ctx.outcome)
       output = collect_peer_output(python, "")
       assert output =~ "SNI voice.example.test\n"
 
@@ -898,6 +895,35 @@ defmodule Sipper.Protocol.TLSTransportIntegrationTest do
 
       refute_received {:route, ^correlation, _, _}
       assert :ok = Sipper.close(ua)
+    end
+  end
+
+  # Observe the client boundary before encryption. Trace arity only,
+  # without copying application or certificate data to the test process.
+  @spec observe_tls_writes(pid(), :ok | :tls_handshake | :tls_identity) ::
+          {{:ok, integer()} | {:error, Error.t()}, reference()}
+  defp observe_tls_writes(ua, expected) do
+    endpoint = :sys.get_state(ua).endpoints.tls
+    session = :trace.session_create(__MODULE__, self(), [])
+
+    try do
+      assert 1 = :trace.function(session, {Endpoint, :transport_send, 3}, true, [:local])
+      assert 1 = :trace.process(session, endpoint, true, [:call, :arity])
+      assert {:ok, probe} = Sipper.options(ua, "sips:600@voice.example.test")
+      correlation = Sipper.Probe.correlation(probe)
+      assert_receive {:route, ^correlation, :tls, 1}, 3000
+      assert_receive {:sipper_options, ^probe, result}, 3000
+      barrier = :trace.delivered(session, endpoint)
+      assert_receive {:trace_delivered, ^endpoint, ^barrier}, 1000
+
+      if expected == :ok do
+        assert_received {:trace, ^endpoint, :call, {Endpoint, :transport_send, 3}}
+      end
+
+      refute_received {:trace, ^endpoint, :call, {Endpoint, :transport_send, 3}}
+      {result, correlation}
+    after
+      :trace.session_destroy(session)
     end
   end
 
