@@ -630,6 +630,7 @@ defmodule Sipper.Protocol.SecureSipRoutingTest do
       assert {:ok, call} = Sipper.call(ua, "SIPS:601@voice.example.test", offer: "local")
       assert_receive {:wire, %{method: "INVITE"}}, 1500
 
+      monitor = Process.monitor(call.flow)
       await_accepted(ua)
       refute_receive {:sipper_call, ^call, {:ended, _, _}}, 50
       assert :ok = Sipper.TestInviteTimers.expire_accepted(ua)
@@ -641,7 +642,11 @@ defmodule Sipper.Protocol.SecureSipRoutingTest do
 
       refute_received {:sipper_call, ^call, {:connected, _}}
       refute_receive {:wire, _}, 100
-      assert :ok = Sipper.close(ua, 500)
+      assert_receive {:DOWN, ^monitor, :process, _, :normal}, 500
+      # RFC 3261 §13.2.2.4 still requires an ACK. Expiry of Timer M
+      # ends the retry window without settling that obligation.
+      ref = call.ref
+      assert {:error, %Error{kind: :drain_incomplete, incomplete: [^ref]}} = Sipper.close(ua, 500)
     end
   end
 
