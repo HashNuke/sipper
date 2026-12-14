@@ -26,6 +26,30 @@ defmodule Sipper.Protocol.SecureSipRoutingTest do
           response = invite_response(req, ctx[:contact])
 
           cond do
+            ctx[:secure_prack] ->
+              Process.put(:original_invite, req)
+
+              contacts =
+                case ctx.contact do
+                  :absent -> []
+                  :duplicate -> List.duplicate({"Contact", "<sips:callee@voice.example.test>"}, 2)
+                  uri -> [{"Contact", "<#{uri}>"}]
+                end
+
+              Message.response(
+                req,
+                183,
+                "Session Progress",
+                contacts ++
+                  [
+                    {"Require", "100rel"},
+                    {"RSeq", "17"},
+                    {"Record-Route", "<sip:voice.example.test;lr>"}
+                  ]
+              )
+              |> Message.put_first("To", Message.get(req, "To") <> ";tag=answered")
+              |> Message.set_body("answer", "application/sdp")
+
             ctx[:cancel] ->
               Process.put(:original_invite, req)
 
@@ -52,6 +76,9 @@ defmodule Sipper.Protocol.SecureSipRoutingTest do
             true ->
               response
           end
+
+        "PRACK" ->
+          Message.response(req, 200, "OK")
 
         "CANCEL" ->
           inv = Process.get(:original_invite)
@@ -158,6 +185,120 @@ defmodule Sipper.Protocol.SecureSipRoutingTest do
       Task.await(task)
       assert result == :ok
       refute_received {:sipper_call, ^call, _}
+    end
+  end
+
+  for target <- ["sips:callee@voice.example.test", "sip:bad@voice.example.test"] do
+    @tag secure_prack: true, delayed_prack: true, contact: target
+    test "delayed PRACK answer only uses a validated route for #{target}", ctx do
+      {:ok, ua} = Sipper.start_link(account: ctx.account, advertised: @advertised)
+      owner = self()
+
+      responder =
+        spawn(fn ->
+          receive do
+            {:sipper_call, call, {:offer, _, exchange, :prack, _, _}} ->
+              send(owner, {:application_answer, Sipper.answer(call, exchange, "app bytes")})
+              Process.sleep(:infinity)
+          end
+        end)
+
+      fallback =
+        spawn(fn ->
+          receive do
+            {:sipper_fallback, _, _} -> send(owner, :fallback_called)
+          end
+
+          Process.sleep(:infinity)
+        end)
+
+      on_exit(fn -> for pid <- [responder, fallback], do: Process.exit(pid, :kill) end)
+
+      {:ok, call} =
+        Sipper.call(ua, "sips:601@voice.example.test",
+          offer: :delayed,
+          reliable: :supported,
+          responder: responder,
+          fallback: fallback
+        )
+
+      assert_receive {:wire, %{method: "INVITE"} = inv}, 1500
+
+      if String.starts_with?(ctx.contact, "sip:") do
+        assert_receive {:sipper_call, ^call,
+                        {:ending, {:failed, %Error{kind: :secure_route_required}}}},
+                       1000
+
+        assert_receive {:sipper_call, ^call, {:ended, _, :cancelled}}
+        refute_received :fallback_called
+        refute_received {:application_answer, _}
+        refute_received {:wire, %{method: "PRACK"}}
+      else
+        assert_receive {:application_answer, {:ok, :answered}}, 1000
+        assert_receive {:wire, %{method: "PRACK", body: "app bytes"} = prack}
+        assert Message.get(prack, "Route") == "<sips:voice.example.test;lr>"
+
+        final =
+          invite_response(inv, ctx.contact)
+          |> Message.set_body("")
+          |> Message.delete("Content-Type")
+
+        TLSPeer.respond(ctx.peer, final)
+        assert_receive {:wire, %{method: "ACK", body: ""}}, 1000
+        assert_receive {:sipper_call, ^call, {:connected, "answered"}}
+        :ok = Sipper.hangup(call)
+        assert_receive {:sipper_call, ^call, {:ended, :local, {:bye, :confirmed, _}}}
+        :ok = Sipper.TestInviteTimers.expire_accepted(ua)
+      end
+
+      assert :ok = Sipper.close(ua)
+    end
+  end
+
+  @tag secure_prack: true, contact: "sips:callee@voice.example.test"
+  test "PRACK follows a secure early route and the final recomputes it", ctx do
+    {:ok, ua} = Sipper.start_link(account: ctx.account, advertised: @advertised)
+
+    {:ok, call} =
+      Sipper.call(ua, "sips:601@voice.example.test", offer: "local", reliable: :supported)
+
+    assert_receive {:wire, %{method: "INVITE"} = inv}, 1500
+    assert_receive {:wire, %{method: "PRACK"} = prack}, 1000
+    assert prack.request_uri == ctx.contact
+    assert Message.get(prack, "Route") == "<sips:voice.example.test;lr>"
+    assert Message.get(prack, "RAck") == "17 1 INVITE"
+    assert "SIP/2.0/TLS " <> _ = Message.get(prack, "Via")
+    TLSPeer.respond(ctx.peer, invite_response(inv, ctx.contact))
+    assert_receive {:wire, %{method: "ACK"} = ack}, 1500
+    assert Message.get(ack, "Route") == nil
+    assert_receive {:sipper_call, ^call, {:connected, "answered"}}
+    :ok = Sipper.hangup(call)
+    assert_receive {:wire, %{method: "BYE"} = bye}
+    assert Message.cseq(bye) == {3, "BYE"}
+    assert_receive {:sipper_call, ^call, {:ended, :local, {:bye, :confirmed, _}}}
+    :ok = Sipper.TestInviteTimers.expire_accepted(ua)
+    assert :ok = Sipper.close(ua)
+  end
+
+  for target <- ["sip:bad@voice.example.test", :absent, :duplicate] do
+    @tag secure_prack: true, contact: target
+    test "invalid SIPS early target #{target} is classified before PRACK", ctx do
+      {:ok, ua} = Sipper.start_link(account: ctx.account, advertised: @advertised)
+
+      {:ok, call} =
+        Sipper.call(ua, "sips:601@voice.example.test", offer: "local", reliable: :supported)
+
+      assert_receive {:wire, %{method: "INVITE"}}, 1500
+
+      assert_receive {:sipper_call, ^call,
+                      {:ending, {:failed, %Error{kind: :secure_route_required, stage: :prack}}}},
+                     1000
+
+      assert_receive {:wire, %{method: "CANCEL"}}
+      assert_receive {:wire, %{method: "ACK"}}
+      refute_received {:wire, %{method: "PRACK"}}
+      assert_receive {:sipper_call, ^call, {:ended, _, :cancelled}}
+      assert :ok = Sipper.close(ua)
     end
   end
 

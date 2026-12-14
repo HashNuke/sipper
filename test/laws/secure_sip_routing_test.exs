@@ -107,6 +107,38 @@ defmodule Sipper.Laws.SecureSipRoutingTest do
     )
   end
 
+  # The first route is selected before strict routing rewrites the URI.
+  laws "early and confirmed service selection" do
+    law(fixed_proxy_precedes_routes(proxy, route, target),
+      requires: proxy != nil,
+      ensures: SecureRoute.next_service(proxy, route, target) == proxy,
+      proof: ~LEAN"""
+      simp [«fixed_proxy_precedes_routes:requires/3», «fixed_proxy_precedes_routes:ensures/3»,
+        Elixir.Sipper.SecureRoute.«next_service/3», Erlang.erlang.«==/2»,
+        Erlang.erlang.«/=/2», Lynx.Term.true, Lynx.Term.false] at *
+      split <;> simp_all
+      """
+    )
+
+    law(first_route_precedes_target(route, target),
+      requires: route != nil,
+      ensures: SecureRoute.next_service(nil, route, target) == route,
+      proof: ~LEAN"""
+      simp [«first_route_precedes_target:requires/2», «first_route_precedes_target:ensures/2»,
+        Elixir.Sipper.SecureRoute.«next_service/3», Erlang.erlang.«==/2»,
+        Erlang.erlang.«/=/2», Lynx.Term.true, Lynx.Term.false] at *
+      split <;> simp_all
+      """
+    )
+
+    law(direct_service_uses_target(target),
+      ensures: SecureRoute.next_service(nil, nil, target) == target,
+      proof: ~LEAN"""
+      simp [«direct_service_uses_target:ensures/1», Elixir.Sipper.SecureRoute.«next_service/3»]
+      """
+    )
+  end
+
   laws "TLS transaction delivery" do
     law(cancel_retains_reference(service),
       ensures: SecureRoute.cancel_reference(true, service) == {:ok, service},

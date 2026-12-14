@@ -1202,10 +1202,11 @@ defmodule Sipper.CallFlow do
            state.endpoint,
            request,
            dialog_target: pending[:dialog_target],
+           destination: pending[:destination],
            commit_before: pending[:cutoff],
            accept_ref: pending[:cutoff] && state.stop_ref,
            accepting_invite: pending[:cutoff] && {state.invite_ref, pending.generation},
-           tls_reference: state.tls_reference,
+           tls_reference: pending[:tls_reference] || state.tls_reference,
            notify_request: true
          ) do
       {:ok, ref} ->
@@ -1214,8 +1215,8 @@ defmodule Sipper.CallFlow do
       {:error, :expired_exchange} ->
         {:error, Error.new(:expired_exchange, :negotiate)}
 
-      {:error, _reason} ->
-        {:error, Error.new(:transport, stage(pending.kind), summary: "request rejected")}
+      {:error, reason} ->
+        {:error, Error.new(SecureRoute.failure(reason, :transport), stage(pending.kind))}
     end
   end
 
@@ -1574,7 +1575,12 @@ defmodule Sipper.CallFlow do
 
     case OfferAnswer.prack_action(state.offer, previous, description != nil) do
       :offer ->
-        open_prack(state, response, leg, rseq, description)
+        dialog = carry_sequence(state, early_dialog(state, state.invite, response))
+
+        case SecureRoute.plan(dialog, state.opts[:tls_route], false) do
+          {:ok, routed, _} -> open_prack(state, response, leg, rseq, description, routed)
+          {:error, reason} -> prack_failed(state, leg, Error.new(reason, :prack))
+        end
 
       :empty ->
         send_prack(state, response, leg, rseq)
@@ -1589,8 +1595,9 @@ defmodule Sipper.CallFlow do
     end
   end
 
-  @spec open_prack(t(), Message.t(), binary(), pos_integer(), {binary(), binary()}) :: t()
-  defp open_prack(state, response, leg, rseq, offer) do
+  @spec open_prack(t(), Message.t(), binary(), pos_integer(), {binary(), binary()}, Dialog.t()) ::
+          t()
+  defp open_prack(state, response, leg, rseq, offer, dialog) do
     exchange = exchange(state, leg)
 
     received =
@@ -1612,7 +1619,7 @@ defmodule Sipper.CallFlow do
       offer: offer,
       deadline: deadline,
       prack: rseq,
-      prack_dialog: carry_sequence(state, early_dialog(state, state.invite, response)),
+      prack_dialog: dialog,
       timer: Process.send_after(self(), {:answer_timeout, exchange}, deadline, abs: true)
     }
 
@@ -1657,14 +1664,37 @@ defmodule Sipper.CallFlow do
     dialog = carry_sequence(state, early_dialog(state, state.invite, response))
 
     case write_prack(state, dialog, rseq, nil, nil) do
-      {:ok, state} -> state
-      {:error, _} -> prack_failed(state, leg, Error.new(:prack_failed, :prack))
+      {:ok, state} ->
+        state
+
+      {:error, %Error{kind: kind} = error}
+      when kind in [:secure_route_required, :tls_identity, :tls_handshake] ->
+        prack_failed(state, leg, error)
+
+      {:error, _} ->
+        prack_failed(state, leg, Error.new(:prack_failed, :prack))
     end
   end
 
   @spec write_prack(t(), Dialog.t(), pos_integer(), {binary(), binary()} | nil, integer() | nil) ::
           {:ok, t()} | {:error, Error.t()}
   defp write_prack(state, dialog, rseq, body, cutoff) do
+    case SecureRoute.plan(dialog, state.opts[:tls_route], false) do
+      {:ok, routed, route} -> submit_prack(state, routed, rseq, body, cutoff, route)
+      {:error, reason} -> {:error, Error.new(reason, :prack)}
+    end
+  end
+
+  @spec submit_prack(
+          t(),
+          Dialog.t(),
+          pos_integer(),
+          {binary(), binary()} | nil,
+          integer() | nil,
+          keyword()
+        ) ::
+          {:ok, t()} | {:error, Error.t()}
+  defp submit_prack(state, dialog, rseq, body, cutoff, route) do
     request = prack_request(dialog, rseq, body)
     leg = dialog.remote_tag
     current = OfferAnswer.current_invite?(state.invite_cseq, dialog.invite_cseq)
@@ -1673,7 +1703,9 @@ defmodule Sipper.CallFlow do
       kind: :prack,
       leg: leg,
       rseq: rseq,
-      dialog_target: Dialog.routing(dialog).destination,
+      destination: route[:destination],
+      tls_reference: route[:tls_reference],
+      dialog_target: unless(route[:destination], do: Dialog.routing(dialog).destination),
       generation: dialog.invite_cseq,
       cutoff: cutoff
     }
@@ -2694,7 +2726,14 @@ defmodule Sipper.CallFlow do
   @spec early_dialog(t(), Message.t(), Message.t()) :: Dialog.t()
   defp early_dialog(state, invite, response) do
     known = get_in(state.early, [Message.to_tag(response), :route]) || :new
-    OfferAnswer.early_route(known, Dialog.from_response(invite, response))
+    dialog = Dialog.from_response(invite, response)
+
+    current =
+      if state.opts[:tls_route] && !SecureRoute.single_contact?(response),
+        do: %{dialog | remote_target: nil},
+        else: dialog
+
+    OfferAnswer.early_route(known, current)
   end
 
   # Actor commands go straight to this worker. The account may still be

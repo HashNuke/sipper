@@ -60,6 +60,11 @@ defmodule Sipper.SecureRoute do
   def target_allowed?(true, false, _), do: false
   def target_allowed?(_, _, _), do: true
 
+  @spec next_service(URI.t() | nil, URI.t() | nil, URI.t()) :: URI.t()
+  def next_service(nil, nil, target), do: target
+  def next_service(nil, route, _), do: route
+  def next_service(proxy, _, _), do: proxy
+
   @spec plan(Dialog.t(), policy() | nil, boolean()) ::
           {:ok, Dialog.t(), keyword()} | {:error, :secure_route_required}
   def plan(dialog, nil, _), do: {:ok, dialog, []}
@@ -71,7 +76,7 @@ defmodule Sipper.SecureRoute do
          %URI{} = uri <- URI.parse(target),
          true <- target_allowed?(secure, uri.scheme == "sips", compatible?(uri)),
          {:ok, routes} <- routes(dialog.route_set, uri.scheme == "sips"),
-         next = policy.proxy || List.first(routes) || uri,
+         next = next_service(policy.proxy, List.first(routes), uri),
          {:ok, host} when is_binary(host) <- Credential.normalize_host(next.host),
          true <- not authorized or scoped?(policy, next, uri) do
       entries = Enum.map(routes, &("<" <> URI.to_string(&1) <> ">"))
