@@ -68,6 +68,45 @@ defmodule Sipper.Protocol.BindingTLSTest do
     end
   end
 
+  for registrar <- ["sips:registrar.example.test", "sips:127.0.0.1"] do
+    @tag edge_hold: true, registrar: registrar
+    test "a pinned named TLS edge uses its own certificate identity for #{registrar}", ctx do
+      policy = [
+        instance: "urn:uuid:0b7c9f5e-1a2b-4c3d-8e9f-0123456789ab",
+        mode: :required,
+        flows: [{1, "sips:voice.example.test:#{ctx.peer.port}"}]
+      ]
+
+      config = Keyword.merge(ctx.config, registrar: ctx.registrar, outbound: policy)
+      {:ok, ua} = Sipper.start_link(account: config, advertised: @advertised)
+      assert {:ok, b} = Sipper.register(ua)
+
+      assert_receive {:wire, %{method: "REGISTER", request_uri: target}},
+                     1500
+
+      assert target == ctx.registrar
+      assert_receive {:sipper_registration, ^b, {:registered, _}}, 500
+      assert :ok = Sipper.unregister(b)
+      assert_receive {:sipper_registration, ^b, {:ended, :removed}}, 500
+      :ok = Sipper.close(ua)
+    end
+  end
+
+  @tag :edge_hold
+  test "a numeric edge cannot borrow the registrar TLS name", ctx do
+    policy = [
+      instance: "urn:uuid:0b7c9f5e-1a2b-4c3d-8e9f-0123456789ab",
+      mode: :required,
+      flows: [{1, "sips:127.0.0.1:#{ctx.peer.port}"}]
+    ]
+
+    config = Keyword.merge(ctx.config, registrar: "sips:voice.example.test", outbound: policy)
+    {:ok, ua} = Sipper.start_link(account: config, advertised: @advertised)
+    assert {:error, %Error{stage: :admit, kind: :secure_route_required}} = Sipper.register(ua)
+    assert TLSPeer.connections(ctx.peer) == 0
+    :ok = Sipper.close(ua)
+  end
+
   test "a mismatched logical registrar fails TLS before any REGISTER", ctx do
     config = Keyword.put(ctx.config, :registrar, "sips:wrong.example.test")
     {:ok, ua} = Sipper.start_link(account: config, advertised: @advertised)

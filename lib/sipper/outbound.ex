@@ -25,6 +25,14 @@ defmodule Sipper.Outbound do
   @default_all_failed_base 30
   @default_survivor_base 90
 
+  # The configured first hop supplies the TLS service name even when pinned.
+  @doc false
+  @spec edge_route(transport(), boolean(), boolean()) :: :refuse | :literal | :pinned | :resolve
+  def edge_route(:tls, true, _), do: :refuse
+  def edge_route(_, true, _), do: :literal
+  def edge_route(_, false, true), do: :pinned
+  def edge_route(_, false, false), do: :resolve
+
   # RFC 5626 §4.2. The account provisions the ordered edge set.
   @doc false
   @spec admission(boolean(), :manual | :auto) :: :reject | :auto

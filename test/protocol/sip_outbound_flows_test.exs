@@ -95,4 +95,41 @@ defmodule Sipper.Protocol.SipOutboundFlowsTest do
       assert info.refresh == :auto
     end
   end
+
+  for suffix <- [";x=%zz", ";x=bad value", ";=x", ";", "signed", "empty"] do
+    @tag edge_hold: true, suffix: suffix
+    test "refuse malformed account edge #{inspect(suffix)}", ctx do
+      uri = ctx.account[:registrar]
+
+      bad =
+        case ctx.suffix do
+          "signed" -> String.replace(uri, "127.0.0.1:", "127.0.0.1:+")
+          "empty" -> String.replace(uri, "sip:", "sip:@")
+          value -> uri <> value
+        end
+
+      account = put_in(ctx.account, [:outbound, :flows], [{1, bad}])
+      {:ok, ua} = Sipper.start_link(account: account)
+      assert {:error, %Error{stage: :admit, kind: :invalid_option}} = Sipper.register(ua)
+      assert Peer.requests(ctx.peer) == []
+      :ok = Sipper.close(ua)
+    end
+  end
+
+  for source <- [:account, :command] do
+    @tag edge_hold: true, source: source
+    test "improper #{source} edge list preserves account", ctx do
+      bad = Keyword.put(ctx.policy, :flows, [{1, ctx.account[:registrar]} | :tail])
+
+      {account, opts} =
+        if ctx.source == :account,
+          do: {Keyword.put(ctx.account, :outbound, bad), []},
+          else: {ctx.account, [outbound: bad]}
+
+      {:ok, ua} = Sipper.start_link(account: account)
+      assert {:error, %Error{stage: :admit, kind: :invalid_option}} = Sipper.register(ua, opts)
+      assert Process.alive?(ua)
+      :ok = Sipper.close(ua)
+    end
+  end
 end

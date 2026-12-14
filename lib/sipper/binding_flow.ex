@@ -362,7 +362,7 @@ defmodule Sipper.BindingFlow do
         contact: contact,
         outbound_identity: identity,
         headers: headers,
-        tls_reference: state.tls_reference
+        tls_reference: registration_reference(state, flow)
       ]
 
     {:ok, ref} = Endpoint.submit_register(state.endpoint, state.registrar, opts)
@@ -381,6 +381,15 @@ defmodule Sipper.BindingFlow do
     {:ok, %{state | pending: Map.put(state.pending, ref, pending)}, ref}
   catch
     :exit, _ -> {:error, Error.new(:transport, :register), state}
+  end
+
+  @spec registration_reference(t(), flow()) :: binary() | nil
+  defp registration_reference(%{outbound: nil} = state, _), do: state.tls_reference
+  defp registration_reference(%{tls_reference: nil}, _), do: nil
+
+  defp registration_reference(_, flow) do
+    {:ok, name} = Sipper.Credential.normalize_host(Sipper.URI.parse(flow.uri).host)
+    name
   end
 
   @spec supported_headers(t()) :: [{binary(), binary()}]

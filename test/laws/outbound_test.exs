@@ -7,6 +7,13 @@ defmodule Sipper.Laws.OutboundTest do
   # Input domain: integer reg-ids and flow generations. Expected result: only
   # 1..2^31-1 are valid, and only the matching generation applies a disconnect.
   laws "outbound flow decisions" do
+    law(literal_edge(pin),
+      ensures: Outbound.edge_route(:tls, true, pin) == :refuse,
+      proof: ~LEAN"""
+      simp [«literal_edge:ensures/1», Elixir.Sipper.Outbound.«edge_route/3»]
+      """
+    )
+
     law(unapproved_edge(refresh),
       ensures: Outbound.admission(false, refresh) == :reject,
       proof: ~LEAN"""

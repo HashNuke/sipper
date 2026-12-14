@@ -2908,7 +2908,7 @@ defmodule Sipper.Account do
          :ok <- validate_outbound(outbound),
          {:ok, opts} <- select_outbound(opts, state.outbound, outbound),
          {:ok, uri} <- parse_registrar(registrar),
-         {:ok, opts} <- bind_reference(registrar, opts, state),
+         {:ok, opts} <- registration_reference(registrar, outbound, opts, state),
          :ok <- registration_security(uri, state, outbound),
          {:ok, opts} <- registration_identity(state, uri, opts),
          {:ok, destinations} <- registration_hops(state, uri, outbound) do
@@ -2924,6 +2924,16 @@ defmodule Sipper.Account do
         {:error, Error.new(:busy, :admit)}
       end
     end
+  end
+
+  @spec registration_reference(binary(), keyword() | nil, keyword(), t()) ::
+          {:ok, keyword()} | {:error, Error.t()}
+  defp registration_reference(registrar, nil, opts, state),
+    do: bind_reference(registrar, opts, state)
+
+  defp registration_reference(_, outbound, opts, state) do
+    [{_, edge} | _] = outbound[:flows]
+    bind_reference(edge, opts, state)
   end
 
   @spec registration_identity(t(), URI.t(), keyword()) :: {:ok, keyword()} | {:error, Error.t()}
@@ -3112,6 +3122,16 @@ defmodule Sipper.Account do
   @spec registration_edges(t(), [{pos_integer(), binary()}]) ::
           {:ok, registration_routes()} | {:error, Error.t()}
   defp registration_edges(state, flows) do
+    if length(flows) > 1 and (state.next_hop != nil or state.outbound_proxy != nil) do
+      {:error, Error.new(:invalid_option, :admit)}
+    else
+      collect_edges(state, flows)
+    end
+  end
+
+  @spec collect_edges(t(), [{pos_integer(), binary()}]) ::
+          {:ok, registration_routes()} | {:error, Error.t()}
+  defp collect_edges(state, flows) do
     Enum.reduce_while(flows, {:ok, %{}}, fn {id, hop}, {:ok, routes} ->
       with true <- Outbound.admit_reg_id?(id, Map.has_key?(routes, id)),
            {:ok, socket} <- registration_edge(state, hop) do
@@ -3125,18 +3145,29 @@ defmodule Sipper.Account do
 
   @spec registration_edge(t(), binary()) :: {:ok, socket_address()} | {:error, Error.t()}
   defp registration_edge(state, hop) do
-    with %URI{headers: [], password: nil} = uri <- URI.parse(hop),
+    with {:ok, uri} <- parse_registrar(hop),
          :ok <- validate_route_service(uri, state),
          {:ok, :resolve} <- admit_service(uri, state, make_ref()),
          true <- state.outbound_proxy in [nil, uri],
          true <- SecureRoute.supports_hop?(uri, state.transport),
-         {:ok, [candidate]} <- literal_or_no_route(uri, state),
+         {:ok, [candidate]} <- edge_candidate(uri, state),
          socket = {candidate.address, candidate.port},
          true <- registration_pin?(state.next_hop, socket) do
       {:ok, socket}
     else
+      {:error, %Error{kind: :invalid_target}} -> {:error, Error.new(:invalid_option, :admit)}
       {:error, _} = failure -> failure
       _ -> {:error, Error.new(:invalid_option, :admit)}
+    end
+  end
+
+  @spec edge_candidate(URI.t(), t()) :: {:ok, [map()]} | {:error, Error.t()}
+  defp edge_candidate(uri, state) do
+    case Outbound.edge_route(state.transport, URI.ip(uri) != nil, state.next_hop != nil) do
+      :refuse -> {:error, Error.new(:secure_route_required, :admit)}
+      :literal -> literal_candidate(uri, state)
+      :pinned -> direct_uri_candidate(uri, state.next_hop, state)
+      :resolve -> {:error, Error.new(:no_route, :admit)}
     end
   end
 
@@ -3183,11 +3214,16 @@ defmodule Sipper.Account do
       not Outbound.valid_instance_id?(instance) ->
         {:error, Error.new(:invalid_option, :admit, summary: "invalid outbound instance")}
 
-      not is_list(flows) or not Enum.all?(flows, &match?({_, uri} when is_binary(uri), &1)) ->
+      not proper_flows?(flows) ->
         {:error, Error.new(:invalid_option, :admit, summary: "invalid outbound flow")}
 
       true ->
         :ok
     end
   end
+
+  @spec proper_flows?(term()) :: boolean()
+  defp proper_flows?([]), do: true
+  defp proper_flows?([{_, uri} | rest]) when is_binary(uri), do: proper_flows?(rest)
+  defp proper_flows?(_), do: false
 end
