@@ -38,15 +38,21 @@ defmodule Sipper.Gruu do
   def valid?(raw) do
     with true <- Address.raw_route?(raw),
          %URI{} = uri <- URI.parse(raw),
-         true <- Credential.strict_host?(uri.host) and compatible?(uri) do
-      names = Enum.map(uri.params, fn {name, _} -> Message.ascii_downcase(name) end)
+         true <- Credential.strict_host?(uri.host) do
+      # RFC 3261 §§19.1.4, 25.1. Compare escaped names only for policy.
+      # Never rebuild the opaque URI from this normalized view.
+      params = for {name, value} <- uri.params, do: {normalize(name), value}
+      names = Enum.map(params, &elem(&1, 0))
 
-      "gr" in names and
-        not Enum.any?(names, &(&1 in ["method", "ttl"] or String.contains?(&1, "%")))
+      "gr" in names and "method" not in names and "ttl" not in names and
+        compatible?(%{uri | params: params})
     else
       _ -> false
     end
   end
+
+  @spec normalize(binary()) :: binary()
+  defp normalize(name), do: name |> Elixir.URI.decode() |> Message.ascii_downcase()
 
   @spec compatible?(URI.t()) :: boolean()
   defp compatible?(%URI{scheme: "sips"} = uri), do: SecureRoute.supports_hop?(uri, :tls)

@@ -152,7 +152,8 @@ defmodule Sipper.BindingFlow do
         withdrawn
       end)
 
-    {:noreply, maybe_remove(%{state | retiring: true, pending: pending})}
+    flows = Enum.map(state.flows, &%{&1 | gruu: nil})
+    {:noreply, maybe_remove(%{state | retiring: true, pending: pending, flows: flows})}
   end
 
   def handle_cast({channel, :refresh}, %{channel: channel} = state) do

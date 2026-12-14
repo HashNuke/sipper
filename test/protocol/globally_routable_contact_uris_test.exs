@@ -77,7 +77,27 @@ defmodule Sipper.Protocol.GloballyRoutableContactUrisTest do
     refute Gruu.select(cleared.gruu, false)
   end
 
+  test "preserve escaped extension parameter names verbatim", ctx do
+    raw = @public <> ";foo%2Cbar=value"
+    route = grant(ctx, ~s(;pub-gruu="#{raw}"))
+    assert Gruu.select(route.gruu, false) == raw
+  end
+
+  test "withdrawal clears account and worker identities before the registrar replies", ctx do
+    grant(ctx, ~s(;pub-gruu="#{@public}";temp-gruu="#{@temporary}"))
+    assert :ok = Sipper.unregister(ctx.b)
+    {_, remove} = request(ctx)
+    assert Message.get(remove, "Expires") == "0"
+    routes = :sys.get_state(ctx.ua).bindings[ctx.b.ref].routes
+    flows = :sys.get_state(ctx.b.flow).flows
+    assert Enum.all?(routes ++ flows, &is_nil(&1.gruu))
+  end
+
   for invalid <- [
+        "sip:a@host;gr;%6Daddr=elsewhere",
+        "sip:a@host;gr;%74ransport=tls",
+        "sip:a@host;gr;me%74hod=BYE",
+        "sip:a@host;gr;%74tl=1",
         "sip:a@host",
         "sip:a@host;gr;GR=2",
         "sip:a@host;gr;method=BYE",

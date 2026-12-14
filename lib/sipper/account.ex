@@ -2949,7 +2949,8 @@ defmodule Sipper.Account do
       do: send(record.owner, {:sipper_registration, record.binding, {:ending, :remove}})
 
     BindingFlow.command(record.flow, record.channel, :unregister)
-    put_in(state.bindings[ref], %{record | phase: :removing, timer: timer})
+    routes = Enum.map(record.routes, &%{&1 | gruu: nil})
+    put_in(state.bindings[ref], %{record | phase: :removing, timer: timer, routes: routes})
   end
 
   @spec binding_intent(t(), map(), :remove | :register) ::
