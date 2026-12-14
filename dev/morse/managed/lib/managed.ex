@@ -42,7 +42,7 @@ defmodule Morse.Managed do
 
     {:ok, ua} =
       Sipper.start_link(
-        account: [aor: "sip:#{user}@#{@peer}", next_hop: {@ip, 15060}, credentials: [cred]]
+        account: [aor: "sip:#{user}@#{@peer}", next_hop: {@ip, 15_060}, credentials: [cred]]
       )
 
     try do
@@ -63,7 +63,7 @@ defmodule Morse.Managed do
       receive do
         {:sipper_call, ^call, {:ended, cause, cleanup}} -> {cause, cleanup}
       after
-        35000 -> raise "missing terminal event"
+        35_000 -> raise "missing terminal event"
       end
     after
       :ok = Sipper.close(ua)
@@ -103,7 +103,7 @@ defmodule Morse.Managed do
       {:DOWN, ^monitor, _, _, _} ->
         raise "account stopped"
     after
-      12000 -> raise "call setup timeout"
+      12_000 -> raise "call setup timeout"
     end
   end
 
@@ -128,12 +128,12 @@ defmodule Morse.Managed do
       {:sipper_call, ^call, {:ending, _}} ->
         :ok
     after
-      45000 -> raise "media timeout"
+      45_000 -> raise "media timeout"
     end
   end
 
   @spec media_port(binary()) :: :inet.port_number()
-  defp media_port(answer) do
+  def media_port(answer) do
     session = ExSDP.parse!(answer)
     [%{type: :audio, protocol: "RTP/AVP", port: port} = audio] = session.media
 
@@ -144,9 +144,20 @@ defmodule Morse.Managed do
       end
 
     %{address: @ip} = address
-    true = port in 18000..18100 and 0 in audio.fmt
-    true = :recvonly in (audio.attributes ++ session.attributes)
+    true = port in 18_000..18_100 and 0 in audio.fmt
+    # RFC 8866 §6.7. This send-only lab source requires a receive-only answer.
+    session_direction = direction(session.attributes)
+    :recvonly = direction(audio.attributes) || session_direction
     port
+  end
+
+  @spec direction(list()) :: :recvonly | :sendonly | :sendrecv | :inactive | nil
+  defp direction(attributes) do
+    case Enum.filter(attributes, &(&1 in [:recvonly, :sendonly, :sendrecv, :inactive])) do
+      [] -> nil
+      [one] -> one
+      _ -> raise ArgumentError, "multiple directions at one SDP level"
+    end
   end
 
   @spec packet(binary(), seed(), non_neg_integer()) :: binary()
@@ -155,7 +166,7 @@ defmodule Morse.Managed do
       ssrc: ssrc,
       payload_type: 0,
       marker: i == 0,
-      sequence_number: rem(seq + i, 65536),
+      sequence_number: rem(seq + i, 65_536),
       timestamp: rem(time + i * 160, 4_294_967_296)
     }
 
