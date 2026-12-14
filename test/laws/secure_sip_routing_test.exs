@@ -4,6 +4,25 @@ defmodule Sipper.Laws.SecureSipRoutingTest do
 
   alias Sipper.SecureRoute
 
+  laws "incoming verified dialog connection" do
+    law(other_socket_cannot_deliver(matched),
+      requires: is_boolean(matched),
+      ensures: SecureRoute.incoming(matched, false) == if(matched, do: :ignore, else: :reject),
+      proof: ~LEAN"""
+      simp only [«other_socket_cannot_deliver:requires/1», Erlang.erlang.«is_boolean/1»] at requires
+      split at requires <;> simp_all [«other_socket_cannot_deliver:ensures/1»,
+        Elixir.Sipper.SecureRoute.«incoming/2», Lynx.Term.true, Lynx.Term.false]
+      """
+    )
+
+    law(same_socket_can_deliver(matched),
+      ensures: SecureRoute.incoming(matched, true) == :deliver,
+      proof: ~LEAN"""
+      simp [«same_socket_can_deliver:ensures/1», Elixir.Sipper.SecureRoute.«incoming/2»]
+      """
+    )
+  end
+
   laws "PRACK transport errors" do
     law(managed_dns_failure(reason),
       requires: reason === :nxdomain or reason === :no_route,

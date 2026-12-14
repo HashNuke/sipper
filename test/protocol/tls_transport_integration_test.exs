@@ -1137,6 +1137,9 @@ defmodule Sipper.Protocol.TLSTransportIntegrationTest do
             send(owner, {:origin, req})
 
             case req.method do
+              nil ->
+                nil
+
               "INVITE" ->
                 Process.put(:invite, req)
 
@@ -1190,7 +1193,7 @@ defmodule Sipper.Protocol.TLSTransportIntegrationTest do
         TLSPeer.start(
           fn req ->
             send(owner, {:early, req})
-            Message.response(req, 200, "OK")
+            if req.method, do: Message.response(req, 200, "OK")
           end,
           cert,
           key
@@ -1353,6 +1356,60 @@ defmodule Sipper.Protocol.TLSTransportIntegrationTest do
         assert_receive {:sipper_call, ^call, {:ended, _, {:unconfirmed, %Error{kind: ^kind}}}}
         :ok = Sipper.close(ctx.ua)
       end
+    end
+
+    test "remote BYE is bound to the verified final dialog connection", ctx do
+      {:ok, call} =
+        Sipper.call(ctx.ua, "sips:601@voice.example.test", offer: "local", reliable: :supported)
+
+      assert_receive {:origin, %{method: "INVITE"} = inv}, 1500
+      assert_receive {:early, %{method: "PRACK"}}, 1000
+
+      final =
+        Message.response(inv, 200, "OK", [{"Contact", "<sips:callee@voice.example.test>"}])
+        |> Message.put_first("To", Message.get(inv, "To") <> ";tag=early")
+
+      TLSPeer.respond(ctx.origin, final)
+      assert_receive {:origin, %{method: "ACK"}}, 1000
+      assert_receive {:sipper_call, ^call, {:connected, "early"}}
+
+      incoming =
+        Message.request("INVITE", "sips:600@ua.example.test:5091")
+        |> Message.add("Via", "SIP/2.0/TLS voice.example.test;branch=z9hG4bKreplay")
+        |> Message.add("From", "<sips:caller@voice.example.test>;tag=foreign")
+        |> Message.add("To", "<sips:600@ua.example.test>")
+        |> Message.add("Call-ID", "other@voice.example.test")
+        |> Message.add("Contact", "<sips:caller@voice.example.test>")
+        |> Message.add("CSeq", "1 INVITE")
+        |> Message.add("Max-Forwards", "70")
+
+      TLSPeer.respond(ctx.origin, incoming)
+      assert_receive {:origin, %{status: 405} = refusal}, 1000
+      TLSPeer.respond(ctx.early, incoming)
+      refute_receive {:early, %{status: _}}, 160
+      refute_received {:origin, %{status: 405}}
+      TLSPeer.respond(ctx.origin, incoming)
+      assert_receive {:origin, ^refusal}, 1000
+
+      bye =
+        Message.request("BYE", "sips:600@ua.example.test:5091")
+        |> Message.add("Via", "SIP/2.0/TLS voice.example.test;branch=z9hG4bKwrong")
+        |> Message.add("From", Message.get(final, "To"))
+        |> Message.add("To", Message.get(inv, "From"))
+        |> Message.add("Call-ID", Message.call_id(inv))
+        |> Message.add("CSeq", "1 BYE")
+        |> Message.add("Max-Forwards", "70")
+
+      TLSPeer.respond(ctx.early, bye)
+      assert_receive {:early, %{status: 481}}, 1000
+      refute_received {:sipper_call, ^call, {:ending, _}}
+      req = Message.put_first(bye, "Via", "SIP/2.0/TLS voice.example.test;branch=z9hG4bKright")
+      TLSPeer.respond(ctx.origin, req)
+      assert_receive {:origin, %{status: 200}}, 1000
+      assert_receive {:sipper_call, ^call, {:ended, :remote, :remote_bye}}, 1000
+      refute_received {:early, %{status: 200}}
+      :ok = Sipper.TestInviteTimers.expire_accepted(ctx.ua)
+      :ok = Sipper.close(ctx.ua)
     end
 
     test "PRACK discovers the first Route and final ACK and BYE rediscover Contact", ctx do

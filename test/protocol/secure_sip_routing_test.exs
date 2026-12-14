@@ -144,6 +144,69 @@ defmodule Sipper.Protocol.SecureSipRoutingTest do
     |> Message.set_body("answer", "application/sdp")
   end
 
+  @tag contact: "sips:callee@voice.example.test"
+  test "a private delayed ACK retains the verified route beyond Timer M", ctx do
+    {:ok, ua} = Sipper.start_link(account: ctx.account, advertised: @advertised)
+    parent = self()
+
+    responder =
+      spawn(fn ->
+        receive do
+          {:sipper_call, call, {:offer, "answered", exchange, :ack, _, _}} ->
+            send(parent, {:primary, Sipper.answer(call, exchange, "local")})
+        end
+
+        Process.sleep(:infinity)
+      end)
+
+    fallback =
+      spawn(fn ->
+        receive do
+          {:sipper_fallback, call, {:decline_needed, "private", exchange, _, _}} ->
+            send(parent, :private_ready)
+
+            receive do
+              :release ->
+                send(parent, {:result, Sipper.answer(call, exchange, {:decline, "decline"})})
+            end
+        end
+
+        Process.sleep(:infinity)
+      end)
+
+    on_exit(fn -> for pid <- [responder, fallback], do: Process.exit(pid, :kill) end)
+
+    {:ok, call} =
+      Sipper.call(ua, "sips:601@voice.example.test",
+        offer: :delayed,
+        responder: responder,
+        fallback: fallback
+      )
+
+    assert_receive {:wire, %{method: "INVITE"} = inv}, 1500
+    assert_receive {:primary, {:ok, :connected}}, 1000
+    assert_receive {:wire, %{method: "ACK", body: "local"}}, 1000
+    assert_receive {:sipper_call, ^call, {:connected, _}}, 1000
+    :ok = Sipper.hangup(call)
+    assert_receive {:wire, %{method: "BYE"}}, 1000
+    assert_receive {:sipper_call, ^call, {:ended, :local, _}}, 1000
+
+    late =
+      invite_response(inv, ctx.contact)
+      |> Message.put_first("To", Message.get(inv, "To") <> ";tag=private")
+
+    TLSPeer.respond(ctx.peer, late)
+    assert_receive :private_ready, 1000
+    endpoint = :sys.get_state(ua).endpoint
+    :ok = Sipper.TestInviteTimers.expire_accepted(ua)
+    assert map_size(:sys.get_state(endpoint).owed_answers) == 1
+    send(fallback, :release)
+    assert_receive {:result, {:ok, :declined}}, 1000
+    assert_receive {:wire, %{method: "ACK", body: "decline"}}, 1000
+    assert_receive {:wire, %{method: "BYE"}}, 1000
+    assert :ok = Sipper.close(ua)
+  end
+
   for {missing, first} <- [{"a", true}, {"a", false}, {"z", true}, {"z", false}] do
     @tag mixed: true, contact: :absent, missing: missing, first: first
     test "mixed recovery with unanswered leg #{missing} and corrected leg first #{first}", ctx do

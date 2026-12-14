@@ -1336,10 +1336,12 @@ defmodule Sipper.Endpoint do
             Map.get(
               state.managed_dialogs,
               id,
-              {record.pid, nil, Message.top_via_branch(record.request)}
+              {record.pid, nil, Message.top_via_branch(record.request), nil}
             )
 
-          {result, put_in(state.managed_dialogs[id], owner)}
+          {_ack, destination} = Map.fetch!(state.acks, key)
+          bound = put_elem(owner, 3, state.conns[destination])
+          {result, put_in(state.managed_dialogs[id], bound)}
 
         other ->
           other
@@ -2005,7 +2007,7 @@ defmodule Sipper.Endpoint do
             Map.put_new(
               state.managed_dialogs,
               id,
-              {record.pid, nil, Message.top_via_branch(record.request)}
+              {record.pid, nil, Message.top_via_branch(record.request), record.connection}
             )
       }
     else
@@ -2596,6 +2598,7 @@ defmodule Sipper.Endpoint do
         request: record.request,
         managed_dialog?: true,
         managed_invite?: true,
+        tls_route: record[:tls_route],
         defer_ack: true,
         deferred_acks: pending,
         timer: timer,
@@ -2658,7 +2661,7 @@ defmodule Sipper.Endpoint do
     protected = MapSet.new(Map.keys(pending), &Tuple.delete_at(&1, 3))
 
     managed =
-      Map.reject(state.managed_dialogs, fn {key, {_, _, owner}} ->
+      Map.reject(state.managed_dialogs, fn {key, {_, _, owner, _}} ->
         live = Map.has_key?(state.dialogs, key) or MapSet.member?(protected, key)
         retire_early?(branch, owner, live)
       end)
@@ -2673,19 +2676,66 @@ defmodule Sipper.Endpoint do
 
   # -- server requests ------------------------------------------------------
 
-  @spec handle_request(t(), Sipper.Message.t(), {:inet.ip_address(), :inet.port_number()}) :: t()
+  @typep request_source :: {:inet.ip_address(), :inet.port_number()} | {:tls, :ssl.sslsocket()}
+
+  @spec handle_request(t(), Message.t(), request_source()) :: t()
   defp handle_request(state, request, source) do
     branch = Message.top_via_branch(request)
+    match = find_server(state, request, branch)
 
-    case find_server(state, request, branch) do
-      {:ok, key, record} ->
-        {tx, effects} = Transaction.receive_request(record.tx, request)
-        apply_server_effects(state, key, %{record | tx: tx}, effects)
+    case incoming_action(state, request, source, match) do
+      :deliver ->
+        deliver_request(state, request, source, branch, match)
 
-      :error ->
-        start_server(state, request, source, branch)
+      :ignore ->
+        state
+
+      :reject when request.method == "ACK" ->
+        state
+
+      :reject ->
+        response = Message.response(request, 481, "Call/Transaction Does Not Exist")
+
+        send_response(
+          state,
+          source,
+          prepare_response(response, request, source, state.id_source.())
+        )
+
+        state
     end
   end
+
+  @spec incoming_action(t(), Message.t(), request_source(), {:ok, term(), map()} | :error) ::
+          :ignore | :reject | :deliver
+  defp incoming_action(_, _, {:tls, _} = source, {:ok, _, record}),
+    do: SecureRoute.incoming(true, source == record.source)
+
+  defp incoming_action(state, request, {:tls, socket}, :error) do
+    id = {Message.call_id(request), Message.to_tag(request), Message.from_tag(request)}
+
+    case state.managed_dialogs[id] do
+      {_, _, _, bound} -> SecureRoute.incoming(false, bound == socket)
+      nil -> :deliver
+    end
+  end
+
+  defp incoming_action(_, _, _, _), do: :deliver
+
+  @spec deliver_request(
+          t(),
+          Message.t(),
+          request_source(),
+          binary() | nil,
+          {:ok, term(), map()} | :error
+        ) :: t()
+  defp deliver_request(state, request, _, _, {:ok, key, record}) do
+    {tx, effects} = Transaction.receive_request(record.tx, request)
+    apply_server_effects(state, key, %{record | tx: tx}, effects)
+  end
+
+  defp deliver_request(state, request, source, branch, :error),
+    do: start_server(state, request, source, branch)
 
   @spec find_server(t(), Sipper.Message.t(), binary() | nil) :: {:ok, term(), map()} | :error
   defp find_server(state, %Message{method: "ACK"} = request, _branch) do
@@ -2710,7 +2760,7 @@ defmodule Sipper.Endpoint do
   @spec start_server(
           t(),
           Sipper.Message.t(),
-          {:inet.ip_address(), :inet.port_number()},
+          request_source(),
           binary() | nil
         ) :: t()
   defp start_server(state, %Message{method: "ACK"} = request, _source, _branch) do
@@ -2742,7 +2792,7 @@ defmodule Sipper.Endpoint do
         t1: state.t1,
         t2: state.t2,
         t4: state.t4,
-        reliable: state.transport == :tcp
+        reliable: state.transport in [:tcp, :tls]
       )
 
     sent_by = Message.top_via_sent_by(request)
@@ -2785,7 +2835,7 @@ defmodule Sipper.Endpoint do
   @spec respond_to_cancel(
           t(),
           Sipper.Message.t(),
-          {:inet.ip_address(), integer()},
+          request_source(),
           term(),
           integer(),
           binary(),
@@ -2797,7 +2847,7 @@ defmodule Sipper.Endpoint do
         t1: state.t1,
         t2: state.t2,
         t4: state.t4,
-        reliable: state.transport == :tcp
+        reliable: state.transport in [:tcp, :tls]
       )
 
     sent_by = Message.top_via_sent_by(cancel)
@@ -2908,9 +2958,12 @@ defmodule Sipper.Endpoint do
   @spec prepare_response(
           Sipper.Message.t(),
           Sipper.Message.t(),
-          {:inet.ip_address(), integer()},
+          request_source(),
           binary() | nil
         ) :: Sipper.Message.t()
+  defp prepare_response(response, request, {:tls, socket}, to_tag),
+    do: prepare_response(response, request, tcp_peer(socket), to_tag)
+
   defp prepare_response(response, request, {source_ip, source_port}, to_tag) do
     response
     |> ensure_to_tag(to_tag)
@@ -2935,8 +2988,14 @@ defmodule Sipper.Endpoint do
     end
   end
 
-  @spec send_response(t(), {:inet.ip_address(), :inet.port_number()}, Sipper.Message.t()) ::
+  @spec send_response(t(), request_source(), Sipper.Message.t()) ::
           :ok | {:error, term()}
+  defp send_response(state, {:tls, socket}, response) do
+    if MapSet.member?(state.tls_sockets, socket),
+      do: :ssl.send(socket, Message.encode(response)),
+      else: {:error, :no_connection}
+  end
+
   defp send_response(%__MODULE__{transport: :tcp} = state, source, response) do
     case Map.get(state.inbound, source) || Map.get(state.conns, source) do
       nil -> {:error, :no_connection}
@@ -3023,7 +3082,7 @@ defmodule Sipper.Endpoint do
     id = {Message.call_id(request), Message.to_tag(request), Message.from_tag(request)}
 
     case Map.fetch(state.managed_dialogs, id) do
-      {:ok, {flow, previous, _}} ->
+      {:ok, {flow, previous, _, _}} ->
         with {:check, seq} <- sequence_state(request.method, previous),
              [] <- unsupported_requirements(request) do
           managed_request(state, event, id, flow, seq)
@@ -3345,7 +3404,8 @@ defmodule Sipper.Endpoint do
     if Message.response?(message) do
       handle_response(state, message, socket)
     else
-      handle_request(state, message, tcp_peer(socket))
+      source = if state.transport == :tls, do: {:tls, socket}, else: tcp_peer(socket)
+      handle_request(state, message, source)
     end
   end
 

@@ -28,6 +28,13 @@ defmodule Sipper.SecureRoute do
   def recovered?(false, _), do: false
   def recovered?(true, done), do: done
 
+  # RFC 3261 §§17.2.3 and 18.2.2. The transaction key is independent
+  # of the live connection permitted to deliver or replay the request.
+  @spec incoming(boolean(), boolean()) :: :deliver | :ignore | :reject
+  def incoming(_, true), do: :deliver
+  def incoming(true, false), do: :ignore
+  def incoming(false, false), do: :reject
+
   @spec managed_error(Discovery.error()) ::
           :no_route | :dns_unavailable | :invalid_target | :secure_route_required
   def managed_error(:nxdomain), do: :no_route
