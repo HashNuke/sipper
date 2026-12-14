@@ -156,11 +156,8 @@ defmodule Sipper.Protocol.CallCancellationTest do
     ref = Process.monitor(call.flow)
     Process.unlink(ua)
     Process.exit(ua, :kill)
-    assert_receive {:sipper_call, ^call, {:ending, cause}}, 1_000
-    assert_receive {:sipper_call, ^call, {:ended, ^cause, {:unconfirmed, error}}}, 1_000
-    refute_receive {:sipper_call, ^call, _}, 50
-    assert {:failed, %Sipper.Error{kind: :ua_down, stage: :invite}} = cause
-    assert error.kind == :ua_down
+    refute_receive {:sipper_call, ^call, {:ending, _}}, 100
+    refute_receive {:sipper_call, ^call, {:ended, _, _}}, 100
     assert_receive {:DOWN, ^ref, :process, _, :normal}, 500
   end
 
@@ -174,10 +171,8 @@ defmodule Sipper.Protocol.CallCancellationTest do
     assert_receive {:request, %{method: "CANCEL"}}, 1_000
     Process.unlink(ua)
     Process.exit(ua, :kill)
-    assert_receive {:sipper_call, ^call, {:ended, :local, {:unconfirmed, error}}}, 1_000
     assert_receive {:DOWN, ^ref, :process, _, :normal}, 500
-    assert %Sipper.Error{kind: :ua_down, stage: :cancel} = error
-    refute_receive {:sipper_call, ^call, _}, 50
+    refute_receive {:sipper_call, ^call, {:ended, _, _}}, 50
   end
 
   test "account loss with a pending BYE retains the local hangup" do
@@ -193,11 +188,11 @@ defmodule Sipper.Protocol.CallCancellationTest do
     :ok = Sipper.hangup(ua, call)
     assert_receive {:sipper_call, ^call, {:ending, :local}}
     assert_receive {:request, %{method: "BYE"}}, 1_000
+    ref = Process.monitor(call.flow)
     Process.unlink(ua)
     Process.exit(ua, :kill)
-    assert_receive {:sipper_call, ^call, {:ended, :local, {:unconfirmed, error}}}, 1_000
-    assert %Sipper.Error{kind: :ua_down, stage: :bye} = error
-    refute_receive {:sipper_call, ^call, {:ending, _}}, 50
+    assert_receive {:DOWN, ^ref, :process, _, :normal}, 500
+    refute_receive {:sipper_call, ^call, {:ended, _, _}}, 50
   end
 
   test "loss of the account cannot reopen an ended call" do

@@ -45,6 +45,7 @@ defmodule Sipper.CallFlow do
           account: pid() | nil,
           account_monitor: reference() | nil,
           ending?: boolean(),
+          seen_provisional?: boolean(),
           cancel_timer: reference() | nil,
           cancel_cause: CallCancellation.cause() | nil,
           deadlines: %{
@@ -81,6 +82,7 @@ defmodule Sipper.CallFlow do
             account: nil,
             account_monitor: nil,
             ending?: false,
+            seen_provisional?: false,
             cancel_timer: nil,
             cancel_cause: nil,
             deadlines: %{
@@ -339,6 +341,9 @@ defmodule Sipper.CallFlow do
   end
 
   def handle_info(:owner_down, state), do: process_loss(:owner, state)
+  def handle_info(:retire, state), do: {:stop, :normal, state}
+  def handle_info(:account_close, %{phase: :ended} = state), do: {:stop, :normal, state}
+  def handle_info(:account_close, state), do: {:noreply, close_flow(state)}
 
   def handle_info(
         {:DOWN, ref, :process, pid, _reason},
@@ -612,6 +617,7 @@ defmodule Sipper.CallFlow do
 
   @spec handle_provisional(reference(), map(), Message.t(), t()) :: t()
   defp handle_provisional(ref, pending, response, state) do
+    state = %{state | seen_provisional?: true}
     state = maybe_start_ring(state, response)
     leg = Message.to_tag(response)
     state = emit(state, {:progress, leg, response.status})
@@ -1077,7 +1083,7 @@ defmodule Sipper.CallFlow do
 
   @spec emit(t(), term()) :: t()
   defp emit(state, event) do
-    send(state.owner, {:sipper_call, state.call, event})
+    send(state.account || state.owner, {:sipper_call, state.call, event})
     state
   end
 
@@ -1171,6 +1177,19 @@ defmodule Sipper.CallFlow do
     %{state | deadlines: %{state.deadlines | setup_timer: nil, ring_timer: nil}}
   end
 
+  @spec close_flow(t()) :: t()
+  defp close_flow(%{phase: :confirmed} = state) do
+    {:noreply, state} = send_bye(state, :closing)
+    state
+  catch
+    :exit, _reason -> finish(state, :closing, {:unconfirmed, Error.new(:ua_down, :bye)})
+  end
+
+  defp close_flow(%{seen_provisional?: false} = state),
+    do: finish(state, :closing, :cancelled)
+
+  defp close_flow(state), do: begin_cancel(state, :closing)
+
   @spec finish(t(), term(), term(), reference() | nil) :: t()
   defp finish(state, cause, cleanup, ref \\ nil)
 
@@ -1180,7 +1199,7 @@ defmodule Sipper.CallFlow do
     state = state |> cancel_deadlines() |> retire_cancel_timer()
     cause = state.cancel_cause || cause
     state = emit_ending(state, cause)
-    send(state.owner, {:sipper_call, state.call, {:ended, cause, cleanup}})
+    state = emit(state, {:ended, cause, cleanup})
     state = %{state | phase: :ended}
     if ref, do: drop_pending(state, ref), else: state
   end

@@ -217,7 +217,8 @@ defmodule Sipper.Account do
 
   @spec close(GenServer.server(), timeout()) :: :ok | {:error, Error.t()}
   def close(account, timeout) do
-    GenServer.call(account, :close, timeout)
+    budget = timeout |> max(1) |> min(65_000)
+    GenServer.call(account, {:close, budget}, budget + 1_000)
   end
 
   @spec monitor(GenServer.server() | Probe.t()) :: reference() | nil
@@ -651,7 +652,7 @@ defmodule Sipper.Account do
     end
   end
 
-  def handle_call(:close, {caller, _tag}, state) do
+  def handle_call({:close, budget}, {caller, _tag}, state) do
     if caller == state.admin do
       Enum.each(state.pending, fn {_key, pending} ->
         emit(pending, {:error, Error.new(:closing, :options)})
@@ -660,8 +661,11 @@ defmodule Sipper.Account do
       state =
         Enum.reduce(Map.keys(state.pending), state, fn key, acc -> drop_pending(acc, key) end)
 
+      {state, result} = drain_calls(state, System.monotonic_time(:millisecond) + budget)
+      Enum.each(state.calls, fn {_ref, record} -> send(record.flow, :retire) end)
+
       Enum.each(state.endpoints, fn {_transport, endpoint} -> stop_endpoint(endpoint) end)
-      {:stop, :normal, :ok, %{state | closing: true, pending: %{}}}
+      {:stop, :normal, result, %{state | closing: true, pending: %{}, calls: %{}}}
     else
       {:reply, {:error, Error.new(:not_owner, :drain)}, state}
     end
@@ -1028,11 +1032,111 @@ defmodule Sipper.Account do
     end
   end
 
+  def handle_info({:sipper_call, call, event}, state) do
+    {:noreply, relay_call_event(state, call.ref, event)}
+  end
+
   def handle_info({:sipper_server, {:request, request, key}}, state) do
     {:noreply, handle_server_request(request, key, state)}
   end
 
   def handle_info(_message, state), do: {:noreply, state}
+
+  @spec drain_calls(t(), integer()) :: {t(), :ok | {:error, Error.t()}}
+  defp drain_calls(state, deadline) do
+    Enum.each(state.calls, fn {_ref, record} -> send(record.flow, :account_close) end)
+    wait_ended(state, deadline)
+  end
+
+  @spec wait_ended(t(), integer()) :: {t(), :ok | {:error, Error.t()}}
+  defp wait_ended(state, deadline) do
+    pending =
+      state.calls
+      |> Enum.reject(fn {_ref, record} -> record.ended_delivered? end)
+      |> Enum.map(fn {ref, _record} -> ref end)
+
+    cond do
+      pending == [] ->
+        {state, :ok}
+
+      System.monotonic_time(:millisecond) >= deadline ->
+        {state, {:error, Error.new(:drain_incomplete, :drain)}}
+
+      true ->
+        remaining = deadline - System.monotonic_time(:millisecond)
+
+        receive do
+          {:sipper_call, call, event} ->
+            wait_ended(relay_call_event(state, call.ref, event), deadline)
+
+          {:DOWN, monitor, :process, _pid, _reason} ->
+            wait_ended(relay_crashed_call(state, monitor), deadline)
+        after
+          remaining -> {state, {:error, Error.new(:drain_incomplete, :drain)}}
+        end
+    end
+  end
+
+  @spec relay_crashed_call(t(), reference()) :: t()
+  defp relay_crashed_call(state, monitor) do
+    case Enum.find(state.calls, fn {_ref, record} -> record.monitor == monitor end) do
+      {ref, _record} ->
+        error = Error.new(:ua_down, :invite)
+        state = relay_call_event(state, ref, {:ending, {:failed, error}})
+        relay_call_event(state, ref, {:ended, {:failed, error}, {:unconfirmed, error}})
+
+      nil ->
+        state
+    end
+  end
+
+  @spec relay_call_event(t(), reference(), term()) :: t()
+  defp relay_call_event(state, ref, event) do
+    case Map.fetch(state.calls, ref) do
+      :error ->
+        state
+
+      {:ok, record} ->
+        {record, events} = call_events(record, event)
+
+        Enum.each(events, fn payload ->
+          send(record.owner, {:sipper_call, record.call, payload})
+        end)
+
+        %{state | calls: Map.put(state.calls, ref, record)}
+    end
+  end
+
+  @spec call_events(map(), term()) :: {map(), [term()]}
+  defp call_events(record, {:ending, cause}) do
+    if record.ending_delivered? do
+      {record, []}
+    else
+      record = %{record | first_cause: record.first_cause || cause, ending_delivered?: true}
+      {record, [{:ending, record.first_cause}]}
+    end
+  end
+
+  defp call_events(record, {:ended, cause, cleanup}) do
+    if record.ended_delivered? do
+      {record, []}
+    else
+      first = record.first_cause || cause
+      events = if record.ending_delivered?, do: [], else: [{:ending, first}]
+
+      record = %{
+        record
+        | first_cause: first,
+          ending_delivered?: true,
+          ended_delivered?: true,
+          cleanup: cleanup
+      }
+
+      {record, events ++ [{:ended, first, cleanup}]}
+    end
+  end
+
+  defp call_events(record, event), do: {record, [event]}
 
   @spec down_flow(t(), reference(), pid(), term()) :: {:noreply, t()}
   defp down_flow(state, monitor, flow, _reason) do
@@ -2056,7 +2160,11 @@ defmodule Sipper.Account do
             call: call,
             call_id: nil,
             monitor: monitor,
-            owner_monitor: owner_monitor
+            owner_monitor: owner_monitor,
+            first_cause: nil,
+            ending_delivered?: false,
+            ended_delivered?: false,
+            cleanup: nil
           }
 
           calls = Map.put(state.calls, call.ref, record)

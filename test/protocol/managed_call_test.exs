@@ -166,6 +166,27 @@ defmodule Sipper.Protocol.ManagedCallTest do
     assert :ok = Sipper.close(ua)
   end
 
+  test "close reports drain_incomplete when an INVITE final never arrives" do
+    peer =
+      Peer.start(fn request ->
+        if request.method == "INVITE" do
+          to = Message.get(request, "To")
+          to = if String.contains?(to, "tag="), do: to, else: to <> ";tag=peer"
+          request |> Message.response(180, "Ringing") |> Message.put_first("To", to)
+        end
+      end)
+
+    {:ok, ua} = Sipper.start_link(account: account(peer))
+    assert {:ok, call} = Sipper.call(ua, "sip:600@127.0.0.1", offer: @offer)
+    assert_receive {:sipper_call, ^call, {:progress, _, 180}}, 2_000
+
+    assert {:error, %Sipper.Error{kind: :drain_incomplete, stage: :drain}} =
+             Sipper.close(ua, 50)
+
+    assert_receive {:sipper_call, ^call, {:ending, :closing}}, 1_000
+    refute_receive {:sipper_call, ^call, {:ended, :closing, _}}, 100
+  end
+
   test "only the call owner may command the handle" do
     peer = Peer.start(fn request -> handle(request, @offer, :accept) end)
     remember_contact(peer)
@@ -300,24 +321,19 @@ defmodule Sipper.Protocol.ManagedCallTest do
                    500
   end
 
-  test "account loss ends an active call with ua_down" do
+  test "account loss retires an active call without flow terminal events" do
     previous = Process.flag(:trap_exit, true)
     on_exit(fn -> Process.flag(:trap_exit, previous) end)
     peer = Peer.start(fn _request -> nil end)
     {:ok, ua} = Sipper.start_link(account: account(peer))
-    assert {:ok, _call} = Sipper.call(ua, "sip:600@127.0.0.1", offer: @offer)
+    assert {:ok, call} = Sipper.call(ua, "sip:600@127.0.0.1", offer: @offer)
     ref = Process.monitor(ua)
     Process.exit(ua, :kill)
 
     assert_receive {:DOWN, ^ref, :process, ^ua, _reason}, 1_000
-
-    assert_receive {:sipper_call, _event_call,
-                    {:ending, {:failed, %Sipper.Error{kind: :ua_down}}}},
-                   1_000
-
-    assert_receive {:sipper_call, _event_call,
-                    {:ended, {:failed, %Sipper.Error{kind: :ua_down}}, _}},
-                   1_000
+    refute_receive {:sipper_call, _event_call, {:ending, _}}, 100
+    Process.sleep(50)
+    refute Process.alive?(call.flow)
   end
 
   test "owner death after ringing cancels the INVITE" do
@@ -347,7 +363,7 @@ defmodule Sipper.Protocol.ManagedCallTest do
     assert :ok = Sipper.close(ua)
   end
 
-  test "account close ends a live call with ua_down" do
+  test "account close ends a live call with closing" do
     previous = Process.flag(:trap_exit, true)
     on_exit(fn -> Process.flag(:trap_exit, previous) end)
     peer = Peer.start(fn _request -> nil end)
@@ -355,13 +371,8 @@ defmodule Sipper.Protocol.ManagedCallTest do
     assert {:ok, _call} = Sipper.call(ua, "sip:600@127.0.0.1", offer: @offer)
     assert :ok = Sipper.close(ua)
 
-    assert_receive {:sipper_call, _event_call,
-                    {:ending, {:failed, %Sipper.Error{kind: :ua_down}}}},
-                   1_000
-
-    assert_receive {:sipper_call, _event_call,
-                    {:ended, {:failed, %Sipper.Error{kind: :ua_down}}, _}},
-                   1_000
+    assert_receive {:sipper_call, _event_call, {:ending, :closing}}, 1_000
+    assert_receive {:sipper_call, _event_call, {:ended, :closing, _}}, 1_000
   end
 
   defp account(peer), do: [aor: "sip:600@127.0.0.1", next_hop: {peer.ip, peer.port}]
