@@ -24,6 +24,56 @@ defmodule Sipper.Protocol.SipOutboundFlowsTest do
     }
   end
 
+  for input <- [
+        :first,
+        :second,
+        :pin,
+        ";%74ransport=tcp",
+        ";transport=udp;%74ransport=tcp",
+        ";%6daddr=127.0.0.1",
+        ";ttl=4"
+      ] do
+    @tag edge2: true, input: input
+    test "validate routing before parsing or pinning #{inspect(input)}", ctx do
+      base = ctx.account[:registrar]
+      bad = "sip:[" <> <<255>> <> "]"
+
+      {flows, opts} =
+        case ctx.input do
+          :first ->
+            {[{1, bad}], []}
+
+          :second ->
+            {[{1, base}, {2, bad}], []}
+
+          :pin ->
+            {[{1, "sip:edge.example.test:#{ctx.peer.port + 1}"}],
+             [next_hop: {ctx.peer.ip, ctx.peer.port}]}
+
+          suffix ->
+            {[{1, base <> suffix}], []}
+        end
+
+      account = put_in(ctx.account, [:outbound, :flows], flows)
+      {:ok, ua} = Sipper.start_link(account: account ++ opts)
+      assert {:error, %Error{stage: :admit}} = Sipper.register(ua)
+      assert Process.alive?(ua)
+      assert Peer.requests(ctx.peer) == []
+      :ok = Sipper.close(ua)
+    end
+  end
+
+  @tag :edge2
+  test "a provisioned proxy can include a user and escaped UDP transport", ctx do
+    edge = String.replace(ctx.account[:registrar], "sip:", "sip:proxy@") <> ";%74ransport=%75dp"
+    account = put_in(ctx.account, [:outbound, :flows], [{1, edge}])
+    {:ok, ua} = Sipper.start_link(account: account)
+    assert {:ok, b} = Sipper.register(ua)
+    assert_receive {:sipper_registration, ^b, {:registered, _}}, 500
+    assert [req] = Peer.requests(ctx.peer)
+    assert req.request_uri == ctx.account[:registrar]
+  end
+
   for change <- [
         :unconfigured,
         :manual,

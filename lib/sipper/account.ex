@@ -3145,10 +3145,13 @@ defmodule Sipper.Account do
 
   @spec registration_edge(t(), binary()) :: {:ok, socket_address()} | {:error, Error.t()}
   defp registration_edge(state, hop) do
-    with {:ok, uri} <- parse_registrar(hop),
+    with %URI{password: nil, headers: []} = parsed <- URI.parse(hop),
+         true <- valid_service_host?(Credential.strict_host?(parsed.host), parsed.user),
+         uri = edge_parameters(parsed),
+         true <- uri_param(uri, "ttl") == nil,
          :ok <- validate_route_service(uri, state),
          {:ok, :resolve} <- admit_service(uri, state, make_ref()),
-         true <- state.outbound_proxy in [nil, uri],
+         true <- state.outbound_proxy in [nil, parsed],
          true <- SecureRoute.supports_hop?(uri, state.transport),
          {:ok, [candidate]} <- edge_candidate(uri, state),
          socket = {candidate.address, candidate.port},
@@ -3161,14 +3164,44 @@ defmodule Sipper.Account do
     end
   end
 
+  # RFC 3261 §§19.1.1 and 19.1.4. Compare unreserved escapes for
+  # routing policy only. Preserve the provisioned URI on the flow.
+  @spec edge_parameters(URI.t()) :: URI.t()
+  defp edge_parameters(uri) do
+    params =
+      for {name, value} <- uri.params, do: {edge_component(name), value && edge_component(value)}
+
+    %{uri | params: params}
+  end
+
+  @spec edge_component(binary()) :: binary()
+  defp edge_component(value) do
+    Regex.replace(~r/%[0-9A-Fa-f]{2}/, value, fn encoded ->
+      decoded = Elixir.URI.decode(encoded)
+
+      if Regex.match?(~r/^[a-zA-Z0-9_.!~*'()-]$/, decoded),
+        do: decoded,
+        else: String.upcase(encoded)
+    end)
+  end
+
   @spec edge_candidate(URI.t(), t()) :: {:ok, [map()]} | {:error, Error.t()}
   defp edge_candidate(uri, state) do
     case Outbound.edge_route(state.transport, URI.ip(uri) != nil, state.next_hop != nil) do
       :refuse -> {:error, Error.new(:secure_route_required, :admit)}
       :literal -> literal_candidate(uri, state)
-      :pinned -> direct_uri_candidate(uri, state.next_hop, state)
+      :pinned -> pinned_edge(uri, state)
       :resolve -> {:error, Error.new(:no_route, :admit)}
     end
+  end
+
+  @spec pinned_edge(URI.t(), t()) :: {:ok, [map()]} | {:error, Error.t()}
+  defp pinned_edge(uri, state) do
+    port = uri.port || if(state.transport == :tls, do: 5061, else: 5060)
+
+    if Outbound.same_port?(port, elem(state.next_hop, 1)),
+      do: direct_uri_candidate(uri, state.next_hop, state),
+      else: {:error, Error.new(:invalid_option, :admit)}
   end
 
   @spec default_registrar(binary()) :: binary()
@@ -3224,6 +3257,9 @@ defmodule Sipper.Account do
 
   @spec proper_flows?(term()) :: boolean()
   defp proper_flows?([]), do: true
-  defp proper_flows?([{_, uri} | rest]) when is_binary(uri), do: proper_flows?(rest)
+
+  defp proper_flows?([{_, uri} | rest]) when is_binary(uri),
+    do: String.valid?(uri) and Address.raw_route?(uri) and proper_flows?(rest)
+
   defp proper_flows?(_), do: false
 end

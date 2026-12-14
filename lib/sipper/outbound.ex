@@ -25,6 +25,11 @@ defmodule Sipper.Outbound do
   @default_all_failed_base 30
   @default_survivor_base 90
 
+  @doc false
+  @spec same_port?(:inet.port_number(), :inet.port_number()) :: boolean()
+  def same_port?(port, port), do: true
+  def same_port?(_, _), do: false
+
   # The configured first hop supplies the TLS service name even when pinned.
   @doc false
   @spec edge_route(transport(), boolean(), boolean()) :: :refuse | :literal | :pinned | :resolve

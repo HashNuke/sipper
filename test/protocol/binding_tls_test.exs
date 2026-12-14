@@ -92,6 +92,22 @@ defmodule Sipper.Protocol.BindingTLSTest do
     end
   end
 
+  @tag :edge2
+  test "raw TLS edge bytes are rejected before reference parsing", ctx do
+    policy = [
+      instance: "urn:uuid:0b7c9f5e-1a2b-4c3d-8e9f-0123456789ab",
+      mode: :required,
+      flows: [{1, "sips:[" <> <<255>> <> "]"}]
+    ]
+
+    config = Keyword.merge(ctx.config, registrar: "sips:voice.example.test", outbound: policy)
+    {:ok, ua} = Sipper.start_link(account: config, advertised: @advertised)
+    assert {:error, %Error{stage: :admit}} = Sipper.register(ua)
+    assert Process.alive?(ua)
+    assert TLSPeer.connections(ctx.peer) == 0
+    :ok = Sipper.close(ua)
+  end
+
   @tag :edge_hold
   test "a numeric edge cannot borrow the registrar TLS name", ctx do
     policy = [
