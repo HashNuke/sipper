@@ -46,6 +46,11 @@ defmodule Sipper.Outbound do
 
   @doc false
   # RFC 5626 §4.4.1. Only a SIP message already in progress may finish.
+  @spec pong_deadline(boolean(), boolean(), boolean()) :: :ignore | :finish | :fail
+  def pong_deadline(_, _, false), do: :ignore
+  def pong_deadline(current, partial, true), do: pong_deadline(current, partial)
+
+  @doc false
   @spec pong_deadline(boolean(), boolean()) :: :ignore | :finish | :fail
   def pong_deadline(false, _), do: :ignore
   def pong_deadline(true, true), do: :finish

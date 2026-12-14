@@ -1084,6 +1084,12 @@ defmodule Sipper.Endpoint do
     {:noreply, probe_outcome(state, socket, pings)}
   end
 
+  def handle_info({:check_pong, socket, timer}, state) do
+    if Sipper.StreamProbe.missing?(state.routing.pings, socket, timer),
+      do: {:noreply, probe_outcome(state, socket, :failed)},
+      else: {:noreply, state}
+  end
+
   def handle_info({:timeout, timer, {:pong, socket, g}}, state) do
     pings =
       Sipper.StreamProbe.timeout(
@@ -5770,14 +5776,26 @@ defmodule Sipper.Endpoint do
   end
 
   defp consume_tcp(state, socket, buffer) do
+    if match?(%{phase: :checking}, state.routing.pings[socket]) and buffer not in ["", "\r"] and
+         Sipper.StreamProbe.finishing?(state.routing.pings, socket) do
+      probe_outcome(state, socket, :failed)
+    else
+      parse_stream(state, socket, buffer)
+    end
+  end
+
+  @spec parse_stream(t(), Sipper.StreamProbe.socket(), binary()) :: t()
+  defp parse_stream(state, socket, buffer) do
     case Message.parse(buffer, framing: :stream) do
       {:ok, message, rest} ->
         state = consume_tcp_message(state, socket, message)
 
-        if Sipper.StreamProbe.finishing?(state.routing.pings, socket) and
-             not match?(<<"\r\n", _::binary>>, rest),
-           do: probe_outcome(state, socket, :failed),
-           else: consume_tcp(state, socket, rest)
+        if Sipper.StreamProbe.finishing?(state.routing.pings, socket) do
+          state = update_in(state.routing.pings, &Sipper.StreamProbe.check(&1, socket))
+          consume_tcp(state, socket, rest)
+        else
+          consume_tcp(state, socket, rest)
+        end
 
       {:incomplete, _needed} ->
         %{state | buffers: Map.put(state.buffers, socket, buffer)}

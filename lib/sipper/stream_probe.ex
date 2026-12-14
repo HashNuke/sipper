@@ -6,7 +6,10 @@ defmodule Sipper.StreamProbe do
            spec: UdpProbe.spec(),
            start: integer(),
            timer: reference(),
-           phase: :idle | :pending | :finishing | :partial
+           cadence: reference(),
+           last: integer(),
+           queued: [integer()],
+           phase: :idle | :pending | :finishing | :partial | :checking
          }
   @type t :: %{optional(socket()) => ping()}
 
@@ -17,29 +20,44 @@ defmodule Sipper.StreamProbe do
   end
 
   def enable(pings, socket, %{generation: token} = spec, true) do
-    case pings[socket] do
-      %{spec: %{generation: ^token}, phase: phase} = p when phase != :idle ->
-        Map.put(pings, socket, %{p | spec: spec})
+    p =
+      case pings[socket] do
+        %{spec: %{generation: ^token}} = current ->
+          %{current | spec: spec}
 
-      %{spec: %{generation: ^token}} = p ->
-        Process.cancel_timer(p.timer)
-        schedule(pings, socket, spec, p.start)
+        _ ->
+          %{
+            spec: spec,
+            start: now(),
+            last: now(),
+            timer: make_ref(),
+            cadence: make_ref(),
+            phase: :idle,
+            queued: []
+          }
+      end
 
-      _ ->
-        schedule(pings, socket, spec, now())
-    end
+    Map.put(pings, socket, schedule(p, socket))
   end
 
-  @spec schedule(t(), socket(), UdpProbe.spec(), integer()) :: t()
-  defp schedule(pings, socket, spec, start) do
-    {:crlf, delay} = Outbound.keepalive(:tcp, spec.interval, &UdpProbe.draw/1)
+  @spec schedule(ping(), socket()) :: ping()
+  defp schedule(p, socket) do
+    Process.cancel_timer(p.cadence)
+    {:crlf, delay} = Outbound.keepalive(:tcp, p.spec.interval, &UdpProbe.draw/1)
 
     timer =
-      :erlang.start_timer(max(now(), start + delay), self(), {:ping, socket, spec.generation},
+      :erlang.start_timer(max(now(), p.last + delay), self(), {:ping, socket, p.spec.generation},
         abs: true
       )
 
-    Map.put(pings, socket, %{spec: spec, start: start, phase: :idle, timer: timer})
+    %{p | cadence: timer}
+  end
+
+  @spec cancel(ping()) :: :ok
+  defp cancel(p) do
+    Process.cancel_timer(p.timer)
+    Process.cancel_timer(p.cadence)
+    :ok
   end
 
   @spec now() :: integer()
@@ -49,7 +67,7 @@ defmodule Sipper.StreamProbe do
   def remove(pings, key) do
     Map.reject(pings, fn {_, p} ->
       if key in [p.spec.generation, p.spec.guard] do
-        Process.cancel_timer(p.timer)
+        cancel(p)
         true
       else
         false
@@ -64,7 +82,7 @@ defmodule Sipper.StreamProbe do
         pings
 
       {p, rest} ->
-        Process.cancel_timer(p.timer)
+        cancel(p)
         notify(p.spec, :failed)
         rest
     end
@@ -74,7 +92,8 @@ defmodule Sipper.StreamProbe do
           t() | :failed
   def tick(pings, socket, g, timer, partial, write) do
     case pings[socket] do
-      %{spec: %{generation: ^g}, timer: ^timer, phase: :idle} = p ->
+      %{spec: %{generation: ^g}, cadence: ^timer, phase: phase} = p
+      when phase not in [:finishing, :checking] ->
         if UdpProbe.active?(p.spec),
           do: ping(pings, socket, p, partial, write),
           else: remove(pings, g)
@@ -88,18 +107,30 @@ defmodule Sipper.StreamProbe do
   defp ping(pings, socket, p, partial, write) do
     case write.() do
       :ok ->
-        timer = :erlang.start_timer(10_000, self(), {:pong, socket, p.spec.generation})
+        sent = now()
 
-        Map.put(pings, socket, %{
-          p
-          | timer: timer,
-            phase: if(partial, do: :partial, else: :pending),
-            start: now()
-        })
+        next =
+          if p.phase == :idle do
+            arm(p, socket, sent, partial)
+          else
+            %{p | queued: p.queued ++ [sent]}
+          end
+
+        Map.put(pings, socket, schedule(%{next | last: sent}, socket))
 
       {:error, _} ->
         :failed
     end
+  end
+
+  @spec arm(ping(), socket(), integer(), boolean()) :: ping()
+  defp arm(p, socket, sent, partial) do
+    timer =
+      :erlang.start_timer(max(now(), sent + 10_000), self(), {:pong, socket, p.spec.generation},
+        abs: true
+      )
+
+    %{p | timer: timer, phase: if(partial, do: :partial, else: :pending), start: sent}
   end
 
   @spec timeout(t(), socket(), reference(), reference(), binary()) :: t() | :failed
@@ -111,10 +142,27 @@ defmodule Sipper.StreamProbe do
         pings[socket]
       )
 
-    case Outbound.pong_deadline(current, buffer not in ["", "\r"]) do
+    active = current and UdpProbe.active?(pings[socket].spec)
+
+    case Outbound.pong_deadline(current, sip_prefix?(buffer), active) do
       :ignore -> pings
       :finish -> put_in(pings[socket].phase, :finishing)
       :fail -> :failed
+    end
+  end
+
+  # SIP request methods start with a token. Response lines start with SIP/.
+  @spec sip_prefix?(binary()) :: boolean()
+  defp sip_prefix?(buffer) do
+    case :binary.split(buffer, "\r\n") do
+      [line] ->
+        Regex.match?(
+          ~r/\A(?:SIP\/2\.0 |[a-zA-Z0-9.!%*_+`'~-]+(?: |\z)|SIP\/(?:2(?:\.(?:0)?)?)?\z)/,
+          line
+        )
+
+      [line, _] ->
+        Regex.match?(~r/\A(?:SIP\/2\.0 [0-9]{3} |[a-zA-Z0-9.!%*_+`'~-]+ [^ ]+ SIP\/2\.0\z)/, line)
     end
   end
 
@@ -137,10 +185,20 @@ defmodule Sipper.StreamProbe do
       %{phase: :partial} ->
         put_in(pings[socket].phase, :pending)
 
-      %{phase: phase} = p when phase in [:pending, :finishing] ->
+      %{phase: phase} = p when phase in [:pending, :finishing, :checking] ->
         Process.cancel_timer(p.timer)
         notify(p.spec, :ok)
-        schedule(pings, socket, p.spec, p.start)
+
+        next =
+          case p.queued do
+            [] -> %{p | phase: :idle}
+            [sent | rest] -> arm(%{p | queued: rest}, socket, sent, false)
+          end
+
+        next =
+          if Process.read_timer(next.cadence) == false, do: schedule(next, socket), else: next
+
+        Map.put(pings, socket, next)
 
       _ ->
         pings
@@ -148,7 +206,23 @@ defmodule Sipper.StreamProbe do
   end
 
   @spec finishing?(t(), socket()) :: boolean()
-  def finishing?(pings, socket), do: match?(%{phase: :finishing}, pings[socket])
+  def finishing?(pings, socket) do
+    case pings[socket] do
+      %{phase: phase, spec: spec} when phase in [:finishing, :checking] -> UdpProbe.active?(spec)
+      _ -> false
+    end
+  end
+
+  @spec check(t(), socket()) :: t()
+  def check(pings, socket) do
+    p = pings[socket]
+    send(self(), {:check_pong, socket, p.timer})
+    put_in(pings[socket].phase, :checking)
+  end
+
+  @spec missing?(t(), socket(), reference()) :: boolean()
+  def missing?(pings, socket, timer),
+    do: match?(%{phase: :checking, timer: ^timer}, pings[socket]) and finishing?(pings, socket)
 
   @spec notify(UdpProbe.spec(), :ok | :failed) :: :ok
   defp notify(spec, result) do

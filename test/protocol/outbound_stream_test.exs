@@ -218,4 +218,62 @@ defmodule Sipper.Protocol.OutboundStreamTest do
       assert {:error, :closed} = :gen_tcp.recv(s, 0, 500)
     end
   end
+
+  for scenario <- [:retiring, :queued, :split, :lf, :bad_cr, :cadence, :long_finish] do
+    @tag scenario: scenario, stream_holds: true
+    test "stream deadline with #{scenario}", ctx do
+      {ua, b, _, {:gen_tcp, s} = stream} = tcp()
+      grant(stream, "1")
+      assert_receive {:sipper_registration, ^b, {:flow, 1, g, :up}}, 500
+      assert {:ok, "\r\n\r\n"} = :gen_tcp.recv(s, 4, 1500)
+      ep = hd(:sys.get_state(b.flow).flows).endpoint
+      [socket] = Map.values(:sys.get_state(ep).conns)
+      probe = :sys.get_state(ep).routing.pings[socket]
+      timeout = {:timeout, probe.timer, {:pong, socket, g}}
+
+      case ctx.scenario do
+        :long_finish ->
+          send(ep, {:tcp, socket, "SIP/2.0 200 OK\r\nContent-Length: 2\r\n\r\nx"})
+          send(ep, timeout)
+          Process.sleep(1100)
+          send(ep, {:tcp, socket, "y\r\n"})
+          assert {:ok, "\r\n\r\n"} = :gen_tcp.recv(s, 4, 500)
+          refute_receive {:sipper_registration, ^b, {:lost, _}}, 80
+
+        :retiring ->
+          :ok = Sipper.unregister(b)
+          send(ep, timeout)
+          grant(stream, "2")
+          assert_receive {:sipper_registration, ^b, {:ended, :removed}}, 500
+          assert :ok = Sipper.close(ua)
+
+        :cadence ->
+          assert {:ok, "\r\n\r\n"} = :gen_tcp.recv(s, 4, 1400)
+          send(ep, timeout)
+          assert_receive {:sipper_registration, ^b, {:lost, _}}, 500
+
+        kind when kind in [:lf, :bad_cr] ->
+          send(ep, {:tcp, socket, if(kind == :lf, do: "\n", else: "\rx")})
+          send(ep, timeout)
+          assert_receive {:sipper_registration, ^b, {:lost, _}}, 500
+
+        kind ->
+          :sys.suspend(ep)
+
+          try do
+            send(ep, {:tcp, socket, "SIP/2.0 200 OK\r\nContent-Length: 2\r\n\r\nx"})
+            send(ep, timeout)
+
+            for part <- if(kind == :split, do: ["y\r", "\n"], else: ["y", "\r\n"]) do
+              send(ep, {:tcp, socket, part})
+            end
+          after
+            :sys.resume(ep)
+          end
+
+          assert {:ok, "\r\n\r\n"} = :gen_tcp.recv(s, 4, 1400)
+          refute_receive {:sipper_registration, ^b, {:lost, _}}, 80
+      end
+    end
+  end
 end

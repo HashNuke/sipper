@@ -28,6 +28,13 @@ defmodule Sipper.Laws.OutboundTest do
       """
     )
 
+    law(retiring_pong(partial),
+      ensures: Outbound.pong_deadline(true, partial, false) == :ignore,
+      proof: ~LEAN"""
+      simp [«retiring_pong:ensures/1», Elixir.Sipper.Outbound.«pong_deadline/3»]
+      """
+    )
+
     law(pong_timeout(partial),
       ensures: Outbound.pong_deadline(false, partial) == :ignore,
       proof: ~LEAN"""
