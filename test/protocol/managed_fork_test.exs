@@ -200,6 +200,10 @@ defmodule Sipper.Protocol.ManagedForkTest do
                     {:ended, {:failed, %{kind: :transport}},
                      {:unconfirmed, %{kind: :ack_failed, stage: :ack}}}},
                    500
+
+    state = :sys.get_state(endpoint)
+    assert state.transactions == %{}
+    assert state.by_ref == %{}
   end
 
   @tag :retry_commit
@@ -232,6 +236,10 @@ defmodule Sipper.Protocol.ManagedForkTest do
                     {:ended, {:failed, %{kind: :transport}},
                      {:unconfirmed, %{kind: :ack_failed, stage: :ack}}}},
                    500
+
+    state = :sys.get_state(endpoint)
+    assert state.transactions == %{}
+    assert state.by_ref == %{}
   end
 
   @tag :retry_commit

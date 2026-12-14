@@ -1201,6 +1201,7 @@ defmodule Sipper.Protocol.ManagedByeTest do
       :sys.resume(c.call.flow)
     end
 
+    assert_receive {:out, {:error, %{kind: :ua_down, stage: :negotiate}}}, 1000
     assert_receive {:DOWN, ^monitor, :process, _, :normal}, 1000
   end
 

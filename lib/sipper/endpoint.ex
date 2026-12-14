@@ -2392,7 +2392,9 @@ defmodule Sipper.Endpoint do
         end
 
       {:error, _} ->
-        apply_client_effects(state, key, record, [{:transport_error, :challenge_ack}])
+        # RFC 3261 §17.1.4. A failed ACK write ends the transaction.
+        {tx, effects} = Transaction.transport_error(record.tx, :challenge_ack)
+        apply_client_effects(state, key, %{record | tx: tx}, effects)
     end
   end
 
