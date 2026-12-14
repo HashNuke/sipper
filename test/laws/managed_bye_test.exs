@@ -33,6 +33,13 @@ defmodule Sipper.Laws.ManagedByeTest do
       """
     )
 
+    law(rejected_method_preserves_sequence(previous, incoming),
+      ensures: Sipper.Endpoint.remote_cseq(false, previous, incoming) == previous,
+      proof: ~LEAN"""
+      simp [«rejected_method_preserves_sequence:ensures/2», Elixir.Sipper.Endpoint.«remote_cseq/3»]
+      """
+    )
+
     law(reject_stale_request(previous, incoming),
       requires: is_integer(previous) and is_integer(incoming),
       ensures: Sipper.Endpoint.stale_request?(previous, incoming) == incoming < previous,

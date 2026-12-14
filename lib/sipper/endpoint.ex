@@ -1461,11 +1461,35 @@ defmodule Sipper.Endpoint do
   defp handle_matching_response(state, key, record, branch, method, response) do
     if Transaction.matches_client?(record.tx, response) do
       {tx, effects} = Transaction.receive_response_at(record.tx, branch, method, response)
+      state = track_early_dialog(state, record, response, effects)
       finish_response(state, key, mark_provisional(record, tx, response), response, effects)
     else
       state
     end
   end
+
+  # RFC 3261 §13.2.2.4 preserves sequence state across confirmation.
+  # A retransmission must never restore a dialog removed after ACK.
+  @spec track_early_dialog(t(), map(), Message.t(), [Transaction.effect()]) :: t()
+  defp track_early_dialog(
+         state,
+         %{managed_dialog?: true, request: %{method: "INVITE"}} = record,
+         %{status: status} = response,
+         [{:deliver, response}]
+       )
+       when status in 101..299 do
+    id =
+      {Message.call_id(record.request), Message.from_tag(record.request),
+       Message.to_tag(response)}
+
+    if Message.to_tag(response) && !Sipper.Ack.cached(state.acks, response) do
+      %{state | managed_dialogs: Map.put_new(state.managed_dialogs, id, {record.pid, nil})}
+    else
+      state
+    end
+  end
+
+  defp track_early_dialog(state, _, _, _), do: state
 
   @spec mark_provisional(map(), Sipper.Transaction.t(), Sipper.Message.t()) :: map()
   defp mark_provisional(record, tx, response) do
@@ -1901,7 +1925,12 @@ defmodule Sipper.Endpoint do
       end)
       |> Map.new()
 
-    %{state | acks: acks}
+    managed =
+      Map.reject(state.managed_dialogs, fn {{id, _, _} = key, {pid, _}} ->
+        id == call_id and pid == record.pid and not Map.has_key?(state.dialogs, key)
+      end)
+
+    %{state | acks: acks, managed_dialogs: managed}
   end
 
   defp purge_invite_acks(state, _record), do: state
@@ -2283,13 +2312,15 @@ defmodule Sipper.Endpoint do
   defp managed_request(state, {:request, request, key} = event, id, flow, previous) do
     with {:ok, n} <- remote_sequence(request),
          false <- stale_request?(previous, n) do
-      if request.method == "BYE" do
+      if request.method == "BYE" and Map.has_key?(state.dialogs, id) do
         status = bye_status(true, {n, request.method})
         state = dialog_response(state, key, request, status)
         send(flow, {:remote_bye, request})
         remove_dialog(state, Map.fetch!(state.dialogs, id))
       else
-        state = put_in(state.managed_dialogs[id], {flow, n})
+        accepted = request.method in ["OPTIONS", "NOTIFY"]
+        next = remote_cseq(accepted, previous, n)
+        state = put_in(state.managed_dialogs[id], {flow, next})
         dispatch_handler(state, event)
       end
     else
@@ -2297,6 +2328,12 @@ defmodule Sipper.Endpoint do
       true -> dialog_response(state, key, request, 500)
     end
   end
+
+  @doc false
+  @spec remote_cseq(boolean(), non_neg_integer() | nil, non_neg_integer()) ::
+          non_neg_integer() | nil
+  def remote_cseq(false, previous, _), do: previous
+  def remote_cseq(true, _, incoming), do: incoming
 
   @spec dialog_response(t(), term(), Message.t(), 200 | 400 | 500) :: t()
   defp dialog_response(state, key, request, status) do

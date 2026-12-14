@@ -320,6 +320,38 @@ defmodule Sipper.Protocol.ManagedByeTest do
     end_a(c)
   end
 
+  for stage <- [:ringing, :answering] do
+    @stage stage
+    test "OPTIONS while #{stage} protects the confirmed dialog from stale BYE", %{peer: c} do
+      x =
+        case @stage do
+          :ringing ->
+            respond_progress(c)
+            nil
+
+          :answering ->
+            offer(c)
+        end
+
+      req = remote_bye(c, "a", "options")
+      options = Message.put_first(%{req | method: "OPTIONS"}, "CSeq", "20 OPTIONS")
+      request_status(c, options, 200)
+      select_a(c, x || offer(c))
+      request_status(c, remote_bye(c, "a", "stale"), 500)
+      end_a(c)
+    end
+  end
+
+  test "a rejected in-dialog method does not advance CSeq", %{peer: c} do
+    select_a(c, offer(c))
+    req = remote_bye(c, "a", "options")
+    request_status(c, Message.put_first(%{req | method: "OPTIONS"}, "CSeq", "20 OPTIONS"), 200)
+    info = remote_bye(c, "a", "info")
+    request_status(c, Message.put_first(%{info | method: "INFO"}, "CSeq", "30 INFO"), 501)
+    request_status(c, Message.put_first(remote_bye(c, "a", "later"), "CSeq", "21 BYE"), 200)
+    assert_receive {:sipper_call, _, {:ended, :remote, :remote_bye}}, 500
+  end
+
   @spec respond_progress(peer()) :: :ok
   defp respond_progress(c) do
     progress =
