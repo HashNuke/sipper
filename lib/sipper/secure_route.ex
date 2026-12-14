@@ -1,8 +1,98 @@
 defmodule Sipper.SecureRoute do
   @moduledoc false
+  alias Sipper.{Address, Credential, Dialog, Message, URI}
+
+  @type policy :: %{
+          origin: URI.t(),
+          proxy: URI.t() | nil,
+          socket: {:inet.ip_address(), :inet.port_number()} | nil
+        }
 
   # RFC 5630 §5.1.1.2. Hop TLS alone does not imply a SIPS Contact.
   @spec secure_contact?(boolean(), boolean()) :: boolean()
   def secure_contact?(true, _top_route), do: true
   def secure_contact?(false, top_route), do: top_route
+
+  @spec target_allowed?(boolean(), boolean(), boolean()) :: boolean()
+  def target_allowed?(_, _, false), do: false
+  def target_allowed?(true, false, _), do: false
+  def target_allowed?(_, _, _), do: true
+
+  @spec plan(Dialog.t(), policy() | nil, boolean()) ::
+          {:ok, Dialog.t(), keyword()} | {:error, :secure_route_required}
+  def plan(dialog, nil, _), do: {:ok, dialog, []}
+
+  def plan(dialog, policy, authorized) do
+    secure = policy.origin.scheme == "sips" or dialog.secure
+
+    with target when is_binary(target) <- dialog.remote_target,
+         %URI{} = uri <- URI.parse(target),
+         true <- target_allowed?(secure, uri.scheme == "sips", compatible?(uri)),
+         {:ok, routes} <- routes(dialog.route_set, uri.scheme == "sips"),
+         next = policy.proxy || List.first(routes) || uri,
+         {:ok, host} when is_binary(host) <- Credential.normalize_host(next.host),
+         true <- not authorized or scoped?(policy, next, uri) do
+      entries = Enum.map(routes, &("<" <> URI.to_string(&1) <> ">"))
+
+      {:ok, %{dialog | secure: secure, route_set: entries},
+       [tls_reference: host, destination: policy.socket]}
+    else
+      _ -> {:error, :secure_route_required}
+    end
+  end
+
+  @spec single_contact?(Message.t()) :: boolean()
+  def single_contact?(response) do
+    case Message.get_all(response, "Contact") do
+      [one] ->
+        match?([%Address{}], Address.parse_list(one)) and
+          Address.parameter_source(one) != :invalid
+
+      _ ->
+        false
+    end
+  end
+
+  @spec valid_parameters?(URI.t()) :: boolean()
+  def valid_parameters?(uri) do
+    names = Enum.map(uri.params, fn {name, _} -> String.downcase(name, :ascii) end)
+    parameters_allowed?(names != Enum.uniq(names), "maddr" in names)
+  end
+
+  @spec parameters_allowed?(boolean(), boolean()) :: boolean()
+  def parameters_allowed?(false, false), do: true
+  def parameters_allowed?(_, _), do: false
+
+  @spec compatible?(URI.t()) :: boolean()
+  defp compatible?(uri) do
+    transports =
+      for {k, v} <- uri.params, String.downcase(k) == "transport", do: String.downcase(v || "")
+
+    valid_parameters?(uri) and uri.password == nil and uri.headers == [] and
+      Credential.strict_host?(uri.host) and
+      transports in [[], ["tcp"]]
+  end
+
+  # RFC 5630 §5.1.1. Convert Route entries before strict routing.
+  @spec routes([binary()], boolean()) :: {:ok, [URI.t()]} | :error
+  defp routes([], _), do: {:ok, []}
+
+  defp routes([entry | rest], secure) do
+    with %Address{uri: uri} <- Address.parse(entry),
+         true <- compatible?(uri),
+         {:ok, tail} <- routes(rest, secure) do
+      {:ok, [if(secure, do: %{uri | scheme: "sips"}, else: uri) | tail]}
+    else
+      _ -> :error
+    end
+  end
+
+  @spec scoped?(policy(), URI.t(), URI.t()) :: boolean()
+  defp scoped?(policy, next, target) do
+    service(next) == service(policy.proxy || policy.origin) and
+      service(target) == service(policy.origin)
+  end
+
+  @spec service(URI.t()) :: {binary(), term(), integer() | nil}
+  defp service(uri), do: {uri.scheme, Credential.normalize_host(uri.host), uri.port}
 end

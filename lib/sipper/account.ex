@@ -2229,13 +2229,32 @@ defmodule Sipper.Account do
     do: {:error, Error.new(:invalid_option, :admit, summary: "advertised is required")}
 
   defp prepare_call_contact(uri, opts, %{transport: :tls} = state) do
-    with {:ok, _} <- prepare_options(uri, opts, state, make_ref()) do
-      secure = SecureRoute.secure_contact?(URI.parse(uri).scheme == "sips", false)
-      {:ok, Keyword.put(opts, :secure_contact, secure)}
+    target = URI.parse(uri)
+
+    with :ok <- validate_call_service(target, state),
+         :ok <- validate_call_service(state.outbound_proxy, state),
+         {:ok, _} <- prepare_options(uri, opts, state, make_ref()) do
+      secure = SecureRoute.secure_contact?(target.scheme == "sips", false)
+      policy = %{origin: target, proxy: state.outbound_proxy, socket: state.next_hop}
+      {:ok, Keyword.merge(opts, secure_contact: secure, tls_route: policy)}
     end
   end
 
   defp prepare_call_contact(_, opts, _), do: {:ok, opts}
+
+  @spec validate_call_service(URI.t() | nil, t()) :: :ok | {:error, Error.t()}
+  defp validate_call_service(nil, _state), do: :ok
+
+  defp validate_call_service(uri, state) do
+    if SecureRoute.valid_parameters?(uri) do
+      case transport_override_error(uri, state) do
+        nil -> :ok
+        error -> {:error, error}
+      end
+    else
+      {:error, Error.new(:invalid_target, :admit)}
+    end
+  end
 
   @allowed_call_options [
     :offer,

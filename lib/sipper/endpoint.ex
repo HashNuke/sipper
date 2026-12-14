@@ -2,7 +2,7 @@ defmodule Sipper.Endpoint do
   @moduledoc false
   use GenServer
 
-  alias Sipper.{Dialog, Message, Transaction, URI}
+  alias Sipper.{Dialog, Message, SecureRoute, Transaction, URI}
   alias Sipper.TLS.Verify
   alias Sipper.Transport.UDP, as: UDPTransport
 
@@ -497,16 +497,15 @@ defmodule Sipper.Endpoint do
   end
 
   def handle_call({:bye, dialog, opts, pid}, _from, state) do
-    routes = Dialog.routing(dialog)
-    request = Dialog.request(dialog, "BYE", body: opts[:body])
-
-    case resolve_uri(state, routes.destination) do
-      {:ok, destination} ->
-        {reply, state} = send_bye(state, request, opts, pid, destination, dialog)
-        {:reply, reply, state}
-
-      {:error, reason} ->
-        {:reply, {:error, reason}, state}
+    with {:ok, dialog, route} <-
+           SecureRoute.plan(dialog, opts[:tls_route], opts[:credentials] not in [nil, []]),
+         opts = Keyword.merge(opts, route),
+         {:ok, destination} <- destination(state, Dialog.routing(dialog).destination, opts) do
+      request = Dialog.request(dialog, "BYE", body: opts[:body])
+      {reply, state} = send_bye(state, request, opts, pid, destination, dialog)
+      {:reply, reply, state}
+    else
+      {:error, reason} -> {:reply, {:error, reason}, state}
     end
   end
 
@@ -891,7 +890,9 @@ defmodule Sipper.Endpoint do
   defp connect_tls(state, destination, opts) do
     key = conn_key(state, destination, opts)
 
-    with {:ok, socket} <- dial_tls(key, {state.ip, state.tls, opts[:options_deadline]}) do
+    deadline = opts[:options_deadline] || opts[:commit_before]
+
+    with {:ok, socket} <- dial_tls(key, {state.ip, state.tls, deadline}) do
       install_tls(state, key, socket)
     end
   end
@@ -1078,7 +1079,7 @@ defmodule Sipper.Endpoint do
   @spec cached_ack_reply(
           t(),
           Sipper.Dialog.t(),
-          {Sipper.Message.t(), {:inet.ip_address(), :inet.port_number()}},
+          {Sipper.Message.t(), Sipper.AckFields.destination()},
           boolean()
         ) ::
           {:reply, {:ok, map()} | {:error, term()}, t()}
@@ -1110,7 +1111,24 @@ defmodule Sipper.Endpoint do
           {binary() | nil, binary() | nil, binary() | nil, integer() | nil}
         ) ::
           {{:ok, map()} | {:error, term()}, t()}
-  defp build_and_send_ack(state, record, dialog, _response, opts, key) do
+  defp build_and_send_ack(state, record, dialog, response, opts, key) do
+    signed =
+      Enum.any?(
+        ["Authorization", "Proxy-Authorization"],
+        &(Message.get(record.request, &1) != nil)
+      )
+
+    with true <- record[:tls_route] == nil or SecureRoute.single_contact?(response),
+         {:ok, dialog, route} <- SecureRoute.plan(dialog, record[:tls_route], signed) do
+      send_dialog_ack(state, record, dialog, Keyword.merge(opts, route), key)
+    else
+      _ -> {{:error, :secure_route_required}, state}
+    end
+  end
+
+  @spec send_dialog_ack(t(), map(), Dialog.t(), keyword(), Sipper.Ack.key()) ::
+          {{:ok, map()} | {:error, term()}, t()}
+  defp send_dialog_ack(state, record, dialog, opts, key) do
     ack = build_ack(state, record, dialog, opts)
 
     if record.managed_dialog? and record.defer_ack and
@@ -1150,8 +1168,8 @@ defmodule Sipper.Endpoint do
         Sipper.Ack.fresh_branch(candidate, invite_branch),
         invite_branch,
         dialog.invite_cseq,
-        format_host(state.ip),
-        state.port,
+        advertised_host(state),
+        advertised_port(state),
         state.transport
       )
 
@@ -1163,13 +1181,13 @@ defmodule Sipper.Endpoint do
   defp route_ack(state, ack, dialog, opts, key) do
     route_target = Dialog.routing(dialog).destination
 
-    with {:ok, destination} <- resolve_uri(state, route_target),
+    with {:ok, destination} <- destination(state, route_target, opts),
          {:ok, state} <- ensure_transport(state, destination, opts) do
       action = if opts[:acceptance], do: :accept, else: :cleanup
 
       if commit_allowed?(System.monotonic_time(:millisecond), opts[:commit_before]) and
            Sipper.Call.may_send?(opts[:stop_ref], action) do
-        send_built_ack(state, destination, ack, dialog, key)
+        send_built_ack(state, conn_key(state, destination, opts), ack, dialog, key)
       else
         {{:error, :expired_exchange}, state}
       end
@@ -1185,7 +1203,7 @@ defmodule Sipper.Endpoint do
 
   @spec send_built_ack(
           t(),
-          {:inet.ip_address(), :inet.port_number()},
+          Sipper.AckFields.destination(),
           Sipper.Message.t(),
           Sipper.Dialog.t(),
           term()
@@ -1301,6 +1319,7 @@ defmodule Sipper.Endpoint do
       probe_ref: opts[:probe_ref],
       stop_ref: opts[:stop_ref],
       managed_invite?: Keyword.get(opts, :managed_invite, false),
+      tls_route: opts[:tls_route],
       managed_dialog?: Keyword.get(opts, :managed_dialog, false),
       notify_request?: Keyword.get(opts, :notify_request, false)
     }
@@ -1938,19 +1957,26 @@ defmodule Sipper.Endpoint do
 
   defp finish_replays(_, record), do: record
 
+  @spec offer_ack(t(), map(), Message.t()) :: {{:ok, map()} | {:error, term()} | :invalid, t()}
+  defp offer_ack(state, record, response) do
+    case valid_ack(record, response) do
+      :ok ->
+        dialog = Dialog.from_response(record.request, response)
+        build_and_send_ack(state, record, dialog, response, [], Sipper.Ack.key(response))
+
+      {:error, :missing_contact} when is_map(record.tls_route) ->
+        {{:error, :secure_route_required}, state}
+
+      {:error, _reason} ->
+        {:invalid, state}
+    end
+  end
+
   @spec acknowledge_offer(t(), map(), Message.t(), pos_integer()) :: {t(), map()}
   defp acknowledge_offer(state, record, response, count) do
     key = Sipper.Ack.key(response)
 
-    {result, state} =
-      case valid_ack(record, response) do
-        :ok ->
-          dialog = Dialog.from_response(record.request, response)
-          build_and_send_ack(state, record, dialog, response, [], Sipper.Ack.key(response))
-
-        {:error, _reason} ->
-          {:invalid, state}
-      end
+    {result, state} = offer_ack(state, record, response)
 
     # Do not let a retransmission change the route of an unacknowledged
     # dialog. Only a successful write creates an ACK cache entry.
@@ -1967,9 +1993,11 @@ defmodule Sipper.Endpoint do
         send(record.pid, {:sipper, record.ref, {:invite_ack, response, {:ok, dialog}}})
         {state, record}
 
-      {:error, _} ->
+      {:error, reason} ->
+        failure = if reason == :secure_route_required, do: {:blocked, reason}, else: :error
+
         if not Map.has_key?(record.failed_offers, key) do
-          send(record.pid, {:sipper, record.ref, {:invite_ack, response, :error}})
+          send(record.pid, {:sipper, record.ref, {:invite_ack, response, failure}})
         end
 
         record = put_in(record.failed_offers[key], response)
@@ -2995,7 +3023,7 @@ defmodule Sipper.Endpoint do
           {:ok, {:inet.ip_address(), :inet.port_number()}} | {:error, atom()}
   defp resolve_uri(state, target), do: destination(state, target, [])
 
-  @spec send_datagram(t(), {:inet.ip_address(), :inet.port_number()}, Sipper.Message.t()) ::
+  @spec send_datagram(t(), Sipper.AckFields.destination(), Sipper.Message.t()) ::
           :ok | {:error, term()}
   defp send_datagram(%__MODULE__{transport: :udp} = state, {ip, port}, message) do
     :gen_udp.send(state.socket, ip, port, Message.encode(message))

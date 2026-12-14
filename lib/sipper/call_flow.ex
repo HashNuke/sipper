@@ -237,6 +237,7 @@ defmodule Sipper.CallFlow do
   def handle_continue(:start, state) do
     case send_invite(state) do
       {:ok, state} -> {:noreply, state}
+      {:error, :setup_timeout} -> {:stop, :normal, finish(state, :setup_timeout, :no_request)}
       {:error, error} -> {:stop, :normal, finish(state, {:failed, error}, :no_request)}
     end
   catch
@@ -695,6 +696,18 @@ defmodule Sipper.CallFlow do
     end
   end
 
+  def handle_info({:sipper, ref, {:invite_ack, _, {:blocked, kind}}}, %{invite_ref: ref} = state)
+      when is_reference(ref) do
+    error = Error.new(kind, :route)
+    state = %{state | invite_window: :open}
+
+    if Map.has_key?(state.pending, ref) and state.phase != :answering do
+      {:noreply, finish(release_losers(state), {:failed, error}, {:unconfirmed, error}, ref)}
+    else
+      {:noreply, report_private_failure(state, error)}
+    end
+  end
+
   # A fresh managed success has already been ACKed or failed at receipt.
   # Selection removes the busy exchange, but a further dialog still needs
   # cleanup even if Timer M fired while this message was in the mailbox.
@@ -883,7 +896,7 @@ defmodule Sipper.CallFlow do
 
   def handle_info(_message, state), do: {:noreply, state}
 
-  @spec send_invite(t()) :: {:ok, t()} | {:error, Error.t()}
+  @spec send_invite(t()) :: {:ok, t()} | {:error, Error.t() | :setup_timeout}
   defp send_invite(%{offer: :delayed} = state) do
     send_invite_request(state, nil, "application/sdp", defer_ack: true)
   end
@@ -893,8 +906,17 @@ defmodule Sipper.CallFlow do
     send_invite_request(state, body, content_type, [])
   end
 
+  @spec invite_write_deadline(t()) :: integer() | nil
+  defp invite_write_deadline(%{tls_reference: name, deadlines: %{limit: {deadline, _}}})
+       when is_binary(name), do: deadline
+
+  defp invite_write_deadline(_), do: nil
+
+  @spec send_invite_request(t(), binary() | nil, binary(), keyword()) ::
+          {:ok, t()} | {:error, Error.t() | :setup_timeout}
   defp send_invite_request(state, body, content_type, extra) do
     destination = state.candidates |> List.first() |> candidate_destination()
+    deadline = invite_write_deadline(state)
 
     request_opts =
       [
@@ -908,13 +930,21 @@ defmodule Sipper.CallFlow do
         tls_reference: state.tls_reference,
         notify_request: true,
         stop_ref: state.stop_ref,
+        commit_before: deadline,
         secure_contact: state.opts[:secure_contact],
+        tls_route: state.opts[:tls_route],
         managed_invite: true,
         managed_dialog: true,
         headers: reliable_headers(state) ++ timer_headers(state)
       ] ++ extra
 
-    case Endpoint.request(state.endpoint, "INVITE", state.uri, request_opts) do
+    result = Endpoint.request(state.endpoint, "INVITE", state.uri, request_opts)
+    now = System.monotonic_time(:millisecond)
+
+    case result do
+      {:error, _} when is_integer(deadline) and now >= deadline ->
+        {:error, :setup_timeout}
+
       {:ok, ref} ->
         pending = %{
           kind: :invite,
@@ -1872,7 +1902,10 @@ defmodule Sipper.CallFlow do
 
   @spec private_bye(t(), Dialog.t()) :: t()
   defp private_bye(state, dialog) do
-    case Endpoint.managed_bye(state.endpoint, dialog, credentials: state.opts[:credentials] || []) do
+    case Endpoint.managed_bye(state.endpoint, dialog,
+           tls_route: state.opts[:tls_route],
+           credentials: state.opts[:credentials] || []
+         ) do
       {:ok, ref} ->
         put_in(state.pending[ref], %{kind: :fork_bye, leg: dialog.remote_tag, auth: :unchallenged})
 
@@ -2311,6 +2344,7 @@ defmodule Sipper.CallFlow do
     state = emit_ending(state, cause)
 
     case Endpoint.managed_bye(state.endpoint, state.dialog,
+           tls_route: state.opts[:tls_route],
            credentials: state.opts[:credentials] || []
          ) do
       {:ok, ref} ->

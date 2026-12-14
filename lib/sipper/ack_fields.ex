@@ -8,7 +8,8 @@ defmodule Sipper.AckFields do
   """
 
   @type headers :: [{binary(), binary()}]
-  @type destination :: {:inet.ip_address(), :inet.port_number()}
+  @typep socket_address :: {:inet.ip_address(), :inet.port_number()}
+  @type destination :: socket_address() | {socket_address(), {binary() | nil, reference() | nil}}
   @type fresh_ack :: {Sipper.Message.t(), destination()} | :none | :fresh
   @type cached :: {Sipper.Message.t(), destination()} | nil
 

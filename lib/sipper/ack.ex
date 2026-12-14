@@ -81,11 +81,15 @@ defmodule Sipper.Ack do
     identity(ack_branch, invite_branch, cseq, host, port, :udp)
   end
 
-  @spec identity(binary(), binary(), integer(), binary(), :inet.port_number(), :udp | :tcp) ::
+  @spec identity(binary(), binary(), integer(), binary(), :inet.port_number(), :udp | :tcp | :tls) ::
           identity()
   def identity(ack_branch, invite_branch, cseq, host, port, transport) do
-    transport = if transport == :tcp, do: "TCP", else: "UDP"
-    rport = if transport == "TCP", do: "", else: ";rport"
+    {transport, rport} =
+      case transport do
+        :tls -> {"TLS", ""}
+        :tcp -> {"TCP", ""}
+        :udp -> {"UDP", ";rport"}
+      end
 
     %{
       via:
@@ -141,6 +145,6 @@ defmodule Sipper.Ack do
 
   @doc "Returns the cached ACK and destination for a response, if any."
   @spec cached(map(), Sipper.Message.t()) ::
-          {Sipper.Message.t(), {:inet.ip_address(), :inet.port_number()}} | nil
+          Sipper.AckFields.cached()
   def cached(cache, response), do: Map.get(cache, key(response))
 end
