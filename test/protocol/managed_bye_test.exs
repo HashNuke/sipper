@@ -528,6 +528,20 @@ defmodule Sipper.Protocol.ManagedByeTest do
     assert :timeout = wire(c, 150)
   end
 
+  test "an unreliable delayed preview never reaches the owner as an answer", %{peer: c} do
+    preview =
+      Message.response(c.inv, 183, "Progress")
+      |> Message.put_first("To", Message.get(c.inv, "To") <> ";tag=a")
+      |> Message.set_body("preview", "application/sdp")
+
+    :ok = :gen_udp.send(c.s, @ip, c.src, Message.encode(preview))
+    assert_receive {:sipper_call, _, {:progress, "a", 183}}
+    refute_receive {:sipper_call, _, {:answer, _, _, _, _}}
+    refute_received {_, {:sipper_call, _, {:offer, _, _, _, _, _}}}
+    select_a(c, offer(c))
+    end_a(c)
+  end
+
   @tag auth: true
   test "old Timer D preserves the challenged retry's early sequence", %{peer: c} do
     key = {Message.top_via_branch(c.inv), "INVITE"}

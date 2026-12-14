@@ -5,7 +5,17 @@ defmodule Sipper.CallFlow do
 
   use GenServer
 
-  alias Sipper.{Ack, Call, CallCancellation, CallContentType, Dialog, Endpoint, Error, Message}
+  alias Sipper.{
+    Ack,
+    Call,
+    CallCancellation,
+    CallContentType,
+    Dialog,
+    Endpoint,
+    Error,
+    Message,
+    OfferAnswer
+  }
 
   @answer_timeout 5_000
 
@@ -45,6 +55,16 @@ defmodule Sipper.CallFlow do
           generation: reference()
         }
 
+  @typep early_leg :: %{
+           required(:exchange) => reference(),
+           optional(:progress) => MapSet.t(integer()),
+           optional(:stage) => OfferAnswer.stage(),
+           optional(:description) => OfferAnswer.description(),
+           optional(:mismatch?) => boolean(),
+           optional(:rseq) => pos_integer(),
+           optional(:local_cseq) => pos_integer()
+         }
+
   @type t :: %__MODULE__{
           endpoint: pid(),
           call: Sipper.Call.t(),
@@ -61,7 +81,7 @@ defmodule Sipper.CallFlow do
           reliable: reliable(),
           allow_update: boolean(),
           pending: %{reference() => map()},
-          early: %{binary() => map()},
+          early: %{optional(binary() | nil) => early_leg()},
           committed: {binary(), binary()} | nil,
           target_generation: non_neg_integer(),
           session: session() | nil,
@@ -1018,62 +1038,138 @@ defmodule Sipper.CallFlow do
   @spec handle_provisional(reference(), map(), Message.t(), t()) :: t()
   defp handle_provisional(ref, pending, response, state) do
     leg = Message.to_tag(response)
-    state = emit(state, {:progress, leg, response.status})
 
-    state = notify_call_id(state, response)
-
-    state =
-      if Message.get(response, "RSeq") != nil do
-        handle_reliable(state, response, leg)
-      else
-        state
-      end
-
-    case body(response) do
-      nil ->
+    case reliability(state, response, leg) do
+      :discard ->
         state
 
-      {_content_type, _bytes} = body ->
-        if Map.has_key?(state.early, leg) do
-          state
-        else
-          exchange = exchange(state, leg)
-          state = emit(state, {:answer, leg, exchange, :provisional, body})
-          %{state | early: Map.put(state.early, leg, %{exchange: exchange})}
-        end
+      reliability ->
+        state = state |> note_progress(leg, response, reliability) |> notify_call_id(response)
+        state = progress_answer(state, leg, response, reliability)
+        update_pending(state, ref, %{pending | seen_response?: true})
     end
-    |> update_pending(ref, %{pending | seen_response?: true})
   end
 
-  @spec handle_reliable(t(), Message.t(), binary()) :: t()
-  defp handle_reliable(state, response, leg) do
-    {rseq, _} = response |> Message.get("RSeq") |> Integer.parse()
-    acked = state.early |> Map.get(leg, %{}) |> Map.get(:acked, [])
+  @spec progress_answer(t(), binary() | nil, Message.t(), :preview | pos_integer()) :: t()
+  defp progress_answer(state, leg, response, reliability) do
+    {state, phase} =
+      case reliability do
+        :preview ->
+          {state, :preview}
 
-    pending? =
-      Enum.any?(state.pending, fn {_ref, pending} ->
-        pending.kind == :prack and pending.leg == leg and pending.rseq == rseq
-      end)
+        rseq ->
+          state = emit(state, {:reliable, leg, rseq})
+          {send_prack(state, response, leg, rseq), :reliable}
+      end
 
-    if rseq in acked or pending? do
+    if state.offer != :delayed and leg != nil and response.status != 100 and
+         state.phase == :calling do
+      {:ok, state} = stage_answer(state, leg, phase, response)
       state
     else
-      state = emit(state, {:reliable, leg, rseq})
-      send_prack(state, response, leg, rseq)
+      state
     end
+  end
+
+  @spec reliability(t(), Message.t(), binary() | nil) :: :preview | :discard | pos_integer()
+  defp reliability(_, %{status: 100}, _), do: :preview
+
+  defp reliability(state, response, leg) do
+    requires =
+      Message.get_all(response, "Require")
+      |> Enum.flat_map(&String.split(&1, ","))
+      |> Enum.map(&String.downcase(String.trim(&1)))
+
+    if "100rel" in requires do
+      reliable_sequence(state, response, leg)
+    else
+      :preview
+    end
+  end
+
+  @spec reliable_sequence(t(), Message.t(), binary() | nil) :: :discard | pos_integer()
+  defp reliable_sequence(state, response, leg) do
+    with true <- state.reliable != :disabled and is_binary(leg),
+         [value] <- Message.get_all(response, "RSeq"),
+         true <- Regex.match?(~r/\A[0-9]{1,10}\z/, value),
+         {n, ""} when n in 1..2_147_483_647 <- Integer.parse(value),
+         true <- OfferAnswer.in_order?(get_in(state.early, [leg, :rseq]), n) do
+      n
+    else
+      _ -> :discard
+    end
+  end
+
+  @spec note_progress(t(), binary() | nil, Message.t(), :preview | pos_integer()) :: t()
+  defp note_progress(state, leg, response, reliability) do
+    entry = state.early[leg] || %{exchange: make_ref()}
+    key = response.status
+    seen = Map.get(entry, :progress, MapSet.new())
+
+    if reliability == :preview and MapSet.member?(seen, key) do
+      state
+    else
+      entry = Map.put(entry, :progress, MapSet.put(seen, key))
+      emit(put_in(state.early[leg], entry), {:progress, leg, response.status})
+    end
+  end
+
+  @spec stage_answer(t(), binary(), OfferAnswer.phase(), Message.t()) :: {:ok, t()} | :missing
+  defp stage_answer(state, leg, phase, response) do
+    entry = state.early[leg] || %{exchange: make_ref()}
+    description = OfferAnswer.description(response)
+    stage = Map.get(entry, :stage, :none)
+
+    case OfferAnswer.delivery(stage, phase, description != nil) do
+      :deliver ->
+        next = if phase == :preview, do: :preview, else: :complete
+        entry = Map.merge(entry, %{description: description, stage: next, mismatch?: false})
+
+        {:ok,
+         emit(put_in(state.early[leg], entry), {:answer, leg, entry.exchange, phase, description})}
+
+      :confirm ->
+        entry = %{entry | stage: :complete, mismatch?: entry.description != description}
+
+        {:ok,
+         emit(put_in(state.early[leg], entry), {:answer_confirmed, leg, entry.exchange, phase})}
+
+      :ignore ->
+        {:ok, state}
+
+      :missing ->
+        :missing
+    end
+  end
+
+  # RFC 3261 §12.2.1.1. PRACK consumes a sequence number even when
+  # the final response arrives before the PRACK transaction completes.
+  @spec carry_sequence(t(), Dialog.t()) :: Dialog.t()
+  defp carry_sequence(state, dialog) do
+    seq = get_in(state.early, [dialog.remote_tag, :local_cseq])
+    %{dialog | local_cseq: seq || dialog.local_cseq}
   end
 
   @spec send_prack(t(), Message.t(), binary(), integer()) :: t()
   defp send_prack(state, response, leg, rseq) do
     invite = state.invite
-    early_dialog = early_dialog(state, invite, response)
+    early_dialog = carry_sequence(state, early_dialog(state, invite, response))
     request = Dialog.request(early_dialog, "PRACK")
     cseq = state.invite_cseq
     request = Message.add(request, "RAck", "#{rseq} #{cseq} INVITE")
 
     case send_in_dialog(state, request, %{kind: :prack, leg: leg, rseq: rseq}) do
-      {:ok, state} -> state
-      {:error, error} -> finish(state, {:failed, error}, :no_request)
+      {:ok, state} ->
+        entry =
+          Map.merge(state.early[leg], %{
+            rseq: rseq,
+            local_cseq: Dialog.advance(early_dialog).local_cseq
+          })
+
+        put_in(state.early[leg], entry)
+
+      {:error, error} ->
+        finish(state, {:failed, error}, :no_request)
     end
   end
 
@@ -1191,32 +1287,32 @@ defmodule Sipper.CallFlow do
   defp eligible_success(ref, response, {:deferred, received}, state),
     do: deferred_offer(ref, response, received, state)
 
-  defp eligible_success(ref, response, ack, state) do
-    case ack do
-      {:ok, dialog} ->
-        leg = Message.to_tag(response)
-        exchange = exchange(state, leg)
+  defp eligible_success(ref, response, {:ok, dialog}, state) do
+    leg = Message.to_tag(response)
+    state = state |> drop_pending(ref) |> cancel_deadlines()
+    state = %{state | dialog: carry_sequence(state, dialog)}
 
-        state =
-          case body(response) do
-            nil -> state
-            body -> emit(state, {:answer, leg, exchange, :final, body})
-          end
+    case stage_answer(state, leg, :final, response) do
+      :missing ->
+        {:noreply, state} = send_bye(state, {:failed, Error.new(:missing_answer, :invite)})
+        state
 
-        state =
-          cancel_deadlines(%{state | dialog: dialog, phase: :confirmed, committed: state.offer})
+      {:ok, state} ->
+        state = %{
+          state
+          | phase: :confirmed,
+            committed: state.offer,
+            allow_update: allow_update?(response)
+        }
 
-        state = %{state | allow_update: allow_update?(response)}
-        state = emit(state, {:connected, leg})
-        state = notify_call_id(state, response)
-        state = drop_pending(state, ref)
-        start_session(state, response)
-
-      :error ->
-        error = Error.new(:ack_failed, :ack)
-        state = finish(state, {:failed, error}, {:unconfirmed, error}, ref)
-        put_in(state.ending[:failed_leg], Message.to_tag(response))
+        state |> emit({:connected, leg}) |> notify_call_id(response) |> start_session(response)
     end
+  end
+
+  defp eligible_success(ref, response, :error, state) do
+    error = Error.new(:ack_failed, :ack)
+    state = finish(state, {:failed, error}, {:unconfirmed, error}, ref)
+    put_in(state.ending[:failed_leg], Message.to_tag(response))
   end
 
   @spec recovered_leg(t(), binary() | nil) :: t()
@@ -1244,7 +1340,7 @@ defmodule Sipper.CallFlow do
     selected = state.dialog && state.dialog.remote_tag
 
     if Ack.late_action(:fresh, selected, dialog.remote_tag) == :bye do
-      private_bye(state, dialog)
+      private_bye(state, carry_sequence(state, dialog))
     else
       state
     end
@@ -1396,14 +1492,9 @@ defmodule Sipper.CallFlow do
   end
 
   @spec handle_prack_response(reference(), map(), Message.t(), t()) :: t()
-  defp handle_prack_response(ref, pending, response, state) do
+  defp handle_prack_response(ref, _pending, response, state) do
     if response.status in 200..299 do
-      early =
-        Map.update(state.early, pending.leg, %{acked: [pending.rseq]}, fn entry ->
-          Map.update(entry, :acked, [pending.rseq], &[pending.rseq | &1])
-        end)
-
-      drop_pending(%{state | early: early}, ref)
+      drop_pending(state, ref)
     else
       error = Error.new(:prack_failed, :prack, status: response.status)
       finish(state, {:failed, error}, :no_request, ref)
@@ -1984,7 +2075,7 @@ defmodule Sipper.CallFlow do
   end
 
   defp cancelled_success(state, _response, {:ok, dialog}, cause) do
-    {:noreply, state} = send_bye(%{state | dialog: dialog}, cause)
+    {:noreply, state} = send_bye(%{state | dialog: carry_sequence(state, dialog)}, cause)
     state
   end
 

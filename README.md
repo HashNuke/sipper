@@ -29,11 +29,11 @@ authentication, retransmissions, dialogs, and when an SDP offer or answer is due
 | SIP transactions | Available in the first client profile. Retransmissions, timeouts, forked responses, and late responses (RFC 3261, RFC 4320, RFC 6026). |
 | UDP and symmetric response routing | Available. Supports `rport` (RFC 3581). |
 | TCP | Basic transport and stream framing available. Broader interoperability verification is open. |
-| SDP offer and answer | The configured UDP client supports initial and delayed offers with application-supplied SDP (RFC 3264). Managed delayed offers remain in progress. Asterisk covers owner and responder loss, delayed decisions and drain with a reserved decline. SIPp checks both fork ACKs and BYEs. Managed call acceptance remains open. |
+| SDP offer and answer | The configured UDP client supports initial and delayed offers with application-supplied SDP (RFC 3264). Managed delayed offers remain in progress. Asterisk covers owner and responder loss, delayed decisions and drain with a reserved decline. SIPp checks per-fork previews, a final answer after 5.2 seconds and both fork ACKs and BYEs. Managed call acceptance remains open. |
 | TLS and SIPS | In progress. Managed OPTIONS over TLS 1.3 is accepted for the reviewed identity, trust, redirect, lifecycle and failover scope. Calls, registration and other TLS application flows remain gated. |
 | DNS service discovery | In progress. RFC 3263 managed OPTIONS discovery, UDP/TCP failover, secure filtering/refusal, Retry-After suppression and bounded lookup are approved for the API-001 scope (managed OPTIONS only). Dialog routing and the wider resolver prerequisites remain open. |
 | Target refresh and re-INVITE | In progress. Managed re-INVITE, committed-change, rejection and target-refresh events are covered by loopback and Asterisk cases. The call review gate is open. |
-| Reliable provisional responses and PRACK | In progress. Reliable 183, RAck correlation and duplicate suppression are covered. The call review gate is open. |
+| Reliable provisional responses and PRACK | In progress. Local offers cover reliable 183, preview promotion, RAck correlation and in-order RSeq handling. Delayed offers in PRACK remain open. The call review gate is open. |
 | UPDATE | In progress. Offer, bodyless refresh and 491 glare are covered. The call review gate is open. |
 | Session timers | In progress. Local refresh, remote expiry and session events are covered. 422, re-INVITE fallback and review remain open. |
 | SIP Outbound and flow recovery | In progress. Instance, reg-id, `ob`, 439 and surviving-sibling registration are covered. Keepalive recovery review remains open. |

@@ -29,6 +29,56 @@ defmodule Sipper.OfferAnswer do
           early: %{binary() => {binary(), binary() | nil}}
         }
 
+  # RFC 3262 §4, verified errata 4601–4604. Inputs are validated
+  # sequence numbers for the same dialog and initial INVITE CSeq.
+  @doc false
+  @spec in_order?(pos_integer() | nil, pos_integer()) :: boolean()
+  def in_order?(nil, _), do: true
+  def in_order?(previous, rseq), do: rseq == previous + 1
+
+  @type stage :: :none | :preview | :complete
+  @type phase :: :preview | :reliable | :final
+  @type description :: {binary(), binary()}
+
+  # RFC 3261 §13.2.1, RFC 6337 §3.1.1. A preview alone cannot
+  # complete the exchange. A later reliable copy promotes the first bytes.
+  @doc false
+  @spec delivery(stage(), phase(), boolean()) :: :deliver | :confirm | :ignore | :missing
+  def delivery(:complete, _, _), do: :ignore
+  def delivery(:preview, :preview, _), do: :ignore
+  def delivery(:none, _, true), do: :deliver
+  def delivery(:preview, _, true), do: :confirm
+  def delivery(_, :final, false), do: :missing
+  def delivery(_, _, false), do: :ignore
+
+  # RFC 3261 §§20.11, 20.15. Only a session description is an answer.
+  @doc false
+  @spec description(Message.t()) :: description() | nil
+  def description(response) do
+    with [mime] <- Message.get_all(response, "Content-Type"),
+         true <- Sipper.CallContentType.valid?(mime) and session_body?(mime),
+         true <- session_disposition?(Message.get_all(response, "Content-Disposition")),
+         bytes when is_binary(bytes) and bytes != "" <- Message.body(response) do
+      {mime, bytes}
+    else
+      _ -> nil
+    end
+  end
+
+  @spec session_disposition?([binary()]) :: boolean()
+  defp session_disposition?([]), do: true
+
+  defp session_disposition?([value]) do
+    value
+    |> String.split(";", parts: 2)
+    |> hd()
+    |> String.trim()
+    |> String.downcase()
+    |> Kernel.==("session")
+  end
+
+  defp session_disposition?(_), do: false
+
   @doc "Starts a negotiation, usually keyed by Call-ID and dialog tags."
   @spec new(term()) :: t()
   def new(negotiation_id), do: %__MODULE__{negotiation_id: negotiation_id}

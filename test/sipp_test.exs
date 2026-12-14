@@ -42,7 +42,14 @@ defmodule Sipper.SIPp.RaceTest do
       Sipper.start_link(account: [aor: "sip:600@127.0.0.1", next_hop: {{127, 0, 0, 1}, port}])
 
     {:ok, call} = Sipper.call(ua, "sip:600@127.0.0.1", offer: "local-offer")
-    assert_receive {:sipper_call, ^call, {:connected, "fork-a"}}, 3_000
+    assert_receive {:sipper_call, ^call, {:progress, "fork-a", 180}}, 1000
+    assert_receive {:sipper_call, ^call, {:answer, "fork-a", first, :preview, {_, a}}}
+    assert_receive {:sipper_call, ^call, {:answer, "fork-b", second, :preview, {_, b}}}
+    refute first == second
+    refute a == b
+    assert_receive {:sipper_call, ^call, {:answer_confirmed, "fork-a", ^first, :final}}, 7000
+    assert_receive {:sipper_call, ^call, {:connected, "fork-a"}}
+    refute_receive {:sipper_call, ^call, {:answer, _, _, _, _}}, 100
     refute_receive {:sipper_call, ^call, {:connected, _}}, 100
     refute_receive {:sipper_call, ^call, {:ending, _}}, 100
     assert :ok = Sipper.hangup(ua, call)

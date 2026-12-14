@@ -19,9 +19,10 @@ defmodule Sipper.Protocol.ManagedDialogFeaturesTest do
     assert {:ok, call} = Sipper.call(ua, "sip:600@127.0.0.1", offer: @offer, reliable: :supported)
     assert_receive {:sipper_call, ^call, {:progress, _leg, 183}}, 2_000
     assert_receive {:sipper_call, ^call, {:reliable, _leg, 1}}, 2_000
-    assert_receive {:sipper_call, ^call, {:answer, _leg, _exchange, :provisional, _body}}, 2_000
+    assert_receive {:sipper_call, ^call, {:answer, _leg, _exchange, :reliable, _body}}, 2_000
     assert_receive {:sipper_call, ^call, {:connected, _leg}}, 2_000
 
+    refute_received {:sipper_call, ^call, {:answer, _, _, _, _}}
     prack = Enum.find(Peer.requests(peer), &(&1.method == "PRACK"))
     assert Message.get(prack, "RAck") == "1 1 INVITE"
 
