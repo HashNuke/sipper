@@ -177,6 +177,149 @@ defmodule Sipper.Protocol.ManagedAccountTest do
   end
 
   @tag :learned_service
+  test "a private fork keeps duplicate receipts through M and releases its dialog" do
+    owner = self()
+
+    peer =
+      Peer.start(fn
+        %{method: "INVITE"} = inv ->
+          send(owner, {:inv, inv})
+          nil
+
+        %{method: "ACK"} = ack ->
+          send(owner, {:wire, ack})
+          nil
+
+        %{method: "BYE"} = bye ->
+          send(owner, {:wire, bye})
+          Message.response(bye, 200, "OK")
+      end)
+
+    resolver = fn
+      "late.example.test", :a ->
+        send(owner, {:waiting, self()})
+
+        receive do
+          :release -> {:ok, [%{type: :a, address: peer.ip, ttl: 30}]}
+        end
+
+      _, _ ->
+        {:error, :nodata}
+    end
+
+    {:ok, ua} = start_discovery(resolver, transport: :udp)
+    target = "sip:600@127.0.0.1:#{peer.port}"
+    {:ok, call} = Sipper.call(ua, target, offer: "local")
+    assert_receive {:inv, inv}, 1500
+
+    final = fn tag, contact ->
+      Message.response(inv, 200, "OK", [{"Contact", "<#{contact}>"}])
+      |> Message.put_first("To", Message.get(inv, "To") <> ";tag=" <> tag)
+      |> Message.set_body("answer", "application/sdp")
+    end
+
+    :ok = Peer.send_message(peer, final.("winner", target))
+    assert_receive {:wire, %{method: "ACK"}}, 500
+    assert_receive {:sipper_call, ^call, {:connected, "winner"}}, 500
+    late = "sip:600@late.example.test:#{peer.port}"
+    for _ <- 1..2, do: Peer.send_message(peer, final.("late", late))
+    assert_receive {:waiting, worker}, 500
+    endpoint = :sys.get_state(ua).endpoint
+    key = Sipper.Ack.key(final.("late", late))
+    Process.sleep(60)
+
+    assert Enum.any?(:sys.get_state(endpoint).by_ref, fn {_, r} ->
+             r.deferred_acks[key] == {:pending, 2}
+           end)
+
+    Sipper.TestInviteTimers.expire_accepted(ua)
+    assert :sys.get_state(endpoint).transactions == %{}
+    send(worker, :release)
+    assert_receive {:wire, %{method: "ACK", request_uri: ^late} = ack}, 500
+    assert_receive {:wire, ^ack}, 500
+    assert_receive {:waiting, cleanup}, 500
+    send(cleanup, :release)
+    assert_receive {:wire, %{method: "BYE", request_uri: ^late}}, 500
+    :ok = Sipper.hangup(call)
+    assert_receive {:wire, %{method: "BYE", request_uri: ^target}}, 500
+    assert_receive {:sipper_call, ^call, {:ended, :local, {:bye, :confirmed, _}}}, 500
+    assert :ok = Sipper.close(ua)
+    refute_received {:wire, _}
+  end
+
+  @tag :learned_service
+  test "a refused TCP ACK dial leaves a healthy sibling eligible" do
+    ip = {127, 0, 0, 1}
+    {:ok, listener} = :gen_tcp.listen(0, [:binary, active: false, ip: ip])
+    {:ok, port} = :inet.port(listener)
+    {:ok, closed} = :gen_tcp.listen(0, [:binary, active: false, ip: ip])
+    {:ok, bad} = :inet.port(closed)
+    :gen_tcp.close(closed)
+
+    resolver = fn
+      "_sip._tcp.lost.example.test", :srv ->
+        {:ok,
+         [%{type: :srv, priority: 0, weight: 1, port: bad, target: "lost.example.test", ttl: 1}]}
+
+      "lost.example.test", :a ->
+        {:ok, [%{type: :a, address: ip, ttl: 1}]}
+
+      _, _ ->
+        {:error, :nodata}
+    end
+
+    {:ok, ua} = start_discovery(resolver, transport: :tcp, t1: 20)
+    target = "sip:600@127.0.0.1:#{port};transport=tcp"
+    {:ok, call} = Sipper.call(ua, target, offer: "local")
+    {:ok, stream} = :gen_tcp.accept(listener, 1000)
+    {inv, ""} = read_frame(stream, "")
+
+    final = fn tag, contact ->
+      Message.response(inv, 200, "OK", [{"Contact", "<#{contact}>"}])
+      |> Message.put_first("To", Message.get(inv, "To") <> ";tag=" <> tag)
+      |> Message.set_body("answer", "application/sdp")
+      |> Message.encode()
+    end
+
+    :ok = :gen_tcp.send(stream, final.("lost", "sip:600@lost.example.test;transport=tcp"))
+    refute_receive {:sipper_call, ^call, {:ended, _, _}}, 200
+    :ok = :gen_tcp.send(stream, final.("winner", target))
+    assert {%Message{method: "ACK", request_uri: ^target}, ""} = read_frame(stream, "")
+    assert_receive {:sipper_call, ^call, {:connected, "winner"}}, 500
+    :ok = Sipper.hangup(call)
+    {bye, ""} = read_frame(stream, "")
+    :ok = :gen_tcp.send(stream, Message.encode(Message.response(bye, 200, "OK")))
+    assert_receive {:sipper_call, ^call, {:ended, :local, {:bye, :confirmed, _}}}, 500
+    ref = call.ref
+    assert {:error, %Error{kind: :drain_incomplete, incomplete: [^ref]}} = Sipper.close(ua, 3000)
+  end
+
+  @tag :learned_service
+  test "ordinary in-dialog requests propagate learned hostname resolution" do
+    peer = Peer.start(fn req -> Message.response(req, 200, "OK") end)
+
+    resolver = fn
+      "dialog.example.test", :a -> {:ok, [%{type: :a, address: peer.ip, ttl: 1}]}
+      _, _ -> {:error, :nodata}
+    end
+
+    {:ok, ua} = start_discovery(resolver, transport: :udp)
+    endpoint = :sys.get_state(ua).endpoint
+    target = "sip:600@dialog.example.test:#{peer.port}"
+
+    request =
+      Message.request("UPDATE", target)
+      |> Message.add("Call-ID", "local-test")
+      |> Message.add("From", "<sip:601@127.0.0.1>;tag=local")
+      |> Message.add("To", "<#{target}>;tag=winner")
+      |> Message.add("CSeq", "2 UPDATE")
+
+    assert {:ok, ref} = Sipper.Endpoint.request_message(endpoint, request, [])
+    assert_receive {:sipper, ^ref, {:response, %{status: 200}}}, 500
+    :ok = Sipper.close(ua)
+  end
+
+  @tag :learned_service
   test "a PRACK service lookup stops at commit_before without writing" do
     owner = self()
 
@@ -266,7 +409,7 @@ defmodule Sipper.Protocol.ManagedAccountTest do
   end
 
   @tag :learned_service
-  test "Timer M retires an unresolved ACK even without any winning sibling" do
+  test "an unresolved ACK keeps its bounded DNS budget beyond Timer M" do
     owner = self()
 
     peer =
@@ -292,7 +435,8 @@ defmodule Sipper.Protocol.ManagedAccountTest do
     {:ok, call} = Sipper.call(ua, "sip:600@127.0.0.1:#{peer.port}", offer: "local")
     assert_receive {:waiting, worker}, 500
     monitor = Process.monitor(worker)
-    assert_receive {:DOWN, ^monitor, :process, ^worker, _}, 1200
+    refute_receive {:DOWN, ^monitor, :process, ^worker, _}, 1200
+    assert_receive {:DOWN, ^monitor, :process, ^worker, _}, 1500
 
     assert_receive {:sipper_call, ^call,
                     {:ended, {:failed, %Error{kind: :dns_unavailable}},

@@ -15,13 +15,18 @@ defmodule Sipper.Endpoint do
            refer_cseq: binary() | nil
          }
   @typep lookup :: {:discover, URI.t(), integer() | nil}
-  @typep resolution :: {:ok, {:inet.ip_address(), :inet.port_number()}} | {:error, atom()}
+  @typep resolution ::
+           {:ok, {:inet.ip_address(), :inet.port_number()}}
+           | {:error, atom() | {:learned_transport, term()}}
   @typep lookup_key :: reference() | {reference(), Sipper.Ack.key()}
   @typep continuation :: {:reply, GenServer.from(), tuple()} | {:offer, Message.t()}
   @typep routing :: %{
            tcp_switch: boolean(),
            resolver: Sipper.Discovery.resolver() | nil,
-           jobs: %{optional(lookup_key()) => {pid(), reference(), continuation()}},
+           jobs: %{
+             optional(lookup_key()) =>
+               {pid(), reference(), continuation(), pid(), integer() | nil}
+           },
            answer: resolution() | nil
          }
   @opaque t :: %__MODULE__{
@@ -998,16 +1003,14 @@ defmodule Sipper.Endpoint do
 
   def handle_info({{:dialog_dns, key}, monitor, :process, pid, reason}, state) do
     case state.routing.jobs[key] do
-      {^pid, ^monitor, continuation} ->
+      {^pid, ^monitor, continuation, caller, deadline} ->
         answer =
           case reason do
             {:resolved, result} -> result
             _ -> {:error, :dns_unavailable}
           end
 
-        state = update_in(state.routing.jobs, &Map.delete(&1, key))
-        next = resume_lookup(put_in(state.routing.answer, answer), key, continuation)
-        {:noreply, put_in(next.routing.answer, nil)}
+        {:noreply, lookup_result(state, key, continuation, caller, deadline, answer)}
 
       _ ->
         {:noreply, state}
@@ -1021,8 +1024,14 @@ defmodule Sipper.Endpoint do
 
       {ref, dial} ->
         close_handoff(state.transport, dial)
-        send(dial.account, {:sipper, ref, dial_failure(state.transport)})
-        {:noreply, %{state | stream_dials: Map.delete(state.stream_dials, ref)}}
+        next = %{state | stream_dials: Map.delete(state.stream_dials, ref)}
+
+        if dial[:dialog_job] do
+          complete_dial(next, %{dial | socket: nil}, ref, {:error, :closed})
+        else
+          send(dial.account, {:sipper, ref, dial_failure(state.transport)})
+          {:noreply, next}
+        end
     end
   end
 
@@ -1033,7 +1042,8 @@ defmodule Sipper.Endpoint do
   def format_status(status), do: Sipper.Status.redact(status)
 
   @spec message_destination(t(), Sipper.Message.t(), keyword()) ::
-          {:ok, {:inet.ip_address(), :inet.port_number()}} | {:error, atom() | lookup()}
+          {:ok, {:inet.ip_address(), :inet.port_number()}}
+          | {:error, atom() | {:learned_transport, term()} | lookup()}
   @spec check_destination(t(), {:inet.ip_address(), :inet.port_number()}) ::
           :ok | {:error, :unreachable_bind}
   defp check_destination(%{handler: {:managed, _}, ip: bind}, {ip, _}) do
@@ -1244,6 +1254,15 @@ defmodule Sipper.Endpoint do
   end
 
   @spec complete_dial(t(), map(), reference(), stream_result()) :: {:noreply, t()}
+  defp complete_dial(state, %{dialog_job: {key, continuation}} = dial, _ref, result) do
+    {event, next} = finish_stream_dial(state, dial.key, result)
+
+    answer =
+      if event == :stream_ready, do: {:ok, dial.key}, else: {:error, {:learned_transport, event}}
+
+    {:noreply, deliver_lookup(next, key, continuation, answer)}
+  end
+
   defp complete_dial(state, %{registration: {_, target, opts}} = dial, ref, result) do
     if registration_ready?(dial.account, opts) do
       case finish_stream_dial(state, dial.key, result) do
@@ -1420,11 +1439,16 @@ defmodule Sipper.Endpoint do
   end
 
   @spec routed_destination(t(), Message.t(), keyword()) ::
-          {:ok, {:inet.ip_address(), :inet.port_number()}} | {:error, atom() | lookup()}
+          {:ok, {:inet.ip_address(), :inet.port_number()}}
+          | {:error, atom() | {:learned_transport, term()} | lookup()}
   defp routed_destination(state, message, opts) do
     case opts[:dialog_target] do
       nil ->
-        destination_or_error(opts[:destination] || resolve_message_destination(state, message))
+        if opts[:destination] do
+          {:ok, opts[:destination]}
+        else
+          destination(state, message.request_uri, opts)
+        end
 
       target ->
         # RFC 3262 §4. Keep the early dialog target and validate its
@@ -1433,11 +1457,6 @@ defmodule Sipper.Endpoint do
         destination(state, target, pinned)
     end
   end
-
-  @spec destination_or_error({:inet.ip_address(), :inet.port_number()} | nil) ::
-          {:ok, {:inet.ip_address(), :inet.port_number()}} | {:error, atom()}
-  defp destination_or_error(nil), do: {:error, :no_destination}
-  defp destination_or_error(destination), do: {:ok, destination}
 
   @spec cancel_transaction(t(), reference()) :: {term(), t()}
   defp cancel_transaction(state, invite_ref) do
@@ -2911,7 +2930,7 @@ defmodule Sipper.Endpoint do
         send(record.pid, {:sipper, record.ref, {:invite_ack, response, {:ok, dialog}}})
         {state, record}
 
-      {:error, {:discover, _, _} = lookup} when record.tx.state != :terminated ->
+      {:error, {:discover, _, _} = lookup} ->
         state = start_lookup(state, {record.ref, key}, record.pid, lookup, {:offer, response})
         {state, put_in(record.deferred_acks[key], {:pending, count})}
 
@@ -2929,21 +2948,13 @@ defmodule Sipper.Endpoint do
 
   @spec finish_offers(t(), map()) :: {t(), map()}
   defp finish_offers(state, %{tx: %{state: :terminated}, failed_offers: _} = record) do
-    {state, record} = retire_lookups(state, record)
-
     Enum.reduce(record.failed_offers, {state, record}, fn {key, response}, {acc, entry} ->
-      {acc, entry} =
-        if response do
-          {:pending, count} = entry.deferred_acks[key]
-          acknowledge_offer(acc, entry, response, count)
-        else
-          {acc, entry}
-        end
-
-      if Map.has_key?(entry.failed_offers, key),
-        do: send(entry.pid, {:sipper, entry.ref, {:offer_ack_failed, key}})
-
-      {acc, entry}
+      if response do
+        {:pending, count} = entry.deferred_acks[key]
+        acknowledge_offer(acc, entry, response, count)
+      else
+        {acc, entry}
+      end
     end)
   end
 
@@ -3218,6 +3229,39 @@ defmodule Sipper.Endpoint do
   defp apply_client_effects(state, key, record, effects) do
     state = retire_referral(state, record, effects)
     {state, record} = finish_offers(state, record)
+    complete_or_hold(state, key, record, effects)
+  end
+
+  # RFC 6026 §7.2. Timer M retires matching immediately. Work owed for
+  # previously received successes keeps its own bounded resolution budget.
+  @doc false
+  @spec retain_lookup?(atom(), boolean()) :: boolean()
+  def retain_lookup?(_, false), do: false
+  def retain_lookup?(:terminated, pending), do: pending
+  def retain_lookup?(_, _), do: false
+
+  @spec complete_or_hold(t(), term(), map(), [Transaction.effect()]) :: t()
+  defp complete_or_hold(state, key, record, effects) do
+    pending =
+      Enum.any?(record.deferred_acks, fn {ack, _} ->
+        Map.has_key?(state.routing.jobs, {record.ref, ack})
+      end)
+
+    if retain_lookup?(record.tx.state, pending) do
+      state = %{state | transactions: Map.delete(state.transactions, key)}
+      put_in(state.by_ref[record.ref], Map.put(record, :held_effects, effects))
+    else
+      complete_effects(state, key, record, effects)
+    end
+  end
+
+  @spec complete_effects(t(), term(), map(), [Transaction.effect()]) :: t()
+  defp complete_effects(state, key, record, effects) do
+    if record.tx.state == :terminated do
+      for ack <- Map.keys(record.failed_offers),
+          do: send(record.pid, {:sipper, record.ref, {:offer_ack_failed, ack}})
+    end
+
     {state, record} = finish_replays(state, record)
     Enum.each(effects, fn effect -> run_client_effect(state, record, effect) end)
 
@@ -4177,7 +4221,8 @@ defmodule Sipper.Endpoint do
   defp hop_supported?(_, _), do: true
 
   @spec destination(t(), binary(), keyword()) ::
-          {:ok, {:inet.ip_address(), :inet.port_number()}} | {:error, atom() | lookup()}
+          {:ok, {:inet.ip_address(), :inet.port_number()}}
+          | {:error, atom() | {:learned_transport, term()} | lookup()}
   defp destination(state, target, opts) do
     uri = URI.parse(target)
 
@@ -4205,7 +4250,8 @@ defmodule Sipper.Endpoint do
   def dialog_source(false, false, false), do: :direct
 
   @spec select_destination(t(), URI.t(), keyword()) ::
-          {:ok, {:inet.ip_address(), :inet.port_number()}} | {:error, atom() | lookup()}
+          {:ok, {:inet.ip_address(), :inet.port_number()}}
+          | {:error, atom() | {:learned_transport, term()} | lookup()}
   defp select_destination(state, uri, opts) do
     ip = URI.ip(uri)
 
@@ -4251,7 +4297,37 @@ defmodule Sipper.Endpoint do
       )
 
     spawn(fn -> guard_worker(pid, caller, endpoint) end)
-    put_in(state.routing.jobs[key], {pid, monitor, continuation})
+    put_in(state.routing.jobs[key], {pid, monitor, continuation, caller, deadline})
+  end
+
+  @spec lookup_result(t(), lookup_key(), continuation(), pid(), integer() | nil, resolution()) ::
+          t()
+  defp lookup_result(
+         %{transport: :tcp} = state,
+         key,
+         continuation,
+         caller,
+         deadline,
+         {:ok, destination} = answer
+       ) do
+    if Map.has_key?(state.conns, destination) do
+      deliver_lookup(state, key, continuation, answer)
+    else
+      {:reply, {:ok, ref}, next} =
+        begin_stream_dial(state, destination, [commit_before: deadline], caller)
+
+      put_in(next.stream_dials[ref][:dialog_job], {key, continuation})
+    end
+  end
+
+  defp lookup_result(state, key, continuation, _, _, answer),
+    do: deliver_lookup(state, key, continuation, answer)
+
+  @spec deliver_lookup(t(), lookup_key(), continuation(), resolution()) :: t()
+  defp deliver_lookup(state, key, continuation, answer) do
+    state = update_in(state.routing.jobs, &Map.delete(&1, key))
+    next = resume_lookup(put_in(state.routing.answer, answer), key, continuation)
+    put_in(next.routing.answer, nil)
   end
 
   @spec resume_lookup(t(), lookup_key(), continuation()) :: t()
@@ -4269,39 +4345,16 @@ defmodule Sipper.Endpoint do
     case state.by_ref[ref] do
       %{deferred_acks: %{^key => {:pending, count}}} = record ->
         {state, record} = acknowledge_offer(state, record, response, count)
-        store_invite(state, record)
+
+        if Map.has_key?(record, :held_effects) do
+          complete_or_hold(state, {record.tx.branch, "INVITE"}, record, record.held_effects)
+        else
+          store_invite(state, record)
+        end
 
       _ ->
         state
     end
-  end
-
-  @spec retire_lookups(t(), map()) :: {t(), map()}
-  defp retire_lookups(state, record) do
-    Enum.reduce(record.deferred_acks, {state, record}, fn {key, _}, {acc, entry} ->
-      case Map.pop(acc.routing.jobs, {record.ref, key}) do
-        {nil, _} ->
-          {acc, entry}
-
-        {{pid, monitor, {:offer, response}}, jobs} ->
-          Process.demonitor(monitor, [:flush])
-          Process.exit(pid, :kill)
-          notify_lookup_expiry(entry, key, response)
-          {put_in(acc.routing.jobs, jobs), put_in(entry.failed_offers[key], nil)}
-      end
-    end)
-  end
-
-  @spec notify_lookup_expiry(map(), Sipper.Ack.key(), Message.t()) :: :ok
-  defp notify_lookup_expiry(record, key, response) do
-    unless Map.has_key?(record.failed_offers, key) do
-      send(
-        record.pid,
-        {:sipper, record.ref, {:invite_ack, response, {:blocked, :dns_unavailable}}}
-      )
-    end
-
-    :ok
   end
 
   @spec discover_destination(
@@ -4335,19 +4388,6 @@ defmodule Sipper.Endpoint do
       {:error, _} -> {:error, :unresolvable_target}
     end
   end
-
-  @spec resolve_message_destination(t(), Sipper.Message.t()) ::
-          {:inet.ip_address(), :inet.port_number()} | nil
-  defp resolve_message_destination(state, %Message{request_uri: target}) do
-    case resolve_uri(state, target) do
-      {:ok, destination} -> destination
-      _ -> nil
-    end
-  end
-
-  @spec resolve_uri(t(), binary() | nil) ::
-          {:ok, {:inet.ip_address(), :inet.port_number()}} | {:error, atom() | lookup()}
-  defp resolve_uri(state, target), do: destination(state, target, [])
 
   @spec send_datagram(t(), Sipper.AckFields.destination(), Sipper.Message.t()) ::
           :ok | {:error, term()}

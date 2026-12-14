@@ -5,6 +5,21 @@ defmodule Sipper.Laws.AckTest do
   alias Sipper.{Ack, Endpoint, Message}
 
   laws "dialog destination selection" do
+    law(retiring_ack(phase),
+      ensures: Endpoint.retain_lookup?(phase, false) == false,
+      proof: ~LEAN"""
+      simp [«retiring_ack:ensures/1», Elixir.Sipper.Endpoint.«retain_lookup?/2»]
+      """
+    )
+
+    law(pending_at_m(pending),
+      ensures: Endpoint.retain_lookup?(:terminated, pending) == pending,
+      proof: ~LEAN"""
+      simp [«pending_at_m:ensures/1», Elixir.Sipper.Endpoint.«retain_lookup?/2»]
+      split <;> simp_all
+      """
+    )
+
     law(pinned_dialog(numeric, discovery),
       ensures: Endpoint.dialog_source(true, numeric, discovery) == :pin,
       proof: ~LEAN"""

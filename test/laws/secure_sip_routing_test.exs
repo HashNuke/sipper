@@ -163,6 +163,14 @@ defmodule Sipper.Laws.SecureSipRoutingTest do
       """
     )
 
+    law(learned_tcp_failure(reason),
+      ensures:
+        SecureRoute.ack_failure(false, {:learned_transport, reason}) == {:blocked, :transport},
+      proof: ~LEAN"""
+      simp [«learned_tcp_failure:ensures/1», Elixir.Sipper.SecureRoute.«ack_failure/2»]
+      """
+    )
+
     law(failed_transport_isolated(reason),
       ensures:
         SecureRoute.ack_failure(true, {:transport_error, reason}) == {:blocked, :transport},
