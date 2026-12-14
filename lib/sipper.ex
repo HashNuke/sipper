@@ -26,7 +26,7 @@ defmodule Sipper do
 
   @type outbound :: [
           instance: binary(),
-          flows: [{pos_integer(), binary()}],
+          flows: nonempty_list({1..2_147_483_647, binary()}),
           mode: :preferred | :required
         ]
   @type account_option ::
@@ -37,14 +37,18 @@ defmodule Sipper do
           | {:routing, :direct | :rfc3263}
           | {:transport, :udp | :tcp | :tls}
           | {:next_hop, {:inet.ip_address(), 1..65_535}}
-          | {:tls, keyword()}
+          | {:tls,
+             [
+               trust: :system | {:cacertfile, binary()},
+               client_identity: {:pem_files, binary(), binary()}
+             ]}
           | {:session_timer, session_timer()}
   @type listen_option :: {:pending_limit, 1..128} | {:decision_timeout, 1..30_000}
   @type auth_option :: {:auth, :account | :none}
   @type probe_option :: auth_option() | {:timeout_ms, 1..120_000}
   @type register_option ::
           auth_option()
-          | {:expires, pos_integer()}
+          | {:expires, 1..4_294_967_295}
           | {:refresh, :auto | :manual}
           | {:registrar, binary()}
           | {:outbound, outbound()}
@@ -251,8 +255,7 @@ defmodule Sipper do
   """
   @spec update(Call.t(), binary(), [update_option()]) ::
           {:ok, Sipper.Exchange.t()} | {:error, Error.t()}
-  @spec update(ua(), Call.t(), term()) ::
-          {:ok, Sipper.Exchange.t()} | {:error, Error.t()}
+  @spec update(ua(), Call.t(), term()) :: {:error, Error.t()}
   def update(%Call{account: ua} = call, leg, opts), do: update(ua, call, leg, opts)
   def update(ua, %Call{} = call, leg), do: update(ua, call, leg, [])
 

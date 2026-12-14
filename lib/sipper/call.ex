@@ -39,7 +39,7 @@ defmodule Sipper.Call do
           {:progress, leg() | nil, 100..199}
           | {:reliable, leg(), pos_integer()}
           | {:answer, leg(), Sipper.Exchange.t(), phase(), Sipper.Exchange.description()}
-          | {:answer_confirmed, leg(), Sipper.Exchange.t(), phase()}
+          | {:answer_confirmed, leg(), Sipper.Exchange.t(), :reliable | :final}
           | {:offer, leg(), Sipper.Exchange.t(),
              :prack | :ack | :update_response | :invite_response, Sipper.Exchange.description(),
              integer()}
