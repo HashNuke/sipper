@@ -716,6 +716,46 @@ defmodule Sipper.Protocol.TrunkTest do
     refute_received {:sipper_invitation, ^i, _}
   end
 
+  for method <- ["BYE", "OPTIONS"], handling <- ["required", "default", "optional"] do
+    @tag method: method, handling: handling
+    test "#{method} with unsupported #{handling} content", c do
+      {i, final} = accept(c)
+      wire(c, dialog_request(c, final, "ACK"))
+      assert_receive {:sipper_invitation, ^i, :connected}
+
+      request =
+        dialog_request(c, final, c.method)
+        |> Message.put("CSeq", "3 #{c.method}")
+        |> Message.set_body("body", "application/x-test-unknown")
+        |> Message.put(
+          "Content-Disposition",
+          if(c.handling == "default", do: "render", else: "render;handling=#{c.handling}")
+        )
+
+      wire(c, request)
+
+      if c.handling != "optional" do
+        response = packet(c, 415)
+        assert Message.get(response, "Accept") == ""
+        assert Message.get(response, "Accept-Encoding") == "identity"
+        wire(c, request)
+        assert ^response = packet(c, 415)
+        refute_received {:sipper_invitation, ^i, {:ending, _}}
+
+        wire(
+          c,
+          dialog_request(c, final, "BYE")
+          |> Message.put("Via", Message.get(invite(c, "retry"), "Via"))
+        )
+
+        packet(c, 200)
+        assert_receive {:sipper_invitation, ^i, {:ended, :remote, :remote_bye}}
+      else
+        packet(c, 200)
+      end
+    end
+  end
+
   @spec accept(map()) :: {Sipper.Invitation.t(), Message.t()}
   defp accept(c) do
     i = admission(c, invite(c))

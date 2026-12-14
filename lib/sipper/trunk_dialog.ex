@@ -91,6 +91,7 @@ defmodule Sipper.TrunkDialog do
   def reserved?(state, %{method: "BYE"} = req) do
     with %{remote_seq: seq} <- match_entry(state, req),
          [] <- Message.get_all(req, "Require"),
+         true <- Trunk.dialog_body?(req),
          true <- Endpoint.valid_request_identity?(req),
          {:ok, n} <- Endpoint.remote_sequence(req) do
       n > seq
@@ -215,6 +216,15 @@ defmodule Sipper.TrunkDialog do
   def remote(state, key, req, e) do
     state = put_in(state.servers[key], Map.put(state.servers[key], :trunk_ref, e.handle.ref))
 
+    if Trunk.dialog_body?(req) do
+      process_request(state, key, req, e)
+    else
+      elem(Endpoint.trunk_response(state, key, 415), 1)
+    end
+  end
+
+  @spec process_request(Endpoint.t(), term(), Message.t(), Trunk.entry()) :: Endpoint.t()
+  defp process_request(state, key, req, e) do
     case Endpoint.remote_sequence(req) do
       {:ok, n} when n > e.remote_seq and req.method == "OPTIONS" ->
         Endpoint.trunk_options(store(state, %{e | remote_seq: n}), key, req)

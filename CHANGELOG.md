@@ -13,6 +13,8 @@
 
 - Preserve INVITE replay and local hangup confirmation when a peer ends a
   call early or both parties hang up together.
+- Reject unsupported required bodies on in-dialog BYE and OPTIONS before
+  changing the call or its remote sequence.
 
 ## 0.1.0 - 2026-12-14
 

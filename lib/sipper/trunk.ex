@@ -259,6 +259,15 @@ defmodule Sipper.Trunk do
   def body_status(_, false, _), do: 415
   def body_status(_, _, _), do: nil
 
+  # RFC 5621 §§8.4 and 9.3. Neither BYE nor OPTIONS consumes a body
+  # in this profile. Ignore only content marked optional.
+  @spec dialog_body?(Message.t()) :: boolean()
+  def dialog_body?(req), do: dialog_body?(req.body != "", optional?(req))
+
+  @spec dialog_body?(boolean(), boolean()) :: boolean()
+  def dialog_body?(_, true), do: true
+  def dialog_body?(present, false), do: not present
+
   @spec optional?(Message.t()) :: boolean()
   defp optional?(req) do
     with [value] <- Message.get_all(req, "Content-Disposition"),

@@ -58,6 +58,14 @@ defmodule Sipper.Laws.TrunkTest do
       """
     )
 
+    law(optional_dialog_content(present),
+      requires: present in [true, false],
+      ensures: Trunk.dialog_body?(present, true) == true,
+      proof: ~LEAN"""
+      simp [«optional_dialog_content:ensures/1», Elixir.Sipper.Trunk.«dialog_body?/2»]
+      """
+    )
+
     law(bound_source(same),
       requires: same in [true, false],
       ensures: Trunk.authorized?(true, same) == same,

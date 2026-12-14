@@ -6574,9 +6574,15 @@ defmodule Sipper.Endpoint do
 
     headers =
       case status do
-        415 -> [{"Accept", "application/sdp"}, {"Accept-Encoding", "identity"}]
-        code when code == 180 or is_binary(body) -> [{"Contact", "<sip:127.0.0.1:#{state.port}>"}]
-        _ -> []
+        415 ->
+          accept = if r.request.method == "INVITE", do: "application/sdp", else: ""
+          [{"Accept", accept}, {"Accept-Encoding", "identity"}]
+
+        code when code == 180 or is_binary(body) ->
+          [{"Contact", "<sip:127.0.0.1:#{state.port}>"}]
+
+        _ ->
+          []
       end
 
     response =
