@@ -124,6 +124,12 @@ defmodule Sipper.Outbound do
 
   # The configured first hop supplies the TLS service name even when pinned.
   @doc false
+  @spec reuse?(boolean(), boolean(), boolean()) :: boolean()
+  def reuse?(false, _, _), do: false
+  def reuse?(_, _, false), do: false
+  def reuse?(true, matched, true), do: matched
+
+  @doc false
   @spec lookup_required?(boolean(), boolean()) :: boolean()
   def lookup_required?(_, false), do: false
   def lookup_required?(configured, true), do: configured

@@ -1993,14 +1993,28 @@ defmodule Sipper.Account do
     :ok
   end
 
+  @spec registered_route(t(), map(), binary() | nil) :: Sipper.RegistrationRoute.t() | nil
+  defp registered_route(state, candidate, reference) do
+    Enum.find_value(state.bindings, fn {_, record} ->
+      Sipper.RegistrationRoute.select(record.routes, candidate, reference)
+    end)
+  end
+
   @spec do_send_options(binary(), nonempty_list(map()), pid(), keyword(), t(), reference(), map()) ::
           {:ok, reference(), map()} | {:error, Error.t()}
   defp do_send_options(uri, [candidate | rest], owner, opts, state, correlation, attempt) do
     credentials = probe_credentials(uri, opts, state)
-    endpoint = Map.get(state.endpoints, candidate.transport, state.endpoint)
+    route = registered_route(state, candidate, opts[:tls_reference])
+
+    endpoint =
+      if route,
+        do: route.endpoint,
+        else: Map.get(state.endpoints, candidate.transport, state.endpoint)
 
     request_opts =
       [
+        registered_route: route,
+        headers: if(route, do: route.headers, else: []),
         options_deadline: attempt.deadline,
         options_owner: owner,
         stream_ready: attempt[:stream_ready]
@@ -2882,6 +2896,9 @@ defmodule Sipper.Account do
 
   defp relay_binding(state, %{phase: :removing}, _), do: state
 
+  defp relay_binding(state, record, {:routes, routes}),
+    do: put_in(state.bindings[record.binding.ref].routes, routes)
+
   defp relay_binding(state, record, {:expired, pending}) do
     send(record.owner, {:sipper_registration, record.binding, {:lost, :expired}})
     send(record.owner, {:sipper_registration, record.binding, {:ended, :expired}})
@@ -3135,6 +3152,7 @@ defmodule Sipper.Account do
           expired: false,
           stop_ref: config.stop_ref,
           timer: nil,
+          routes: [],
           phase: :registering,
           refresh: config.refresh
         }

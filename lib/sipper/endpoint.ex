@@ -2334,6 +2334,7 @@ defmodule Sipper.Endpoint do
       options_owner: opts[:options_owner],
       probe_ref: opts[:probe_ref],
       registration_guard: opts[:registration_guard],
+      registered_route: opts[:registered_route],
       outbound_binding?: opts[:outbound_identity] != nil,
       stop_ref: opts[:stop_ref],
       managed_invite?: Keyword.get(opts, :managed_invite, false),
@@ -2824,6 +2825,11 @@ defmodule Sipper.Endpoint do
         ) :: :ok | {:error, term()}
   defp write_request(state, record, message, socket, kind \\ :new) do
     with :ok <- check_write(record.options_deadline),
+         :ok <-
+           Sipper.RegistrationRoute.writable(
+             record[:registered_route],
+             socket || state.conns[record[:conn_key]]
+           ),
          true <- registration_open?(record, kind),
          true <- probe_active?(record[:probe_ref]),
          true <- is_nil(record[:options_owner]) or Process.alive?(record.options_owner) do

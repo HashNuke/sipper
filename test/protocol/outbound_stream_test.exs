@@ -416,4 +416,28 @@ defmodule Sipper.Protocol.OutboundStreamTest do
     assert_receive {:sipper_registration, ^b, {:ended, :removed}}, 500
     refute_received :edge_query
   end
+
+  test "OPTIONS uses the already registered stream" do
+    {ua, b, l, {:gen_tcp, s} = stream} = tcp()
+    grant(stream, "1")
+    assert_receive {:sipper_registration, ^b, {:registered, _}}, 500
+    {:ok, port} = :inet.port(l)
+    assert {:ok, probe} = Sipper.options(ua, "sip:peer@127.0.0.1:#{port}")
+    assert {:ok, <<"OPTIONS ", _::binary>> = request} = :gen_tcp.recv(s, 0, 700)
+
+    headers =
+      for key <- ["Via", "From", "To", "Call-ID", "CSeq"] do
+        field = Enum.find(String.split(request, "\r\n"), &String.starts_with?(&1, key <> ": "))
+        if key == "To", do: field <> ";tag=edge", else: field
+      end
+
+    :ok =
+      :gen_tcp.send(s, [
+        "SIP/2.0 200 OK\r\n",
+        Enum.join(headers, "\r\n"),
+        "\r\nContent-Length: 0\r\n\r\n"
+      ])
+
+    assert_receive {:sipper_options, ^probe, {:ok, 200}}, 500
+  end
 end

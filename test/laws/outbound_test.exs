@@ -35,6 +35,21 @@ defmodule Sipper.Laws.OutboundTest do
       """
     )
 
+    law(expired_route(socket, service),
+      ensures: Outbound.reuse?(false, socket, service) == false,
+      proof: ~LEAN"""
+      simp [«expired_route:ensures/2», Elixir.Sipper.Outbound.«reuse?/3»]
+      """
+    )
+
+    law(different_service(live, socket),
+      ensures: Outbound.reuse?(live, socket, false) == false,
+      proof: ~LEAN"""
+      simp [«different_service:ensures/2», Elixir.Sipper.Outbound.«reuse?/3»]
+      split <;> simp_all
+      """
+    )
+
     law(live_edge_route(configured),
       ensures: Outbound.lookup_required?(configured, false) == false,
       proof: ~LEAN"""

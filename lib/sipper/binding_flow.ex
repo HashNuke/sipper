@@ -34,6 +34,7 @@ defmodule Sipper.BindingFlow do
           minimum_retry: {pos_integer(), 1..2, non_neg_integer()} | nil,
           replace?: boolean(),
           recovered?: boolean(),
+          route_guard: reference() | nil,
           contacts: MapSet.t(binary()),
           recovery: reference() | nil,
           failures: non_neg_integer()
@@ -290,6 +291,7 @@ defmodule Sipper.BindingFlow do
 
   @spec outage(t(), flow(), Error.t()) :: t()
   defp outage(state, flow, error) do
+    if flow.route_guard, do: :atomics.put(flow.route_guard, 1, 1)
     if flow.expiry_timer, do: Process.cancel_timer(flow.expiry_timer)
     if flow.renew_timer, do: Process.cancel_timer(flow.renew_timer)
     Endpoint.stop_probe(flow.endpoint, flow.physical)
@@ -516,6 +518,7 @@ defmodule Sipper.BindingFlow do
         retry_due?: false,
         replace?: false,
         recovered?: false,
+        route_guard: nil,
         contacts: MapSet.new(),
         recovery: nil,
         failures: 0
@@ -549,6 +552,7 @@ defmodule Sipper.BindingFlow do
             retry_due?: false,
             replace?: false,
             recovered?: false,
+            route_guard: nil,
             contacts: MapSet.new(),
             recovery: nil,
             failures: 0
@@ -1223,6 +1227,7 @@ defmodule Sipper.BindingFlow do
 
   @spec retire_edge(t(), flow(), :failed | :unsupported, Error.t()) :: t()
   defp retire_edge(state, flow, phase, error) do
+    if flow.route_guard, do: :atomics.put(flow.route_guard, 1, 1)
     Endpoint.stop_probe(flow.endpoint, flow.physical)
     if flow.recovery, do: Process.cancel_timer(flow.recovery)
     if flow.expiry_timer, do: Process.cancel_timer(flow.expiry_timer)
@@ -1366,9 +1371,10 @@ defmodule Sipper.BindingFlow do
 
   @spec activate(t(), flow(), integer(), pos_integer()) :: t()
   defp activate(state, flow, deadline, expires) do
+    if flow.route_guard, do: :atomics.put(flow.route_guard, 1, 1)
     if flow.expiry_timer, do: Process.cancel_timer(flow.expiry_timer)
     if flow.renew_timer, do: Process.cancel_timer(flow.renew_timer)
-    state = if flow.state == :registered, do: state, else: flow_event(state, flow, :up)
+    initial = flow.state != :registered
     generation = make_ref()
 
     timer =
@@ -1377,6 +1383,7 @@ defmodule Sipper.BindingFlow do
     flow = %{
       flow
       | state: :registered,
+        route_guard: :atomics.new(1, []),
         expires_at: deadline,
         grant: expires,
         failures: if(state.outbound, do: flow.failures, else: 0),
@@ -1386,6 +1393,8 @@ defmodule Sipper.BindingFlow do
     }
 
     start_probe(state, flow)
+    state = publish_routes(%{state | flows: replace_flow(state.flows, flow)})
+    state = if initial, do: flow_event(state, flow, :up), else: state
     success(state, flow)
   end
 
@@ -1542,8 +1551,35 @@ defmodule Sipper.BindingFlow do
     Enum.map(flows, fn existing -> if existing.id == flow.id, do: flow, else: existing end)
   end
 
+  @spec publish_routes(t()) :: t()
+  defp publish_routes(%{outbound: nil} = state), do: state
+
+  defp publish_routes(state) do
+    routes =
+      for flow <- state.flows, flow.state == :registered do
+        %{
+          endpoint: flow.endpoint,
+          owner: self(),
+          guard: flow.route_guard,
+          stop: state.stop_ref,
+          deadline: flow.expires_at,
+          destination: flow.destination,
+          transport: state.transport,
+          socket: flow.socket,
+          reference: registration_reference(state, flow),
+          headers: Sipper.RegistrationRoute.headers(flow.service_routes, state.transport)
+        }
+      end
+
+    emit(state, {:routes, routes})
+  end
+
   @spec flow_event(t(), flow(), :up | :removed | {:down, Error.t()}) :: t()
   defp flow_event(%{outbound: nil} = state, _, _), do: state
+
+  defp flow_event(state, flow, {:down, _} = event),
+    do: emit(publish_routes(state), {:flow, flow.id, flow.physical, event})
+
   defp flow_event(state, flow, event), do: emit(state, {:flow, flow.id, flow.physical, event})
 
   @spec emit(t(), term()) :: t()
