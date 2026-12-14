@@ -3813,6 +3813,7 @@ defmodule Sipper.Endpoint do
           credentials: credentials,
           holder: opts[:credential_holder],
           registration_guard: opts[:registration_guard],
+          registration_edge: opts[:registration_edge],
           removal: opts[:expires] == 0,
           profile: opts[:auth_profile] || :raw,
           deadline: opts[:options_deadline] || opts[:commit_before],

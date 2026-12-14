@@ -5,17 +5,22 @@ defmodule Sipper.CredentialHolder do
   alias Sipper.{Account, Auth, Credential, Message}
 
   @type t :: pid()
+  @type edges :: %{optional({pid(), pos_integer()}) => Credential.service_key()}
 
   @spec start_link([Credential.t()]) :: GenServer.on_start()
   def start_link(credentials),
-    do: GenServer.start_link(__MODULE__, {self(), credentials, [], nil})
+    do: GenServer.start_link(__MODULE__, {self(), credentials, [], nil, %{}})
 
   @spec start([Credential.t()]) :: GenServer.on_start()
   def start(credentials), do: start(credentials, [], nil)
 
   @spec start([Credential.t()], [pid()], Credential.service_key() | nil) :: GenServer.on_start()
-  def start(credentials, endpoints, proxy) do
-    GenServer.start(__MODULE__, {self(), credentials, endpoints, proxy})
+  def start(credentials, endpoints, proxy), do: start(credentials, endpoints, proxy, %{})
+
+  @spec start([Credential.t()], [pid()], Credential.service_key() | nil, edges()) ::
+          GenServer.on_start()
+  def start(credentials, endpoints, proxy, edges) do
+    GenServer.start(__MODULE__, {self(), credentials, endpoints, proxy, edges})
   end
 
   @type key :: {Credential.service_key(), Auth.scope(), binary(), binary()}
@@ -48,14 +53,16 @@ defmodule Sipper.CredentialHolder do
   end
 
   @impl true
-  @spec init({pid(), [Credential.t()], [pid()], Credential.service_key() | nil}) :: {:ok, map()}
-  def init({owner, credentials, endpoints, proxy}) do
+  @spec init({pid(), [Credential.t()], [pid()], Credential.service_key() | nil, edges()}) ::
+          {:ok, map()}
+  def init({owner, credentials, endpoints, proxy, edges}) do
     {:ok,
      %{
        owner: owner,
        monitor: Process.monitor(owner),
        endpoints: endpoints,
        proxy: proxy,
+       edges: edges,
        credentials: credentials,
        counts: %{}
      }}
@@ -78,7 +85,12 @@ defmodule Sipper.CredentialHolder do
     if pid in state.endpoints and signing_open?(method, progress) and
          Process.alive?(state.owner) and
          Sipper.Endpoint.write_open?(System.monotonic_time(:millisecond), deadline) do
-      sign(request, response, progress, branch, state)
+      id = progress[:registration_edge]
+
+      proxy =
+        proxy_service(method == "REGISTER" and id != nil, state.edges[{pid, id}], state.proxy)
+
+      sign(request, response, progress, branch, state, proxy)
     else
       {:reply, {:error, :auth_unavailable}, state}
     end
@@ -127,12 +139,18 @@ defmodule Sipper.CredentialHolder do
     end)
   end
 
+  @doc false
+  @spec proxy_service(boolean(), Credential.service_key() | nil, Credential.service_key() | nil) ::
+          Credential.service_key() | nil
+  def proxy_service(true, edge, _), do: edge
+  def proxy_service(false, _, default), do: default
+
   # The entire read, signed increment and publication is one GenServer call.
   # Select by the logical service, never a resolved endpoint or SRV port.
-  @spec sign(Message.t(), Message.t(), map(), binary(), map()) ::
+  @spec sign(Message.t(), Message.t(), map(), binary(), map(), Credential.service_key() | nil) ::
           {:reply, Auth.retry_result(), map()}
-  defp sign(request, response, progress, branch, state) do
-    services = %{origin: Account.service_key(request.request_uri), proxy: state.proxy}
+  defp sign(request, response, progress, branch, state, proxy) do
+    services = %{origin: Account.service_key(request.request_uri), proxy: proxy}
 
     eligible =
       Enum.filter(state.credentials, fn credential ->

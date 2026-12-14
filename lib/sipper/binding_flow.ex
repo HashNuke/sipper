@@ -604,6 +604,7 @@ defmodule Sipper.BindingFlow do
         expires: expires,
         contact: contact,
         outbound_identity: unless(bare, do: identity),
+        registration_edge: if(identity, do: flow.id),
         headers: headers,
         tls_reference: registration_reference(state, flow)
       ]
@@ -871,7 +872,16 @@ defmodule Sipper.BindingFlow do
   @spec apply_final(t(), map(), Message.t()) :: t()
   defp apply_final(state, pending, %{status: status}) when status in [401, 407] do
     had = is_pid(state.credential_holder)
-    kind = Sipper.Account.auth_outcome(status, state.auth, state.proxy_configured, had, had)
+
+    kind =
+      Sipper.Account.auth_outcome(
+        status,
+        state.auth,
+        state.proxy_configured or pending.identity != nil,
+        had,
+        had
+      )
+
     challenge_failed(state, pending, Error.new(kind, :authenticate, status: status))
   end
 

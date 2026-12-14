@@ -341,9 +341,27 @@ defmodule Sipper.Account do
   defp start_holder(config, endpoints) do
     proxy = config.outbound_proxy && service_key(URI.to_string(config.outbound_proxy))
 
-    case CredentialHolder.start(config.credentials, Map.values(endpoints), proxy) do
+    edges = registration_proxies(config, endpoints)
+
+    case CredentialHolder.start(config.credentials, Map.values(endpoints), proxy, edges) do
       {:ok, holder} -> {:ok, holder}
       {:error, _reason} -> {:error, Error.new(:auth_unavailable, :admit)}
+    end
+  end
+
+  # Only an admitted Outbound REGISTER may select one of these services.
+  @spec registration_proxies(map(), endpoints()) :: CredentialHolder.edges()
+  defp registration_proxies(config, endpoints) do
+    if config.outbound != nil and validate_outbound(config.outbound) == :ok do
+      for {id, uri} <- config.outbound[:flows],
+          Outbound.valid_reg_id?(id),
+          endpoint = Map.get(endpoints, {:edge, id}, Map.fetch!(endpoints, config.transport)),
+          key = service_key(uri),
+          key != nil,
+          into: %{},
+          do: {{endpoint, id}, key}
+    else
+      %{}
     end
   end
 
@@ -3045,6 +3063,26 @@ defmodule Sipper.Account do
 
   defp registration_contact(state, _), do: state.bind.local_contact
 
+  @spec registration_credentials(binary(), keyword(), t(), keyword() | nil) ::
+          [Credential.t()] | nil
+  defp registration_credentials(registrar, opts, state, outbound) do
+    case managed_credentials(registrar, opts, state) do
+      nil ->
+        nil
+
+      ordinary when is_nil(outbound) ->
+        ordinary
+
+      ordinary ->
+        edges = for {_, uri} <- outbound[:flows], do: service_key(uri)
+
+        Enum.filter(state.credentials, fn credential ->
+          credential in ordinary or
+            (credential.scope == :proxy and service_key(credential.service) in edges)
+        end)
+    end
+  end
+
   @spec start_binding(
           t(),
           Binding.t(),
@@ -3068,7 +3106,7 @@ defmodule Sipper.Account do
       registrar: registrar,
       destinations: destinations,
       user: state.user,
-      credentials: managed_credentials(registrar, opts, state),
+      credentials: registration_credentials(registrar, opts, state, outbound),
       credential_holder: unless(opts[:auth] == :none, do: state.holder),
       auth: opts[:auth] || :account,
       proxy_configured: state.outbound_proxy != nil,

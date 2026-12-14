@@ -1159,4 +1159,115 @@ defmodule Sipper.Protocol.SipOutboundFlowsTest do
       end
     end
   end
+
+  @spec edge_account(edge(), edge(), edge()) :: keyword()
+  defp edge_account({_, a}, {_, b}, {_, registrar}) do
+    var = "SIPPER_TEST_EDGE_#{System.unique_integer([:positive])}"
+    System.put_env(var, "fixture")
+    on_exit(fn -> System.delete_env(var) end)
+
+    credentials =
+      for {scope, service, user} <- [
+            {:proxy, a, "east"},
+            {:proxy, b, "west"},
+            {:origin, registrar, "user"}
+          ] do
+        Sipper.Credential.new!(
+          scope: scope,
+          service: service,
+          username: user,
+          realm: "lab",
+          source: {:env, var}
+        )
+      end
+
+    policy = [instance: @instance, flows: [{1, a}, {2, b}], mode: :preferred]
+    [aor: "sip:user@127.0.0.1", registrar: registrar, outbound: policy, credentials: credentials]
+  end
+
+  @spec edge_challenge(request(), 401 | 407) :: :ok
+  defp edge_challenge(req, status) do
+    field = if status == 401, do: "WWW-Authenticate", else: "Proxy-Authenticate"
+
+    reply(req, status, [
+      {field, ~s(Digest realm="lab", nonce="edge-fixture", algorithm=SHA-256, qop="auth")}
+    ])
+  end
+
+  @tag :edge_auth
+  test "same realm selects the configured edge per REGISTER and registrar for origin" do
+    a = edge()
+    b = edge()
+    registrar = edge()
+    {:ok, ua} = Sipper.start_link(account: edge_account(a, b, registrar))
+    {:ok, h} = Sipper.register(ua)
+
+    for {peer, user} <- [{a, "east"}, {b, "west"}] do
+      edge_challenge(request(peer), 407)
+      {_, _, proxy} = signed = request(peer)
+      assert proxy.request_uri == elem(registrar, 1)
+      assert Message.get(proxy, "Proxy-Authorization") =~ ~s(username="#{user}")
+      refute Message.get(proxy, "Authorization")
+      edge_challenge(signed, 401)
+      {_, _, both} = accepted = request(peer)
+      assert Message.get(both, "Authorization") =~ ~s(username="user")
+      assert Message.get(both, "Proxy-Authorization") =~ ~s(username="#{user}")
+      grant(accepted, 60)
+      assert_receive {:sipper_registration, ^h, {:flow, _, _, :up}}, 500
+    end
+
+    :ok = Sipper.unregister(h)
+
+    for {peer, user} <- [{b, "west"}, {a, "east"}] do
+      edge_challenge(request(peer), 407)
+      {_, _, zero} = removal = request(peer)
+      assert Message.get(zero, "Proxy-Authorization") =~ ~s(username="#{user}")
+      assert Message.get(zero, "Expires") == "0"
+      reply(removal, 200, [])
+    end
+
+    assert_receive {:sipper_registration, ^h, {:ended, :removed}}, 500
+    assert :ok = Sipper.close(ua)
+  end
+
+  @tag :edge_auth
+  test "ordinary fallback cannot borrow edge authority" do
+    a = edge()
+    b = edge()
+    registrar = edge()
+    {:ok, ua} = Sipper.start_link(account: edge_account(a, b, registrar))
+    {:ok, h} = Sipper.register(ua)
+    for peer <- [a, b], do: reply(request(peer), 439, [])
+    edge_challenge(request(registrar), 407)
+    assert_receive {:sipper_registration, ^h, {:ended, {:failed, %Error{kind: :auth_scope}}}}, 500
+    assert {:error, :timeout} = :gen_udp.recv(elem(registrar, 0), 0, 100)
+  end
+
+  for mode <- [:none, :empty, :other] do
+    @tag edge_auth: true, mode: mode
+    test "an edge cannot use a sibling credential with #{mode} policy", ctx do
+      a = edge()
+      b = edge()
+      config = edge_account(a, b, edge())
+
+      {opts, credentials, kind} =
+        case ctx.mode do
+          :none -> {[auth: :none], config[:credentials], :auth_required}
+          :empty -> {[], [], :auth_required}
+          :other -> {[], tl(config[:credentials]), :auth_scope}
+        end
+
+      {:ok, ua} = Sipper.start_link(account: Keyword.put(config, :credentials, credentials))
+      {:ok, h} = Sipper.register(ua, opts)
+      edge_challenge(request(a), 407)
+
+      assert_receive {:sipper_registration, ^h,
+                      {:flow, 1, _, {:down, %Error{kind: ^kind, status: 407}}}},
+                     500
+
+      grant(request(b), 60)
+      assert_receive {:sipper_registration, ^h, {:flow, 2, _, :up}}, 500
+      assert {:error, :timeout} = :gen_udp.recv(elem(a, 0), 0, 100)
+    end
+  end
 end
