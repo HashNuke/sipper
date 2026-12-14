@@ -106,6 +106,100 @@ defmodule Sipper.Protocol.ManagedByeTest do
     :ok = :gen_udp.send(c.s, @ip, c.src, Message.encode(msg))
   end
 
+  @spec second(peer()) :: reference()
+  defp second(%{f: f} = c) do
+    success(c, "b", "second")
+    assert_receive {^f, {:sipper_fallback, _, {:decline_needed, "b", exchange, _, _}}}, 500
+    exchange
+  end
+
+  @spec select_a(peer(), reference()) :: :ok
+  defp select_a(c, exchange) do
+    assert {:ok, :connected} = reply(c, c.r, exchange, "yes-a")
+    assert {"ACK", "yes-a"} = wire(c, 500)
+    assert_receive {:sipper_call, _, {:connected, "a"}}, 500
+    :ok
+  end
+
+  @spec end_a(peer()) :: :ok
+  defp end_a(c) do
+    assert :ok = Sipper.hangup(c.ua, c.call)
+    assert_receive {:sipper_call, _, {:ending, :local}}, 500
+    req = bye(c)
+    assert Message.to_tag(req) == "a"
+    respond(c, req, 200)
+    assert_receive {:sipper_call, _, {:ended, :local, _}}, 500
+    :ok
+  end
+
+  @spec decline_b(peer(), reference()) :: Message.t()
+  defp decline_b(c, exchange) do
+    assert {:ok, :declined} = reply(c, c.f, exchange, {:decline, "no-b"})
+    assert {"ACK", "no-b"} = wire(c, 500)
+    req = bye(c)
+    assert Message.to_tag(req) == "b"
+    req
+  end
+
+  test "a losing primary cannot write accepting bytes after selection", %{peer: c} do
+    x = offer(c)
+    y = second(c)
+    select_a(c, x)
+    result = reply(c, c.r, y, "yes-b")
+    assert {{:error, %{kind: :expired_exchange}}, :timeout} = {result, wire(c, 100)}
+    respond(c, decline_b(c, y), 200)
+    refute_receive {:sipper_call, _, _}, 100
+  end
+
+  test "selection immediately sends each losing reserve on its own dialog", %{peer: c} do
+    x = offer(c)
+    y = second(c)
+    assert {:ok, :reserved} = reply(c, c.f, y, {:decline, "no-b"})
+    select_a(c, x)
+    assert {"ACK", "no-b"} = wire(c, 300)
+    req = bye(c)
+    assert Message.to_tag(req) == "b"
+    respond(c, req, 200)
+    success(c, "b", "second")
+    assert {"ACK", "no-b"} = wire(c, 300)
+    assert :timeout = wire(c, 100)
+    end_a(c)
+  end
+
+  test "a private decline survives visible end and its BYE survives M", %{peer: c} do
+    select_a(c, offer(c))
+    y = second(c)
+    end_a(c)
+    req = decline_b(c, y)
+    watch = Process.monitor(c.call.flow)
+    endpoint = :sys.get_state(c.ua).endpoint
+    key = {Message.top_via_branch(c.inv), "INVITE"}
+    send(endpoint, {:timer, key, :m})
+    refute Map.has_key?(:sys.get_state(endpoint).transactions, key)
+    refute_receive {:DOWN, ^watch, _, _, _}, 100
+    respond(c, req, 200)
+    assert_receive {:DOWN, ^watch, _, _, :normal}, 700
+    refute_receive {:sipper_call, _, _}, 100
+  end
+
+  test "a new delayed dialog after visible end only asks for a decline", %{peer: c} do
+    select_a(c, offer(c))
+    end_a(c)
+    y = second(c)
+    respond(c, decline_b(c, y), 200)
+    refute_receive {_, {:sipper_call, _, {:offer, "b", _, _, _, _}}}, 80
+    refute_receive {:sipper_call, _, _}, 100
+  end
+
+  test "delayed success crossing cancellation preserves cause through the BYE", %{peer: c} do
+    assert :ok = Sipper.hangup(c.ua, c.call)
+    assert_receive {:sipper_call, _, {:ending, :local}}, 400
+    y = second(c)
+    respond(c, decline_b(c, y), 200)
+    assert_receive {:sipper_call, _, {:ended, :local, {:bye, :confirmed, _}}}, 500
+    refute_receive {:sipper_call, _, _}, 80
+  end
+
   test "missing offer tracks BYE to its final", %{peer: c} do
     success(c, "a", "")
     assert {"ACK", ""} = wire(c, 300)

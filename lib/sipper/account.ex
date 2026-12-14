@@ -199,7 +199,7 @@ defmodule Sipper.Account do
   def update(account, call, leg, opts), do: CallFlow.command(account, call, {:update, leg, opts})
 
   @spec answer(GenServer.server(), Call.t(), reference(), term()) ::
-          {:ok, :connected} | {:error, Error.t()}
+          Sipper.CallFlow.answer_result()
   def answer(account, %Call{} = call, exchange, body),
     do: CallFlow.command(account, call, {:answer, exchange, body})
 

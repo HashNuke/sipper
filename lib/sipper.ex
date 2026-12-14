@@ -81,7 +81,7 @@ defmodule Sipper do
 
   @doc "Resolves a pending application offer by supplying the ACK answer."
   @spec answer(ua(), Call.t(), reference(), term()) ::
-          {:ok, :connected} | {:error, Error.t()}
+          Sipper.CallFlow.answer_result()
   def answer(ua, call, exchange, body), do: Account.answer(ua, call, exchange, body)
 
   @doc "Rejects a pending application offer where a negative final is allowed."
