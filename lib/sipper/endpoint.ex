@@ -2251,14 +2251,9 @@ defmodule Sipper.Endpoint do
   @spec retry_cutoff(integer(), integer()) :: integer()
   def retry_cutoff(setup, ring), do: if(ring < setup, do: ring, else: setup)
 
-  @spec bound_retry(map(), integer(), integer()) :: map()
-  defp bound_retry(%{managed_invite?: true, auth: %{ring_timeout: ms} = auth} = record, 180, now)
-       when is_integer(ms) do
-    limit = retry_cutoff(auth.deadline, now + ms)
-    %{record | auth: %{auth | deadline: limit, ring_timeout: nil}}
-  end
-
-  defp bound_retry(record, _, _), do: record
+  @spec retry_deadline(map()) :: integer() | nil
+  defp retry_deadline(%{retry_window: nil, deadline: deadline}), do: deadline
+  defp retry_deadline(%{retry_window: window}), do: :atomics.get(window, 1)
 
   @spec mark_provisional(map(), Sipper.Transaction.t(), Sipper.Message.t()) :: map()
   defp mark_provisional(record, tx, response) do
@@ -2267,7 +2262,6 @@ defmodule Sipper.Endpoint do
 
       %{record | tx: tx, provisional: true}
       |> Map.put(:provisional_at, now)
-      |> bound_retry(response.status, now)
     else
       %{record | tx: tx}
     end
@@ -2513,7 +2507,7 @@ defmodule Sipper.Endpoint do
           holder: opts[:credential_holder],
           profile: opts[:auth_profile] || :raw,
           deadline: opts[:options_deadline] || opts[:commit_before],
-          ring_timeout: opts[:ring_timeout],
+          retry_window: opts[:retry_window],
           attempts: attempts,
           counts: counts,
           signed: %{},
@@ -2532,17 +2526,12 @@ defmodule Sipper.Endpoint do
          true <- Enum.any?(effects, &match?({:deliver, ^response}, &1)),
          true <- Message.final_response?(response),
          scope when not is_nil(scope) <- Sipper.Auth.scope(response.status),
-         :ok <- check_write(auth.deadline),
+         :ok <- check_write(retry_deadline(auth)),
          {:ok, request, counts, challenge} <- sign_retry(state, record, response, auth),
-         :ok <- check_write(auth.deadline),
+         :ok <- check_write(retry_deadline(auth)),
          :ok <- check_signed_size(record, request),
-         true <- Sipper.Call.may_send?(record[:stop_ref], :retry) do
+         :committed <- commit_retry(state, record, effects, request) do
       challenge_key = {scope, challenge.realm}
-
-      Enum.each(effects, fn
-        {:deliver, _response} -> :ok
-        effect -> run_client_effect(state, record, effect)
-      end)
 
       tx =
         Transaction.client(request,
@@ -2581,7 +2570,6 @@ defmodule Sipper.Endpoint do
       new_record = sync_timers(new_record)
       old_record = sync_timers(record)
       notify_signed(new_record)
-      write_request(state, %{record | options_deadline: auth.deadline}, request, nil)
 
       state = %{
         state
@@ -2595,6 +2583,12 @@ defmodule Sipper.Endpoint do
 
       {:retried, state}
     else
+      :withdrawn ->
+        {:retried, apply_client_effects(state, key, record, [{:deliver, response}])}
+
+      :failed ->
+        {:retried, apply_client_effects(state, key, record, [{:transport_error, :retry_write}])}
+
       {:error, :auth_unavailable} ->
         finish_retry(state, key, record, effects, :auth_unavailable)
 
@@ -2615,6 +2609,42 @@ defmodule Sipper.Endpoint do
       _ ->
         :no_retry
     end
+  end
+
+  @doc false
+  @spec retry_result(:ok | {:error, term()}) :: :committed | :failed
+  def retry_result(:ok), do: :committed
+  def retry_result({:error, _}), do: :failed
+
+  # RFC 3261 §§17.1.1.2 and 22.2. Finish the old transaction ACK
+  # before starting a new branch. No new timers until its write succeeds.
+  @spec commit_retry(t(), map(), [Transaction.effect()], Message.t()) ::
+          :committed | :withdrawn | :failed
+  defp commit_retry(state, record, effects, request) do
+    with :ok <- acknowledge_challenge(state, record, effects),
+         true <- Sipper.Call.may_send?(record[:stop_ref], :retry),
+         deadline = retry_deadline(record.auth),
+         result = write_request(state, %{record | options_deadline: deadline}, request, nil),
+         false <- result == {:error, :options_deadline} do
+      retry_result(result)
+    else
+      {:error, _} -> :failed
+      _ -> :withdrawn
+    end
+  end
+
+  @spec acknowledge_challenge(t(), map(), [Transaction.effect()]) :: :ok | {:error, term()}
+  defp acknowledge_challenge(state, record, effects) do
+    Enum.reduce_while(effects, :ok, fn
+      {:deliver, _}, _ ->
+        {:cont, :ok}
+
+      effect, _ ->
+        case run_client_effect(state, record, effect) do
+          {:error, _} = failure -> {:halt, failure}
+          _ -> {:cont, :ok}
+        end
+    end)
   end
 
   @spec sign_retry(t(), map(), Message.t(), map()) :: Sipper.Auth.retry_result()
@@ -2638,7 +2668,7 @@ defmodule Sipper.Endpoint do
       response,
       auth,
       new_branch(state),
-      auth.deadline
+      retry_deadline(auth)
     )
   end
 

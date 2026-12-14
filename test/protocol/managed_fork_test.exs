@@ -50,6 +50,66 @@ defmodule Sipper.Protocol.ManagedForkTest do
     %{peer: {socket, port, source}, ua: ua, call: call, invite: invite}
   end
 
+  @tag :retry_commit
+  @tag authenticate: true
+  test "a failed initial retry write cannot arm Timer A", ctx do
+    endpoint = :sys.get_state(ctx.ua).endpoint
+    socket = :sys.get_state(endpoint).socket
+    {_, port, _} = ctx.peer
+
+    challenge =
+      Message.response(ctx.invite, 401, "Unauthorized", [
+        {"WWW-Authenticate", ~s(Digest realm="lab", nonce="abc", algorithm=SHA-256, qop="auth")}
+      ])
+      |> Message.put_first("To", Message.get(ctx.invite, "To") <> ";tag=auth")
+
+    :sys.suspend(endpoint)
+
+    try do
+      send(endpoint, {:udp, socket, @ip, port, IO.iodata_to_binary(Message.encode(challenge))})
+      :gen_udp.close(socket)
+    after
+      :sys.resume(endpoint)
+    end
+
+    refute Enum.any?(:sys.get_state(endpoint).transactions, fn {_, record} ->
+             Message.cseq(record.request) == {2, "INVITE"}
+           end)
+
+    assert_receive {:sipper_call, _, {:ended, {:failed, %{kind: :transport}}, _}}, 500
+  end
+
+  @tag :retry_commit
+  @tag authenticate: true, reliable: :supported, extra: [ring_timeout: 350]
+  test "only admitted ringing shortens the challenge retry window", ctx do
+    send_packet(ctx.peer, reliable(ctx, "a", "1"))
+    {prack, _} = expect_packet(ctx.peer, "PRACK", "a")
+    send_packet(ctx.peer, Message.response(prack, 200, "OK"))
+    send_packet(ctx.peer, %{reliable(ctx, "a", "3") | status: 180})
+    assert_quiet(ctx.peer)
+    Process.sleep(320)
+    refute :sys.get_state(ctx.call.flow).deadlines.ring_started?
+
+    for {n, status} <- [{"2", 183}, {"3", 180}] do
+      send_packet(ctx.peer, %{reliable(ctx, "a", n) | status: status})
+      {next, _} = expect_packet(ctx.peer, "PRACK", "a")
+      send_packet(ctx.peer, Message.response(next, 200, "OK"))
+    end
+
+    assert :sys.get_state(ctx.call.flow).deadlines.ring_started?
+
+    challenge =
+      Message.response(ctx.invite, 401, "Unauthorized", [
+        {"WWW-Authenticate", ~s(Digest realm="lab", nonce="abc", algorithm=SHA-256, qop="auth")}
+      ])
+      |> Message.put_first("To", Message.get(ctx.invite, "To") <> ";tag=auth")
+
+    send_packet(ctx.peer, challenge)
+    expect_packet(ctx.peer, "ACK", "auth")
+    {retry, _} = expect_packet(ctx.peer, "INVITE", nil)
+    assert Message.cseq(retry) == {2, "INVITE"}
+  end
+
   @tag :peer_policy
   @tag authenticate: true
   test "only the selected UDP peer may deliver a challenge", ctx do

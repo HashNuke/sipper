@@ -25,6 +25,14 @@ defmodule Sipper.Laws.AuthTest do
       """
     )
 
+    law(retry_write_error(reason),
+      ensures: Sipper.Endpoint.retry_result({:error, reason}) == :failed,
+      proof: ~LEAN"""
+      simp [«retry_write_error:ensures/1», Elixir.Sipper.Endpoint.«retry_result/1»]
+      all_goals split <;> simp_all
+      """
+    )
+
     law(retry_cutoff(setup, ring),
       ensures:
         Sipper.Endpoint.retry_cutoff(setup, ring) == if(ring < setup, do: ring, else: setup),

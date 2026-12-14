@@ -229,6 +229,9 @@ defmodule Sipper.CallFlow do
        when is_integer(timeout) do
     deadline = System.monotonic_time(:millisecond) + timeout
     timer = Process.send_after(self(), {:call_deadline, :setup}, deadline, abs: true)
+    window = :atomics.new(1, [])
+    :ok = :atomics.put(window, 1, deadline)
+    state = %{state | opts: Keyword.put(state.opts, :retry_window, window)}
 
     %{
       state
@@ -1056,7 +1059,7 @@ defmodule Sipper.CallFlow do
         secure_contact: state.opts[:secure_contact],
         tls_route: state.opts[:tls_route],
         managed_invite: true,
-        ring_timeout: state.deadlines.ring_timeout,
+        retry_window: state.opts[:retry_window],
         managed_dialog: true,
         headers: reliable_headers(state) ++ timer_headers(state)
       ] ++ extra
@@ -1959,6 +1962,12 @@ defmodule Sipper.CallFlow do
 
   defp maybe_start_ring(state, received) do
     deadline = received + state.deadlines.ring_timeout
+    # Only the flow knows which reliable 180 survived RSeq admission.
+    if window = state.opts[:retry_window] do
+      limit = Endpoint.retry_cutoff(:atomics.get(window, 1), deadline)
+      :ok = :atomics.put(window, 1, limit)
+    end
+
     timer = Process.send_after(self(), {:call_deadline, :ring}, deadline, abs: true)
 
     limit =
