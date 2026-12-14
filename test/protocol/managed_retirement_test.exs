@@ -10,14 +10,21 @@ defmodule Sipper.Protocol.ManagedRetirementTest do
     {:ok, socket} = :gen_udp.open(0, [:binary, active: false, ip: @ip])
     {:ok, port} = :inet.port(socket)
 
-    {:ok, ua} =
-      Sipper.start_link(
-        observer: self(),
-        account: [aor: "sip:600@127.0.0.1", next_hop: {@ip, port}]
-      )
+    {ua, call} =
+      if ctx[:retry] do
+        start_retry(port)
+      else
+        {:ok, ua} =
+          Sipper.start_link(
+            observer: self(),
+            account: [aor: "sip:600@127.0.0.1", next_hop: {@ip, port}]
+          )
 
-    {:ok, call} =
-      Sipper.call(ua, "sip:600@127.0.0.1", [offer: "local-offer"] ++ (ctx[:timers] || []))
+        {:ok, call} =
+          Sipper.call(ua, "sip:600@127.0.0.1", [offer: "local-offer"] ++ (ctx[:timers] || []))
+
+        {ua, call}
+      end
 
     {:ok, {@ip, source, raw}} = :gen_udp.recv(socket, 0, 1_000)
     invite = Message.parse!(raw, framing: :datagram)
@@ -351,9 +358,76 @@ defmodule Sipper.Protocol.ManagedRetirementTest do
     refute_receive {:sipper_account, _, {:cleanup_failed, _, _}}
   end
 
-  for status <- [200, 403, 481] do
+  @spec start_retry(:inet.port_number()) :: {pid(), Sipper.Call.t()}
+  defp start_retry(port) do
+    {:ok, first} = :gen_udp.open(0, [:binary, active: false, ip: @ip])
+    {:ok, initial} = :inet.port(first)
+
+    resolver = fn
+      _, :srv ->
+        {:ok,
+         for(
+           {p, i} <- Enum.with_index([initial, port]),
+           do: %{
+             type: :srv,
+             priority: i,
+             weight: 1,
+             port: p,
+             target: "edge#{i}.example.test",
+             ttl: 30
+           }
+         )}
+
+      _, :a ->
+        {:ok, [%{type: :a, address: @ip, ttl: 30}]}
+
+      _, _ ->
+        {:error, :nodata}
+    end
+
+    {:ok, ua} =
+      Sipper.Account.start_link(
+        [
+          observer: self(),
+          account: [aor: "sip:600@voice.example.test", routing: :rfc3263, transport: :udp]
+        ],
+        resolver
+      )
+
+    {:ok, call} = Sipper.call(ua, "sip:600@voice.example.test", offer: "local-offer")
+    {:ok, {@ip, src, raw}} = :gen_udp.recv(first, 0, 1000)
+    inv = Message.parse!(raw, framing: :datagram)
+    send_packet({first, initial, src}, Message.response(inv, 503, "Unavailable"))
+    assert {:ok, _} = :gen_udp.recv(first, 0, 500)
+    {ua, call}
+  end
+
+  @tag retry: true
+  test "retired backup with CANCEL accepted but no INVITE final stays incomplete", ctx do
+    mon = Process.monitor(ctx.call.flow)
+
+    send_packet(
+      ctx.peer,
+      Message.response(ctx.invite, 180, "Ringing")
+      |> Message.put_first("To", Message.get(ctx.invite, "To") <> ";tag=a")
+    )
+
+    assert :ok = Sipper.hangup(ctx.ua, ctx.call)
+    {cancel, _} = expect_packet(ctx.peer, "CANCEL", nil)
+    send_packet(ctx.peer, Message.response(cancel, 200, "OK"))
+    Process.sleep(30)
+    send(ctx.call.flow, {:timeout, :sys.get_state(ctx.call.flow).cancel_timer, :cancel_bound})
+    assert_receive {:sipper_call, _, {:ended, _, {:unconfirmed, %{stage: :cancel}}}}, 500
+    assert_receive {:DOWN, ^mon, :process, _, :normal}, 1000
+    ref = ctx.call.ref
+    assert {:error, %{kind: :drain_incomplete, incomplete: [^ref]}} = Sipper.close(ctx.ua, 1200)
+  end
+
+  for status <- [200, 403, 481], retry <- [false, true] do
+    @retry retry
+    @tag retry: retry
     @status status
-    test "first ACK recovered at M with BYE #{@status} determines drain without a new owner event",
+    test "retry #{@retry} first ACK recovered at M with BYE #{@status} determines drain without a new owner event",
          ctx do
       ep = :sys.get_state(ctx.ua).endpoint
       key = {Message.top_via_branch(ctx.invite), "INVITE"}

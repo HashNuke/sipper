@@ -1611,6 +1611,7 @@ defmodule Sipper.CallFlow do
 
     case old.discovery.candidates do
       [_, _ | _] ->
+        send(old.account, {:call_retried, old.call.ref, self()})
         old = put_in(old.discovery.previous_cleanup, prior)
         next = %{old | early: %{}}
         continue_invite(next, error, prior)
@@ -3657,10 +3658,6 @@ defmodule Sipper.CallFlow do
       if state.dialog,
         do: cleanup,
         else: attempt_cleanup(state.discovery.previous_cleanup, cleanup)
-
-    if state.discovery.previous_cleanup != nil and match?({:unconfirmed, _}, cleanup) do
-      report_private_failure(state, elem(cleanup, 1))
-    end
 
     state = emit(state, {:ended, cause, cleanup_result(state.ending.ack_result, cleanup)})
     state = %{state | phase: :ended, answers: Map.new(private)}

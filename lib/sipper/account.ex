@@ -1119,6 +1119,13 @@ defmodule Sipper.Account do
     end
   end
 
+  def handle_info({:call_retried, ref, flow}, state) do
+    case state.calls[ref] do
+      %{flow: ^flow} -> {:noreply, put_in(state.calls[ref].retried?, true)}
+      _ -> {:noreply, state}
+    end
+  end
+
   # Serialize eligibility with Retry-After updates from other operations.
   def handle_info({:call_routes, ref, flow, token, routes}, state) do
     case state.calls[ref] do
@@ -1343,6 +1350,11 @@ defmodule Sipper.Account do
   def retired_cleanly?(true, cleanup, private), do: cleanup_complete?(cleanup, private)
 
   @doc false
+  @spec retention_clean?(boolean(), boolean(), boolean()) :: boolean()
+  def retention_clean?(true, complete, _), do: complete
+  def retention_clean?(false, _, private_clean), do: private_clean
+
+  @doc false
   @spec retain_failure(boolean(), reference(), [reference()]) :: [reference()]
   def retain_failure(true, _, previous), do: previous
   def retain_failure(false, ref, previous), do: [ref | previous]
@@ -1374,7 +1386,8 @@ defmodule Sipper.Account do
         # Preserve private failures and any unresolved retry sequence
         # after visible retirement. Direct calls retain their prior scope.
         update_in(state.bind.retired_failures, fn previous ->
-          retain_failure(is_nil(record.private_failure), ref, previous) |> Enum.take(128)
+          clean = retention_clean?(record.retried?, complete, is_nil(record.private_failure))
+          retain_failure(clean, ref, previous) |> Enum.take(128)
         end)
       end
 
@@ -2635,6 +2648,7 @@ defmodule Sipper.Account do
             ending_delivered?: false,
             ended_delivered?: false,
             private_failure: nil,
+            retried?: false,
             ack_recovered?: false,
             cleanup: nil
           }

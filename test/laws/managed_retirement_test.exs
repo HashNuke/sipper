@@ -7,6 +7,13 @@ defmodule Sipper.Laws.ManagedRetirementTest do
   # Remaining time is signed milliseconds. The account tracks local call
   # references until each worker retires after all its wire obligations.
   laws "account drain follows monitored retirement" do
+    law(retry_retirement(complete, private_clean),
+      ensures: Account.retention_clean?(true, complete, private_clean) == complete,
+      proof: ~LEAN"""
+      simp [«retry_retirement:ensures/2», Elixir.Sipper.Account.«retention_clean?/3»]
+      """
+    )
+
     law(retain_private_failure(ref, previous),
       ensures: Account.retain_failure(false, ref, previous) == [ref | previous],
       proof: ~LEAN"""
