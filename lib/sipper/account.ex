@@ -1329,10 +1329,10 @@ defmodule Sipper.Account do
       if state.closing do
         update_in(state.closing.failed, &retain_failure(complete, ref, &1))
       else
-        # Keep a bounded record of unresolved private obligations after
-        # their workers exit. Each failure also reaches the observer.
+        # Keep a bounded record of unresolved obligations after retirement.
+        # Apply the same cleanup decision before and during close.
         update_in(state.bind.retired_failures, fn previous ->
-          retain_failure(is_nil(record.private_failure), ref, previous) |> Enum.take(128)
+          retain_failure(complete, ref, previous) |> Enum.take(128)
         end)
       end
 

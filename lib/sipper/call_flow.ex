@@ -1320,7 +1320,31 @@ defmodule Sipper.CallFlow do
       {state, {:stopped, cause}}
     else
       state = emit_ending(state, cause)
-      await_write(state, gate, cause, System.monotonic_time(:millisecond) + 500)
+      deadline = System.monotonic_time(:millisecond) + 500
+      guard_write(state.endpoint, gate, deadline)
+      await_write(state, gate, cause, deadline)
+    end
+  end
+
+  # The writer publishes the socket before claiming the gate. A private
+  # PRACK may block on a different endpoint, so fence the claimed stream
+  # independently of this process and only for this write generation.
+  @spec guard_write(pid(), reference(), integer()) :: :ok
+  defp guard_write(endpoint, gate, deadline) do
+    receive do
+      {:writing_invite, ^gate, socket, tcp} ->
+        spawn(fn ->
+          receive do
+          after
+            max(0, deadline - System.monotonic_time(:millisecond)) ->
+              if :atomics.compare_exchange(gate, 1, 1, 4) == :ok,
+                do: Endpoint.retire_stream(endpoint, socket, tcp)
+          end
+        end)
+
+        :ok
+    after
+      0 -> :ok
     end
   end
 

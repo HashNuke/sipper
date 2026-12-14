@@ -668,6 +668,9 @@ defmodule Sipper.Endpoint do
   def handle_cast({:queue_invite, gate, target, opts, flow}, state) do
     opts = Keyword.put(opts, :write_gate, gate)
     {:reply, result, next} = submit_request(state, "INVITE", target, opts, flow)
+    # A concurrent withdrawal guard may only retire a still-claimed
+    # write. Mark completion before publishing the result to the flow.
+    :atomics.compare_exchange(gate, 1, 1, 3)
     send(flow, {:invite_submission, gate, result})
     {:noreply, next}
   end
