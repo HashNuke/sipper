@@ -76,6 +76,27 @@ defmodule Sipper.Endpoint do
     ref
   end
 
+  @doc false
+  @spec queue_invite(GenServer.server(), binary(), keyword()) :: reference()
+  def queue_invite(endpoint, target, opts) do
+    gate = :atomics.new(1, [])
+    GenServer.cast(endpoint, {:queue_invite, gate, target, opts, self()})
+    gate
+  end
+
+  # Only one side can move the handoff out of pending. After the write
+  # claims it, the flow must wait for the real transaction disposition.
+  @doc false
+  @spec withdraw_invite(reference()) :: boolean()
+  def withdraw_invite(gate), do: :atomics.compare_exchange(gate, 1, 0, 2) == :ok
+
+  @spec claim_write(reference() | nil, pid()) :: boolean()
+  defp claim_write(nil, _), do: true
+
+  defp claim_write(gate, flow) do
+    Process.alive?(flow) and :atomics.compare_exchange(gate, 1, 0, 1) == :ok
+  end
+
   @spec request(GenServer.server(), binary(), binary(), keyword()) ::
           {:ok, reference()} | {:error, term()}
   def request(endpoint, method, target, opts) do
@@ -570,10 +591,18 @@ defmodule Sipper.Endpoint do
   @impl true
   @spec handle_cast(
           {:prepare_invite, reference(), binary(), keyword(), pid()}
+          | {:queue_invite, reference(), binary(), keyword(), pid()}
           | {:abort, reference()}
           | {:submit_options, reference(), binary(), keyword(), pid()},
           t()
         ) :: {:noreply, t()}
+  def handle_cast({:queue_invite, gate, target, opts, flow}, state) do
+    opts = Keyword.put(opts, :write_gate, gate)
+    {:reply, result, next} = submit_request(state, "INVITE", target, opts, flow)
+    send(flow, {:invite_submission, gate, result})
+    {:noreply, next}
+  end
+
   def handle_cast({:prepare_invite, ref, target, opts, flow}, state) do
     with :ok <- check_write(opts[:commit_before]),
          {:ok, destination} <- destination(state, target, opts) do
@@ -879,8 +908,26 @@ defmodule Sipper.Endpoint do
         send(endpoint, {:tls_dialed, ref, result})
       end)
 
+    spawn(fn -> guard_dial(worker, account, endpoint) end)
     dial = %{worker: worker, monitor: monitor, account: account, key: key}
     {:reply, {:ok, ref}, %{state | tls_dials: Map.put(state.tls_dials, ref, dial)}}
+  end
+
+  # The endpoint can itself be stalled or killed during shutdown.
+  @spec guard_dial(pid(), pid(), pid()) :: :ok
+  defp guard_dial(worker, requester, endpoint) do
+    worker_ref = Process.monitor(worker)
+    Process.monitor(requester)
+    Process.monitor(endpoint)
+
+    receive do
+      {:DOWN, ^worker_ref, :process, _, _} ->
+        :ok
+
+      {:DOWN, _, :process, _, _} ->
+        Process.exit(worker, :kill)
+        :ok
+    end
   end
 
   @spec cancel_tls_dial(t(), reference()) :: t()
@@ -1416,7 +1463,8 @@ defmodule Sipper.Endpoint do
   defp initial_write(state, record, message, socket, opts) do
     if commit_allowed?(System.monotonic_time(:millisecond), opts[:commit_before]) and
          Sipper.Call.may_send?(opts[:accept_ref], :accept) and
-         current_acceptance?(state, opts[:accepting_invite]) do
+         current_acceptance?(state, opts[:accepting_invite]) and
+         claim_write(opts[:write_gate], record.pid) do
       case write_request(state, record, message, socket) do
         {:error, _} when message.method == "PRACK" and record.notify_request? ->
           {:error, :prack_write}

@@ -969,12 +969,23 @@ defmodule Sipper.CallFlow do
     invite_result(state, submit_invite(state, request_opts), deadline)
   end
 
+  @typep submission ::
+           {:ok, reference()}
+           | {:error, term()}
+           | {:stopped, CallCancellation.cause()}
+           | {:sent, reference(), CallCancellation.cause()}
+
   @spec invite_result(
           t(),
-          {:ok, reference()} | {:error, term()} | {:stopped, CallCancellation.cause()},
+          submission(),
           integer() | nil
         ) ::
           {:ok, t()} | {:error, Error.t()} | {:stopped, CallCancellation.cause()}
+  defp invite_result(state, {:sent, ref, cause}, deadline) do
+    {:ok, active} = invite_result(state, {:ok, ref}, deadline)
+    {:ok, begin_cancel(active, cause)}
+  end
+
   defp invite_result(state, result, deadline) do
     now = System.monotonic_time(:millisecond)
 
@@ -1012,7 +1023,7 @@ defmodule Sipper.CallFlow do
   end
 
   @spec submit_invite(t(), keyword()) ::
-          {:ok, reference()} | {:error, term()} | {:stopped, CallCancellation.cause()}
+          submission()
   defp submit_invite(%{tls_reference: nil} = state, opts),
     do: Endpoint.request(state.endpoint, "INVITE", state.uri, opts)
 
@@ -1022,11 +1033,62 @@ defmodule Sipper.CallFlow do
     case await_connection(state, ref) do
       :ready ->
         ready = Keyword.merge(opts, tls_ready: true, accept_ref: state.stop_ref)
-        Endpoint.request(state.endpoint, "INVITE", state.uri, ready)
+        gate = Endpoint.queue_invite(state.endpoint, state.uri, ready)
+        await_submission(state, gate)
 
       result ->
         Endpoint.abort_async(state.endpoint, ref)
         result
+    end
+  end
+
+  @spec await_submission(t(), reference()) ::
+          submission()
+  defp await_submission(state, gate) do
+    stop = state.stop_ref
+    endpoint = state.monitors.endpoint
+    account = state.monitors.account
+
+    receive do
+      {:invite_submission, ^gate, result} ->
+        result
+
+      {:stop_call, ^stop, cause} ->
+        withdraw(state, gate, cause)
+
+      :account_close ->
+        withdraw(state, gate, :closing)
+
+      :owner_down ->
+        withdraw(state, gate, :owner_down)
+
+      {:call_deadline, :setup} ->
+        withdraw(state, gate, :setup_timeout)
+
+      {:DOWN, monitor, :process, _, _} when monitor in [endpoint, account] ->
+        Endpoint.withdraw_invite(gate)
+        {:stopped, {:failed, Error.new(:ua_down, :invite)}}
+    end
+  end
+
+  @spec withdraw(t(), reference(), CallCancellation.cause()) ::
+          submission()
+  defp withdraw(state, gate, cause) do
+    if Endpoint.withdraw_invite(gate) do
+      {:stopped, cause}
+    else
+      endpoint = state.monitors.endpoint
+
+      receive do
+        {:invite_submission, ^gate, {:ok, ref}} ->
+          {:sent, ref, cause}
+
+        {:invite_submission, ^gate, {:error, _}} ->
+          {:stopped, cause}
+
+        {:DOWN, ^endpoint, :process, _, _} ->
+          {:stopped, {:failed, Error.new(:ua_down, :invite)}}
+      end
     end
   end
 

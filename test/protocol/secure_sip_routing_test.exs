@@ -283,6 +283,86 @@ defmodule Sipper.Protocol.SecureSipRoutingTest do
     end
   end
 
+  for outcome <- [:local, :setup_timeout] do
+    @tag outcome: outcome
+    test "queued INVITE observes #{outcome} after TLS readiness", ctx do
+      {:ok, ua} = Sipper.start_link(account: ctx.account, advertised: @advertised)
+      endpoint = :sys.get_state(ua).endpoint
+      true = :erlang.suspend_process(ctx.peer.pid)
+      timeout = if ctx.outcome == :local, do: 20_000, else: 700
+
+      {:ok, call} =
+        Sipper.call(ua, "sips:601@voice.example.test", offer: "local", setup_timeout: timeout)
+
+      await_dial(endpoint)
+      true = :erlang.suspend_process(call.flow)
+      true = :erlang.resume_process(ctx.peer.pid)
+
+      try do
+        wait_for(fn -> map_size(:sys.get_state(endpoint).conns) == 1 end)
+        true = :erlang.suspend_process(endpoint)
+      after
+        :erlang.resume_process(call.flow)
+      end
+
+      try do
+        wait_for(fn ->
+          match?({:message_queue_len, n} when n > 0, Process.info(endpoint, :message_queue_len))
+        end)
+
+        if ctx.outcome == :local, do: assert(:ok == Sipper.hangup(call))
+        outcome = ctx.outcome
+        assert_receive {:sipper_call, ^call, {:ended, ^outcome, :no_request}}, 1000
+      after
+        :erlang.resume_process(endpoint)
+      end
+
+      refute_receive {:wire, _}, 200
+      assert :ok = Sipper.close(ua)
+    end
+  end
+
+  for lost <- [:flow, :endpoint] do
+    @tag lost: lost
+    test "TLS worker stops when its #{lost} exits", ctx do
+      {:ok, ua} = Sipper.start_link(account: ctx.account, advertised: @advertised)
+      Process.unlink(ua)
+      endpoint = :sys.get_state(ua).endpoint
+      true = :erlang.suspend_process(ctx.peer.pid)
+
+      try do
+        {:ok, call} = Sipper.call(ua, "sips:601@voice.example.test", offer: "local")
+        worker = await_dial(endpoint)
+        monitor = Process.monitor(worker)
+        Process.exit(if(ctx.lost == :flow, do: call.flow, else: endpoint), :kill)
+        assert_receive {:DOWN, ^monitor, :process, ^worker, _}, 400
+      after
+        :erlang.resume_process(ctx.peer.pid)
+        if Process.alive?(ua), do: Process.exit(ua, :kill)
+      end
+    end
+  end
+
+  @spec await_dial(pid()) :: pid()
+  defp await_dial(endpoint) do
+    wait_for(fn -> map_size(:sys.get_state(endpoint).tls_dials) == 1 end)
+    [dial] = Map.values(:sys.get_state(endpoint).tls_dials)
+    dial.worker
+  end
+
+  @spec wait_for((-> boolean()), non_neg_integer()) :: :ok
+  defp wait_for(check, attempts \\ 100)
+  defp wait_for(_, 0), do: flunk("timed out waiting for TLS handoff")
+
+  defp wait_for(check, attempts) do
+    if check.() do
+      :ok
+    else
+      Process.sleep(5)
+      wait_for(check, attempts - 1)
+    end
+  end
+
   test "hangup during the initial dial stops setup before INVITE", ctx do
     {:ok, ua} = Sipper.start_link(account: ctx.account, advertised: @advertised)
     true = :erlang.suspend_process(ctx.peer.pid)
