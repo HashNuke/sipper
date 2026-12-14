@@ -3,6 +3,13 @@ defmodule Sipper.Laws.SessionTimerTest do
   use Lynx.Case
 
   laws "RFC 4028 session interval" do
+    law(retired_attempt(live),
+      ensures: Sipper.SessionTimer.accept_result?(false, live) == false,
+      proof: ~LEAN"""
+      simp [«retired_attempt:ensures/1», Elixir.Sipper.SessionTimer.«accept_result?/2»]
+      """
+    )
+
     law(ack_exception(enabled),
       ensures: Sipper.SessionTimer.advertise?(enabled, true) == false,
       proof: ~LEAN"""

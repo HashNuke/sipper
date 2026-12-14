@@ -80,6 +80,7 @@ defmodule Sipper.CallFlow do
   @typep early_leg :: %{
            required(:exchange) => reference(),
            optional(:cleanup) => cleanup(),
+           optional(:timer_cause) => bye_cause(),
            optional(:refused_timer) => true,
            optional(:session) => session(),
            optional(:peer_grant) => reference(),
@@ -1117,7 +1118,8 @@ defmodule Sipper.CallFlow do
     state =
       if state.session_timer != :disabled do
         entry = state.early[leg] || %{exchange: make_ref()}
-        put_in(state.early[leg], Map.put_new(entry, :final_received, received))
+        state = put_in(state.early[leg], Map.put_new(entry, :final_received, received))
+        check_early_deadline(state, leg, received)
       else
         state
       end
@@ -1185,7 +1187,7 @@ defmodule Sipper.CallFlow do
     {:noreply,
      finish(
        close_window(state),
-       {:failed, blocked_error(state) || selection_error(state)},
+       selection_cause(state),
        no_winner_cleanup(state),
        ref
      )}
@@ -1884,7 +1886,14 @@ defmodule Sipper.CallFlow do
   end
 
   defp timer_request(%{phase: :calling} = state, request, %{kind: :update} = pending) do
-    pending = Map.put_new(pending, :write_deadline, invite_write_deadline(state))
+    bounds = [
+      pending[:write_deadline],
+      invite_write_deadline(state),
+      state.early[pending.leg][:session][:expires_at]
+    ]
+
+    deadline = bounds |> Enum.reject(&is_nil/1) |> Enum.min(fn -> nil end)
+    pending = Map.put(pending, :write_deadline, deadline)
     {request, Map.put(pending, :timer_request, request)}
   end
 
@@ -2234,6 +2243,17 @@ defmodule Sipper.CallFlow do
   end
 
   @spec handle_transaction(reference(), map(), term(), t()) :: {:noreply, t()}
+  defp handle_transaction(
+         ref,
+         %{early_refresh: _, leg: leg, early_generation: gen} = pending,
+         result,
+         %{phase: :confirmed, dialog: %{remote_tag: leg}} = state
+       )
+       when gen == {state.invite_ref, state.invite_cseq} do
+    active = not match?({:response, %{status: 422}}, result)
+    {:noreply, refresh_event(state, ref, pending, result, active)}
+  end
+
   defp handle_transaction(ref, %{early_refresh: token, leg: leg} = pending, result, state) do
     if state.phase == :calling and state.early[leg][:session][:generation] == token do
       {:noreply, early_result(state, ref, pending, result)}
@@ -2431,7 +2451,10 @@ defmodule Sipper.CallFlow do
        )
        when state.dialog == nil or state.dialog.remote_tag != leg or
               gen != {state.invite_ref, state.invite_cseq} do
-    if gen == {state.invite_ref, state.invite_cseq} and state.early[leg] != nil do
+    current = gen == {state.invite_ref, state.invite_cseq}
+    live = state.early[leg] != nil and state.early[leg][:lost] != true
+
+    if Sipper.SessionTimer.accept_result?(current, live) do
       {:noreply, early_result(state, ref, pending, result)}
     else
       {:noreply, drop_pending(state, ref)}
@@ -2503,7 +2526,7 @@ defmodule Sipper.CallFlow do
     current = OfferAnswer.current_invite?({state.invite_ref, state.invite_cseq}, generation)
 
     if OfferAnswer.private_prack?(state.phase, current) or
-         get_in(state.early, [leg, :premature]) == true do
+         get_in(state.early, [leg, :premature]) == true or state.early[leg][:timer_cause] != nil do
       {:noreply, state |> report_private_failure(error) |> arm_retirement()}
     else
       {:noreply, prack_failed(state, leg, error)}
@@ -3900,11 +3923,14 @@ defmodule Sipper.CallFlow do
           :off
       end
 
-    state = early_grant(state, pending.leg, grant, pending[:received])
+    state = early_grant(drop_pending(state, ref), pending.leg, grant, pending[:received])
 
     cond do
       grant == :invalid ->
         fail_early(state, ref, pending, Error.new(:interval_refused, :session))
+
+      state.early[pending.leg][:lost] == true ->
+        retire_early_update(state, ref, pending)
 
       pending.body == :none ->
         complete_early(state, ref, pending)
@@ -4027,7 +4053,8 @@ defmodule Sipper.CallFlow do
     state = resolve_update(state, pending.leg, :rejected)
 
     state =
-      if Sipper.Update.disqualify?(error.kind, error.status) do
+      if Sipper.Update.disqualify?(error.kind, error.status) and
+           state.early[pending.leg][:lost] != true do
         :ok = Endpoint.forget_dialog(state.endpoint, pending.update_dialog)
         put_in(state.early[pending.leg][:lost], true)
       else
@@ -4401,9 +4428,10 @@ defmodule Sipper.CallFlow do
         state
 
       :replace ->
-        if Sipper.SessionTimer.timely?(pending.received, state.session.expires_at),
-          do: replace_refresh(state, ref, pending, response),
-          else: refresh_failed(drop_pending(state, ref))
+        if is_nil(state.session) or
+             Sipper.SessionTimer.timely?(pending.received, state.session.expires_at),
+           do: replace_refresh(state, ref, pending, response),
+           else: refresh_failed(drop_pending(state, ref))
 
       :retry ->
         handle_change_response(ref, pending, response, state)
@@ -4767,7 +4795,7 @@ defmodule Sipper.CallFlow do
         put_in(state.early[leg], Map.delete(entry, :session))
 
       grant == :invalid ->
-        retire_timer_leg(state, leg)
+        mark_timer_lost(state, leg, {:failed, Error.new(:interval_refused, :session)})
 
       true ->
         {interval, role} = grant
@@ -4795,8 +4823,55 @@ defmodule Sipper.CallFlow do
     put_in(state.early[leg][:session][:timers][event], timer)
   end
 
+  @spec check_early_deadline(t(), binary(), integer()) :: t()
+  defp check_early_deadline(state, leg, received) do
+    case state.early[leg][:session] do
+      %{expires_at: deadline} when received >= deadline ->
+        mark_timer_lost(state, leg, timer_cause(state.early[leg]))
+
+      _ ->
+        state
+    end
+  end
+
+  @spec timer_cause(early_leg()) :: bye_cause()
+  defp timer_cause(%{session: %{role: :remote}}), do: :session_expired
+  defp timer_cause(_), do: {:failed, Error.new(:refresh_failed, :session)}
+
+  @spec mark_timer_lost(t(), binary(), bye_cause()) :: t()
+  defp mark_timer_lost(state, leg, cause) do
+    entry = state.early[leg]
+    cancel_session(entry[:session])
+
+    entry =
+      entry |> Map.delete(:session) |> Map.put(:lost, true) |> Map.put_new(:timer_cause, cause)
+
+    state = put_in(state.early[leg], entry)
+
+    Enum.reduce(state.pending, state, fn
+      {ref, %{kind: :update, leg: ^leg, early_generation: gen} = pending}, acc
+      when gen == {state.invite_ref, state.invite_cseq} ->
+        retire_early_update(acc, ref, pending)
+
+      _, acc ->
+        acc
+    end)
+  end
+
+  @spec retire_early_update(t(), reference(), map()) :: t()
+  defp retire_early_update(state, ref, %{early_refresh: _}), do: drop_pending(state, ref)
+
+  defp retire_early_update(state, ref, pending) do
+    error = Error.new(:refresh_failed, :session)
+    emit(drop_pending(state, ref), {:change, pending.leg, pending.exchange, {:failed, error}})
+  end
+
   @spec retire_timer_leg(t(), binary()) :: t()
-  defp retire_timer_leg(state, leg) do
+  defp retire_timer_leg(state, leg),
+    do: retire_timer_leg(state, leg, timer_cause(state.early[leg]))
+
+  @spec retire_timer_leg(t(), binary(), bye_cause()) :: t()
+  defp retire_timer_leg(state, leg, cause) do
     entry = state.early[leg]
     cancel_session(entry[:session])
 
@@ -4805,7 +4880,7 @@ defmodule Sipper.CallFlow do
       :ok = Endpoint.forget_dialog(state.endpoint, dialog)
     end
 
-    put_in(state.early[leg], entry |> Map.delete(:session) |> Map.put(:lost, true))
+    mark_timer_lost(state, leg, cause)
   end
 
   @spec early_tick(t(), binary(), Sipper.SessionTimer.tick()) :: t()
@@ -5149,6 +5224,18 @@ defmodule Sipper.CallFlow do
 
   @spec emit_transfer(t(), term()) :: t()
   defp emit_transfer(state, event), do: emit(state, {:transfer, event})
+
+  @spec selection_cause(t()) :: bye_cause()
+  defp selection_cause(state) do
+    case blocked_error(state) do
+      nil ->
+        Enum.find_value(state.early, fn {_, entry} -> entry[:timer_cause] end) ||
+          {:failed, selection_error(state)}
+
+      error ->
+        {:failed, error}
+    end
+  end
 
   @spec selection_error(t()) :: Error.t()
   defp selection_error(state) do

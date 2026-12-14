@@ -2412,6 +2412,19 @@ defmodule Sipper.Endpoint do
     )
   end
 
+  defp current_confirmed?(state, %Dialog{} = dialog, generation, flow) do
+    id = {dialog.call_id, dialog.local_tag, dialog.remote_tag}
+
+    case state.managed_dialogs[id] do
+      %{flow: ^flow, generation: ^generation, lost: false, retry_window: window} ->
+        is_nil(window) or
+          write_open?(System.monotonic_time(:millisecond), :atomics.get(window, 1))
+
+      _ ->
+        false
+    end
+  end
+
   defp current_confirmed?(_, _, _, _), do: true
 
   @spec current_early?(t(), nil | {reference(), pos_integer()}, keyword()) :: boolean()
@@ -2915,7 +2928,12 @@ defmodule Sipper.Endpoint do
   defp handle_matching_response(state, key, record, branch, method, response) do
     if Transaction.matches_client?(record.tx, response) and correlated?(record, response) do
       {tx, effects} = Transaction.receive_response_at(record.tx, branch, method, response)
-      state = track_timer(state, record, response, effects)
+
+      state =
+        if same_generation?(state, record),
+          do: track_timer(state, record, response, effects),
+          else: state
+
       state = track_early_dialog(state, record, response, effects)
       finish_response(state, key, mark_provisional(record, tx, response), response, effects)
     else
@@ -2935,7 +2953,7 @@ defmodule Sipper.Endpoint do
     id = {Message.call_id(request), Message.from_tag(request), Message.to_tag(request)}
 
     case state.managed_dialogs[id] do
-      %{flow: ^flow, timer: timer} ->
+      %{flow: ^flow, timer: timer, lost: false} ->
         next = Sipper.SessionTimer.outgoing(timer, request, response)
 
         if request.method == "INVITE" and response.status < 300 do
@@ -3903,16 +3921,23 @@ defmodule Sipper.Endpoint do
     id = {Message.call_id(request), Message.from_tag(request), Message.to_tag(request)}
 
     if state.managed_dialogs[id][:flow] == flow and same_generation?(state, record) and
-         Enum.any?(effects, &update_lost?(request, &1)),
+         Enum.any?(effects, &update_lost?(record, &1)),
        do: put_in(state.managed_dialogs[id].lost, true),
        else: state
   end
 
   defp retire_update(state, _, _), do: state
 
-  @spec update_lost?(Message.t(), Transaction.effect()) :: boolean()
-  defp update_lost?(request, {:deliver, %{status: status} = response} = effect) do
-    Sipper.Update.lost?(effect) or
+  @spec update_lost?(map(), Transaction.effect()) :: boolean()
+  defp update_lost?(
+         %{request: request} = record,
+         {:deliver, %{status: status} = response} = effect
+       ) do
+    invalid =
+      record.early_generation != nil and status in 200..299 and
+        Sipper.SessionTimer.grant(record.session_timer, request, response) == :invalid
+
+    invalid or Sipper.Update.lost?(effect) or
       Sipper.Update.uncertain?(
         request.body != "",
         Sipper.OfferAnswer.description(response) != nil,

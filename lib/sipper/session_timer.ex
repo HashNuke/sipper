@@ -283,6 +283,10 @@ defmodule Sipper.SessionTimer do
   def method(reason, true) when reason in [:unavailable, 405, 501], do: :reinvite
   def method(_, true), do: :fail
 
+  @spec accept_result?(boolean(), boolean()) :: boolean()
+  def accept_result?(false, _), do: false
+  def accept_result?(true, live), do: live
+
   @spec timely?(integer(), integer()) :: boolean()
   def timely?(receipt, deadline), do: receipt < deadline
 
