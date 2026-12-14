@@ -2739,7 +2739,7 @@ defmodule Sipper.Endpoint do
          :ok <- check_write(retry_deadline(auth)),
          {:ok, request, counts, challenge} <- sign_retry(state, record, response, auth),
          :ok <- check_write(retry_deadline(auth)),
-         :ok <- check_signed_size(record, request),
+         :ok <- check_signed_size(record, request, counts),
          :committed <- commit_retry(state, record, effects, request) do
       challenge_key = {scope, challenge.realm}
 
@@ -2922,13 +2922,27 @@ defmodule Sipper.Endpoint do
     :ok
   end
 
-  @spec check_signed_size(map(), Message.t()) :: :ok | {:error, :limit}
-  defp check_signed_size(%{options_deadline: nil}, _request), do: :ok
+  # RFC 3261 §18.1.1. The signed wire image can exceed the initial size.
+  @doc false
+  @spec signed_fits?(boolean(), integer() | nil, :udp | :tcp | :tls, non_neg_integer()) ::
+          boolean()
+  def signed_fits?(false, nil, _, _), do: true
+  def signed_fits?(_, _, transport, bytes), do: fits_transport?(transport, bytes)
 
-  defp check_signed_size(record, request) do
-    if fits_transport?(record.transport, IO.iodata_length(Message.encode(request))),
-      do: :ok,
-      else: {:error, :limit}
+  @spec check_signed_size(map(), Message.t(), Sipper.Auth.counts()) :: :ok | {:error, :limit}
+  defp check_signed_size(record, request, counts) do
+    bytes = IO.iodata_length(Message.encode(request))
+
+    if signed_fits?(record.managed_invite?, record.options_deadline, record.transport, bytes) do
+      :ok
+    else
+      if record.managed_invite? do
+        auth = %{record.auth | attempts: record.auth.attempts + 1, counts: counts}
+        notify_signed(%{record | auth: auth})
+      end
+
+      {:error, :limit}
+    end
   end
 
   @spec active_request?(t(), map()) :: boolean()

@@ -595,6 +595,125 @@ defmodule Sipper.Protocol.ManagedAccountTest do
              Sipper.options(ua, "sip:600@other.example.test")
   end
 
+  for scenario <- [:initial, :signed, :udp_only] do
+    @tag :invite_size
+    @tag scenario: scenario
+    test "an oversized #{scenario} INVITE never goes over UDP", ctx do
+      variable = "SIPPER_TEST_SIZE_#{System.unique_integer([:positive])}"
+      System.put_env(variable, "fixture")
+      on_exit(fn -> System.delete_env(variable) end)
+
+      credential =
+        Sipper.Credential.new!(
+          scope: :origin,
+          realm: "lab",
+          username: "600",
+          service: "sip:voice.example.test",
+          source: {:env, variable}
+        )
+
+      challenge = fn req ->
+        Message.response(req, 401, "Challenge", [
+          {"WWW-Authenticate",
+           ~s(Digest realm="lab", nonce="same", algorithm=SHA-256, qop="auth")}
+        ])
+      end
+
+      owner = self()
+
+      udp =
+        Peer.start(fn
+          %{method: "INVITE"} = inv ->
+            send(owner, {:udp, inv})
+
+            if Message.get(inv, "Authorization"),
+              do: Message.response(inv, 486, "Busy"),
+              else: challenge.(inv)
+
+          %{method: "ACK"} = ack ->
+            send(owner, {:ack, ack})
+            nil
+        end)
+
+      {:ok, listener} = :gen_tcp.listen(0, [:binary, active: false, ip: udp.ip])
+      {:ok, port} = :inet.port(listener)
+
+      srv = fn n ->
+        {:ok, [%{type: :srv, priority: 0, weight: 0, port: n, target: "edge.test", ttl: 30}]}
+      end
+
+      resolver = fn
+        "_sip._udp.voice.example.test", :srv -> srv.(udp.port)
+        "_sip._tcp.voice.example.test", :srv when ctx.scenario != :udp_only -> srv.(port)
+        _, :a -> {:ok, [%{type: :a, address: udp.ip, ttl: 30}]}
+        _, _ -> {:error, :nodata}
+      end
+
+      {:ok, ua} = start_discovery(resolver, credentials: [credential])
+      body = String.duplicate("x", if(ctx.scenario == :initial, do: 1400, else: 750))
+      {:ok, call} = Sipper.call(ua, "sip:600@voice.example.test", offer: body)
+
+      original =
+        if ctx.scenario != :initial do
+          assert_receive {:udp, first}, 500
+          assert_receive {:ack, ack}, 500
+          assert Message.top_via_branch(ack) == Message.top_via_branch(first)
+          first
+        end
+
+      refute_receive {:udp, _}, 100
+
+      if ctx.scenario == :udp_only do
+        assert_receive {:sipper_call, ^call,
+                        {:ended, {:failed, %Error{kind: :limit, stage: :invite}}, :final_acked}},
+                       500
+      else
+        assert {:ok, stream} = :gen_tcp.accept(listener, 1000)
+        {:ok, raw} = :gen_tcp.recv(stream, 0, 1000)
+        next = Message.parse!(raw)
+        assert next.body == body
+        assert Message.get(next, "Via") =~ "SIP/2.0/TCP"
+        refute Message.get(next, "Authorization")
+
+        final =
+          if original do
+            assert Message.call_id(next) == Message.call_id(original)
+            assert Message.cseq(next) == Message.cseq(original)
+            refute Message.top_via_branch(next) == Message.top_via_branch(original)
+            :ok = :gen_tcp.send(stream, Message.encode(challenge.(next)))
+            {:ok, bytes} = :gen_tcp.recv(stream, 0, 1000)
+            assert "ACK " <> _ = bytes
+
+            signed =
+              case :binary.split(bytes, "\r\n\r\n") do
+                [_, ""] ->
+                  {:ok, packet} = :gen_tcp.recv(stream, 0, 1000)
+                  packet
+
+                [_, packet] ->
+                  packet
+              end
+              |> Message.parse!()
+
+            assert Message.cseq(signed) == {2, "INVITE"}
+            assert Message.get(signed, "Authorization") =~ "nc=00000002"
+            signed
+          else
+            next
+          end
+
+        :ok = :gen_tcp.send(stream, Message.encode(Message.response(final, 486, "Busy")))
+        assert {:ok, "ACK " <> _} = :gen_tcp.recv(stream, 0, 1000)
+
+        assert_receive {:sipper_call, ^call,
+                        {:ended, {:failed, %Error{status: 486}}, :final_acked}},
+                       500
+      end
+
+      :ok = Sipper.close(ua)
+    end
+  end
+
   @tag :invite_retry
   test "private PRACK failure after 503 cannot cancel a reused tag on the next branch" do
     owner = self()

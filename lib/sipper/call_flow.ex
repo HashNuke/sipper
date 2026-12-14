@@ -1112,15 +1112,28 @@ defmodule Sipper.CallFlow do
 
     result = submit_invite(state, request_opts)
 
-    if advance_dial?(result, match?([_, _ | _], state.discovery.candidates)) do
-      case select_route(state, tl(state.discovery.candidates), deadline) do
-        {:error, %Error{kind: :no_route}} -> invite_result(state, result, deadline)
-        next -> next
-      end
-    else
-      invite_result(state, result, deadline)
+    routes = retry_routes(result, state.discovery.candidates)
+
+    case routes do
+      [] ->
+        invite_result(state, result, deadline)
+
+      routes ->
+        case select_route(state, routes, deadline) do
+          {:error, %Error{kind: :no_route}} -> invite_result(state, result, deadline)
+          next -> next
+        end
     end
   end
+
+  @spec retry_routes(submission(), [map()]) :: [map()]
+  defp retry_routes(_, []), do: []
+
+  defp retry_routes({:error, :limit}, [_ | rest]),
+    do: Enum.filter(rest, &Endpoint.reliable_transport?(&1.transport))
+
+  defp retry_routes(result, [_ | rest]),
+    do: if(advance_dial?(result, rest != []), do: rest, else: [])
 
   # RFC 3263 §4.3. Rebuild the request without the former peer's
   # authorization fields. The endpoint allocates a fresh Via branch.
@@ -1625,6 +1638,22 @@ defmodule Sipper.CallFlow do
       {:noreply, retry_invite(state, ref, error, cleanup)}
     else
       {:noreply, finish(release_losers(state), {:failed, error}, cleanup, ref)}
+    end
+  end
+
+  defp handle_transaction(ref, %{kind: :invite}, :limit, state) do
+    error = Error.new(:limit, :invite)
+    routes = retry_routes({:error, :limit}, state.discovery.candidates)
+
+    case {state.cancel_cause, routes} do
+      {nil, [_ | _]} ->
+        old = hd(state.discovery.candidates)
+        state = put_in(state.discovery.candidates, [old | routes])
+        {:noreply, retry_invite(state, ref, error, :final_acked)}
+
+      _ ->
+        {:noreply,
+         finish(release_losers(state), challenge_cause(state, error), :final_acked, ref)}
     end
   end
 
