@@ -2595,7 +2595,7 @@ defmodule Sipper.Account do
     registrar = opts[:registrar] || state.registrar || default_registrar(state)
 
     with :ok <- validate_outbound(outbound),
-         :ok <- validate_registration_hops(state, registrar, outbound) do
+         {:ok, destinations} <- registration_hops(state, registrar, outbound) do
       binding = Binding.new(self(), state.incarnation, make_ref(), nil)
 
       config = %{
@@ -2604,6 +2604,7 @@ defmodule Sipper.Account do
         owner: owner,
         aor: state.aor,
         registrar: registrar,
+        destinations: destinations,
         user: state.user,
         credentials: credentials_for(registrar, opts, state),
         auth_profile: state.bind.profile,
@@ -2637,25 +2638,73 @@ defmodule Sipper.Account do
 
   # RFC 3261 §§10.2.6–7. Check literal next hops before publishing
   # a binding. Resolved destinations are checked by the endpoint too.
-  @spec validate_registration_hops(t(), binary(), keyword() | nil) :: :ok | {:error, Error.t()}
-  defp validate_registration_hops(state, registrar, outbound) do
-    hops =
+  @typep registration_routes :: %{pos_integer() => socket_address()}
+  @spec registration_hops(t(), binary(), keyword() | nil) ::
+          {:ok, registration_routes()} | {:error, Error.t()}
+  defp registration_hops(state, registrar, outbound) do
+    with true <- is_binary(registrar),
+         %URI{user: nil, password: nil, headers: []} = uri <- URI.parse(registrar),
+         :ok <- validate_route_service(uri, state),
+         false <- secure_refusal?(uri.scheme == "sips", state.transport == :tls) do
       case outbound && outbound[:flows] do
-        [_ | _] = flows -> Enum.map(flows, &elem(&1, 1))
-        _ -> [registrar]
+        [_ | _] = flows -> registration_edges(state, flows)
+        _ -> registrar_destination(state, uri)
       end
+    else
+      true -> {:error, Error.new(:secure_route_required, :admit)}
+      {:error, _} = failure -> failure
+      _ -> {:error, Error.new(:invalid_target, :admit)}
+    end
+  end
 
-    Enum.reduce_while(hops, :ok, fn hop, _ ->
-      with true <- is_binary(hop),
-           %URI{} = uri <- URI.parse(hop),
-           :ok <- validate_route_service(uri, state),
-           {:ok, :resolve} <- admit_service(uri, state, make_ref()) do
-        {:cont, :ok}
-      else
+  @spec registrar_destination(t(), URI.t()) :: {:ok, registration_routes()} | {:error, Error.t()}
+  defp registrar_destination(state, uri) do
+    service = state.outbound_proxy || uri
+
+    with :ok <- validate_route_service(service, state),
+         true <- SecureRoute.supports_hop?(service, state.transport),
+         {:ok, [candidate]} <- direct_uri_candidate(uri, state.next_hop, state) do
+      {:ok, %{1 => {candidate.address, candidate.port}}}
+    else
+      false -> {:error, Error.new(:invalid_option, :admit)}
+      {:error, _} = failure -> failure
+    end
+  end
+
+  @doc false
+  @spec registration_pin?(socket_address() | nil, socket_address()) :: boolean()
+  def registration_pin?(nil, _), do: true
+  def registration_pin?({ip, port}, {ip, other}), do: port === other
+  def registration_pin?(_, _), do: false
+
+  # RFC 5626 §§4.2.1–2. Select each explicit edge independently and
+  # retain its destination for refresh and removal.
+  @spec registration_edges(t(), [{pos_integer(), binary()}]) ::
+          {:ok, registration_routes()} | {:error, Error.t()}
+  defp registration_edges(state, flows) do
+    Enum.reduce_while(flows, {:ok, %{}}, fn {id, hop}, {:ok, routes} ->
+      case registration_edge(state, hop) do
+        {:ok, socket} -> {:cont, {:ok, Map.put(routes, id, socket)}}
         {:error, _} = failure -> {:halt, failure}
-        _ -> {:halt, {:error, Error.new(:invalid_target, :admit)}}
       end
     end)
+  end
+
+  @spec registration_edge(t(), binary()) :: {:ok, socket_address()} | {:error, Error.t()}
+  defp registration_edge(state, hop) do
+    with %URI{headers: [], password: nil} = uri <- URI.parse(hop),
+         :ok <- validate_route_service(uri, state),
+         {:ok, :resolve} <- admit_service(uri, state, make_ref()),
+         true <- state.outbound_proxy in [nil, uri],
+         true <- SecureRoute.supports_hop?(uri, state.transport),
+         {:ok, [candidate]} <- literal_or_no_route(uri, state),
+         socket = {candidate.address, candidate.port},
+         true <- registration_pin?(state.next_hop, socket) do
+      {:ok, socket}
+    else
+      {:error, _} = failure -> failure
+      _ -> {:error, Error.new(:invalid_option, :admit)}
+    end
   end
 
   @spec default_registrar(t()) :: binary()

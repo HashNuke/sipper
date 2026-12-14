@@ -477,6 +477,15 @@ defmodule Sipper.Integration.AsteriskManagedTest do
     assert :ok = Sipper.close(ua)
   end
 
+  test "a pinned IPv4 Asterisk hop receives REGISTER for a logical IPv6 registrar" do
+    env = env()
+    config = Keyword.put(account(env), :registrar, "sip:[::1]:5099")
+    {:ok, ua} = Sipper.start_link(account: config)
+    assert {:ok, binding} = Sipper.register(ua, auth: :none, expires: 60)
+    assert_receive {:sipper_registration, ^binding, {:ended, {:failed, %{status: 401}}}}, 2000
+    :ok = Sipper.close(ua)
+  end
+
   test "managed registration grants and removes a contact" do
     env = env()
     {:ok, ua} = Sipper.start_link(account: account(env))

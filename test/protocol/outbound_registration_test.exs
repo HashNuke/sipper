@@ -6,6 +6,86 @@ defmodule Sipper.Protocol.OutboundRegistrationTest do
 
   @instance "urn:uuid:0b7c9f5e-1a2b-4c3d-8e9f-0123456789ab"
 
+  for option <- [:outbound_proxy, :next_hop] do
+    @tag :registration_hop
+    @tag option: option
+    test "#{option} chooses the socket without replacing the registrar URI", ctx do
+      peer = Peer.start(fn request -> register_response(request, 200, 60) end)
+      registrar = "sip:[::1]:5099"
+
+      hop =
+        if ctx.option == :next_hop, do: {peer.ip, peer.port}, else: "sip:127.0.0.1:#{peer.port}"
+
+      config = Keyword.put([aor: "sip:600@127.0.0.1", registrar: registrar], ctx.option, hop)
+      {:ok, ua} = Sipper.start_link(account: config)
+      assert {:ok, binding} = Sipper.register(ua, expires: 60)
+      assert_receive {:sipper_registration, ^binding, {:registered, _}}, 1000
+      [request] = Peer.requests(peer)
+      assert request.request_uri == registrar
+      assert :ok = Sipper.unregister(ua, binding)
+      assert_receive {:sipper_registration, ^binding, {:ended, :removed}}, 1000
+      assert List.last(Peer.requests(peer)).request_uri == registrar
+    end
+
+    @tag :registration_hop
+    @tag option: option
+    test "#{option} incompatible with the bind cannot fall through to the registrar", ctx do
+      peer = Peer.start(fn _ -> nil end)
+
+      hop =
+        if ctx.option == :next_hop, do: {{0, 0, 0, 0, 0, 0, 0, 1}, 5099}, else: "sip:[::1]:5099"
+
+      config = account(peer) |> Keyword.delete(:next_hop) |> Keyword.put(ctx.option, hop)
+      {:ok, ua} = Sipper.start_link(account: config)
+
+      assert {:error, %Error{kind: :unreachable_bind, stage: :admit}} =
+               Sipper.register(ua, expires: 60)
+
+      assert Peer.requests(peer) == []
+      :ok = Sipper.close(ua)
+    end
+  end
+
+  @tag :registration_hop
+  test "an explicit TCP flow cannot use the default UDP binding endpoint" do
+    peer = Peer.start(fn _ -> nil end)
+    config = account(peer) |> Keyword.delete(:next_hop) |> Keyword.put(:routing, :rfc3263)
+    {:ok, ua} = Sipper.start_link(account: config)
+
+    assert {:error, %Error{kind: :invalid_option, stage: :admit}} =
+             Sipper.register(ua,
+               refresh: :auto,
+               outbound: [
+                 instance: @instance,
+                 mode: :required,
+                 flows: [{1, "sip:127.0.0.1:#{peer.port};transport=tcp"}]
+               ]
+             )
+
+    assert Peer.requests(peer) == []
+    :ok = Sipper.close(ua)
+  end
+
+  @tag :registration_hop
+  test "an explicit registration flow cannot replace a different fixed hop" do
+    pinned = Peer.start(fn _ -> nil end)
+    edge = Peer.start(fn _ -> nil end)
+    {:ok, ua} = Sipper.start_link(account: account(pinned))
+
+    assert {:error, %Error{kind: :invalid_option, stage: :admit}} =
+             Sipper.register(ua,
+               refresh: :auto,
+               outbound: [
+                 instance: @instance,
+                 mode: :required,
+                 flows: [{1, "sip:127.0.0.1:#{edge.port}"}]
+               ]
+             )
+
+    assert Peer.requests(edge) == []
+    :ok = Sipper.close(ua)
+  end
+
   test "REGISTER carries outbound identity and reports the grant" do
     peer = Peer.start(fn request -> register_response(request, 200, 60) end)
     {:ok, ua} = Sipper.start_link(account: account(peer))

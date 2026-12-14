@@ -4,12 +4,12 @@ defmodule Sipper.BindingFlow do
 
   use GenServer
 
-  alias Sipper.{Binding, Endpoint, Error, Message, URI}
+  alias Sipper.{Binding, Endpoint, Error, Message}
 
   @type flow :: %{
           id: pos_integer(),
           uri: binary(),
-          destination: {:inet.ip_address(), :inet.port_number()} | nil,
+          destination: {:inet.ip_address(), :inet.port_number()},
           call_id: binary(),
           cseq: non_neg_integer(),
           state: :new | :registered | :failed,
@@ -25,6 +25,7 @@ defmodule Sipper.BindingFlow do
           owner: pid(),
           aor: binary(),
           registrar: binary(),
+          destinations: %{pos_integer() => {:inet.ip_address(), :inet.port_number()}},
           user: binary(),
           credentials: list(),
           auth_profile: :standard | :loopback_lab,
@@ -42,6 +43,7 @@ defmodule Sipper.BindingFlow do
             owner: nil,
             aor: nil,
             registrar: nil,
+            destinations: %{},
             user: nil,
             credentials: [],
             auth_profile: :standard,
@@ -133,7 +135,7 @@ defmodule Sipper.BindingFlow do
       %{
         id: id,
         uri: uri,
-        destination: flow_destination(uri),
+        destination: Map.fetch!(state.destinations, id),
         call_id: "#{unique_id()}@#{host(state.aor)}",
         cseq: 1,
         state: :new,
@@ -149,7 +151,7 @@ defmodule Sipper.BindingFlow do
           %{
             id: 1,
             uri: state.registrar,
-            destination: nil,
+            destination: Map.fetch!(state.destinations, 1),
             call_id: "#{unique_id()}@#{host(state.aor)}",
             cseq: 1,
             state: :new,
@@ -162,20 +164,6 @@ defmodule Sipper.BindingFlow do
 
       flows ->
         flows
-    end
-  end
-
-  @spec flow_destination(binary()) :: {:inet.ip_address(), :inet.port_number()} | nil
-  defp flow_destination(uri) do
-    case URI.parse(uri) do
-      %URI{} = parsed ->
-        case URI.ip(parsed) do
-          nil -> nil
-          ip -> {ip, parsed.port || 5060}
-        end
-
-      nil ->
-        nil
     end
   end
 
