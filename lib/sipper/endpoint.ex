@@ -2337,7 +2337,7 @@ defmodule Sipper.Endpoint do
         id = {Message.call_id(message), Message.from_tag(message), Message.to_tag(message)}
 
         case state.managed_dialogs[id] do
-          %{flow: ^pid, identity: source} -> source
+          %{flow: ^pid, identity: source} -> source || :fallback
           _ -> nil
         end
 
@@ -5497,7 +5497,9 @@ defmodule Sipper.Endpoint do
     # RFC 3261 §14.2. Classify at receipt, before a stalled worker or
     # a later transaction timer can change the collision response.
 
-    binding = state.managed_dialogs[id]
+    # Receipt establishes peer capability even if the offer is declined.
+    binding = remember_gruu(state.managed_dialogs[id], Dialog.remote_target(request))
+    state = put_in(state.managed_dialogs[id], binding)
     lock = change_lock(state, flow, Message.from_tag(request))
     lock = if lock == :idle and binding.prack == :due, do: :incoming_invite, else: lock
 

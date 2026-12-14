@@ -239,17 +239,7 @@ defmodule Sipper.Protocol.GloballyRoutableContactUrisTest do
       next = "sip:new@example.test;gr"
       renew(ctx)
       grant(ctx, ~s(;temp-gruu="#{next}"))
-      {:ok, src} = :inet.port(ctx.s)
-
-      update =
-        Message.request("UPDATE", @public)
-        |> Message.add("Via", "SIP/2.0/UDP 127.0.0.1:#{src};branch=z9hG4bK-remote;rport")
-        |> Message.add("From", Message.get(invite, "To") <> ";tag=leg")
-        |> Message.add("To", Message.get(invite, "From"))
-        |> Message.add("Call-ID", Message.call_id(invite))
-        |> Message.add("CSeq", "1 UPDATE")
-        |> Message.add("Contact", "<#{ctx.target};gr>")
-        |> Message.add("Max-Forwards", "70")
+      update = incoming_update(ctx, invite)
 
       update =
         if ctx.incoming_gruu,
@@ -266,6 +256,51 @@ defmodule Sipper.Protocol.GloballyRoutableContactUrisTest do
       {^port, %{status: 200} = reply} = request(ctx)
       assert Message.get(reply, "Contact") == "<#{next}>"
     end
+  end
+
+  @spec incoming_update(map(), Message.t()) :: Message.t()
+  defp incoming_update(ctx, invite) do
+    {:ok, src} = :inet.port(ctx.s)
+
+    Message.request("UPDATE", @public)
+    |> Message.add("Via", "SIP/2.0/UDP 127.0.0.1:#{src};branch=z9hG4bK-remote;rport")
+    |> Message.add("From", Message.get(invite, "To") <> ";tag=leg")
+    |> Message.add("To", Message.get(invite, "From"))
+    |> Message.add("Call-ID", Message.call_id(invite))
+    |> Message.add("CSeq", "1 UPDATE")
+    |> Message.add("Contact", "<#{ctx.target};gr>")
+    |> Message.add("Max-Forwards", "70")
+  end
+
+  for phase <- [:pending, :rejected] do
+    @tag incoming_history: phase
+    test "an incoming GRUU forbids legacy REFER while #{phase}", ctx do
+      grant(ctx, "")
+      {:ok, call} = Sipper.call(ctx.ua, ctx.target, offer: "local", update: true)
+      {port, invite} = request(ctx)
+      answer(ctx, port, invite, ctx.target)
+      {^port, %{method: "ACK"}} = request(ctx)
+      assert_receive {:sipper_call, ^call, {:connected, "leg"}}, 500
+      update = Message.set_body(incoming_update(ctx, invite), "offer", "application/sdp")
+      :ok = :gen_udp.send(ctx.s, @ip, port, Message.encode(update))
+      assert_receive {:sipper_call, ^call, {:offer, "leg", x, :update_response, _, _}}, 500
+
+      if ctx.incoming_history == :rejected do
+        Sipper.reject(call, x, :unacceptable)
+        {^port, %{status: 488}} = request(ctx)
+      end
+
+      assert {:error, %{kind: :refer_denied}} = Sipper.refer(ctx.ua, call, ctx.target)
+    end
+  end
+
+  @tag :incoming_history
+  test "a secure hop upgrades a managed Contact without a registration" do
+    req =
+      Message.request("UPDATE", "sips:peer@example.test")
+      |> Message.add("Contact", "<sip:a@example.test>")
+
+    assert Message.get(Gruu.refresh(req, :fallback), "Contact") == "<sips:a@example.test>"
   end
 
   for origin <- [:local, :peer, :pending] do

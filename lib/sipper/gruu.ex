@@ -101,13 +101,25 @@ defmodule Sipper.Gruu do
     ArgumentError -> nil
   end
 
-  @opaque source :: {Sipper.RegistrationRoute.t(), boolean(), binary()}
+  @opaque source :: :fallback | {Sipper.RegistrationRoute.t(), boolean(), binary()}
   @spec source(Sipper.RegistrationRoute.t(), boolean(), binary()) :: source()
   def source(route, secure, fallback),
     do: {%{Map.put(route, :retry, true) | gruu: nil}, secure, fallback}
 
   @spec refresh(Message.t(), source() | nil) :: Message.t()
   def refresh(message, nil), do: message
+
+  def refresh(message, :fallback) do
+    case Message.get(message, "Contact") do
+      "<sip:" <> rest ->
+        if secure_request?(message),
+          do: Message.put_first(message, "Contact", "<sips:" <> rest),
+          else: message
+
+      _ ->
+        message
+    end
+  end
 
   def refresh(message, {route, secure, fallback}) do
     # RFC 5630 §5.1.1.2. A refresh can add a secure hop.
