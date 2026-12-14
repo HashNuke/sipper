@@ -281,8 +281,8 @@ defmodule Sipper.CallFlow do
     state = drop_pending(state, ref)
 
     if decline? do
-      _ = Endpoint.bye(state.endpoint, dialog, credentials: state.opts[:credentials] || [])
-      {:reply, {:ok, :declined}, finish(state, :media_failed, :no_request)}
+      {:noreply, state} = send_bye(%{state | dialog: dialog}, :media_failed)
+      {:reply, {:ok, :declined}, state}
     else
       state = %{state | phase: :confirmed}
       state = emit(state, {:connected, Message.to_tag(response)})
@@ -306,8 +306,10 @@ defmodule Sipper.CallFlow do
     do: {:reply, {:error, Error.new(:unsupported, :negotiate)}, state}
 
   defp dispatch(:hangup, %{phase: :answering} = state) do
+    dialog = Dialog.from_response(state.invite, state.answer.response)
     _ = Endpoint.ack(state.endpoint, state.invite_ref, state.answer.response, [])
-    {:reply, :ok, finish(state, :local, :cancelled)}
+    {:noreply, state} = send_bye(%{state | dialog: dialog}, :local)
+    {:reply, :ok, state}
   end
 
   defp dispatch(:hangup, %{phase: :confirmed} = state) do
@@ -495,9 +497,11 @@ defmodule Sipper.CallFlow do
         {:noreply, state}
 
       nil ->
+        dialog = Dialog.from_response(state.invite, answer.response)
         _ = Endpoint.ack(state.endpoint, state.invite_ref, answer.response, [])
         error = Error.new(:answer_unavailable, :ack)
-        {:noreply, finish(state, {:failed, error}, {:unconfirmed, error}, answer.ref)}
+        {:noreply, state} = send_bye(%{state | dialog: dialog}, {:failed, error})
+        {:noreply, state}
     end
   end
 
@@ -886,6 +890,9 @@ defmodule Sipper.CallFlow do
   defp deferred_offer(ref, response, state) do
     case body(response) do
       nil ->
+        dialog = Dialog.from_response(state.invite, response)
+        _ = Endpoint.ack(state.endpoint, state.invite_ref, response, [])
+        _ = Endpoint.bye(state.endpoint, dialog, credentials: state.opts[:credentials] || [])
         finish(state, {:failed, Error.new(:missing_offer, :invite)}, :final_acked, ref)
 
       {_content_type, _bytes} = offer ->

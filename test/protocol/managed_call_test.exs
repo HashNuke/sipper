@@ -354,7 +354,11 @@ defmodule Sipper.Protocol.ManagedCallTest do
 
     peer =
       Peer.start(fn request ->
-        if request.method == "INVITE", do: success(request, contact(), "remote-offer")
+        case request.method do
+          "INVITE" -> success(request, contact(), "remote-offer")
+          "BYE" -> Message.response(request, 200, "OK")
+          _other -> nil
+        end
       end)
 
     remember_contact(peer)
