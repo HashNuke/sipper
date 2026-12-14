@@ -86,7 +86,7 @@ defmodule Sipper.CallFlow do
            optional(:rseq) => pos_integer(),
            optional(:sdp_due) => pos_integer(),
            optional(:premature) => true,
-           optional(:private_ack) => reference(),
+           optional(:private_ack) => {reference() | :waiting, Message.t()},
            optional(:local_cseq) => pos_integer()
          }
 
@@ -1077,6 +1077,18 @@ defmodule Sipper.CallFlow do
     {:noreply, report_private_failure(state, Error.new(:ack_failed, :ack))}
   end
 
+  def handle_info({:sipper, ref, {:duplicate_final, leg}}, %{invite_ref: ref} = state) do
+    case state.early[leg] do
+      %{private_ack: {:waiting, response}} ->
+        {:noreply, recover_final(state, leg, response, :duplicate)}
+
+      _ ->
+        {:noreply, state}
+    end
+  catch
+    :exit, _ -> stop_without_endpoint(state)
+  end
+
   # An unusable final was already ACKed and released privately while
   # another reliable answer remained eligible until the end of Timer M.
   def handle_info(
@@ -1086,7 +1098,7 @@ defmodule Sipper.CallFlow do
       when is_reference(ref) do
     {:noreply,
      finish(
-       %{state | invite_window: :closed},
+       close_window(state),
        {:failed, blocked_error(state) || Error.new(:missing_answer, :invite)},
        no_winner_cleanup(state),
        ref
@@ -1095,7 +1107,7 @@ defmodule Sipper.CallFlow do
 
   def handle_info({:sipper, ref, :invite_expired}, %{invite_ref: ref} = state)
       when is_reference(ref) do
-    {:noreply, arm_retirement(%{state | invite_window: :closed})}
+    {:noreply, arm_retirement(close_window(state))}
   end
 
   def handle_info({:sipper, ref, {:provisional, response, received}}, %{invite_ref: ref} = state) do
@@ -1199,15 +1211,8 @@ defmodule Sipper.CallFlow do
   end
 
   def handle_info({:timeout, timer, {:private_final, response, leg, deadline}}, state) do
-    if get_in(state.early, [leg, :private_ack]) == timer do
-      case Endpoint.managed_ack(state.endpoint, state.invite_ref, response, []) do
-        {:ok, %{dialog: dialog}} ->
-          state = update_in(state.early[leg], &Map.delete(&1, :private_ack))
-          {:noreply, retire_early_final(state, state.invite_ref, dialog, :loser)}
-
-        {:error, _} ->
-          {:noreply, retry_private_final(state, response, leg, deadline)}
-      end
+    if match?({^timer, _}, get_in(state.early, [leg, :private_ack])) do
+      {:noreply, recover_final(state, leg, response, deadline)}
     else
       {:noreply, state}
     end
@@ -1722,7 +1727,10 @@ defmodule Sipper.CallFlow do
 
   @spec private_finals(t()) :: MapSet.t(binary())
   defp private_finals(state) do
-    for {tag, %{private_ack: _}} <- state.early, into: MapSet.new(), do: tag
+    for {tag, entry} <- state.early,
+        entry[:private_ack] != nil or entry[:cleanup] != nil,
+        into: MapSet.new(),
+        do: tag
   end
 
   @spec stage(atom()) :: Error.stage()
@@ -2698,7 +2706,7 @@ defmodule Sipper.CallFlow do
         end
 
       {:error, _} when mode == :loser ->
-        state = report_private_failure(state, Error.new(:ack_failed, :ack))
+        send(state.account, {:retrying_ack, state.call.ref, self()})
         leg = Message.to_tag(response)
         exchange = state.early[leg].exchange
 
@@ -2715,6 +2723,42 @@ defmodule Sipper.CallFlow do
     end
   end
 
+  # RFC 3261 §13.2.2.4. The first receipt fixes the ACK target. A duplicate
+  # wakes a dormant retry without changing the route or opening a new offer.
+  @spec recover_final(t(), binary(), Message.t(), integer() | :duplicate | :expiry) :: t()
+  defp recover_final(state, leg, response, trigger) do
+    case Endpoint.managed_ack(state.endpoint, state.invite_ref, response, []) do
+      {:ok, %{dialog: dialog}} ->
+        state = update_in(state.early[leg], &Map.delete(&1, :private_ack))
+        retire_early_final(state, state.invite_ref, dialog, :loser)
+
+      {:error, _} when trigger == :expiry ->
+        state = update_in(state.early[leg], &Map.delete(&1, :private_ack))
+        state = report_private_failure(state, Error.new(:ack_failed, :ack))
+        release_private_exchange(state, leg)
+
+      {:error, _} when trigger == :duplicate ->
+        state
+
+      {:error, _} ->
+        retry_private_final(state, response, leg, trigger)
+    end
+  end
+
+  @spec close_window(t()) :: t()
+  defp close_window(state) do
+    Enum.reduce(state.early, %{state | invite_window: :closed}, fn
+      {leg, %{private_ack: {_, response}}}, acc -> recover_final(acc, leg, response, :expiry)
+      _, acc -> acc
+    end)
+  end
+
+  @spec release_private_exchange(t(), binary()) :: t()
+  defp release_private_exchange(state, leg) do
+    x = state.early[leg].exchange
+    if state.answers[x], do: release_private_answer(state, x), else: arm_retirement(state)
+  end
+
   # A failed ACK is still owed but no longer competes for selection.
   @spec retry_private_final(t(), Message.t(), binary(), integer()) :: t()
   defp retry_private_final(state, response, leg, deadline) do
@@ -2728,11 +2772,10 @@ defmodule Sipper.CallFlow do
           {:private_final, response, leg, deadline}
         )
 
-      put_in(state.early[leg][:private_ack], timer)
+      put_in(state.early[leg][:private_ack], {timer, response})
     else
-      state = update_in(state.early[leg], &Map.delete(&1, :private_ack))
-      x = state.early[leg].exchange
-      if state.answers[x], do: release_private_answer(state, x), else: arm_retirement(state)
+      state = put_in(state.early[leg][:private_ack], {:waiting, response})
+      release_private_exchange(state, leg)
     end
   end
 
@@ -3897,13 +3940,21 @@ defmodule Sipper.CallFlow do
   def ack_lost?(:open, _), do: true
   def ack_lost?(_, pending), do: pending
 
+  @doc false
+  @spec answer_method(boolean()) :: :ack | :prack
+  def answer_method(true), do: :prack
+  def answer_method(false), do: :ack
+
   @spec stop_without_endpoint(t()) :: {:stop, :normal, t()}
   defp stop_without_endpoint(state) do
-    if ack_lost?(state.invite_window, map_size(state.answers) > 0) do
+    methods =
+      Enum.map(state.answers, fn {_, entry} -> answer_method(Map.has_key?(entry, :prack)) end)
+
+    if ack_lost?(state.invite_window, :ack in methods) do
       report_private_failure(state, Error.new(:ack_failed, :ack))
     end
 
-    if Enum.any?(state.pending, fn {_, op} -> op.kind == :prack end) do
+    if :prack in methods or Enum.any?(state.pending, fn {_, op} -> op.kind == :prack end) do
       report_private_failure(state, Error.new(:prack_failed, :prack))
     end
 
@@ -4153,7 +4204,7 @@ defmodule Sipper.CallFlow do
       end)
 
     outstanding? =
-      pending_private? or MapSet.size(private_finals(state)) > 0 or map_size(state.answers) > 0 or
+      pending_private? or map_size(state.answers) > 0 or
         map_size(state.deadlines.server_windows) > 0 or
         MapSet.size(state.deadlines.client_windows) > 0
 

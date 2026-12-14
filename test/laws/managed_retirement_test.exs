@@ -21,6 +21,16 @@ defmodule Sipper.Laws.ManagedRetirementTest do
       """
     )
 
+    law(prack_is_not_ack(pending),
+      requires: is_boolean(pending),
+      ensures: CallFlow.answer_method(pending) == if(pending, do: :prack, else: :ack),
+      proof: ~LEAN"""
+      simp only [«prack_is_not_ack:requires/1», Erlang.erlang.«is_boolean/1»] at requires
+      split at requires <;>
+        simp_all [«prack_is_not_ack:ensures/1», Elixir.Sipper.CallFlow.«answer_method/1», Lynx.Term.true, Lynx.Term.false]
+      """
+    )
+
     law(open_window_needs_endpoint(pending),
       ensures: CallFlow.ack_lost?(:open, pending),
       proof: ~LEAN"""

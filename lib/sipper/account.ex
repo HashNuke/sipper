@@ -1257,6 +1257,19 @@ defmodule Sipper.Account do
     end
   end
 
+  # A write diagnostic becomes an unresolved obligation only if the
+  # worker exhausts the ACK window or loses the endpoint.
+  def handle_info({:retrying_ack, ref, flow}, state) do
+    if match?(%{flow: ^flow}, state.calls[ref]) and is_pid(state.bind.observer) do
+      send(
+        state.bind.observer,
+        {:sipper_account, self(), {:cleanup_failed, ref, Error.new(:ack_failed, :ack)}}
+      )
+    end
+
+    {:noreply, state}
+  end
+
   def handle_info({:private_failure, ref, flow, stage, kind, status}, state)
       when stage in [:ack, :bye, :prack, :invite] and
              kind in [

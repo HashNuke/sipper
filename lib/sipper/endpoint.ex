@@ -2899,6 +2899,10 @@ defmodule Sipper.Endpoint do
         {state, put_in(record.deferred_acks[key], {:pending, count})}
 
       {:queue, count} ->
+        if record.managed_dialog?,
+          do:
+            send(record.pid, {:sipper, record.ref, {:duplicate_final, Message.to_tag(response)}})
+
         {state, put_in(record.deferred_acks[key], {:pending, count})}
 
       {:replay, ack, destination} ->

@@ -1384,36 +1384,108 @@ defmodule Sipper.Protocol.ManagedByeTest do
     assert {"CANCEL", ""} = wire(c, 500)
   end
 
-  @tag timers: [reliable: :supported], private_hold: true
-  test "a failed private ACK cannot block another leg's mandatory PRACK", %{peer: c} do
+  for outcome <- [200, 481, 403] do
+    @outcome outcome
+    @tag timers: [reliable: :supported], private_hold: true, recovered: true
+    test "a failed private ACK cannot block another leg's mandatory PRACK with BYE #{@outcome}",
+         %{peer: c} do
+      a = early_offer(c, "a")
+      b = early_offer(c, "b")
+      ep = :sys.get_state(c.ua).endpoint
+      :sys.suspend(c.call.flow)
+      success(c, "a", "")
+      assert_receipt(ep, {Message.top_via_branch(c.inv), "INVITE"}, 100)
+
+      interrupt_write(c, fn ->
+        :sys.resume(c.call.flow)
+        assert_receive {:sipper_account, _, {:cleanup_failed, _, %{kind: :ack_failed}}}, 500
+      end)
+
+      assert {:ok, :answered} = reply(c, c.r, b, "yes-b")
+      b_req = receive_request(c, "PRACK")
+      assert b_req.body == "yes-b"
+      respond(c, b_req, 200)
+      assert {:error, %{kind: :expired_exchange}} = reply(c, c.r, a, "stale")
+      assert {"ACK", ""} = wire(c, 500)
+      assert {:ok, :declined} = reply(c, c.f, a, {:decline, "no-a"})
+      a_req = receive_request(c, "PRACK")
+      assert a_req.body == "no-a"
+      respond(c, a_req, 200)
+      respond(c, bye(c), @outcome)
+      success(c, "b", "")
+      assert {"ACK", ""} = wire(c, 500)
+      assert_receive {:sipper_call, _, {:connected, "b"}}, 500
+      :ok = Sipper.hangup(c.call)
+      respond(c, bye(c), 200)
+      assert_receive {:sipper_call, _, {:ended, :local, {:bye, :confirmed, _}}}, 500
+      :ok = Sipper.TestInviteTimers.expire_accepted(c.ua)
+      result = Sipper.close(c.ua, 1000)
+
+      if @outcome == 403 do
+        ref = c.call.ref
+        assert {:error, %{kind: :drain_incomplete, incomplete: [^ref]}} = result
+      else
+        assert :ok = result
+      end
+    end
+  end
+
+  @tag timers: [reliable: :supported], recovered: true
+  test "cached private replay failure leaves the sibling eligible", %{peer: c} do
     a = early_offer(c, "a")
+    assert {:ok, :reserved} = reply(c, c.f, a, {:decline, "no-a"})
     b = early_offer(c, "b")
+    success(c, "a", "")
+    ack = receive_request(c, "ACK")
+    respond(c, receive_request(c, "PRACK"), 200)
+    respond(c, bye(c), 200)
+    ep = :sys.get_state(c.ua).endpoint
+    key = Sipper.Ack.key(ack)
+    {msg, _} = cached = :sys.get_state(ep).acks[key]
+    :sys.replace_state(ep, &put_in(&1.acks[key], {msg, {@ip, 0}}))
+    success(c, "a", "")
+    assert :timeout = wire(c, 80)
+    :sys.replace_state(ep, &put_in(&1.acks[key], cached))
+    assert {:ok, :answered} = reply(c, c.r, b, "yes-b")
+    respond(c, receive_request(c, "PRACK"), 200)
+    success(c, "b", "")
+    assert {"ACK", ""} = wire(c, 500)
+    assert_receive {:sipper_call, _, {:connected, "b"}}, 500
+    :ok = Sipper.TestInviteTimers.expire_accepted(c.ua)
+    assert ^ack = receive_request(c, "ACK")
+    :ok = Sipper.hangup(c.call)
+    respond(c, bye(c), 200)
+    assert_receive {:sipper_call, _, {:ended, :local, {:bye, :confirmed, _}}}, 500
+    assert :ok = Sipper.close(c.ua, 1000)
+  end
+
+  @tag timers: [reliable: :supported, answer_timeout: 750], recovered: true
+  test "a retransmission after the answer budget still recovers a private ACK", %{peer: c} do
+    a = early_offer(c, "a")
+    assert {:ok, :answered} = reply(c, c.r, a, "yes-a")
+    respond(c, receive_request(c, "PRACK"), 200)
+    b = early_offer(c, "b")
+    assert {:ok, :answered} = reply(c, c.r, b, "yes-b")
+    respond(c, receive_request(c, "PRACK"), 200)
+    success(c, "a", "")
+    assert {"ACK", ""} = wire(c, 500)
+    assert_receive {:sipper_call, _, {:connected, "a"}}, 500
     ep = :sys.get_state(c.ua).endpoint
     :sys.suspend(c.call.flow)
-    success(c, "a", "")
+    success(c, "b", "")
     assert_receipt(ep, {Message.top_via_branch(c.inv), "INVITE"}, 100)
 
     interrupt_write(c, fn ->
       :sys.resume(c.call.flow)
       assert_receive {:sipper_account, _, {:cleanup_failed, _, %{kind: :ack_failed}}}, 500
+      Process.sleep(800)
     end)
 
-    assert {:ok, :answered} = reply(c, c.r, b, "yes-b")
-    b_req = receive_request(c, "PRACK")
-    assert b_req.body == "yes-b"
-    respond(c, b_req, 200)
-    assert {:error, %{kind: :expired_exchange}} = reply(c, c.r, a, "stale")
-    assert {"ACK", ""} = wire(c, 500)
-    assert {:ok, :declined} = reply(c, c.f, a, {:decline, "no-a"})
-    a_req = receive_request(c, "PRACK")
-    assert a_req.body == "no-a"
-    respond(c, a_req, 200)
-    respond(c, bye(c), 200)
     success(c, "b", "")
     assert {"ACK", ""} = wire(c, 500)
-    assert_receive {:sipper_call, _, {:connected, "b"}}, 500
-    :ok = Sipper.hangup(c.call)
+    assert {"ACK", ""} = wire(c, 500)
     respond(c, bye(c), 200)
+    end_a(c)
   end
 
   @tag timers: [reliable: :supported], private_hold: true
@@ -1440,6 +1512,7 @@ defmodule Sipper.Protocol.ManagedByeTest do
     assert {:error, %{kind: :drain_incomplete, incomplete: [^ref]}} = Sipper.close(c.ua, 1500)
     Task.await(task)
     assert_receive {:sipper_account, _, {:cleanup_failed, ^ref, %{stage: :prack}}}, 500
+    refute_received {:sipper_account, _, {:cleanup_failed, ^ref, %{stage: :ack}}}
     refute_received {:sipper_call, _, {:ended, _, _}}
   end
 
