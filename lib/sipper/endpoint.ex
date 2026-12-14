@@ -1670,12 +1670,27 @@ defmodule Sipper.Endpoint do
     message = prepare_message(message, state)
     encoded = IO.iodata_to_binary(Message.encode(message))
 
-    if not state.tcp_switch and not fits_transport?(state.transport, byte_size(encoded)) do
-      {{:error, :limit}, state}
-    else
-      do_request_after_size(state, message, encoded, opts, pid, destination)
+    parsed = Message.parse(encoded, framing: :datagram)
+    fits = state.tcp_switch or fits_transport?(state.transport, byte_size(encoded))
+
+    case request_size(match?({:ok, _, _}, parsed), fits) do
+      :ok ->
+        {:ok, wire, _} = parsed
+        do_request_after_size(state, wire, encoded, opts, pid, destination)
+
+      :message_limit when message.method == "INVITE" ->
+        {{:error, :message_limit}, state}
+
+      _ ->
+        {{:error, :limit}, state}
     end
   end
+
+  @doc false
+  @spec request_size(boolean(), boolean()) :: :message_limit | :limit | :ok
+  def request_size(false, _), do: :message_limit
+  def request_size(true, false), do: :limit
+  def request_size(true, true), do: :ok
 
   @doc false
   @spec reliable_transport?(:udp | :tcp | :tls) :: boolean()
@@ -1684,14 +1699,12 @@ defmodule Sipper.Endpoint do
   @spec do_request_after_size(t(), Sipper.Message.t(), binary(), keyword(), pid(), tuple()) ::
           {{:ok, reference()} | {:error, term()}, t()}
   defp do_request_after_size(state, message, encoded, opts, pid, destination) do
-    {state, _message, encoded, reliable, socket} =
+    {state, message, _encoded, reliable, socket} =
       if state.tcp_switch and not fits_transport?(state.transport, byte_size(encoded)) do
         switch_to_tcp(state, message, encoded, destination)
       else
         {state, message, encoded, reliable_transport?(state.transport), nil}
       end
-
-    message = Message.parse!(encoded, framing: :datagram)
 
     client_opts =
       [t1: state.t1, t2: state.t2, t4: state.t4, reliable: reliable]

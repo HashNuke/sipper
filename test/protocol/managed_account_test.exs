@@ -595,7 +595,7 @@ defmodule Sipper.Protocol.ManagedAccountTest do
              Sipper.options(ua, "sip:600@other.example.test")
   end
 
-  for scenario <- [:initial, :signed, :udp_only] do
+  for scenario <- [:initial, :signed, :udp_only, :body_limit] do
     @tag :invite_size
     @tag scenario: scenario
     test "an oversized #{scenario} INVITE never goes over UDP", ctx do
@@ -650,11 +650,14 @@ defmodule Sipper.Protocol.ManagedAccountTest do
       end
 
       {:ok, ua} = start_discovery(resolver, credentials: [credential])
-      body = String.duplicate("x", if(ctx.scenario == :initial, do: 1400, else: 750))
+      size = %{initial: 1400, signed: 750, udp_only: 750, body_limit: 1_048_577}
+      body = String.duplicate("x", Map.fetch!(size, ctx.scenario))
+      Process.unlink(ua)
+      on_exit(fn -> if Process.alive?(ua), do: Process.exit(ua, :kill) end)
       {:ok, call} = Sipper.call(ua, "sip:600@voice.example.test", offer: body)
 
       original =
-        if ctx.scenario != :initial do
+        if ctx.scenario in [:signed, :udp_only] do
           assert_receive {:udp, first}, 500
           assert_receive {:ack, ack}, 500
           assert Message.top_via_branch(ack) == Message.top_via_branch(first)
@@ -663,54 +666,63 @@ defmodule Sipper.Protocol.ManagedAccountTest do
 
       refute_receive {:udp, _}, 100
 
-      if ctx.scenario == :udp_only do
-        assert_receive {:sipper_call, ^call,
-                        {:ended, {:failed, %Error{kind: :limit, stage: :invite}}, :final_acked}},
-                       500
-      else
-        assert {:ok, stream} = :gen_tcp.accept(listener, 1000)
-        {:ok, raw} = :gen_tcp.recv(stream, 0, 1000)
-        next = Message.parse!(raw)
-        assert next.body == body
-        assert Message.get(next, "Via") =~ "SIP/2.0/TCP"
-        refute Message.get(next, "Authorization")
+      cond do
+        ctx.scenario == :body_limit ->
+          assert_receive {:sipper_call, ^call,
+                          {:ended, {:failed, %Error{kind: :limit, stage: :invite}}, :no_request}},
+                         1000
 
-        final =
-          if original do
-            assert Message.call_id(next) == Message.call_id(original)
-            assert Message.cseq(next) == Message.cseq(original)
-            refute Message.top_via_branch(next) == Message.top_via_branch(original)
-            :ok = :gen_tcp.send(stream, Message.encode(challenge.(next)))
-            {:ok, bytes} = :gen_tcp.recv(stream, 0, 1000)
-            assert "ACK " <> _ = bytes
+          assert Process.alive?(ua)
+          assert {:error, :timeout} = :gen_tcp.accept(listener, 100)
 
-            signed =
-              case :binary.split(bytes, "\r\n\r\n") do
-                [_, ""] ->
-                  {:ok, packet} = :gen_tcp.recv(stream, 0, 1000)
-                  packet
+        ctx.scenario == :udp_only ->
+          assert_receive {:sipper_call, ^call,
+                          {:ended, {:failed, %Error{kind: :limit, stage: :invite}}, :final_acked}},
+                         500
 
-                [_, packet] ->
-                  packet
-              end
-              |> Message.parse!()
+        true ->
+          assert {:ok, stream} = :gen_tcp.accept(listener, 1000)
+          {next, ""} = read_frame(stream, "")
+          assert next.body == body
+          assert Message.get(next, "Via") =~ "SIP/2.0/TCP"
+          refute Message.get(next, "Authorization")
 
-            assert Message.cseq(signed) == {2, "INVITE"}
-            assert Message.get(signed, "Authorization") =~ "nc=00000002"
-            signed
-          else
-            next
-          end
+          final =
+            if original do
+              assert Message.call_id(next) == Message.call_id(original)
+              assert Message.cseq(next) == Message.cseq(original)
+              refute Message.top_via_branch(next) == Message.top_via_branch(original)
+              :ok = :gen_tcp.send(stream, Message.encode(challenge.(next)))
+              {%Message{method: "ACK"}, rest} = read_frame(stream, "")
+              {signed, ""} = read_frame(stream, rest)
+              assert Message.cseq(signed) == {2, "INVITE"}
+              assert Message.get(signed, "Authorization") =~ "nc=00000002"
+              signed
+            else
+              next
+            end
 
-        :ok = :gen_tcp.send(stream, Message.encode(Message.response(final, 486, "Busy")))
-        assert {:ok, "ACK " <> _} = :gen_tcp.recv(stream, 0, 1000)
+          :ok = :gen_tcp.send(stream, Message.encode(Message.response(final, 486, "Busy")))
+          assert {%Message{method: "ACK"}, ""} = read_frame(stream, "")
 
-        assert_receive {:sipper_call, ^call,
-                        {:ended, {:failed, %Error{status: 486}}, :final_acked}},
-                       500
+          assert_receive {:sipper_call, ^call,
+                          {:ended, {:failed, %Error{status: 486}}, :final_acked}},
+                         500
       end
 
       :ok = Sipper.close(ua)
+    end
+  end
+
+  @spec read_frame(port(), binary()) :: {Message.t(), binary()}
+  defp read_frame(socket, buffer) do
+    case Message.parse(buffer, framing: :stream) do
+      {:ok, message, rest} ->
+        {message, rest}
+
+      {:incomplete, _} ->
+        {:ok, bytes} = :gen_tcp.recv(socket, 0, 1000)
+        read_frame(socket, buffer <> bytes)
     end
   end
 

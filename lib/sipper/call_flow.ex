@@ -1204,7 +1204,7 @@ defmodule Sipper.CallFlow do
       {:error, {kind, _}} when kind in [:tls_handshake, :tls_identity] ->
         {:error, Error.new(kind, :route)}
 
-      {:error, :limit} ->
+      {:error, reason} when reason in [:limit, :message_limit] ->
         {:error, Error.new(:limit, :invite)}
 
       {:error, _reason} ->

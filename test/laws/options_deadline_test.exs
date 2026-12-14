@@ -19,6 +19,13 @@ defmodule Sipper.Laws.OptionsDeadlineTest do
   # RFC 3261 §18.1.1 at unknown path MTU. The byte count comes from the
   # serialized message, including any newly generated Digest headers.
   laws "Managed datagram size" do
+    law(structural_limit_stops(fits),
+      ensures: Endpoint.request_size(false, fits) == :message_limit,
+      proof: ~LEAN"""
+      simp [«structural_limit_stops:ensures/1», Elixir.Sipper.Endpoint.«request_size/2»]
+      """
+    )
+
     law(signed_invite_limit(bytes),
       requires: is_integer(bytes),
       ensures: Endpoint.signed_fits?(true, nil, :udp, bytes) == bytes <= 1_300,
