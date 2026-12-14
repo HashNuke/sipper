@@ -3,6 +3,7 @@ defmodule Sipper.BindingFlow do
   # One managed registration binding. Owns REGISTER refreshes and the flow set.
 
   use GenServer
+  @before_compile Sipper.Status
 
   alias Sipper.{Binding, BindingGrant, Endpoint, Error, Message, Outbound, RegistrationPolicy}
 
@@ -1643,4 +1644,8 @@ defmodule Sipper.BindingFlow do
       uri -> uri.host
     end
   end
+
+  @impl true
+  @spec handle_call(term(), GenServer.from(), t()) :: {:stop, :unexpected_call, t()}
+  def handle_call(_, _, state), do: {:stop, :unexpected_call, state}
 end

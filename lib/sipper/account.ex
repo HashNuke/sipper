@@ -4,6 +4,7 @@ defmodule Sipper.Account do
   # owner processes and emits typed events from a single sender.
 
   use GenServer
+  @before_compile Sipper.Status
 
   alias Sipper.Discovery.DNS
   alias Sipper.TLS.Identity
@@ -127,20 +128,55 @@ defmodule Sipper.Account do
   @doc false
   @spec start_link(keyword(), Discovery.resolver(), :public | :internal) :: GenServer.on_start()
   def start_link(opts, resolver, mode) when is_function(resolver, 2) do
-    {name, opts} = Keyword.pop(opts, :name)
-    admin = Keyword.get(opts, :admin, self())
-    server_opts = if name, do: [name: name], else: []
+    with {:ok, config} <- startup_config(opts, resolver, mode) do
+      name = Keyword.get(opts, :name)
+      server_opts = if name, do: [name: name], else: []
+      GenServer.start_link(__MODULE__, {:config, config}, server_opts)
+    end
+  end
 
-    case validate(opts, resolver, mode) do
-      {:ok, config} ->
-        GenServer.start_link(
-          __MODULE__,
-          {:config, Map.merge(config, %{admin: admin, max_probes: @max_probes})},
-          server_opts
-        )
+  @doc false
+  @spec supervised_start(keyword()) :: (-> GenServer.on_start())
+  def supervised_start(opts) do
+    case startup_config(opts, DNS.resolver(), :public) do
+      {:ok, _} -> fn -> start_link(opts) end
+      {:error, _} -> raise ArgumentError, "invalid managed account configuration"
+    end
+  end
 
-      {:error, %Error{} = error} ->
-        {:error, error}
+  # A supervisor reports MFA arguments on startup failure and restart.
+  # Keep the validated options out of both Elixir and Erlang formatting.
+  @doc false
+  @spec start_supervised((-> GenServer.on_start())) :: GenServer.on_start()
+  def start_supervised(start), do: start.()
+
+  @startup_keys ~w(name admin observer refer_owner ip port advertised)a
+  @account_keys ~w(aor credentials registrar profile outbound outbound_proxy transport next_hop tls routing session_timer)a
+
+  @spec startup_config(keyword(), Discovery.resolver(), :public | :internal) ::
+          {:ok, map()} | {:error, Error.t()}
+  defp startup_config(opts, resolver, mode) do
+    with true <- Keyword.keyword?(opts),
+         true <- mode == :internal or startup_keys?(opts),
+         admin when is_pid(admin) and node(admin) == node() <- Keyword.get(opts, :admin, self()),
+         name when is_atom(name) and name not in [true, false] <- Keyword.get(opts, :name),
+         {:ok, config} <- validate(Keyword.delete(opts, :name), resolver, mode) do
+      {:ok, Map.merge(config, %{admin: admin, max_probes: @max_probes})}
+    else
+      {:error, _} = error -> error
+      _ -> {:error, Error.new(:invalid_option, :admit)}
+    end
+  end
+
+  @spec startup_keys?(keyword()) :: boolean()
+  defp startup_keys?(opts) do
+    case Keyword.fetch(opts, :account) do
+      {:ok, account} ->
+        Keyword.keyword?(account) and Keyword.keys(opts) -- [:account | @startup_keys] == [] and
+          Keyword.keys(account) -- @account_keys == []
+
+      :error ->
+        Keyword.keys(opts) -- (@startup_keys ++ @account_keys) == []
     end
   end
 
@@ -3685,4 +3721,8 @@ defmodule Sipper.Account do
     do: String.valid?(uri) and Address.raw_route?(uri) and proper_flows?(rest)
 
   defp proper_flows?(_), do: false
+
+  @impl true
+  @spec handle_cast(term(), t()) :: {:stop, :unexpected_cast, t()}
+  def handle_cast(_, state), do: {:stop, :unexpected_cast, state}
 end

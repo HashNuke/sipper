@@ -1,6 +1,7 @@
 defmodule Sipper.Endpoint do
   @moduledoc false
   use GenServer
+  @before_compile Sipper.Status
 
   alias Sipper.{Dialog, Message, SecureRoute, Subscription, Transaction, URI}
   alias Sipper.{IncomingRefer, Notifier}

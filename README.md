@@ -130,6 +130,43 @@ When the call is finished, end the dialog.
 {:ok, %{status: 200}} = Client.await(ref)
 ```
 
+## Moving a script to a supervised account
+
+`Sipper.Client` keeps the low-level endpoint PID and sends
+`{:sipper, ref, event}`. The default wait is five seconds. A local wait
+timeout returns `{:error, :timeout}`. A transaction timeout received by
+`Client.await/2` returns `{:ok, {:timeout, reason}}`. Registration returns
+a snapshot. A delayed offer can return
+`{:needs_answer, %{ref: ref, response: response, offer: bytes}}` from
+`Client.dial/3`. Supply the application answer with
+`Client.answer(client, ref, response, answer_bytes)` to send the ACK.
+
+For new calls, supervise one account per identity with an explicit local
+administrator. Give each unnamed child a distinct supervisor ID. For example,
+the following probe uses a peer that accepts unauthenticated OPTIONS.
+
+```elixir
+account = [aor: "sip:600@127.0.0.1", next_hop: {{127, 0, 0, 1}, 15060}]
+child = {Sipper, name: :desk_phone, account: account, admin: self()}
+{:ok, supervisor} = Supervisor.start_link([child], strategy: :one_for_one)
+ua = Process.whereis(:desk_phone)
+monitor = Sipper.monitor(ua)
+{:ok, probe} = Sipper.options(ua, "sip:600@127.0.0.1", auth: :none)
+
+receive do
+  {:sipper_options, ^probe, result} -> result
+  {:DOWN, ^monitor, :process, ^ua, _reason} -> :account_stopped
+end
+```
+
+Startup sends no REGISTER. Configure scoped `Sipper.Credential` entries
+with environment locators when authentication is required. Keep passwords
+out of supervisor arguments. The consumer owns the call and media lifecycle.
+See the [managed example](dev/morse/README.md#managed-call) for answer
+delivery and hangup. Keep each existing dialog on its original endpoint.
+Let the managed account send its own ACKs. Drain with `Sipper.close(ua)`
+before `Supervisor.stop(supervisor)` and monitor the new PID after a restart.
+
 ## Development
 
 Install Erlang and Elixir from `.tool-versions` and [Elan](https://github.com/leanprover/elan).

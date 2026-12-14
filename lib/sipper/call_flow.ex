@@ -4,6 +4,7 @@ defmodule Sipper.CallFlow do
   # exchanges and session timer, and emits ordered events to the owner.
 
   use GenServer
+  @before_compile Sipper.Status
 
   alias Sipper.{
     Ack,
@@ -5864,4 +5865,8 @@ defmodule Sipper.CallFlow do
   @spec timer_kind(atom()) :: Error.kind()
   defp timer_kind(:timer_b), do: :timer_b
   defp timer_kind(_reason), do: :timer_f
+
+  @impl true
+  @spec handle_cast(term(), t()) :: {:stop, :unexpected_cast, t()}
+  def handle_cast(_, state), do: {:stop, :unexpected_cast, state}
 end

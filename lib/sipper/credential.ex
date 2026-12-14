@@ -6,6 +6,7 @@ defmodule Sipper.Credential do
   locator when signing. Legacy raw-client credentials remain separate.
   """
 
+  @derive {Inspect, only: [:scope]}
   @enforce_keys [:scope, :realm, :username, :source]
   defstruct [:scope, :realm, :username, :service, :source]
 

@@ -44,13 +44,13 @@ defmodule Sipper do
   """
   @spec child_spec(keyword()) :: Supervisor.child_spec()
   def child_spec(opts) do
-    unless Keyword.has_key?(opts, :admin) do
+    unless Keyword.keyword?(opts) and Keyword.has_key?(opts, :admin) do
       raise ArgumentError, "managed child_spec requires an explicit :admin PID"
     end
 
     %{
       id: Keyword.get(opts, :name, __MODULE__),
-      start: {__MODULE__, :start_link, [opts]},
+      start: {Account, :start_supervised, [Account.supervised_start(opts)]},
       type: :worker,
       restart: :transient,
       shutdown: 70_000

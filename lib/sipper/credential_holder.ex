@@ -1,6 +1,7 @@
 defmodule Sipper.CredentialHolder do
   @moduledoc false
   use GenServer
+  @before_compile Sipper.Status
 
   alias Sipper.{Account, Auth, Credential, Message}
 
@@ -236,4 +237,8 @@ defmodule Sipper.CredentialHolder do
 
   @spec variable({:env, binary()}) :: binary()
   defp variable({:env, variable}), do: variable
+
+  @impl true
+  @spec handle_cast(term(), map()) :: {:stop, :unexpected_cast, map()}
+  def handle_cast(_, state), do: {:stop, :unexpected_cast, state}
 end

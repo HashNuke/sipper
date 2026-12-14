@@ -2493,6 +2493,241 @@ defmodule Sipper.Protocol.ManagedAccountTest do
     assert_receive {:sipper_options, ^probe, {:error, %Error{kind: :transport}}}, 2_000
   end
 
+  @tag :account_shape
+  test "a supervisor never retains malformed credentials or unknown managed options" do
+    account = [aor: "sip:600@127.0.0.1"]
+
+    for invalid <- [
+          [account: account ++ [credentials: [%{password: "sensitive-value"}]]],
+          [account: account ++ [password: "sensitive-value"]],
+          [account: account, password: "sensitive-value"],
+          [account: account, admin: self()],
+          [account: account, name: "private-name"]
+        ] do
+      opts = [admin: self()] ++ invalid
+
+      assert_raise ArgumentError, "invalid managed account configuration", fn ->
+        Sipper.child_spec(opts)
+      end
+
+      assert {:error, %Error{kind: :invalid_option, stage: :admit}} = Sipper.start_link(opts)
+    end
+  end
+
+  @tag :account_shape
+  test "child start failures conceal private identity in Elixir and Erlang reports" do
+    {:ok, sup} = Supervisor.start_link([], strategy: :one_for_one)
+    {:ok, listener} = :gen_udp.open(0, [:binary, active: false, ip: {127, 0, 0, 1}])
+    {:ok, port} = :inet.port(listener)
+    marker = "privateidentity123"
+
+    credential =
+      Sipper.Credential.new!(
+        scope: :origin,
+        realm: "lab",
+        username: marker,
+        service: "sip:127.0.0.1",
+        source: {:env, "SIPPER_TEST_LOCATOR"}
+      )
+
+    account = [aor: "sip:#{marker}@127.0.0.1", credentials: [credential]]
+    spec = Sipper.child_spec(admin: self(), account: account, port: port)
+    {result, log} = ExUnit.CaptureLog.with_log(fn -> Supervisor.start_child(sup, spec) end)
+    assert {:error, _} = result
+
+    for data <- [spec, result, log] do
+      refute inspect(data, limit: :infinity) =~ marker
+      refute IO.iodata_to_binary(:io_lib.format(~c"~p", [data])) =~ marker
+    end
+
+    refute inspect(credential) =~ marker
+    :ok = Supervisor.stop(sup)
+  end
+
+  for process <- [:endpoint, :account] do
+    @tag account_report: process
+    test "a signed probe stays private across #{process} termination and supervised restart",
+         ctx do
+      variable = "SIPPER_TEST_REPORT_#{System.unique_integer([:positive])}"
+      System.put_env(variable, "synthetic-password-report")
+      on_exit(fn -> System.delete_env(variable) end)
+
+      credential =
+        Sipper.Credential.new!(
+          scope: :origin,
+          realm: "lab",
+          username: "privatecaller",
+          service: "sip:127.0.0.1",
+          source: {:env, variable}
+        )
+
+      parent = self()
+
+      peer =
+        Peer.start(fn request ->
+          case Message.get(request, "Authorization") do
+            nil ->
+              Message.response(request, 401, "Unauthorized", [
+                {"WWW-Authenticate", ~s(Digest realm="lab", nonce="privatechallenge", qop="auth")}
+              ])
+
+            auth ->
+              {:ok, params} = Sipper.Digest.parse_authorization_result(auth)
+              send(parent, {:signed, params["response"]})
+              nil
+          end
+        end)
+
+      name = :sipper_report_account
+
+      account =
+        Keyword.merge(direct_account(peer),
+          aor: "sip:privatecaller@127.0.0.1",
+          credentials: [credential]
+        )
+
+      {:ok, sup} =
+        Supervisor.start_link([{Sipper, [admin: self(), name: name, account: account]}],
+          strategy: :one_for_one
+        )
+
+      ua = Process.whereis(name)
+      monitor = Process.monitor(ua)
+      assert {:ok, probe} = Sipper.options(name, "sip:privaterecipient@127.0.0.1")
+      assert_receive {:signed, digest}, 1000
+      assert is_binary(digest)
+      %{endpoint: endpoint, holder: holder} = :sys.get_state(ua)
+      reports = for pid <- [ua, endpoint, holder], do: :sys.get_status(pid)
+      victim = if ctx.account_report == :endpoint, do: endpoint, else: ua
+
+      log =
+        ExUnit.CaptureLog.capture_log(fn ->
+          GenServer.cast(victim, :unexpected_report_probe)
+          assert_receive {:DOWN, ^monitor, :process, ^ua, _}, 2000
+          assert [{^name, replacement, :worker, _}] = Supervisor.which_children(sup)
+          assert is_pid(replacement) and replacement != ua
+          assert :ok = Sipper.close(replacement)
+          Supervisor.stop(sup)
+        end)
+
+      assert log =~ "terminating"
+
+      for data <- [reports, log, probe],
+          marker <- [
+            digest,
+            "privatecaller",
+            "privaterecipient",
+            "privatechallenge",
+            "synthetic-password-report"
+          ] do
+        refute inspect(data, limit: :infinity) =~ marker
+        refute IO.iodata_to_binary(:io_lib.format(~c"~p", [data])) =~ marker
+      end
+    end
+  end
+
+  @tag :account_boundary
+  test "the 129th probe is rejected before a write and every admitted owner event precedes DOWN" do
+    parent = self()
+
+    peer =
+      Peer.start(fn request ->
+        send(parent, {:observed, Message.call_id(request)})
+        nil
+      end)
+
+    {:ok, ua} = internal_start(direct_account(peer, t1: 60_000))
+    monitor = Process.monitor(ua)
+
+    probes =
+      for _ <- 1..128 do
+        {:ok, probe} = Sipper.options(ua, "sip:600@127.0.0.1")
+        probe
+      end
+
+    assert {:error, %Error{kind: :limit, stage: :admit, correlation: id}} =
+             Sipper.options(ua, "sip:601@127.0.0.1")
+
+    assert is_reference(id)
+
+    seen =
+      for _ <- probes do
+        assert_receive {:observed, call_id}, 1000
+        call_id
+      end
+
+    assert length(Enum.uniq(seen)) == 128
+    assert :ok = Sipper.close(ua)
+
+    ended =
+      for _ <- probes do
+        receive do
+          {:sipper_options, probe, {:error, %Error{kind: :closing, stage: :options}}} ->
+            probe
+
+          {:DOWN, ^monitor, :process, ^ua, _} ->
+            flunk("account stopped before closing every probe")
+        after
+          1000 -> flunk("missing closing event")
+        end
+      end
+
+    assert MapSet.new(ended) == MapSet.new(probes)
+    assert_receive {:DOWN, ^monitor, :process, ^ua, :normal}, 1000
+    refute_receive {:observed, _}, 50
+    refute_received {:sipper_options, _, _}
+  end
+
+  @tag :account_boundary
+  test "a suspended signer cannot delay admission of another probe" do
+    variable = "SIPPER_TEST_SIGNER_#{System.unique_integer([:positive])}"
+    System.put_env(variable, "synthetic")
+    on_exit(fn -> System.delete_env(variable) end)
+
+    credential =
+      Sipper.Credential.new!(
+        scope: :origin,
+        realm: "lab",
+        username: "600",
+        service: "sip:127.0.0.1",
+        source: {:env, variable}
+      )
+
+    peer =
+      Peer.start(fn request ->
+        if request.request_uri == "sip:600@127.0.0.1" and
+             not is_binary(Message.get(request, "Authorization")) do
+          Message.response(request, 401, "Unauthorized", [
+            {"WWW-Authenticate", ~s(Digest realm="lab", nonce="abc", qop="auth")}
+          ])
+        else
+          Message.response(request, 200, "OK")
+        end
+      end)
+
+    {:ok, ua} = Sipper.start_link(account: direct_account(peer) ++ [credentials: [credential]])
+    holder = :sys.get_state(ua).holder
+    :sys.suspend(holder)
+    assert {:ok, first} = Sipper.options(ua, "sip:600@127.0.0.1")
+
+    second =
+      try do
+        for _ <- 1..100,
+            Process.info(holder, :message_queue_len) == {:message_queue_len, 0},
+            do: Process.sleep(2)
+
+        assert {:message_queue_len, n} = Process.info(holder, :message_queue_len)
+        assert n > 0
+        assert {:ok, next} = Sipper.options(ua, "sip:601@127.0.0.1", auth: :none)
+        next
+      after
+        :sys.resume(holder)
+      end
+
+    for p <- [first, second], do: assert_receive({:sipper_options, ^p, {:ok, 200}}, 2000)
+    assert :ok = Sipper.close(ua)
+  end
+
   test "close reports closing to a live probe before the account stops" do
     peer = Peer.start(fn _request -> nil end)
     {:ok, ua} = internal_start(direct_account(peer, t1: 60_000))
