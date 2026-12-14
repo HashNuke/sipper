@@ -1,0 +1,205 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<!DOCTYPE scenario SYSTEM "sipp.dtd">
+<scenario name="Reliable forks and in-order recovery">
+  <recv request="INVITE">
+    <action>
+      <ereg regexp=".+" search_in="hdr" header="Via:" check_it="true" assign_to="4"/>
+      <ereg regexp=".+" search_in="hdr" header="To:" check_it="true" assign_to="5"/>
+      <ereg regexp=".+" search_in="hdr" header="From:" check_it="true" assign_to="6"/>
+      <ereg regexp=".+" search_in="hdr" header="CSeq:" check_it="true" assign_to="7"/>
+    </action>
+  </recv>
+  <send>
+    <![CDATA[
+SIP/2.0 183 Session Progress
+Via: [$4]
+From: [$6]
+To: [$5];tag=a
+[last_Call-ID:]
+CSeq: [$7]
+Contact: <sip:a@[local_ip]:[relay]>
+Require: 100rel
+RSeq: 7
+Content-Length: [len]
+
+]]>
+  </send>
+  <recv request="PRACK" timeout="2000">
+    <action>
+      <ereg regexp="7 1 INVITE" search_in="hdr" header="RAck:" check_it="true" assign_to="1"/>
+      <ereg regexp="tag=a" search_in="hdr" header="To:" check_it="true" assign_to="2"/>
+    </action>
+  </recv>
+  <send>
+    <![CDATA[
+SIP/2.0 200 OK
+[last_Via:]
+[last_From:]
+[last_To:]
+[last_Call-ID:]
+[last_CSeq:]
+Content-Length: 0
+
+]]>
+  </send>
+  <send>
+    <![CDATA[
+SIP/2.0 183 Session Progress
+Via: [$4]
+From: [$6]
+To: [$5];tag=b
+[last_Call-ID:]
+CSeq: [$7]
+Contact: <sip:b@[local_ip]:[relay]>
+Require: 100rel
+RSeq: 7
+Content-Length: [len]
+
+]]>
+  </send>
+  <recv request="PRACK" timeout="2000">
+    <action>
+      <ereg regexp="7 1 INVITE" search_in="hdr" header="RAck:" check_it="true" assign_to="1"/>
+      <ereg regexp="tag=b" search_in="hdr" header="To:" check_it="true" assign_to="2"/>
+    </action>
+  </recv>
+  <send>
+    <![CDATA[
+SIP/2.0 200 OK
+[last_Via:]
+[last_From:]
+[last_To:]
+[last_Call-ID:]
+[last_CSeq:]
+Content-Length: 0
+
+]]>
+  </send>
+  <send>
+    <![CDATA[
+SIP/2.0 183 Session Progress
+Via: [$4]
+From: [$6]
+To: [$5];tag=a
+[last_Call-ID:]
+CSeq: [$7]
+Contact: <sip:a@[local_ip]:[relay]>
+Require: 100rel
+RSeq: 9
+Content-Length: [len]
+
+]]>
+  </send>
+  <send>
+    <![CDATA[
+SIP/2.0 183 Session Progress
+Via: [$4]
+From: [$6]
+To: [$5];tag=a
+[last_Call-ID:]
+CSeq: [$7]
+Contact: <sip:a@[local_ip]:[relay]>
+Require: 100rel
+RSeq: 8
+Content-Length: [len]
+
+]]>
+  </send>
+  <recv request="PRACK" timeout="2000">
+    <action>
+      <ereg regexp="8 1 INVITE" search_in="hdr" header="RAck:" check_it="true" assign_to="1"/>
+      <ereg regexp="tag=a" search_in="hdr" header="To:" check_it="true" assign_to="2"/>
+    </action>
+  </recv>
+  <send>
+    <![CDATA[
+SIP/2.0 200 OK
+[last_Via:]
+[last_From:]
+[last_To:]
+[last_Call-ID:]
+[last_CSeq:]
+Content-Length: 0
+
+]]>
+  </send>
+  <send>
+    <![CDATA[
+SIP/2.0 183 Session Progress
+Via: [$4]
+From: [$6]
+To: [$5];tag=a
+[last_Call-ID:]
+CSeq: [$7]
+Contact: <sip:a@[local_ip]:[relay]>
+Require: 100rel
+RSeq: 9
+Content-Length: [len]
+
+]]>
+  </send>
+  <recv request="PRACK" timeout="2000">
+    <action>
+      <ereg regexp="9 1 INVITE" search_in="hdr" header="RAck:" check_it="true" assign_to="1"/>
+      <ereg regexp="tag=a" search_in="hdr" header="To:" check_it="true" assign_to="2"/>
+    </action>
+  </recv>
+  <send>
+    <![CDATA[
+SIP/2.0 200 OK
+[last_Via:]
+[last_From:]
+[last_To:]
+[last_Call-ID:]
+[last_CSeq:]
+Content-Length: 0
+
+]]>
+  </send>
+  <send>
+    <![CDATA[
+SIP/2.0 200 OK
+Via: [$4]
+From: [$6]
+To: [$5];tag=a
+[last_Call-ID:]
+CSeq: [$7]
+Contact: <sip:a@[local_ip]:[relay]>
+Content-Type: application/sdp
+Content-Length: [len]
+
+answer
+]]>
+  </send>
+  <recv request="ACK" timeout="1500"/>
+  <send>
+    <![CDATA[
+SIP/2.0 200 OK
+Via: [$4]
+From: [$6]
+To: [$5];tag=a
+[last_Call-ID:]
+CSeq: [$7]
+Contact: <sip:a@[local_ip]:[relay]>
+Content-Type: application/sdp
+Content-Length: [len]
+
+answer
+]]>
+  </send>
+  <recv request="ACK" timeout="1500"/>
+  <recv request="BYE" timeout="2000"/>
+  <send>
+    <![CDATA[
+SIP/2.0 200 OK
+[last_Via:]
+[last_From:]
+[last_To:]
+[last_Call-ID:]
+[last_CSeq:]
+Content-Length: 0
+
+]]>
+  </send>
+  <Reference variables="1,2"/>
+</scenario>

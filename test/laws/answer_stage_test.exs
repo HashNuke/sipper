@@ -5,6 +5,32 @@ defmodule Sipper.Laws.AnswerStageTest do
 
   # RFC 6337 §3.1.1. Phase and opaque body presence per dialog.
   laws "initial answer delivery" do
+    law(no_gap_for_retransmission(seq),
+      ensures: OfferAnswer.gap?(seq, seq) == false,
+      proof: ~LEAN"""
+      simp [«no_gap_for_retransmission:ensures/1», Elixir.Sipper.OfferAnswer.«gap?/2»]
+      """
+    )
+
+    law(reordered_does_not_close_gap(seq, highest),
+      requires: is_integer(seq) and is_integer(highest) and seq < highest,
+      ensures: OfferAnswer.remaining_gap(highest, seq) == highest,
+      proof: ~LEAN"""
+      simp only [«reordered_does_not_close_gap:requires/2», Lynx.Term.true,Lynx.Except.andAlso_eq_true] at requires
+      cases seq <;> simp [Erlang.erlang.«is_integer/1», Lynx.Term.true, Lynx.Term.false] at requires
+      cases highest <;> simp at requires
+      simp [«reordered_does_not_close_gap:ensures/2», Elixir.Sipper.OfferAnswer.«remaining_gap/2»]
+      split <;> simp_all
+      """
+    )
+
+    law(caught_up(seq),
+      ensures: OfferAnswer.remaining_gap(seq, seq) == nil,
+      proof: ~LEAN"""
+      simp [«caught_up:ensures/1», Elixir.Sipper.OfferAnswer.«remaining_gap/2»]
+      """
+    )
+
     law(late_final_cannot_select(cause),
       ensures: OfferAnswer.early_mode(true, nil, {:expired, cause}) == {:cancelled, cause},
       proof: ~LEAN"""

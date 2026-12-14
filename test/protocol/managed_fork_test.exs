@@ -365,6 +365,44 @@ defmodule Sipper.Protocol.ManagedForkTest do
     end
   end
 
+  for {last, expected} <- [{1, :sequence_gap}, {2, :sequence_gap}, {3, :setup_timeout}] do
+    @last last
+    @expected expected
+    @tag reliable: :supported
+    test "RSeq gap through 3 with in-order receipt through #{last} at setup expiry", ctx do
+      steps = [{1, true}, {3, false}] ++ Enum.take([{2, true}, {3, true}], @last - 1)
+
+      for {n, in_order} <- steps do
+        send_packet(ctx.peer, reliable(ctx, "a", Integer.to_string(n)))
+
+        if in_order do
+          {req, _} = expect_packet(ctx.peer, "PRACK", "a")
+          assert Message.get(req, "RAck") == "#{n} 1 INVITE"
+          send_packet(ctx.peer, Message.response(req, 200, "OK"))
+        else
+          assert_quiet(ctx.peer)
+        end
+      end
+
+      send(ctx.call.flow, {:call_deadline, :setup})
+      {cancel, _} = expect_packet(ctx.peer, "CANCEL", nil)
+      send_packet(ctx.peer, Message.response(cancel, 200, "OK"))
+
+      send_packet(
+        ctx.peer,
+        Message.response(ctx.invite, 487, "Terminated")
+        |> Message.put_first("To", Message.get(ctx.invite, "To") <> ";tag=a")
+      )
+
+      expect_packet(ctx.peer, "ACK", "a")
+      assert_receive {:sipper_call, _, {:ended, cause, :cancelled}}
+
+      if @expected == :sequence_gap,
+        do: assert(match?({:failed, %{kind: :sequence_gap, stage: :prack}}, cause)),
+        else: assert(cause == :setup_timeout)
+    end
+  end
+
   @spec reliable(map(), binary(), binary()) :: Message.t()
   defp reliable(ctx, tag, seq) do
     progress(ctx, tag, 183) |> Message.add("Require", "100rel") |> Message.add("RSeq", seq)

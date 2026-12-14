@@ -65,6 +65,7 @@ defmodule Sipper.CallFlow do
            optional(:stage) => OfferAnswer.stage(),
            optional(:description) => OfferAnswer.description(),
            optional(:mismatch?) => boolean(),
+           optional(:gap) => pos_integer() | nil,
            optional(:rseq) => pos_integer(),
            optional(:local_cseq) => pos_integer()
          }
@@ -776,6 +777,11 @@ defmodule Sipper.CallFlow do
   def handle_info({:call_deadline, kind}, %{phase: :calling} = state)
       when kind in [:setup, :ring] do
     cause = if kind == :ring, do: :ring_timeout, else: :setup_timeout
+
+    gap =
+      Enum.any?(state.early, fn {_, entry} -> entry[:gap] != nil and entry[:cleanup] == nil end)
+
+    cause = if gap, do: {:failed, Error.new(:sequence_gap, :prack)}, else: cause
     {:noreply, begin_cancel(state, cause)}
   end
 
@@ -1156,6 +1162,10 @@ defmodule Sipper.CallFlow do
     leg = Message.to_tag(response)
 
     case reliability(state, response, leg) do
+      {:gap, n} ->
+        highest = get_in(state.early, [leg, :gap]) || 0
+        put_in(state.early[leg][:gap], max(n, highest))
+
       :incompatible ->
         begin_cancel(
           state,
@@ -1208,7 +1218,7 @@ defmodule Sipper.CallFlow do
   end
 
   @spec reliability(t(), Message.t(), binary() | nil) ::
-          :preview | :discard | :incompatible | pos_integer()
+          :preview | :discard | :incompatible | {:gap, pos_integer()} | pos_integer()
   defp reliability(_, %{status: 100}, _), do: :preview
 
   defp reliability(state, response, leg) do
@@ -1218,16 +1228,22 @@ defmodule Sipper.CallFlow do
     end
   end
 
-  @spec reliable_sequence(t(), Message.t(), binary() | nil) :: :discard | pos_integer()
+  @spec reliable_sequence(t(), Message.t(), binary() | nil) ::
+          :discard | {:gap, pos_integer()} | pos_integer()
   defp reliable_sequence(state, response, leg) do
     with true <- state.reliable != :disabled and is_binary(leg),
          false <- get_in(state.early, [leg, :prack_answer]) == :waiting,
          [value] <- Message.get_all(response, "RSeq"),
          digits = String.trim_leading(value, "0"),
          true <- Regex.match?(~r/\A[0-9]{1,10}\z/, digits),
-         {n, ""} <- Integer.parse(digits),
-         true <- OfferAnswer.in_order?(get_in(state.early, [leg, :rseq]), n) do
-      n
+         {n, ""} <- Integer.parse(digits) do
+      previous = get_in(state.early, [leg, :rseq])
+
+      cond do
+        OfferAnswer.in_order?(previous, n) -> n
+        OfferAnswer.gap?(previous, n) -> {:gap, n}
+        true -> :discard
+      end
     else
       _ -> :discard
     end
@@ -1410,6 +1426,7 @@ defmodule Sipper.CallFlow do
         entry =
           Map.merge(state.early[leg] || %{exchange: make_ref()}, %{
             rseq: rseq,
+            gap: OfferAnswer.remaining_gap(get_in(state.early, [leg, :gap]), rseq),
             local_cseq: Dialog.advance(dialog).local_cseq
           })
 
@@ -2504,6 +2521,7 @@ defmodule Sipper.CallFlow do
 
     state =
       case reliability(state, response, leg) do
+        {:gap, _} -> state
         :incompatible -> state
         :discard -> state
         :preview -> remember_route(state, leg, response)

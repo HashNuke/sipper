@@ -66,6 +66,18 @@ defmodule Sipper.OfferAnswer do
   def prack_action(:delayed, nil, body), do: if(body, do: :offer, else: :missing)
   def prack_action(_, _, _), do: :empty
 
+  # RFC 3262 §4. Retain only the highest missing sequence number.
+  @doc false
+  @spec gap?(pos_integer() | nil, pos_integer()) :: boolean()
+  def gap?(seq, seq), do: false
+  def gap?(nil, _), do: false
+  def gap?(previous, n), do: n > previous + 1 and n <= 4_294_967_295
+
+  @doc false
+  @spec remaining_gap(pos_integer() | nil, pos_integer()) :: pos_integer() | nil
+  def remaining_gap(seq, seq), do: nil
+  def remaining_gap(highest, _), do: highest
+
   # RFC 3262 §4, verified errata 4601–4604. Inputs are validated
   # sequence numbers for the same dialog and initial INVITE CSeq.
   @doc false

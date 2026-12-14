@@ -9,6 +9,67 @@ defmodule Sipper.SIPp.RaceTest do
 
   @moduletag :sipp
 
+  test "SIPp forks share RSeq, recover from a gap and survive a lost PRACK" do
+    {:ok, socket} = :gen_udp.open(0, [:binary, active: false, ip: {127, 0, 0, 1}])
+    {:ok, proxy} = :inet.port(socket)
+    port = free_port()
+
+    sipp =
+      start_sipp("uas_prack_gap.xml", port, ["-nr", "-key", "relay", Integer.to_string(proxy)])
+
+    owner = self()
+    relay = spawn_link(fn -> relay_packets(socket, port, owner, nil, false) end)
+    on_exit(fn -> Process.exit(relay, :kill) end)
+
+    {:ok, ua} =
+      Sipper.start_link(account: [aor: "sip:600@127.0.0.1", next_hop: {{127, 0, 0, 1}, proxy}])
+
+    {:ok, call} = Sipper.call(ua, "sip:600@127.0.0.1", offer: "local", reliable: :supported)
+    assert_receive {:prack, first}, 1500
+    assert_receive {:prack, ^first}, 1500
+
+    for {leg, seq} <- [{"a", 7}, {"b", 7}, {"a", 8}, {"a", 9}] do
+      assert_receive {:sipper_call, ^call, {:reliable, ^leg, ^seq}}, 2000
+    end
+
+    assert_receive {:sipper_call, ^call, {:connected, "a"}}, 2000
+    assert_receive {:ack, bytes}, 1500
+    assert_receive {:ack, ^bytes}, 1500
+    refute_received {:sipper_call, _, {:reliable, _, _}}
+    :ok = Sipper.hangup(call)
+    assert_receive {:sipper_call, ^call, {:ended, :local, {:bye, :confirmed, _}}}, 2000
+    assert {0, _} = wait_sipp(sipp, 4000)
+    :ok = Sipper.TestInviteTimers.expire_accepted(ua)
+    assert :ok = Sipper.close(ua)
+  end
+
+  @spec relay_packets(
+          :gen_udp.socket(),
+          :inet.port_number(),
+          pid(),
+          :inet.port_number() | nil,
+          boolean()
+        ) :: :ok
+  defp relay_packets(socket, peer, owner, client, dropped) do
+    ip = {127, 0, 0, 1}
+
+    case :gen_udp.recv(socket, 0, 10_000) do
+      {:ok, {^ip, ^peer, bytes}} ->
+        :gen_udp.send(socket, ip, client, bytes)
+        relay_packets(socket, peer, owner, client, dropped)
+
+      {:ok, {^ip, port, bytes}} ->
+        prack = String.starts_with?(bytes, "PRACK ")
+        if prack, do: send(owner, {:prack, bytes})
+        if String.starts_with?(bytes, "ACK "), do: send(owner, {:ack, bytes})
+        if dropped or not prack, do: :gen_udp.send(socket, ip, peer, bytes)
+        relay_packets(socket, peer, owner, port, dropped or prack)
+
+      {:error, _} ->
+        :ok
+    end
+  end
+
   test "an application answers a reliable SIPp offer before the INVITE final crosses PRACK" do
     port = free_port()
     sipp = start_sipp("uas_prack_offer.xml", port)
@@ -166,8 +227,8 @@ defmodule Sipper.SIPp.RaceTest do
     end
   end
 
-  @spec start_sipp(binary(), :inet.port_number()) :: port()
-  defp start_sipp(scenario, port) do
+  @spec start_sipp(binary(), :inet.port_number(), [binary()]) :: port()
+  defp start_sipp(scenario, port, extra \\ []) do
     sipp = System.find_executable("sipp") || flunk("sipp is not installed")
     path = Path.expand("sipp/#{scenario}", __DIR__)
 
@@ -196,7 +257,7 @@ defmodule Sipper.SIPp.RaceTest do
         :binary,
         :exit_status,
         :stderr_to_stdout,
-        args: args
+        args: args ++ extra
       ])
 
     Process.sleep(300)
