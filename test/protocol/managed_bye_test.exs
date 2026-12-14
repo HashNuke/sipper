@@ -1384,6 +1384,62 @@ defmodule Sipper.Protocol.ManagedByeTest do
     assert {"CANCEL", ""} = wire(c, 500)
   end
 
+  @tag timers: [reliable: :supported], ordered: true
+  test "a queued sibling decision can follow the private final in the worker mailbox", %{peer: c} do
+    a = early_offer(c, "a")
+    assert {:ok, :reserved} = reply(c, c.f, a, {:decline, "no-a"})
+    b = early_offer(c, "b")
+    ep = :sys.get_state(c.ua).endpoint
+    :sys.suspend(c.call.flow)
+
+    try do
+      send(c.r, {:reply, c.ua, c.call, b, "yes-b"})
+      Process.sleep(40)
+      success(c, "a", "")
+      assert_receipt(ep, {Message.top_via_branch(c.inv), "INVITE"}, 100)
+    after
+      :sys.resume(c.call.flow)
+    end
+
+    assert_receive {:out, {:ok, :answered}}, 500
+    assert {"ACK", ""} = wire(c, 500)
+
+    for method <- ["PRACK", "BYE", "PRACK"] do
+      req = receive_request(c, method)
+
+      if method == "PRACK",
+        do: assert(req.body == if(Message.to_tag(req) == "a", do: "no-a", else: "yes-b"))
+
+      respond(c, req, 200)
+    end
+
+    success(c, "b", "")
+    assert {"ACK", ""} = wire(c, 500)
+    assert_receive {:sipper_call, _, {:connected, "b"}}, 500
+    :ok = Sipper.hangup(c.call)
+    respond(c, bye(c), 200)
+  end
+
+  @tag timers: [reliable: :supported], ordered: true
+  test "hangup after private retirement still owes a sibling PRACK decline", %{peer: c} do
+    for leg <- ["a", "b"] do
+      x = early_offer(c, leg)
+      assert {:ok, :reserved} = reply(c, c.f, x, {:decline, "no-" <> leg})
+    end
+
+    success(c, "a", "")
+    assert {"ACK", ""} = wire(c, 500)
+    first = receive_request(c, "PRACK")
+    assert first.body == "no-a"
+    respond(c, first, 200)
+    respond(c, bye(c), 200)
+    :ok = Sipper.hangup(c.call)
+    last = receive_request(c, "PRACK")
+    assert last.body == "no-b"
+    respond(c, last, 200)
+    assert_receive {:sipper_call, _, {:ended, :local, _}}, 500
+  end
+
   @tag timers: [reliable: :supported], crossing: true
   test "a pending sibling remains answerable after premature ACK and private PRACK failure", %{
     peer: c

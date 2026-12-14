@@ -62,6 +62,15 @@ defmodule Sipper.OfferAnswer do
   def awaiting_ack?(:completed, false), do: true
   def awaiting_ack?(_, false), do: false
 
+  @doc false
+  @spec reconsider?(
+          :candidate | :loser | {:cancelled, Sipper.CallCancellation.cause()},
+          boolean()
+        ) :: boolean()
+  def reconsider?(_, false), do: false
+  def reconsider?(:candidate, true), do: true
+  def reconsider?(_, true), do: false
+
   # An accepted transaction can contain an ACKed, unusable sibling.
   # A still-deferred final must reach the worker before primary consent.
   @doc false

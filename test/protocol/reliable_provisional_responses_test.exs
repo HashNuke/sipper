@@ -144,6 +144,27 @@ defmodule Sipper.Protocol.ReliableProvisionalResponsesTest do
     refute_received {:sipper_call, _, {:ended, _, _}}
   end
 
+  @tag policy: :supported, ordered: true
+  test "loss of the PRACK endpoint after 486 leaves drain incomplete", ctx do
+    wire(ctx, ctx.rel)
+    assert %{method: "PRACK"} = packet(ctx)
+    wire(ctx, %{ctx.msg | status: 486, reason: "Busy Here"})
+    assert %{method: "ACK"} = packet(ctx)
+    assert_receive {:sipper_call, _, {:ended, _, :final_acked}}, 500
+    ep = :sys.get_state(ctx.ua).endpoint
+
+    task =
+      Task.async(fn ->
+        Process.sleep(50)
+        GenServer.stop(ep)
+      end)
+
+    ref = ctx.call.ref
+    assert {:error, %{kind: :drain_incomplete, incomplete: [^ref]}} = Sipper.close(ctx.ua, 1500)
+    assert :ok = Task.await(task)
+    refute_received {:sipper_call, _, {:ended, _, _}}
+  end
+
   @spec peer_request(map(), binary(), pos_integer()) :: Message.t()
   defp peer_request(ctx, method, n) do
     Message.request(method, "sip:caller@127.0.0.1:#{ctx.src}")

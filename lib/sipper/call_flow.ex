@@ -405,7 +405,7 @@ defmodule Sipper.CallFlow do
 
   @spec private_command(t(), {:command, Call.t(), command()}, GenServer.from()) :: t()
   defp private_command(state, command, from) do
-    {:reply, result, state} = handle_call(command, from, state)
+    {:reply, result, state} = execute_command(command, from, state)
     GenServer.reply(from, result)
     state
   end
@@ -463,8 +463,41 @@ defmodule Sipper.CallFlow do
 
   @impl true
   @spec handle_call({:command, Call.t(), command()}, GenServer.from(), t()) ::
+          {:reply, result(), t()} | {:stop, :normal, result(), t()} | {:noreply, t()}
+  def handle_call({:command, _, {:answer, x, _}} = command, {caller, _} = from, state) do
+    case execute_command(command, from, state) do
+      {:reply, {:error, %Error{kind: :expired_exchange}}, next} = reply ->
+        # A deferred final reached the endpoint ahead of a primary PRACK
+        # write. Classify queued finals before one fresh admission check.
+        if reconsider_primary?(next, x, caller) do
+          send(self(), {:reconsider_primary, command, from})
+          {:noreply, next}
+        else
+          reply
+        end
+
+      reply ->
+        reply
+    end
+  end
+
+  def handle_call(command, from, state), do: execute_command(command, from, state)
+
+  @spec reconsider_primary?(t(), reference(), pid()) :: boolean()
+  defp reconsider_primary?(state, x, caller) do
+    case state.answers[x] do
+      %{prack: _, mode: mode} = answer ->
+        caller == state.opts[:responder] and
+          OfferAnswer.reconsider?(mode, primary_open?(state, answer))
+
+      _ ->
+        false
+    end
+  end
+
+  @spec execute_command({:command, Call.t(), command()}, GenServer.from(), t()) ::
           {:reply, result(), t()} | {:stop, :normal, result(), t()}
-  def handle_call({:command, %Call{} = call, action}, {caller, _tag}, state) do
+  defp execute_command({:command, %Call{} = call, action}, {caller, _tag}, state) do
     # The visible end retires owner commands, but not an outstanding
     # fallback decision on a later dialog of the same INVITE.
     current =
@@ -901,6 +934,22 @@ defmodule Sipper.CallFlow do
 
   @impl true
   @spec handle_info(term(), t()) :: {:noreply, t()} | {:stop, :normal, t()}
+  def handle_info(
+        {:reconsider_primary, {:command, %Call{}, {:answer, _, _}} = command, {caller, _} = from},
+        state
+      )
+      when is_pid(caller) do
+    case execute_command(command, from, state) do
+      {:reply, result, next} ->
+        GenServer.reply(from, result)
+        {:noreply, next}
+
+      {:stop, :normal, result, next} ->
+        GenServer.reply(from, result)
+        {:stop, :normal, next}
+    end
+  end
+
   def handle_info({:stop_call, ref, cause}, %{stop_ref: ref} = state) when is_reference(ref) do
     case CallCancellation.termination(state.phase, cause) do
       :keep -> {:noreply, state}
@@ -1205,6 +1254,10 @@ defmodule Sipper.CallFlow do
       when is_reference(ref) do
     if ack_lost?(state.invite_window, map_size(state.answers) > 0) do
       report_private_failure(state, Error.new(:ack_failed, :ack))
+    end
+
+    if Enum.any?(state.pending, fn {_, op} -> op.kind == :prack end) do
+      report_private_failure(state, Error.new(:prack_failed, :prack))
     end
 
     if Enum.any?(state.pending, fn {_, op} -> op.kind == :fork_bye end) do
@@ -3864,7 +3917,7 @@ defmodule Sipper.CallFlow do
 
   @spec begin_cancel(t(), CallCancellation.cause()) :: t()
   defp begin_cancel(%{invite_window: :open, phase: :calling} = state, cause) do
-    finish(state, cause, no_winner_cleanup(state), state.invite_ref)
+    finish(release_losers(state), cause, no_winner_cleanup(state), state.invite_ref)
   end
 
   defp begin_cancel(state, cause) do

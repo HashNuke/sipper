@@ -5,6 +5,13 @@ defmodule Sipper.Laws.AnswerStageTest do
 
   # RFC 6337 §3.1.1. Phase and opaque body presence per dialog.
   laws "initial answer delivery" do
+    law(closed_primary_never_retries(mode),
+      ensures: OfferAnswer.reconsider?(mode, false) == false,
+      proof: ~LEAN"""
+      simp [«closed_primary_never_retries:ensures/1», Elixir.Sipper.OfferAnswer.«reconsider?/2»]
+      """
+    )
+
     law(queued_final_blocks_acceptance(pending),
       ensures:
         OfferAnswer.prack_window?(:accepted, pending) == if(pending, do: false, else: true),
