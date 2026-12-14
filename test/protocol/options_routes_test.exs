@@ -23,9 +23,12 @@ defmodule Sipper.Protocol.OptionsRoutesTest do
     assert :ok = :gen_tcp.send(socket, Message.encode(Message.response(request, 200, "OK")))
     assert_receive {:sipper_options, ^probe, {:ok, 200}}
 
-    assert {:ok, pinned} = Sipper.options(ua, target <> ";transport=udp")
-    assert_receive {:sipper_options, ^pinned, {:error, %Error{kind: :limit}}}
-    refute_receive {:route, _, :tcp, _}, 50
+    for suffix <- [";transport=udp", ";%74ransport=udp", ";transport=%75dp"] do
+      assert {:ok, pinned} = Sipper.options(ua, target <> suffix)
+      assert_receive {:sipper_options, ^pinned, {:error, %Error{kind: :limit}}}
+      refute_receive {:route, _, :tcp, _}, 50
+    end
+
     assert :ok = Sipper.close(ua)
   end
 

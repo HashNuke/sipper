@@ -1101,15 +1101,22 @@ defmodule Sipper.Account do
   @spec validate_parsed_options(URI.t(), binary(), keyword(), t(), reference()) ::
           {:ok, {:direct, [map()]} | :resolve} | {:error, Error.t()}
   defp validate_parsed_options(parsed, uri, opts, state, correlation) do
-    policy = URI.policy_parameters(parsed)
-
-    with :ok <- validate_probe_parameters(policy),
-         :ok <- validate_route_service(policy, state),
-         :ok <- validate_route_service(state.outbound_proxy, state) do
+    with :ok <- validate_probe_service(parsed, state),
+         :ok <- validate_probe_service(state.outbound_proxy, state) do
       validated_routing(parsed, uri, opts, state, correlation)
     else
       {:error, error} -> {:error, put_correlation(error, correlation)}
     end
+  end
+
+  # RFC 3261 §19.1.4. Compare unreserved escapes for policy and
+  # discovery while retaining the original Request-URI for the wire.
+  @spec validate_probe_service(URI.t() | nil, t()) :: :ok | {:error, Error.t()}
+  defp validate_probe_service(nil, _), do: :ok
+
+  defp validate_probe_service(service, state) do
+    policy = URI.policy_parameters(service)
+    with :ok <- validate_probe_parameters(policy), do: validate_route_service(policy, state)
   end
 
   # RFC 3261 §19.1.1 and Table 1. This profile has no multicast
@@ -1366,7 +1373,8 @@ defmodule Sipper.Account do
           {:ok, [map()]} | {:error, Error.t()}
   defp resolve_for_options(uri, state, deadline) do
     proxy = state.outbound_proxy && URI.to_string(state.outbound_proxy)
-    discovery_candidates(discovery_service(uri, proxy), state, deadline)
+    service = discovery_service(uri, proxy) |> URI.parse() |> URI.policy_parameters()
+    discovery_candidates(URI.to_string(service), state, deadline)
   end
 
   @spec timeout_ms(keyword()) :: pos_integer()
@@ -2342,8 +2350,8 @@ defmodule Sipper.Account do
   # actual TCP routes, never a UDP SRV port or a fresh DNS lookup.
   @spec size_routes(binary(), [map()], t()) :: [map()]
   defp size_routes(uri, candidates, state) do
-    target = URI.parse(uri)
-    service = state.outbound_proxy || target
+    target = URI.policy_parameters(URI.parse(uri))
+    service = URI.policy_parameters(state.outbound_proxy || target)
 
     allowed =
       :tcp in state.supported and service.scheme == "sip" and

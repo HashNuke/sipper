@@ -2441,6 +2441,80 @@ defmodule Sipper.Protocol.ManagedAccountTest do
     assert :ok = Sipper.close(ua)
   end
 
+  for param <- ["%74ransport=tcp", "transport=%74cp"], proxy <- [false, true] do
+    @tag :probe_service
+    @tag param: param, proxy: proxy
+    test "OPTIONS selects TCP for #{param} with proxy #{proxy}", ctx do
+      {:ok, listener} = :gen_tcp.listen(0, [:binary, active: false, ip: {127, 0, 0, 1}])
+      {:ok, port} = :inet.port(listener)
+      {:ok, udp} = :gen_udp.open(port, [:binary, active: false, ip: {127, 0, 0, 1}])
+      service = "127.0.0.1:#{port};#{ctx.param}"
+      target = if ctx.proxy, do: "sip:600@voice.example.test", else: "sip:600@" <> service
+      account = [aor: "sip:600@127.0.0.1", routing: :rfc3263]
+      opts = if ctx.proxy, do: [outbound_proxy: "sip:" <> service], else: []
+      {:ok, ua} = Sipper.start_link(account: account ++ opts)
+      {:ok, probe} = Sipper.options(ua, target)
+      assert {:error, :timeout} = :gen_udp.recv(udp, 0, 50)
+      assert {:ok, socket} = :gen_tcp.accept(listener, 1000)
+      {:ok, raw} = :gen_tcp.recv(socket, 0, 1000)
+      req = Message.parse!(raw, framing: :stream)
+      assert req.request_uri == target
+      :ok = :gen_tcp.send(socket, Message.encode(Message.response(req, 200, "OK")))
+      assert_receive {:sipper_options, ^probe, {:ok, 200}}, 1000
+      :ok = Sipper.close(ua)
+    end
+  end
+
+  for {param, kind} <- [
+        {"%74ransport=tcp", :invalid_option},
+        {"%6daddr=127.0.0.1", :invalid_target},
+        {"ttl=3", :invalid_target},
+        {"method=OPTIONS", :invalid_target}
+      ] do
+    @tag :probe_service
+    @tag param: param, kind: kind
+    test "OPTIONS applies policy to proxy #{param}", %{param: param, kind: kind} do
+      peer = Peer.start(fn _ -> nil end)
+
+      {:ok, ua} =
+        Sipper.start_link(
+          account: direct_account(peer, outbound_proxy: "sip:127.0.0.1;" <> param)
+        )
+
+      assert {:error, %Error{kind: ^kind, stage: :admit}} =
+               Sipper.options(ua, "sip:test@127.0.0.1")
+
+      :ok = Sipper.close(ua)
+      assert Peer.requests(peer) == []
+    end
+  end
+
+  for {address, valid} <- [
+        {~s(sip:peer@127.0.0.1;tag=t;other="<"), true},
+        {~s(<sip:peer@127.0.0.1>;tag=t;other="<"), true},
+        {"<sip:peer@127.0.0.1;user=phone;user=phone>;tag=t", false},
+        {"<sip:peer@127.0.0.1;user=phone;%75ser=phone>;tag=t", false}
+      ] do
+    @tag :probe_service
+    @tag address: address, valid: valid
+    test "OPTIONS response checks address #{address}", ctx do
+      peer =
+        Peer.start(fn req ->
+          Message.response(req, 200, "OK") |> Message.put("To", ctx.address)
+        end)
+
+      {:ok, ua} = Sipper.start_link(account: direct_account(peer))
+      {:ok, probe} = Sipper.options(ua, "sip:test@127.0.0.1")
+      assert_receive {:sipper_options, ^probe, result}, 1000
+
+      if ctx.valid,
+        do: assert(result == {:ok, 200}),
+        else: assert({:error, %Error{kind: :malformed_response, stage: :options}} = result)
+
+      :ok = Sipper.close(ua)
+    end
+  end
+
   test "an explicit TCP target is admitted under default discovery" do
     {:ok, listener} =
       :gen_tcp.listen(0, [

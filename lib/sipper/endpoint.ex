@@ -3731,8 +3731,9 @@ defmodule Sipper.Endpoint do
   @spec probe_address?(binary() | nil) :: boolean()
   defp probe_address?(field) do
     with %Sipper.Address{uri: uri} <- Sipper.Address.parse(field),
-         true <- Sipper.Credential.strict_host?(uri.host) do
-      if String.contains?(field, "<") do
+         true <- Sipper.Credential.strict_host?(uri.host),
+         true <- SecureRoute.valid_parameters?(URI.policy_parameters(uri)) do
+      if Sipper.Address.angle_brackets(field) do
         Sipper.Address.route_entry?(field)
       else
         Sipper.Address.raw_route?(uri.raw) and
@@ -6608,7 +6609,7 @@ defmodule Sipper.Endpoint do
 
   @spec hop_supported?(t(), URI.t()) :: boolean()
   defp hop_supported?(%{handler: {:managed, _}} = state, uri),
-    do: SecureRoute.supports_hop?(uri, state.transport)
+    do: SecureRoute.supports_hop?(URI.policy_parameters(uri), state.transport)
 
   defp hop_supported?(_, _), do: true
 
