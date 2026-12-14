@@ -262,7 +262,12 @@ defmodule Sipper.CallFlow do
 
   @spec resolve_and_send(t(), lookup() | nil) ::
           {:ok, t()} | {:error, Error.t()} | {:stopped | :uncertain, CallCancellation.cause()}
-  defp resolve_and_send(state, nil), do: send_invite(state)
+  defp resolve_and_send(%{candidates: []} = state, nil), do: send_invite(state)
+
+  defp resolve_and_send(state, nil) do
+    {deadline, _} = state.deadlines.limit
+    select_route(state, state.candidates, deadline)
+  end
 
   defp resolve_and_send(state, lookup) do
     {deadline, _} = state.deadlines.limit
@@ -1114,6 +1119,7 @@ defmodule Sipper.CallFlow do
   @doc false
   @spec advance_dial?(submission(), boolean()) :: boolean()
   def advance_dial?({:error, {:dial, :closed}}, true), do: true
+  def advance_dial?({:error, :stream_lost_before_write}, true), do: true
   def advance_dial?(_, _), do: false
 
   @typep submission ::

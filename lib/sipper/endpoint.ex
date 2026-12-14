@@ -968,7 +968,7 @@ defmodule Sipper.Endpoint do
     case Map.get(state.conns, conn_key(state, destination, opts)) do
       nil ->
         cond do
-          opts[:stream_ready] -> {:error, {:transport_error, :closed}}
+          opts[:stream_ready] -> {:error, :stream_lost_before_write}
           opts[:options_owner] -> {:dial, destination}
           true -> connect_tls(state, destination, opts)
         end
@@ -995,7 +995,7 @@ defmodule Sipper.Endpoint do
     destination = {ip, port}
 
     if opts[:stream_ready] do
-      {:error, {:transport_error, :closed}}
+      {:error, :stream_lost_before_write}
     else
       case :gen_tcp.connect(
              ip,

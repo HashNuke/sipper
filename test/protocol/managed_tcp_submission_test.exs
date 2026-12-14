@@ -32,23 +32,7 @@ defmodule Sipper.Protocol.ManagedTCPSubmissionTest do
     {:ok, first} = :inet.port(closed)
     :gen_tcp.close(closed)
 
-    resolver = fn
-      "_sip._tcp.voice.example.test", :srv ->
-        {:ok,
-         [
-           %{type: :srv, priority: 0, weight: 0, port: first, target: "first.test", ttl: 30},
-           %{type: :srv, priority: 1, weight: 0, port: port, target: "second.test", ttl: 30}
-         ]}
-
-      _, :a ->
-        {:ok, [%{type: :a, address: ip, ttl: 30}]}
-
-      _, _ ->
-        {:error, :nodata}
-    end
-
-    account = [aor: "sip:600@voice.example.test", routing: :rfc3263, transport: :tcp]
-    {:ok, ua} = Account.start_link([account: account], resolver)
+    {:ok, ua} = two_routes(ip, first, port)
     target = "sip:601@voice.example.test;transport=tcp"
     {:ok, call} = Sipper.call(ua, target, offer: "local", setup_timeout: 2000)
     assert {:ok, peer} = :gen_tcp.accept(ctx.listener, 1000)
@@ -65,6 +49,92 @@ defmodule Sipper.Protocol.ManagedTCPSubmissionTest do
     assert {:ok, "ACK " <> _} = :gen_tcp.recv(peer, 0, 1000)
     assert_receive {:sipper_call, ^call, {:ended, _, :final_acked}}, 1000
     :ok = Sipper.close(ua)
+  end
+
+  @spec two_routes(:inet.ip_address(), :inet.port_number(), :inet.port_number()) ::
+          GenServer.on_start()
+  defp two_routes(ip, first, port) do
+    resolver = fn
+      "_sip._tcp.voice.example.test", :srv ->
+        {:ok,
+         [
+           %{type: :srv, priority: 0, weight: 0, port: first, target: "first.test", ttl: 30},
+           %{type: :srv, priority: 1, weight: 0, port: port, target: "second.test", ttl: 30}
+         ]}
+
+      _, :a ->
+        {:ok, [%{type: :a, address: ip, ttl: 30}]}
+
+      _, _ ->
+        {:error, :nodata}
+    end
+
+    account = [aor: "sip:600@voice.example.test", routing: :rfc3263, transport: :tcp]
+    Account.start_link([account: account], resolver)
+  end
+
+  for scenario <- [:expired_backup, :lost_ready] do
+    @tag :prewrite
+    @tag scenario: scenario
+    test "a prepared TCP attempt retries after #{scenario}", ctx do
+      {ip, port} = ctx.destination
+      {:ok, listener} = :gen_tcp.listen(0, [:binary, active: false, ip: ip])
+      {:ok, first} = :inet.port(listener)
+      {:ok, ua} = two_routes(ip, first, port)
+      endpoint = :sys.get_state(ua).endpoint
+
+      if ctx.scenario == :expired_backup do
+        :gen_tcp.close(listener)
+
+        :sys.replace_state(ua, fn state ->
+          %{state | suppressed: %{{:tcp, ip, port} => System.monotonic_time(:millisecond) + 5000}}
+        end)
+      end
+
+      :sys.suspend(endpoint)
+      target = "sip:601@voice.example.test;transport=tcp"
+      {:ok, call} = Sipper.call(ua, target, offer: "local", setup_timeout: 3500)
+
+      assert Enum.any?(1..100, fn _ ->
+               Process.sleep(5)
+               {:messages, msgs} = Process.info(endpoint, :messages)
+               Enum.any?(msgs, &match?({:"$gen_cast", {:prepare_invite, _, _, _, _}}, &1))
+             end)
+
+      :erlang.suspend_process(call.flow)
+
+      try do
+        if ctx.scenario == :expired_backup do
+          :sys.replace_state(ua, fn state -> %{state | suppressed: %{}} end)
+        end
+
+        :sys.resume(endpoint)
+
+        if ctx.scenario == :lost_ready do
+          {:ok, primary} = :gen_tcp.accept(listener, 1000)
+
+          assert Enum.any?(1..100, fn _ ->
+                   Process.sleep(5)
+                   {:messages, msgs} = Process.info(call.flow, :messages)
+                   Enum.any?(msgs, &match?({:sipper, _, :stream_ready}, &1))
+                 end)
+
+          :gen_tcp.close(primary)
+
+          assert Enum.any?(1..100, fn _ ->
+                   Process.sleep(5)
+                   :sys.get_state(endpoint).conns == %{}
+                 end)
+        end
+      after
+        :erlang.resume_process(call.flow)
+      end
+
+      assert {:ok, backup} = :gen_tcp.accept(ctx.listener, 1000)
+      assert {:ok, "INVITE " <> _} = :gen_tcp.recv(backup, 0, 500)
+      :gen_tcp.close(backup)
+      assert_receive {:sipper_call, ^call, {:ended, _, _}}, 1000
+    end
   end
 
   test "a short account drain releases a backpressured managed stream", ctx do

@@ -1989,8 +1989,9 @@ defmodule Sipper.Account do
         delay = Retry.wait_seconds(routes, state.suppressed, now)
         {:error, Error.new(:no_route, :route, retry_after: delay)}
 
-      [first | _] = eligible ->
-        {:ok, Map.fetch!(state.endpoints, first.transport), eligible}
+      [first | _] ->
+        # A temporary suppression can expire while this dial is in flight.
+        {:ok, Map.fetch!(state.endpoints, first.transport), [first | List.delete(routes, first)]}
     end
   end
 

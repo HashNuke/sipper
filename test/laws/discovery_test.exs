@@ -81,6 +81,15 @@ defmodule Sipper.Laws.DiscoveryTest do
   # received a provisional response. Candidate availability is checked by
   # the account separately from eligibility to advance.
   laws "candidate retry eligibility" do
+    law(retry_before_write(more),
+      requires: is_boolean(more),
+      ensures: Sipper.CallFlow.advance_dial?({:error, :stream_lost_before_write}, more) == more,
+      proof: ~LEAN"""
+      simp only [«retry_before_write:requires/1», Erlang.erlang.«is_boolean/1»] at requires
+      split at requires <;> simp_all [«retry_before_write:ensures/1», Elixir.Sipper.CallFlow.«advance_dial?/2», Lynx.Term.true, Lynx.Term.false]
+      """
+    )
+
     law(no_backup(reason),
       ensures: Sipper.CallFlow.advance_dial?(reason, false) == false,
       proof: ~LEAN"""

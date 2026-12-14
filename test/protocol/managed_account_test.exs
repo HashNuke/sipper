@@ -670,6 +670,12 @@ defmodule Sipper.Protocol.ManagedAccountTest do
                     {:error, %Error{kind: :no_route, stage: :route, status: nil, retry_after: 60}}},
                    2_000
 
+    assert {:ok, call} = Sipper.call(ua, "sip:600@127.0.0.1", offer: "local")
+
+    assert_receive {:sipper_call, ^call,
+                    {:ended, {:failed, %Error{kind: :no_route, retry_after: 60}}, :no_request}},
+                   1000
+
     assert length(Peer.requests(peer)) == before
     assert :ok = Sipper.close(ua)
   end
