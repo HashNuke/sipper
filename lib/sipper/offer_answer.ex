@@ -29,6 +29,16 @@ defmodule Sipper.OfferAnswer do
           early: %{binary() => {binary(), binary() | nil}}
         }
 
+  @doc false
+  @spec target_generation(binary(), binary(), non_neg_integer()) :: non_neg_integer()
+  def target_generation(target, target, generation), do: generation
+  def target_generation(_, _, generation), do: generation + 1
+
+  @doc false
+  @spec response_choice(:open | {:sent, Message.t()}, Message.t()) :: Message.t()
+  def response_choice({:sent, final}, _), do: final
+  def response_choice(:open, response), do: response
+
   # RFC 3261 §14.2. Check collisions before deciding an offerless request.
   @doc false
   @spec incoming(:incoming | :outgoing | :idle, boolean()) :: 491 | 500 | 488 | :offer

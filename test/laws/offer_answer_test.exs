@@ -5,6 +5,20 @@ defmodule Sipper.Laws.OfferAnswerTest do
   alias Sipper.OfferAnswer
 
   laws "re-INVITE session and target commitment" do
+    law(unchanged_generation(target, generation),
+      ensures: OfferAnswer.target_generation(target, target, generation) == generation,
+      proof: ~LEAN"""
+      simp [«unchanged_generation:ensures/2», Elixir.Sipper.OfferAnswer.«target_generation/3»]
+      """
+    )
+
+    law(stable_response(final, later),
+      ensures: OfferAnswer.response_choice({:sent, final}, later) == final,
+      proof: ~LEAN"""
+      simp [«stable_response:ensures/2», Elixir.Sipper.OfferAnswer.«response_choice/2»]
+      """
+    )
+
     law(ambiguous_target(old, candidate),
       ensures: OfferAnswer.refresh_target(old, candidate, false) == old,
       proof: ~LEAN"""

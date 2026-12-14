@@ -12,8 +12,33 @@ defmodule Sipper.Protocol.ReinviteAndTargetRefreshTest do
     target = "sip:600@127.0.0.1:#{port}"
     {:ok, ua} = start_account(context, aor: "sip:601@127.0.0.1", next_hop: {@ip, port})
 
+    parent = self()
+
+    extra =
+      if context[:delegate] do
+        responder =
+          spawn_link(fn ->
+            receive do
+              {:sipper_call, c, {:offer, _, x, _, _, _}} ->
+                send(parent, {:offered, self()})
+
+                receive do
+                  :answer -> send(parent, {:decision, Sipper.answer(c, x, "queued")})
+                end
+            end
+          end)
+
+        [responder: responder]
+      else
+        []
+      end
+
     {:ok, call} =
-      Sipper.call(ua, target, offer: "initial", answer_timeout: context[:decision] || 5000)
+      Sipper.call(
+        ua,
+        target,
+        extra ++ [offer: "initial", answer_timeout: context[:decision] || 5000]
+      )
 
     {inv, ua_port, _} = recv(peer, "INVITE")
 
@@ -448,6 +473,203 @@ defmodule Sipper.Protocol.ReinviteAndTargetRefreshTest do
       :sys.resume(call.flow)
     end
 
+    finish(ctx, ctx.peer, 2)
+  end
+
+  @tag :hold
+  test "invalid responder cannot admit an eventual crashing decision", ctx do
+    assert {:error, %Error{kind: :invalid_option}} =
+             Sipper.call(ctx.ua, ctx.target, offer: "test", responder: :invalid)
+
+    finish(ctx, ctx.peer, 2)
+  end
+
+  for status <- [200, 488] do
+    @tag hold: true, status: status
+    test "wait for ACK of #{status} before originating another INVITE",
+         %{call: call, status: status} = ctx do
+      x = incoming_offer(ctx, ctx.target)
+
+      if status == 200 do
+        assert {:ok, :answered} = Sipper.answer(call, x, "yes")
+      else
+        assert :ok = Sipper.reject(call, x, :unacceptable)
+      end
+
+      response(ctx.peer, status)
+      assert {:error, %Error{kind: :busy}} = Sipper.reoffer(call, "premature")
+      ack = incoming(ctx, 1, "ACK")
+
+      ack =
+        if status == 488,
+          do: Message.put_first(ack, "Via", Message.get(incoming(ctx, 1, "INVITE"), "Via")),
+          else: ack
+
+      reply(ctx.peer, ctx.port, ack)
+      Process.sleep(40)
+      assert {:ok, _} = Sipper.reoffer(call, "later")
+      {inv, _, _} = recv(ctx.peer, "INVITE")
+      reply(ctx.peer, ctx.port, Message.response(inv, 488, "Rejected"))
+      recv(ctx.peer, "ACK")
+      finish(ctx, ctx.peer, 3)
+    end
+  end
+
+  @tag hold: true, decision: 250
+  test "decision expiry survives a paused call flow", %{call: call} = ctx do
+    x = incoming_offer(ctx, ctx.target)
+    :sys.suspend(call.flow)
+
+    try do
+      response(ctx.peer, 488)
+    after
+      :sys.resume(call.flow)
+    end
+
+    assert_receive {:sipper_call, ^call, {:change, _, ^x, {:failed, %Error{status: 488}}}}, 500
+    finish(ctx, ctx.peer, 2)
+  end
+
+  @tag :hold
+  test "an unroutable UDP Via cannot commit a change", %{call: call} = ctx do
+    req = incoming(ctx, 1, "INVITE")
+
+    req =
+      Message.put_first(req, "Via", Message.get(req, "Via") <> ";maddr=invalid.example.test")
+      |> Message.set_body(@bytes, @mime)
+
+    reply(ctx.peer, ctx.port, req)
+    assert_receive {:sipper_call, ^call, {:offer, _, x, :invite_response, _, _}}, 500
+    assert {:error, %Error{kind: :transport}} = Sipper.answer(call, x, "new")
+    refute_receive {:sipper_call, ^call, {:change, _, _, :committed}}, 100
+  end
+
+  @tag :hold
+  test "a later incoming INVITE supersedes the older missing ACK for termination",
+       %{call: call} = ctx do
+    {_, port} = listener()
+    x = incoming_offer(ctx, "sip:changed@127.0.0.1:#{port}")
+    assert {:ok, :answered} = Sipper.answer(call, x, "first")
+    response(ctx.peer, 200)
+    req = incoming(ctx, 2, "INVITE") |> Message.set_body(@bytes, @mime)
+    reply(ctx.peer, ctx.port, req)
+    response(ctx.peer, 100)
+    assert_receive {:sipper_call, ^call, {:offer, _, y, :invite_response, _, _}}, 500
+    assert {:ok, :answered} = Sipper.answer(call, y, "second")
+    response(ctx.peer, 200)
+    reply(ctx.peer, ctx.port, incoming(ctx, 2, "ACK"))
+    endpoint = :sys.get_state(ctx.ua).endpoint
+    {:ok, peer_port} = :inet.port(ctx.peer)
+
+    {key, _} =
+      Enum.find(:sys.get_state(endpoint).servers, fn {{branch, _, ^peer_port, _}, _} ->
+        branch == "z9hG4bKINVITE1"
+      end)
+
+    send(endpoint, {:server_timer, key, :l})
+    refute_receive {:sipper_call, ^call, {:ending, _}}, 100
+    finish(ctx, ctx.peer, 2)
+  end
+
+  for direction <- [:incoming, :outgoing] do
+    @tag hold: true, direction: direction
+    test "drain retains #{direction} re-INVITE beyond original Timer M",
+         %{call: call, direction: direction} = ctx do
+      endpoint = :sys.get_state(ctx.ua).endpoint
+      send(endpoint, {:timer, {Message.top_via_branch(ctx.inv), "INVITE"}, :m})
+
+      seq =
+        if direction == :incoming do
+          x = incoming_offer(ctx, ctx.target)
+          assert {:ok, :answered} = Sipper.answer(call, x, "yes")
+          response(ctx.peer, 200)
+          2
+        else
+          {:ok, x} = Sipper.reoffer(call, "new")
+          {inv, _, _} = recv(ctx.peer, "INVITE")
+          reply(ctx.peer, ctx.port, success(inv, ctx.target))
+          recv(ctx.peer, "ACK")
+          assert_receive {:sipper_call, ^call, {:change, _, ^x, :committed}}, 500
+          3
+        end
+
+      finish(ctx, ctx.peer, seq)
+      ref = call.ref
+
+      assert {:error, %Error{kind: :drain_incomplete, incomplete: [^ref]}} =
+               Sipper.close(ctx.ua, 100)
+    end
+  end
+
+  @tag delegate: true
+  test "a queued decision loses to termination intent", %{call: call} = ctx do
+    req = incoming(ctx, 1, "INVITE") |> Message.set_body(@bytes, @mime)
+    reply(ctx.peer, ctx.port, req)
+    response(ctx.peer, 100)
+    assert_receive {:offered, responder}, 500
+    ep = :sys.get_state(ctx.ua).endpoint
+    :sys.suspend(ep)
+
+    try do
+      send(responder, :answer)
+      assert eventually_queued(ep, 100)
+      :ok = Sipper.hangup(call)
+      assert_receive {:sipper_call, ^call, {:ending, :local}}, 500
+    after
+      :sys.resume(ep)
+    end
+
+    assert_receive {:decision, {:error, _}}, 1000
+    response(ctx.peer, 487)
+    {bye, port, _} = recv(ctx.peer, "BYE")
+    reply(ctx.peer, port, Message.response(bye, 200, "OK"))
+  end
+
+  @spec eventually_queued(pid(), non_neg_integer()) :: boolean()
+  defp eventually_queued(_, 0), do: false
+
+  defp eventually_queued(ep, n) do
+    {:messages, messages} = Process.info(ep, :messages)
+
+    if Enum.any?(messages, fn
+         {:"$gen_call", _, command} -> elem(command, 0) == :answer_change
+         _ -> false
+       end) do
+      true
+    else
+      Process.sleep(5)
+      eventually_queued(ep, n - 1)
+    end
+  end
+
+  @tag :lost_transport
+  test "a pending inbound decision cannot crash retirement when the endpoint exits",
+       %{call: call} = ctx do
+    incoming_offer(ctx, ctx.target)
+    monitor = Process.monitor(call.flow)
+    ep = :sys.get_state(ctx.ua).endpoint
+    Process.unlink(ctx.ua)
+    GenServer.stop(ep, :normal)
+    assert_receive {:DOWN, ^monitor, :process, _, :normal}, 1000
+  end
+
+  @tag lost_transport: true, decision: 200
+  test "a CANCEL after expiry cannot override the 488", %{call: call} = ctx do
+    x = incoming_offer(ctx, ctx.target)
+    req = incoming(ctx, 1, "INVITE")
+    cancel = Message.put_first(%{req | method: "CANCEL"}, "CSeq", "1 CANCEL")
+    :sys.suspend(call.flow)
+
+    try do
+      Process.sleep(240)
+      reply(ctx.peer, ctx.port, cancel)
+      response(ctx.peer, 488)
+      response(ctx.peer, 200)
+    after
+      :sys.resume(call.flow)
+    end
+
+    assert_receive {:sipper_call, ^call, {:change, _, ^x, {:failed, %Error{status: 488}}}}, 500
     finish(ctx, ctx.peer, 2)
   end
 

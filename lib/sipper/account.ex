@@ -2551,7 +2551,19 @@ defmodule Sipper.Account do
        else: {:error, Error.new(:invalid_option, :admit)}
   end
 
-  defp validate_offer(offer, _opts, _owner) when is_binary(offer) and offer != "", do: :ok
+  defp validate_offer(offer, opts, _owner) when is_binary(offer) and offer != "" do
+    case Keyword.fetch(opts, :responder) do
+      :error ->
+        :ok
+
+      {:ok, pid} when is_pid(pid) and node(pid) == node() ->
+        if Process.alive?(pid), do: :ok, else: {:error, Error.new(:invalid_option, :admit)}
+
+      _ ->
+        {:error, Error.new(:invalid_option, :admit)}
+    end
+  end
+
   defp validate_offer(_offer, _opts, _owner), do: {:error, Error.new(:missing_offer, :admit)}
 
   @spec validate_call_timers(keyword()) :: :ok | {:error, Error.t()}
@@ -2630,6 +2642,9 @@ defmodule Sipper.Account do
           ring_timer: nil,
           limit: nil,
           inbound: nil,
+          server_windows: %{},
+          client_windows: MapSet.new(),
+          latest_invite: nil,
           glare_until: nil,
           ring_started?: false
         },
