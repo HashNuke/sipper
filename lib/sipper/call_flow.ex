@@ -3922,7 +3922,9 @@ defmodule Sipper.CallFlow do
   @spec retry_change(t(), reference(), map(), 1..2) :: t()
   defp retry_change(state, ref, pending, count) do
     operation =
-      pending |> Map.take([:exchange, :write_deadline]) |> Map.put(:timer_retries, count)
+      pending
+      |> Map.take([:exchange, :write_deadline, :seen, :stage, :description])
+      |> Map.put(:timer_retries, count)
 
     current = drop_pending(state, ref)
 

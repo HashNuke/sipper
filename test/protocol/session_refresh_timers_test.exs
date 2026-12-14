@@ -448,6 +448,84 @@ defmodule Sipper.Protocol.SessionRefreshTimersTest do
     end
   end
 
+  for method <- [:invite, :offered, :bodyless, :preview] do
+    @tag retry_race: true, method: method
+    test "422 retry preserves #{method} exchange ownership and delivery", ctx do
+      {:ok, call} =
+        Sipper.call(ctx.ua, ctx.uri,
+          offer: "opaque",
+          update: true,
+          session_timer: [interval: 120]
+        )
+
+      {inv, src} = packet(ctx)
+
+      wire(
+        ctx,
+        src,
+        success(ctx, inv, [{"Allow", "UPDATE, INVITE"}, {"Session-Expires", "120;refresher=uas"}])
+      )
+
+      assert {%{method: "ACK"}, _} = packet(ctx)
+      assert_receive {:sipper_call, ^call, {:connected, "a"}}, 500
+
+      {:ok, x} =
+        case ctx.method do
+          :bodyless -> Sipper.update(call, "a", offer: :none)
+          :offered -> Sipper.update(call, "a", offer: "next")
+          _ -> Sipper.reoffer(call, "next")
+        end
+
+      {req, _} = packet(ctx)
+
+      if ctx.method == :preview do
+        preview =
+          Message.response(req, 183, "Progress") |> Message.set_body("same", "application/sdp")
+
+        wire(ctx, src, preview)
+        assert_receive {:sipper_call, ^call, {:answer, "a", ^x, :preview, _}}, 500
+        reject_interval(ctx, src, req, 150)
+        {retry, _} = packet(ctx)
+
+        final =
+          Message.response(retry, 200, "OK", [
+            {"Contact", "<#{ctx.uri}>"},
+            {"Session-Expires", "150;refresher=uas"}
+          ])
+          |> Message.set_body("same", "application/sdp")
+
+        wire(ctx, src, final)
+        assert {%{method: "ACK"}, _} = packet(ctx)
+        assert_receive {:sipper_call, ^call, {:answer_confirmed, "a", ^x, :final}}, 500
+        refute_received {:sipper_call, ^call, {:answer, "a", ^x, :final, _}}
+      else
+        {:ok, port} = :inet.port(ctx.s)
+
+        bye =
+          Message.request("BYE", "sip:caller@127.0.0.1:#{src}")
+          |> Message.add("Via", "SIP/2.0/UDP 127.0.0.1:#{port};branch=z9hG4bKbye;rport")
+          |> Message.add("To", Message.get(req, "From"))
+          |> Message.add("From", Message.get(req, "To"))
+          |> Message.add("Call-ID", Message.call_id(req))
+          |> Message.add("CSeq", "1 BYE")
+          |> Message.add("Max-Forwards", "70")
+
+        :sys.suspend(call.flow)
+
+        try do
+          reject_interval(ctx, src, req, 150)
+          wire(ctx, src, bye)
+          assert {%{status: 200}, _} = packet(ctx)
+        after
+          :sys.resume(call.flow)
+        end
+
+        assert_receive {:sipper_call, ^call, {:ended, :remote, :remote_bye}}, 500
+        assert {:error, :timeout} = :gen_udp.recv(ctx.s, 0, 100)
+      end
+    end
+  end
+
   @tag :dialog_ack
   test "a failed re-INVITE 422 ACK ends the operation before retry", ctx do
     {:ok, call} = Sipper.call(ctx.ua, ctx.uri, offer: "opaque", session_timer: [interval: 120])

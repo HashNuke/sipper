@@ -2329,11 +2329,28 @@ defmodule Sipper.Endpoint do
 
   defp bind_existing(state, _, _), do: state
 
-  @spec current_dialog_write?(t(), keyword()) :: boolean()
-  defp current_dialog_write?(state, opts) do
-    current_early?(state, opts[:early_generation], opts) and
+  @spec current_dialog_write?(t(), keyword(), pid()) :: boolean()
+  defp current_dialog_write?(state, opts, flow) do
+    change = opts[:reinvite] || opts[:update_dialog]
+
+    current_confirmed?(state, change, opts[:early_generation], flow) and
+      current_early?(state, opts[:early_generation], opts) and
       current_acceptance?(state, opts[:accepting_invite])
   end
+
+  @spec current_confirmed?(t(), Dialog.t() | nil, {reference(), pos_integer()} | nil, pid()) ::
+          boolean()
+  defp current_confirmed?(state, %Dialog{} = dialog, nil, flow) do
+    id = {dialog.call_id, dialog.local_tag, dialog.remote_tag}
+    owner = state.managed_dialogs[id]
+
+    Sipper.Update.live_exchange?(
+      match?(%{flow: ^flow, lost: false}, owner),
+      Map.has_key?(state.dialogs, id)
+    )
+  end
+
+  defp current_confirmed?(_, _, _, _), do: true
 
   @spec current_early?(t(), nil | {reference(), pos_integer()}, keyword()) :: boolean()
   defp current_early?(_, nil, _), do: true
@@ -2413,7 +2430,7 @@ defmodule Sipper.Endpoint do
   defp initial_write(state, record, message, socket, opts) do
     if commit_allowed?(System.monotonic_time(:millisecond), opts[:commit_before]) and
          Sipper.Call.may_send?(opts[:accept_ref], :accept) and
-         current_dialog_write?(state, opts) and
+         current_dialog_write?(state, opts, record.pid) and
          claim_registration(opts[:registration_gate]) and
          claim_write(opts[:write_gate], Map.put(record, :write_guard, opts[:write_guard]), state) do
       case write_new_request(state, record, message, socket) do
