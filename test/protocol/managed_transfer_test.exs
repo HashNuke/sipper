@@ -551,6 +551,7 @@ defmodule Sipper.Protocol.ManagedTransferTest do
       Message.response(reg, 200, "OK", [
         {"Contact", Message.get(reg, "Contact") <> ~s(;pub-gruu="#{local}")},
         {"Expires", "120"},
+        {"Service-Route", "<sip:new.example.test;lr>"},
         {"Require", "outbound"}
       ])
     )
@@ -658,7 +659,8 @@ defmodule Sipper.Protocol.ManagedTransferTest do
       :sys.resume(b.flow)
       assert_receive {:sipper_registration, ^b, {:refreshed, _}}, 500
       :sys.resume(f.endpoint)
-      assert {^src, %{method: "REFER"}} = packet(ctx.s)
+      assert {^src, %{method: "REFER"} = sent} = packet(ctx.s)
+      assert Message.get(sent, "Route") == "<sip:new.example.test;lr>"
     after
       :sys.resume(b.flow)
       :sys.resume(f.endpoint)
@@ -788,5 +790,37 @@ defmodule Sipper.Protocol.ManagedTransferTest do
     wire(ctx.s, ctx.src, incoming(%{ctx | remote: fresh}))
     assert_receive {:sipper_refer, t, _}, 500
     assert :ok = Sipper.decline_refer(t)
+  end
+
+  for route <- [
+        "<sip:bad..host;lr>",
+        "<sip:one.test;lr;lr>",
+        "<sip:one.test;lr;transport=udp;TRANSPORT=tcp>"
+      ] do
+    @tag route: route
+    test "do not trust a terminal fragment with #{route}", ctx do
+      {t, req} = refer(ctx)
+      final(ctx, req, 200)
+      assert_receive {:sipper_transfer, ^t, :accepted}, 500
+      deliver(ctx, Message.add(notify(ctx, req, 1, 200), "Record-Route", ctx.route), 400)
+      assert_receive {:sipper_transfer, ^t, {:ended, {:failed, %{kind: :invalid_notify}}}}, 500
+    end
+  end
+
+  @tag t1: 20
+  test "a late transaction keeps its receiving port until its own Timer J", ctx do
+    {t, req} = refer(ctx)
+    final(ctx, req, 200)
+    assert_receive {:sipper_transfer, ^t, :accepted}, 500
+    deliver(ctx, notify(ctx, req, 1, 200), 200)
+    assert_receive {:sipper_transfer, ^t, {:ended, :succeeded}}, 500
+    fresh = rotate(ctx)
+    Process.sleep(620)
+    late = notify(ctx, req, 2, 200)
+    deliver(ctx, late, 481)
+    Process.sleep(780)
+    wire(ctx.s, fresh, late)
+    assert {:error, :timeout} = :gen_udp.recv(ctx.s, 0, 50)
+    deliver(ctx, late, 481)
   end
 end

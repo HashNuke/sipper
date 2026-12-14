@@ -2,7 +2,12 @@ defmodule Sipper.UdpDialogs do
   @moduledoc false
   alias Sipper.{Message, Outbound}
 
-  @typep pin :: %{socket: :gen_udp.socket(), port: :inet.port_number(), monitor: reference()}
+  @typep pin :: %{
+           optional(:retiring) => reference(),
+           socket: :gen_udp.socket(),
+           port: :inet.port_number(),
+           monitor: reference()
+         }
   @type t :: %{optional(binary()) => pin()}
 
   # RFC 3261 §§9.1, 12, 17.1.1.3. All branches of one managed call

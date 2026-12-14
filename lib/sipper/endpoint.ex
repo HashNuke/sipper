@@ -1108,7 +1108,14 @@ defmodule Sipper.Endpoint do
 
   @spec submit_transfer(t(), Subscription.t()) :: t()
   defp submit_transfer(state, sub) do
-    plan = %{sub.plan | route: Sipper.RegistrationRoute.retry(sub.plan.route)}
+    case Sipper.TransferRoute.current(sub.plan) do
+      nil -> advance_transfer(state, {sub, [Subscription.failure(:no_gruu, :refer)]})
+      plan -> submit_current_transfer(state, sub, plan)
+    end
+  end
+
+  @spec submit_current_transfer(t(), Subscription.t(), Sipper.TransferRoute.t()) :: t()
+  defp submit_current_transfer(state, sub, plan) do
     sub = %{sub | plan: plan}
     route = plan.route
 
@@ -1315,8 +1322,10 @@ defmodule Sipper.Endpoint do
   end
 
   def handle_info({:release_refer, id, ref}, state) do
-    {:noreply,
-     update_in(state.routing.udp_dialogs, &Sipper.UdpDialogs.release(&1, id, ref, state.socket))}
+    case state.routing.udp_dialogs[id] do
+      %{monitor: ^ref} -> {:noreply, release_refer(state, id, ref)}
+      _ -> {:noreply, state}
+    end
   end
 
   def handle_info({:udp, socket, ip, port, data}, state) do
@@ -5358,6 +5367,27 @@ defmodule Sipper.Endpoint do
     end
   end
 
+  # A late NOTIFY may have started its own Timer J after the action
+  # ended. Keep the original port until the last such transaction retires.
+  @spec release_refer(t(), binary(), reference()) :: t()
+  defp release_refer(state, id, ref) do
+    if Enum.any?(state.servers, fn {_, r} -> Message.call_id(r.request) == id end) do
+      put_in(state.routing.udp_dialogs[id][:retiring], ref)
+    else
+      update_in(state.routing.udp_dialogs, &Sipper.UdpDialogs.release(&1, id, ref, state.socket))
+    end
+  end
+
+  @spec release_replay(t(), Message.t()) :: t()
+  defp release_replay(state, req) do
+    id = Message.call_id(req)
+
+    case state.routing.udp_dialogs[id] do
+      %{retiring: ref} -> release_refer(state, id, ref)
+      _ -> state
+    end
+  end
+
   @spec apply_server_effects(t(), term(), map(), [Sipper.Transaction.effect()]) :: t()
   defp apply_server_effects(state, key, record, effects) do
     Enum.each(effects, &run_server_effect(state, record, &1))
@@ -5366,7 +5396,7 @@ defmodule Sipper.Endpoint do
       :terminated ->
         Enum.each(record.timer_refs, fn {_name, {_ms, ref}} -> Process.cancel_timer(ref) end)
         cancel_trying(record)
-        %{state | servers: Map.delete(state.servers, key)}
+        release_replay(%{state | servers: Map.delete(state.servers, key)}, record.request)
 
       _ ->
         record = sync_server_timers(record, key)

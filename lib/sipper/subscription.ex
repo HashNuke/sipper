@@ -128,7 +128,7 @@ defmodule Sipper.Subscription do
     |> Enum.flat_map(&Sipper.Address.split_list/1)
     |> Enum.all?(fn entry ->
       field = Message.trim_ows(entry)
-      Sipper.Address.route_entry?(field) and Sipper.Address.parse(field) != nil
+      Sipper.Address.route_entry?(field) and Sipper.Sipfrag.valid_field?("record-route", field)
     end)
   end
 

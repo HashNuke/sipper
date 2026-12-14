@@ -89,6 +89,22 @@ defmodule Sipper.TransferRoute do
     end
   end
 
+  # A renewal may change Service-Route while the endpoint is queued.
+  # Select the complete published grant on the original physical flow.
+  @spec current(t()) :: t() | nil
+  def current(plan) do
+    with [{:routes, routes}] <- :ets.lookup(plan.route.identities, :routes),
+         %{} = route <- routes[plan.route.physical_guard],
+         true <- RegistrationRoute.live?(route) do
+      secure = RegistrationRoute.secure_contact?(route, URI.parse(plan.remote).scheme == "sips")
+      %{plan | route: route, secure: secure}
+    else
+      _ -> nil
+    end
+  rescue
+    ArgumentError -> nil
+  end
+
   @spec trusted?(Account.t(), RegistrationRoute.t(), URI.t()) :: boolean()
   defp trusted?(state, route, uri) do
     state.next_hop == route.destination and state.outbound_proxy == nil and

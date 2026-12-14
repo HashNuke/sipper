@@ -1606,7 +1606,11 @@ defmodule Sipper.BindingFlow do
     # A physical replacement never inherits a prior dialog's identity.
     unless stopped?(state) do
       entries = Map.new(routes, &{&1.physical_guard, &1.gruu})
-      :ets.insert(state.identities, {:current, entries})
+
+      :ets.insert(state.identities, [
+        {:current, entries},
+        {:routes, Map.new(routes, &{&1.physical_guard, &1})}
+      ])
     end
 
     emit(state, {:routes, routes})
