@@ -18,12 +18,27 @@ defmodule Sipper.BindingGrant do
   @spec resolve(Message.t(), binary(), binary(), expiry(), identity()) :: decision()
   def resolve(response, aor, ours, requested, identity) do
     with [field] <- Message.get_all(response, "To"),
-         [%Address{uri: %URI{raw: raw}}] <- Address.parse_list(field),
+         {raw, suffix} <- parts(Message.trim_ows(field)),
+         true <- valid_to?(suffix),
+         %URI{} = uri <- URI.parse(raw),
+         true <- valid_uri?(raw, uri),
          true <- matches?(address(raw), address(aor)) do
       resolve_list(response, ours, requested, canonical(identity))
     else
       _ -> outcome(requested, :protocol)
     end
+  end
+
+  @tag_value ~r/\A[ \t]*tag[ \t]*=[ \t]*[a-zA-Z0-9.!%*_+`'~-]+[ \t]*\z/i
+  @spec valid_to?(binary()) :: boolean()
+  defp valid_to?(suffix) do
+    fields = Message.split_unquoted(suffix, ?;)
+
+    Address.parameters_valid?(fields) and
+      Enum.all?(fields, fn item ->
+        name = item |> :binary.split("=") |> hd() |> Message.trim_ows() |> String.downcase(:ascii)
+        name != "tag" or Regex.match?(@tag_value, item)
+      end)
   end
 
   # RFC 3261 §19.1.1 Table 1 limits To and From independently
@@ -128,8 +143,20 @@ defmodule Sipper.BindingGrant do
       nil ->
         case Regex.run(@absolute, raw) do
           [_, scheme] -> String.downcase(scheme, :ascii) not in ["sip", "sips"]
-          _ -> false
+          _ -> absolute_ipv6?(raw)
         end
+    end
+  end
+
+  @spec absolute_ipv6?(binary()) :: boolean()
+  defp absolute_ipv6?(raw) do
+    with {:ok, %Elixir.URI{scheme: scheme, host: host}} when is_binary(host) and is_binary(scheme) <-
+           Elixir.URI.new(raw),
+         false <- scheme in ["sip", "sips"],
+         {:ok, _} <- :inet.parse_ipv6strict_address(:binary.bin_to_list(host)) do
+      Regex.match?(@absolute, String.replace(raw, "[" <> host <> "]", "host"))
+    else
+      _ -> false
     end
   end
 
@@ -164,18 +191,27 @@ defmodule Sipper.BindingGrant do
     end
   end
 
+  # RFC 8141 §§2–3.1. Compare only the assigned name. The local
+  # instance uses RFC 9562 §4 UUID syntax.
+  @urn ~r/\A"<([Uu][Rr][Nn]:([a-zA-Z0-9][a-zA-Z0-9-]{0,30}[a-zA-Z0-9]):[^\/?#][^?#]*)(?:\?[+=][^\/?#][^#]*)?(?:#[^#]*)?>"\z/
   @spec instance_value(binary()) :: binary() | nil
   defp instance_value(value) do
-    with "\"" <> rest <- value,
-         "<" <> urn <- rest,
-         true <- String.ends_with?(urn, ">\""),
-         raw = String.replace_suffix(urn, ">\"", ""),
-         true <- Regex.match?(@absolute, raw) do
-      raw
+    with [_, name, nid] <- Regex.run(@urn, value),
+         true <- Regex.match?(@absolute, name),
+         true <-
+           Regex.match?(
+             @absolute,
+             String.replace(binary_part(value, 2, byte_size(value) - 4), "#", "?")
+           ) do
+      assigned_name(String.downcase(nid, :ascii), name, Sipper.Outbound.valid_instance_id?(name))
     else
       _ -> nil
     end
   end
+
+  @spec assigned_name(binary(), binary(), boolean()) :: binary() | nil
+  def assigned_name("uuid", _, false), do: nil
+  def assigned_name(_, name, _), do: name
 
   @spec parse_identity(binary(), binary()) :: identity() | :invalid
   defp parse_identity(instance, id) do
@@ -201,9 +237,15 @@ defmodule Sipper.BindingGrant do
   end
 
   @header ~r/\A(?:[a-zA-Z0-9_.!~*'()\[\]\/?:+$-]|%[\da-fA-F]{2})*\z/
+  @password ~r/\A(?:[a-zA-Z0-9_.!~*\x27()&=+$,-]|%[\da-fA-F]{2})*\z/
   @spec valid_uri?(binary(), URI.t()) :: boolean()
   defp valid_uri?(raw, uri) do
     names = Enum.map(uri.params, fn {name, _} -> fold(name) end)
+
+    raw =
+      if uri.password && Regex.match?(@password, uri.password),
+        do: String.replace(raw, ":" <> uri.password <> "@", "@", global: false),
+        else: raw
 
     base =
       case :binary.split(raw, "@") do

@@ -13,7 +13,15 @@ defmodule Sipper.Protocol.BindingIdentityTest do
         {:outbound, "0", :protocol},
         {:outbound, "2147483648", :protocol},
         {:outbound, "\"1\"", :protocol},
-        {:ordinary, :foreign, :active}
+        {:ordinary, :trailing, :protocol},
+        {:ordinary, :bad_tag, :protocol},
+        {:outbound, {:urn, @instance <> "?=lookup"}, :active},
+        {:outbound, {:urn, @instance <> "?+lookup"}, :active},
+        {:outbound, {:urn, "urn:uuid:bad"}, :protocol},
+        {:outbound, {:urn, "https://edge.example.test"}, :protocol},
+        {:ordinary, :foreign, :active},
+        {:ordinary, :http, :active},
+        {:ordinary, :password, :active}
       ],
       operation <- [:grant, :remove] do
     @tag mode: mode, change: change, expected: expected, operation: operation
@@ -49,7 +57,7 @@ defmodule Sipper.Protocol.BindingIdentityTest do
         :ok = Sipper.unregister(b)
         assert_receive {:sipper_registration, ^b, {:ended, result}}, 500
 
-        if ctx.change in [:foreign, :other_flow] do
+        if ctx.change in [:foreign, :http, :password, :other_flow] do
           assert result == :removed
         else
           assert {:removal_unconfirmed, _} = result
@@ -75,36 +83,67 @@ defmodule Sipper.Protocol.BindingIdentityTest do
     assert Message.get(req, "From") =~ "<sip:600@127.0.0.1>;tag="
   end
 
-  @spec response(Message.t(), atom() | binary()) :: Message.t()
+  @spec response(Message.t(), atom() | binary() | {:urn, binary()}) :: Message.t()
   defp response(req, change) do
+    field = contact(req, change)
+
+    fields =
+      if change in [:trailing, :wrong_aor, :bad_tag] and Message.get(req, "Expires") == "0",
+        do: [],
+        else: [{"Contact", field}, {"Expires", "60"}]
+
+    res = Message.response(req, 200, "OK", fields)
+
+    case change do
+      :wrong_aor ->
+        Message.put_first(res, "To", "<sip:601@127.0.0.1>;tag=foreign")
+
+      :trailing ->
+        Message.put_first(res, "To", "<sip:600@127.0.0.1> <sip:601@127.0.0.1>;tag=other")
+
+      :bad_tag ->
+        Message.put_first(res, "To", "<sip:600@127.0.0.1>;tag")
+
+      _ ->
+        res
+    end
+  end
+
+  @spec contact(Message.t(), atom() | binary() | {:urn, binary()}) :: binary()
+  defp contact(req, kind) when kind in [:foreign, :password, :http] do
+    siblings = siblings(kind)
+
+    if Message.get(req, "Expires") == "0",
+      do: siblings,
+      else: siblings <> ", " <> Message.get(req, "Contact")
+  end
+
+  defp contact(req, change) do
     original = Message.get(req, "Contact")
 
-    field =
-      case change do
-        :other_flow ->
-          original <> ";+sip.instance=\"<#{@instance}>\";reg-id=1"
+    case change do
+      :other_flow ->
+        original <> ";+sip.instance=\"<#{@instance}>\";reg-id=1"
 
-        :uppercase ->
-          String.replace(original, @instance, String.upcase(@instance))
+      :uppercase ->
+        String.replace(original, @instance, String.upcase(@instance))
 
-        :relocated ->
-          String.replace(original, "sip:600@127.0.0.1", "sip:other@edge.example.test")
+      :relocated ->
+        String.replace(original, "sip:600@127.0.0.1", "sip:other@edge.example.test")
 
-        :foreign ->
-          siblings = "<tel:+12025550123>, <mailto:other@example.test>"
-          if Message.get(req, "Expires") == "0", do: siblings, else: siblings <> ", " <> original
+      {:urn, urn} ->
+        String.replace(original, @instance, urn)
 
-        raw when is_binary(raw) ->
-          String.replace(original, "reg-id=1", "reg-id=" <> raw)
+      raw when is_binary(raw) ->
+        String.replace(original, "reg-id=1", "reg-id=" <> raw)
 
-        _ ->
-          original
-      end
-
-    res = Message.response(req, 200, "OK", [{"Contact", field}, {"Expires", "60"}])
-
-    if change == :wrong_aor,
-      do: Message.put_first(res, "To", "<sip:601@127.0.0.1>;tag=foreign"),
-      else: res
+      _ ->
+        original
+    end
   end
+
+  @spec siblings(:foreign | :password | :http) :: binary()
+  defp siblings(:foreign), do: "<tel:+12025550123>, <mailto:other@example.test>"
+  defp siblings(:password), do: "<sip:other:abc%20xyz@example.test>"
+  defp siblings(:http), do: "<http://[2001:db8::1]/member>"
 end

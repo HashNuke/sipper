@@ -22,6 +22,13 @@ defmodule Sipper.Laws.BindingGrantTest do
       """
     )
 
+    law(reject_bad_uuid(assigned),
+      ensures: BindingGrant.assigned_name("uuid", assigned, false) == nil,
+      proof: ~LEAN"""
+      simp [«reject_bad_uuid:ensures/1», Elixir.Sipper.BindingGrant.«assigned_name/3»]
+      """
+    )
+
     law(no_address_transport(value),
       ensures: BindingGrant.aor_parameter?({"transport", value}) == false,
       proof: ~LEAN"""
