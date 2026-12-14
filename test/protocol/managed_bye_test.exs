@@ -738,6 +738,27 @@ defmodule Sipper.Protocol.ManagedByeTest do
   end
 
   @tag auth: true, implicit_port: true
+  test "a signed delayed ACK and BYE keep the socket pin for an unchanged service", %{peer: c} do
+    c = authenticated_retry(c)
+
+    response =
+      Message.response(c.inv, 200, "OK", [{"Contact", "<sip:a@127.0.0.1>"}])
+      |> Message.put_first("To", Message.get(c.inv, "To") <> ";tag=a")
+      |> Message.set_body("offer", "application/sdp")
+
+    :ok = :gen_udp.send(c.s, @ip, c.src, Message.encode(response))
+    assert_receive {_, {:sipper_call, _, {:offer, "a", exchange, :ack, _, _}}}, 500
+    assert {:ok, :connected} = reply(c, c.r, exchange, "yes-a")
+    ack = receive_request(c, "ACK")
+    assert ack.request_uri == "sip:a@127.0.0.1"
+    assert Message.get(ack, "Authorization") == Message.get(c.inv, "Authorization")
+    assert_receive {:sipper_call, _, {:connected, "a"}}
+    :ok = :gen_udp.send(c.s, @ip, c.src, Message.encode(response))
+    assert ^ack = receive_request(c, "ACK")
+    end_a(c)
+  end
+
+  @tag auth: true, implicit_port: true
   test "a delayed signed ACK cannot acquire an explicit service port after M", %{peer: c} do
     c = authenticated_retry(c)
     exchange = offer(c)

@@ -597,6 +597,7 @@ defmodule Sipper.Endpoint do
            SecureRoute.resolve(dialog, opts[:tls_route], false, opts[:commit_before]),
          opts = Keyword.merge(opts, route),
          next = Dialog.routing(dialog).destination,
+         opts = pin_dialog(opts, next, opts[:authorized_hop], opts[:tls_route]),
          {:ok, destination} <- destination(state, next, opts) do
       opts = cleanup_options(opts, dialog, next, destination)
       request = Dialog.request(dialog, "BYE", body: opts[:body])
@@ -1458,28 +1459,43 @@ defmodule Sipper.Endpoint do
   def signed_ack_allowed?(true, true), do: true
   def signed_ack_allowed?(_, _), do: false
 
-  @spec authorize_ack(t(), map(), Dialog.t(), keyword(), boolean()) ::
-          :ok | {:error, term()}
-  defp authorize_ack(state, %{managed_dialog?: true, tls_route: nil} = record, dialog, opts, true) do
-    next = Dialog.routing(dialog).destination
-    origin = Sipper.Account.service_key(record.request.request_uri)
-    target = Sipper.Account.service_key(dialog.remote_target)
+  @doc false
+  @spec dialog_socket(hop(), Sipper.Credential.service_key() | nil) ::
+          {:inet.ip_address(), :inet.port_number()} | nil
+  def dialog_socket({service, socket}, service), do: socket
+  def dialog_socket(_, _), do: nil
 
-    with {:ok, socket} <- destination(state, next, opts),
-         hop = {Sipper.Account.service_key(next), socket},
-         true <-
-           signed_ack_allowed?(
-             origin != nil and origin == target,
-             cleanup_hop?(record.authorized_hop, hop)
-           ) do
-      :ok
-    else
-      false -> {:error, :auth_scope}
-      {:error, _} = failure -> failure
+  @spec pin_dialog(keyword(), binary() | nil, hop() | nil, SecureRoute.policy() | nil) ::
+          keyword()
+  defp pin_dialog(opts, next, {service, _} = hop, nil)
+       when is_binary(next) and not is_nil(service) do
+    case dialog_socket(hop, Sipper.Account.service_key(next)) do
+      nil -> opts
+      socket -> Keyword.put(opts, :destination, socket)
     end
   end
 
-  defp authorize_ack(_, _, _, _, _), do: :ok
+  defp pin_dialog(opts, _, _, _), do: opts
+
+  @spec authorize_ack(map(), Dialog.t(), keyword(), boolean()) ::
+          {:ok, keyword()} | {:error, :auth_scope}
+  defp authorize_ack(%{managed_dialog?: true, tls_route: nil} = record, dialog, opts, signed) do
+    next = Dialog.routing(dialog).destination
+    opts = pin_dialog(opts, next, record.authorized_hop, nil)
+    origin = Sipper.Account.service_key(record.request.request_uri)
+    target = Sipper.Account.service_key(dialog.remote_target)
+    hop = {Sipper.Account.service_key(next), opts[:destination]}
+
+    if not signed or
+         signed_ack_allowed?(
+           origin != nil and origin == target,
+           cleanup_hop?(record.authorized_hop, hop)
+         ),
+       do: {:ok, opts},
+       else: {:error, :auth_scope}
+  end
+
+  defp authorize_ack(_, _, opts, _), do: {:ok, opts}
 
   @spec build_and_send_ack(
           t(),
@@ -1500,7 +1516,7 @@ defmodule Sipper.Endpoint do
     with true <-
            (record[:tls_route] == nil and not (signed and record.managed_dialog?)) or
              SecureRoute.single_contact?(response),
-         :ok <- authorize_ack(state, record, dialog, opts, signed),
+         {:ok, opts} <- authorize_ack(record, dialog, opts, signed),
          {:ok, dialog, route} <-
            SecureRoute.resolve(dialog, record[:tls_route], signed, opts[:commit_before]) do
       send_dialog_ack(state, record, dialog, Keyword.merge(opts, route), key)

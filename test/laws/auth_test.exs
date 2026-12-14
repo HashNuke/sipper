@@ -17,6 +17,13 @@ defmodule Sipper.Laws.AuthTest do
       """
     )
 
+    law(reuse_dialog_socket(service, socket),
+      ensures: Sipper.Endpoint.dialog_socket({service, socket}, service) == socket,
+      proof: ~LEAN"""
+      simp [«reuse_dialog_socket:ensures/2», Elixir.Sipper.Endpoint.«dialog_socket/2»]
+      """
+    )
+
     law(changed_ack_target(hop),
       ensures: Sipper.Endpoint.signed_ack_allowed?(false, hop) == false,
       proof: ~LEAN"""
