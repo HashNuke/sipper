@@ -90,10 +90,11 @@ defmodule Sipper.Endpoint do
   @spec withdraw_invite(reference()) :: boolean()
   def withdraw_invite(gate), do: :atomics.compare_exchange(gate, 1, 0, 2) == :ok
 
-  @spec claim_write(reference() | nil, pid()) :: boolean()
+  @spec claim_write(reference() | nil, map()) :: boolean()
   defp claim_write(nil, _), do: true
 
-  defp claim_write(gate, flow) do
+  defp claim_write(gate, %{pid: flow, connection: connection}) do
+    send(flow, {:writing_invite, gate, connection})
     Process.alive?(flow) and :atomics.compare_exchange(gate, 1, 0, 1) == :ok
   end
 
@@ -604,7 +605,8 @@ defmodule Sipper.Endpoint do
   end
 
   def handle_cast({:prepare_invite, ref, target, opts, flow}, state) do
-    with :ok <- check_write(opts[:commit_before]),
+    with true <- Process.alive?(flow),
+         :ok <- check_write(opts[:commit_before]),
          {:ok, destination} <- destination(state, target, opts) do
       if Map.has_key?(state.conns, conn_key(state, destination, opts)) do
         send(flow, {:sipper, ref, :tls_ready})
@@ -616,6 +618,9 @@ defmodule Sipper.Endpoint do
         {:noreply, next}
       end
     else
+      false ->
+        {:noreply, state}
+
       {:error, reason} ->
         send(flow, {:sipper, ref, {:transport_error, reason}})
         {:noreply, state}
@@ -760,6 +765,18 @@ defmodule Sipper.Endpoint do
     end
   end
 
+  def handle_info({:tls_handoff, ref, socket}, state) do
+    case state.tls_dials[ref] do
+      nil ->
+        :ssl.close(socket, 0)
+        {:noreply, state}
+
+      dial ->
+        send(dial.worker, {:transfer, ref})
+        {:noreply, put_in(state.tls_dials[ref].socket, socket)}
+    end
+  end
+
   def handle_info({:tls_dialed, ref, result}, state) do
     case Map.pop(state.tls_dials, ref) do
       {nil, _} ->
@@ -782,6 +799,7 @@ defmodule Sipper.Endpoint do
         {:noreply, clear_monitored_answers(state, monitor)}
 
       {ref, dial} ->
+        close_handoff(dial)
         send(dial.account, {:sipper, ref, {:tls_error, :tls_handshake}})
         {:noreply, %{state | tls_dials: Map.delete(state.tls_dials, ref)}}
     end
@@ -899,18 +917,41 @@ defmodule Sipper.Endpoint do
 
     {worker, monitor} =
       spawn_monitor(fn ->
-        result =
-          with {:ok, socket} <- dial_tls(key, config),
-               :ok <- :ssl.controlling_process(socket, endpoint) do
-            {:ok, socket}
-          end
+        worker = self()
+        guardian = spawn(fn -> guard_dial(worker, account, endpoint) end)
 
-        send(endpoint, {:tls_dialed, ref, result})
+        receive do
+          {:protected, ^guardian} ->
+            result =
+              with {:ok, socket} <- dial_tls(key, config),
+                   do: transfer_socket(socket, endpoint, ref)
+
+            send(endpoint, {:tls_dialed, ref, result})
+        end
       end)
 
-    spawn(fn -> guard_dial(worker, account, endpoint) end)
-    dial = %{worker: worker, monitor: monitor, account: account, key: key}
+    dial = %{worker: worker, monitor: monitor, account: account, key: key, socket: nil}
     {:reply, {:ok, ref}, %{state | tls_dials: Map.put(state.tls_dials, ref, dial)}}
+  end
+
+  # Register the passive socket before ownership changes, so either the
+  # worker's exit or the endpoint's cancellation path can always close it.
+  @spec transfer_socket(:ssl.sslsocket(), pid(), reference()) :: tls_result()
+  defp transfer_socket(socket, endpoint, ref) do
+    send(endpoint, {:tls_handoff, ref, socket})
+
+    receive do
+      {:transfer, ^ref} ->
+        with :ok <- :ssl.controlling_process(socket, endpoint), do: {:ok, socket}
+    end
+  end
+
+  @spec close_handoff(map()) :: :ok
+  defp close_handoff(%{socket: nil}), do: :ok
+
+  defp close_handoff(%{socket: socket}) do
+    :ssl.close(socket, 0)
+    :ok
   end
 
   # The endpoint can itself be stalled or killed during shutdown.
@@ -919,6 +960,9 @@ defmodule Sipper.Endpoint do
     worker_ref = Process.monitor(worker)
     Process.monitor(requester)
     Process.monitor(endpoint)
+
+    if Process.alive?(endpoint) and Process.alive?(requester),
+      do: send(worker, {:protected, self()})
 
     receive do
       {:DOWN, ^worker_ref, :process, _, _} ->
@@ -939,6 +983,7 @@ defmodule Sipper.Endpoint do
       {dial, rest} ->
         Process.demonitor(dial.monitor, [:flush])
         Process.exit(dial.worker, :kill)
+        close_handoff(dial)
         %{state | tls_dials: rest}
     end
   end
@@ -1474,7 +1519,7 @@ defmodule Sipper.Endpoint do
     if commit_allowed?(System.monotonic_time(:millisecond), opts[:commit_before]) and
          Sipper.Call.may_send?(opts[:accept_ref], :accept) and
          current_acceptance?(state, opts[:accepting_invite]) and
-         claim_write(opts[:write_gate], record.pid) do
+         claim_write(opts[:write_gate], record) do
       case write_request(state, record, message, socket) do
         {:error, _} when message.method == "PRACK" and record.notify_request? ->
           {:error, :prack_write}

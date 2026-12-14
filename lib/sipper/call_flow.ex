@@ -238,9 +238,17 @@ defmodule Sipper.CallFlow do
   @spec handle_continue(:start, t()) :: {:noreply, t()} | {:stop, :normal, t()}
   def handle_continue(:start, state) do
     case send_invite(state) do
-      {:ok, state} -> {:noreply, state}
-      {:stopped, cause} -> {:stop, :normal, finish(state, cause, :no_request)}
-      {:error, error} -> {:stop, :normal, finish(state, {:failed, error}, :no_request)}
+      {:ok, state} ->
+        {:noreply, state}
+
+      {:uncertain, cause} ->
+        {:stop, :normal, finish(state, cause, {:unconfirmed, Error.new(:transport, :invite)})}
+
+      {:stopped, cause} ->
+        {:stop, :normal, finish(state, cause, :no_request)}
+
+      {:error, error} ->
+        {:stop, :normal, finish(state, {:failed, error}, :no_request)}
     end
   catch
     :exit, _reason ->
@@ -924,7 +932,7 @@ defmodule Sipper.CallFlow do
   def handle_info(_message, state), do: {:noreply, state}
 
   @spec send_invite(t()) ::
-          {:ok, t()} | {:error, Error.t()} | {:stopped, CallCancellation.cause()}
+          {:ok, t()} | {:error, Error.t()} | {:stopped | :uncertain, CallCancellation.cause()}
   defp send_invite(%{offer: :delayed} = state) do
     send_invite_request(state, nil, "application/sdp", defer_ack: true)
   end
@@ -941,7 +949,7 @@ defmodule Sipper.CallFlow do
   defp invite_write_deadline(_), do: nil
 
   @spec send_invite_request(t(), binary() | nil, binary(), keyword()) ::
-          {:ok, t()} | {:error, Error.t()} | {:stopped, CallCancellation.cause()}
+          {:ok, t()} | {:error, Error.t()} | {:stopped | :uncertain, CallCancellation.cause()}
   defp send_invite_request(state, body, content_type, extra) do
     destination = state.candidates |> List.first() |> candidate_destination()
     deadline = invite_write_deadline(state)
@@ -972,7 +980,7 @@ defmodule Sipper.CallFlow do
   @typep submission ::
            {:ok, reference()}
            | {:error, term()}
-           | {:stopped, CallCancellation.cause()}
+           | {:stopped | :uncertain, CallCancellation.cause()}
            | {:sent, reference(), CallCancellation.cause()}
 
   @spec invite_result(
@@ -980,7 +988,9 @@ defmodule Sipper.CallFlow do
           submission(),
           integer() | nil
         ) ::
-          {:ok, t()} | {:error, Error.t()} | {:stopped, CallCancellation.cause()}
+          {:ok, t()} | {:error, Error.t()} | {:stopped | :uncertain, CallCancellation.cause()}
+  defp invite_result(_state, {:uncertain, _} = result, _deadline), do: result
+
   defp invite_result(state, {:sent, ref, cause}, deadline) do
     {:ok, active} = invite_result(state, {:ok, ref}, deadline)
     {:ok, begin_cancel(active, cause)}
@@ -1066,8 +1076,8 @@ defmodule Sipper.CallFlow do
         withdraw(state, gate, :setup_timeout)
 
       {:DOWN, monitor, :process, _, _} when monitor in [endpoint, account] ->
-        Endpoint.withdraw_invite(gate)
-        {:stopped, {:failed, Error.new(:ua_down, :invite)}}
+        outcome = if Endpoint.withdraw_invite(gate), do: :stopped, else: :uncertain
+        {outcome, {:failed, Error.new(:ua_down, :invite)}}
     end
   end
 
@@ -1077,18 +1087,46 @@ defmodule Sipper.CallFlow do
     if Endpoint.withdraw_invite(gate) do
       {:stopped, cause}
     else
-      endpoint = state.monitors.endpoint
+      emit_ending(state, cause)
+      await_write(state.monitors.endpoint, gate, cause)
+    end
+  end
 
-      receive do
-        {:invite_submission, ^gate, {:ok, ref}} ->
-          {:sent, ref, cause}
+  @spec await_write(reference(), reference(), CallCancellation.cause()) :: submission()
+  defp await_write(endpoint, gate, cause) do
+    receive do
+      {:invite_submission, ^gate, {:ok, ref}} -> {:sent, ref, cause}
+      {:invite_submission, ^gate, {:error, _}} -> {:uncertain, cause}
+      {:DOWN, ^endpoint, :process, _, _} -> {:uncertain, cause}
+    after
+      500 ->
+        receive do
+          {:writing_invite, ^gate, socket} -> stop_stalled_write(socket)
+        after
+          0 -> :ok
+        end
 
-        {:invite_submission, ^gate, {:error, _}} ->
-          {:stopped, cause}
+        {:uncertain, cause}
+    end
+  end
 
-        {:DOWN, ^endpoint, :process, _, _} ->
-          {:stopped, {:failed, Error.new(:ua_down, :invite)}}
-      end
+  # OTP may queue close_notify behind the stalled payload. Shut down
+  # the transport write side first, with a bound on the controller wait.
+  @spec stop_stalled_write(:ssl.sslsocket()) :: :ok
+  defp stop_stalled_write(socket) do
+    {pid, ref} =
+      spawn_monitor(fn ->
+        :ssl.shutdown(socket, :write)
+        :ssl.close(socket, 0)
+      end)
+
+    receive do
+      {:DOWN, ^ref, :process, ^pid, _} -> :ok
+    after
+      250 ->
+        Process.demonitor(ref, [:flush])
+        Process.exit(pid, :kill)
+        :ok
     end
   end
 

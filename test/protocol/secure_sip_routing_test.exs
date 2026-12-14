@@ -458,6 +458,93 @@ defmodule Sipper.Protocol.SecureSipRoutingTest do
     end
   end
 
+  @tag handoff: true
+  test "a dial queued for a vanished requester never starts a worker", ctx do
+    {:ok, ua} = Sipper.start_link(account: ctx.account, advertised: @advertised)
+    endpoint = :sys.get_state(ua).endpoint
+    {dead, monitor} = spawn_monitor(fn -> :ok end)
+    assert_receive {:DOWN, ^monitor, :process, ^dead, _}
+    :erlang.trace(endpoint, true, [:procs])
+    opts = [destination: ctx.account[:next_hop], tls_reference: @service]
+
+    GenServer.cast(
+      endpoint,
+      {:prepare_invite, make_ref(), "sips:601@voice.example.test", opts, dead}
+    )
+
+    :sys.get_state(endpoint)
+    refute_receive {:trace, ^endpoint, :spawn, _, _}, 200
+    assert :ok = Sipper.close(ua)
+  end
+
+  @tag handoff: true
+  test "a claimed but stalled TLS write reports ending and bounds uncertain cleanup", ctx do
+    {:ok, ua} = Sipper.start_link(account: ctx.account, advertised: @advertised)
+    endpoint = :sys.get_state(ua).endpoint
+    true = :erlang.suspend_process(ctx.peer.pid)
+
+    {:ok, call} =
+      Sipper.call(ua, "sips:601@voice.example.test", offer: "local", setup_timeout: 700)
+
+    await_dial(endpoint)
+    true = :erlang.suspend_process(call.flow)
+    true = :erlang.resume_process(ctx.peer.pid)
+    wait_for(fn -> map_size(:sys.get_state(endpoint).conns) == 1 end)
+    [socket] = Map.values(:sys.get_state(endpoint).conns)
+    # Pinned OTP 28 ssl_api.hrl payload_sender. No production tuple access.
+    sender = elem(socket, 3)
+    true = :erlang.suspend_process(sender)
+    true = :erlang.resume_process(call.flow)
+
+    try do
+      wait_for(fn ->
+        match?({:message_queue_len, n} when n > 0, Process.info(sender, :message_queue_len))
+      end)
+
+      assert_receive {:sipper_call, ^call, {:ending, :setup_timeout}}, 1000
+
+      assert_receive {:sipper_call, ^call,
+                      {:ended, :setup_timeout, {:unconfirmed, %Error{stage: :invite}}}},
+                     1500
+    after
+      if Process.alive?(sender), do: :erlang.resume_process(sender)
+    end
+
+    refute_receive {:wire, _}, 250
+  end
+
+  @tag handoff: true
+  test "a passive TLS socket is registered before ownership transfer", ctx do
+    {:ok, ua} = Sipper.start_link(account: ctx.account, advertised: @advertised)
+    endpoint = :sys.get_state(ua).endpoint
+    true = :erlang.suspend_process(ctx.peer.pid)
+    {:ok, call} = Sipper.call(ua, "sips:601@voice.example.test", offer: "local")
+    worker = await_dial(endpoint)
+    true = :erlang.suspend_process(endpoint)
+    true = :erlang.resume_process(ctx.peer.pid)
+
+    try do
+      wait_for(fn ->
+        {:messages, messages} = Process.info(endpoint, :messages)
+        Enum.any?(messages, &(elem(&1, 0) in [:tls_handoff, :tls_dialed]))
+      end)
+
+      {:messages, messages} = Process.info(endpoint, :messages)
+      assert {:tls_handoff, _, socket} = Enum.find(messages, &(elem(&1, 0) == :tls_handoff))
+      controller = elem(socket, 2)
+      monitor = Process.monitor(controller)
+      Process.exit(worker, :kill)
+      assert :ok = Sipper.hangup(call)
+      assert_receive {:DOWN, ^monitor, :process, ^controller, _}, 800
+    after
+      :erlang.resume_process(endpoint)
+    end
+
+    assert_receive {:sipper_call, ^call, {:ended, :local, :no_request}}
+    assert {:ok, _} = Sipper.call(ua, "sips:602@voice.example.test", offer: "local")
+    assert_receive {:wire, %{method: "INVITE", request_uri: "sips:602@voice.example.test"}}, 1500
+  end
+
   for outcome <- [:local, :setup_timeout] do
     @tag outcome: outcome
     test "queued INVITE observes #{outcome} after TLS readiness", ctx do
