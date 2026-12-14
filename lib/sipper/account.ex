@@ -2495,15 +2495,6 @@ defmodule Sipper.Account do
   @spec handle_server_request(Message.t(), term(), t()) :: t()
   defp handle_server_request(%Message{method: "ACK"}, _key, state), do: state
 
-  defp handle_server_request(%Message{method: "NOTIFY"} = request, key, state) do
-    respond(state, key, Message.response(request, 200, "OK"))
-
-    case find_call(state, request) do
-      nil -> state
-      record -> send(record.flow, {:notify, request}) && state
-    end
-  end
-
   defp handle_server_request(%Message{method: "BYE"} = request, key, state) do
     status = Endpoint.bye_status(false, Message.cseq(request))
     respond(state, key, Message.response(request, status, "Call/Transaction Does Not Exist"))
@@ -2541,15 +2532,6 @@ defmodule Sipper.Account do
   defp respond(state, key, response) do
     _ = Endpoint.respond(state.endpoint, key, response)
     :ok
-  end
-
-  @spec find_call(t(), Message.t()) :: map() | nil
-  defp find_call(state, request) do
-    call_id = Message.call_id(request)
-
-    Enum.find_value(state.calls, fn {_ref, record} ->
-      if record.call_id == call_id, do: record
-    end)
   end
 
   @spec format_ip(:inet.ip_address()) :: binary()

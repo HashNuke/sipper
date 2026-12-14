@@ -41,6 +41,11 @@ defmodule Sipper.SecureRoute do
   def dialog_delivery(true, false, _), do: :reject
   def dialog_delivery(false, false, _), do: :deliver
 
+  # RFC 6665 §4.1.3. An untagged NOTIFY cannot introduce a subscription.
+  @spec unmatched(binary(), boolean()) :: :deliver | :reject
+  def unmatched("NOTIFY", _), do: :reject
+  def unmatched(_, tagged), do: dialog_delivery(tagged, false, false)
+
   # RFC 5630 §5.1.2. An inconsistent Contact takes precedence over
   # local policy. 380 and 381 are Warning codes accompanying a 480.
   @type incoming_policy :: :sip | :sips | :both

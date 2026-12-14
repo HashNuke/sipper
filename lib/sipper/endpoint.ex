@@ -2992,7 +2992,10 @@ defmodule Sipper.Endpoint do
     with [_] <- Message.get_all(request, "Call-ID"),
          [from] <- Message.get_all(request, "From"),
          [to] <- Message.get_all(request, "To") do
-      Enum.all?([from, to], &Sipper.OfferAnswer.valid_tags?(Message.address_tags(&1)))
+      Enum.all?([from, to], fn field ->
+        match?([_], Sipper.Address.split_list(field)) and
+          Sipper.OfferAnswer.valid_tags?(Message.address_tags(field))
+      end)
     else
       _ -> false
     end
@@ -3178,10 +3181,11 @@ defmodule Sipper.Endpoint do
         response
 
       to ->
-        if Message.to_tag(%{response | headers: [{"To", to} | response.headers]}) do
-          response
-        else
+        # RFC 3261 §8.2.6.2. Only add a tag when one is genuinely absent.
+        if Message.address_tags(to) == [] and match?([_], Sipper.Address.split_list(to)) do
           Message.put(response, "To", to <> ";tag=" <> to_tag)
+        else
+          response
         end
     end
   end
@@ -3289,13 +3293,14 @@ defmodule Sipper.Endpoint do
           tags -> respond_unsupported(state, request, key, tags)
         end
 
-      :error ->
-        tagged = match?({:managed, _}, state.handler) and Message.to_tag(request) != nil
-
-        case SecureRoute.dialog_delivery(tagged, false, false) do
+      :error when elem(state.handler, 0) == :managed ->
+        case SecureRoute.unmatched(request.method, Message.to_tag(request) != nil) do
           :reject -> dialog_response(state, key, request, 481)
           :deliver -> dispatch_handler(state, event)
         end
+
+      :error ->
+        dispatch_handler(state, event)
     end
   end
 
@@ -3332,13 +3337,23 @@ defmodule Sipper.Endpoint do
         accepted = request.method in ["OPTIONS", "NOTIFY"]
         next = remote_cseq(accepted, previous, n)
         state = update_in(state.managed_dialogs[id], &put_elem(&1, 1, next))
-        dispatch_handler(state, event)
+        deliver_dialog_request(state, flow, event)
       end
     else
       :error -> dialog_response(state, key, request, 400)
       true -> dialog_response(state, key, request, 500)
     end
   end
+
+  # The endpoint matched both tags, Call-ID and the TLS generation.
+  # Dispatch directly to that owner rather than searching by Call-ID.
+  @spec deliver_dialog_request(t(), pid(), {:request, Message.t(), term()}) :: t()
+  defp deliver_dialog_request(state, flow, {:request, %{method: "NOTIFY"} = request, key}) do
+    send(flow, {:notify, request})
+    dialog_response(state, key, request, 200)
+  end
+
+  defp deliver_dialog_request(state, _, event), do: dispatch_handler(state, event)
 
   @doc false
   @spec remote_cseq(boolean(), non_neg_integer() | nil, non_neg_integer()) ::

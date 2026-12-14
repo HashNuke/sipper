@@ -1400,6 +1400,8 @@ defmodule Sipper.Protocol.TLSTransportIntegrationTest do
           :unknown,
           :replacement,
           :old_prack,
+          :address_list,
+          :untagged_notify,
           :duplicate_tag,
           :invalid_tag
         ] do
@@ -1443,11 +1445,45 @@ defmodule Sipper.Protocol.TLSTransportIntegrationTest do
             TLSPeer.respond(ctx.early, req)
             assert_receive {:early, %{status: 200}}, 1000
 
+          :untagged_notify ->
+            no_tag = Message.put_first(req, "To", ~s("Agent, Bob" <sips:a,b@ua.example.test>))
+            TLSPeer.respond(ctx.origin, no_tag)
+            assert_receive {:origin, %{status: 200} = initial}, 1000
+            assert Message.to_tag(initial)
+
+            notify =
+              %{no_tag | method: "NOTIFY"}
+              |> Message.put_first("CSeq", "201 NOTIFY")
+              |> Message.add("Event", "refer")
+              |> Message.add("Subscription-State", "terminated;reason=noresource")
+              |> Message.set_body("SIP/2.0 200 OK", "message/sipfrag")
+
+            TLSPeer.respond(ctx.origin, notify)
+            assert_receive {:origin, %{status: 481}}, 1000
+
+          :address_list ->
+            for header <- ["To", "From"] do
+              value = "sip:a@example.test;tag=a, <sip:b@example.test>"
+
+              bad =
+                req
+                |> Message.put_first(header, value)
+                |> Message.put_first(
+                  "Via",
+                  "SIP/2.0/TLS voice.example.test;branch=z9hG4bKlist" <> header
+                )
+
+              TLSPeer.respond(ctx.origin, bad)
+              assert_receive {:origin, %{status: 400} = rejected}, 1000
+              assert Message.get(rejected, header) == value
+            end
+
           invalid when invalid in [:duplicate_tag, :invalid_tag] ->
             tag = if invalid == :duplicate_tag, do: ";tag=a;tag=b", else: ";tag="
             invalid_req = Message.put_first(req, "To", "<sips:600@ua.example.test>" <> tag)
             TLSPeer.respond(ctx.origin, invalid_req)
-            assert_receive {:origin, %{status: 400}}, 1000
+            assert_receive {:origin, %{status: 400} = rejection}, 1000
+            assert Message.get(rejection, "To") == Message.get(invalid_req, "To")
             notify = %{invalid_req | method: "NOTIFY"} |> Message.put_first("CSeq", "201 NOTIFY")
             TLSPeer.respond(ctx.origin, notify)
             assert_receive {:origin, %{status: 400}}, 1000
