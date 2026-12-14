@@ -818,7 +818,15 @@ defmodule Sipper.Message do
   # RFC 3261 §25.1. A tag is a token, never a generic quoted-string.
   @spec address_tags(binary()) :: [binary() | {:invalid, binary()}]
   def address_tags(value) do
-    [_address | params] = split_unquoted(Sipper.Address.parameter_source(value), ?;)
+    case Sipper.Address.parameter_source(value) do
+      :invalid -> [{:invalid, ""}]
+      source -> parse_address_tags(source)
+    end
+  end
+
+  @spec parse_address_tags(binary()) :: [binary() | {:invalid, binary()}]
+  defp parse_address_tags(source) do
+    [_address | params] = split_unquoted(source, ?;)
 
     for param <- params,
         [name | rest] = :binary.split(param, "="),

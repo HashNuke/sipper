@@ -1097,7 +1097,9 @@ defmodule Sipper.CallFlow do
     if response.status < 200 do
       handle_provisional(ref, pending, response, state)
     else
-      error = Error.new(:sip_final, :invite, status: response.status)
+      header = if response.status == 420, do: "Unsupported", else: "Require"
+      kind = OfferAnswer.failure_kind(response.status, rel_option?(response, header))
+      error = Error.new(kind, :invite, status: response.status)
       finish(state, {:failed, error}, :final_acked, ref)
     end
   end
@@ -1107,6 +1109,12 @@ defmodule Sipper.CallFlow do
     leg = Message.to_tag(response)
 
     case reliability(state, response, leg) do
+      :incompatible ->
+        begin_cancel(
+          state,
+          {:failed, Error.new(:reliable_required, :invite, status: response.status)}
+        )
+
       :discard ->
         state
 
@@ -1131,7 +1139,23 @@ defmodule Sipper.CallFlow do
 
         rseq ->
           state = emit(state, {:reliable, leg, rseq})
-          {send_prack(state, response, leg, rseq), :reliable}
+          previous = get_in(state.early, [leg, :rseq])
+
+          action =
+            OfferAnswer.prack_action(
+              state.offer,
+              previous,
+              OfferAnswer.description(response) != nil
+            )
+
+          state = send_prack(state, response, leg, rseq)
+
+          state =
+            if action == :missing and state.phase == :calling,
+              do: begin_cancel(state, {:failed, Error.new(:missing_offer, :invite)}),
+              else: state
+
+          {state, :reliable}
       end
 
     if state.offer != :delayed and leg != nil and response.status != 100 and
@@ -1143,19 +1167,22 @@ defmodule Sipper.CallFlow do
     end
   end
 
-  @spec reliability(t(), Message.t(), binary() | nil) :: :preview | :discard | pos_integer()
+  @spec rel_option?(Message.t(), binary()) :: boolean()
+  defp rel_option?(response, header) do
+    response
+    |> Message.get_all(header)
+    |> Enum.flat_map(&String.split(&1, ","))
+    |> Enum.any?(&(String.downcase(String.trim(&1)) == "100rel"))
+  end
+
+  @spec reliability(t(), Message.t(), binary() | nil) ::
+          :preview | :discard | :incompatible | pos_integer()
   defp reliability(_, %{status: 100}, _), do: :preview
 
   defp reliability(state, response, leg) do
-    requires =
-      Message.get_all(response, "Require")
-      |> Enum.flat_map(&String.split(&1, ","))
-      |> Enum.map(&String.downcase(String.trim(&1)))
-
-    if "100rel" in requires do
-      reliable_sequence(state, response, leg)
-    else
-      :preview
+    case OfferAnswer.provisional(state.reliable, rel_option?(response, "Require")) do
+      :reliable -> reliable_sequence(state, response, leg)
+      action -> action
     end
   end
 
@@ -2219,6 +2246,7 @@ defmodule Sipper.CallFlow do
 
     state =
       case reliability(state, response, leg) do
+        :incompatible -> state
         :discard -> state
         :preview -> remember_route(state, leg, response)
         n -> state |> remember_route(leg, response) |> send_prack(response, leg, n)

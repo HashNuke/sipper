@@ -5,6 +5,45 @@ defmodule Sipper.Laws.AnswerStageTest do
 
   # RFC 6337 §3.1.1. Phase and opaque body presence per dialog.
   laws "initial answer delivery" do
+    law(mandatory_progress(reliable),
+      ensures:
+        OfferAnswer.provisional(:required, reliable) ==
+          if(reliable, do: :reliable, else: :incompatible),
+      proof: ~LEAN"""
+      simp [«mandatory_progress:ensures/1», Elixir.Sipper.OfferAnswer.«provisional/2»]
+      split <;> simp_all
+      """
+    )
+
+    law(disabled_progress(reliable),
+      ensures:
+        OfferAnswer.provisional(:disabled, reliable) ==
+          if(reliable, do: :incompatible, else: :preview),
+      proof: ~LEAN"""
+      simp [«disabled_progress:ensures/1», Elixir.Sipper.OfferAnswer.«provisional/2»]
+      split <;> simp_all
+      """
+    )
+
+    law(extension_failure(status),
+      requires: status === 420 or status === 421,
+      ensures: OfferAnswer.failure_kind(status, true) == :reliable_required,
+      proof: ~LEAN"""
+      simp [«extension_failure:requires/1», Lynx.Term.true] at requires
+      simp [«extension_failure:ensures/1», Elixir.Sipper.OfferAnswer.«failure_kind/2»]
+      split <;> simp_all
+      """
+    )
+
+    law(first_offer(body),
+      ensures:
+        OfferAnswer.prack_action(:delayed, nil, body) == if(body, do: :offer, else: :missing),
+      proof: ~LEAN"""
+      simp [«first_offer:ensures/1», Elixir.Sipper.OfferAnswer.«prack_action/3»]
+      split <;> simp_all
+      """
+    )
+
     law(first_sequence(rseq),
       requires: is_integer(rseq),
       ensures: OfferAnswer.in_order?(nil, rseq) == (rseq >= 1 and rseq <= 2_147_483_647),

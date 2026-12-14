@@ -37,11 +37,16 @@ defmodule Sipper.Integration.AsteriskDeferredAckTest do
       Process.exit(fallback, :kill)
     end)
 
+    {extension, opts} =
+      if ctx[:reliable_offer],
+        do: {"601", [reliable: :required]},
+        else: {"600", ctx[:timers] || []}
+
     start_call = fn ->
       Sipper.call(
         ua,
-        "sip:600@#{host}:#{port}",
-        (ctx[:timers] || []) ++
+        "sip:#{extension}@#{host}:#{port}",
+        opts ++
           [
             offer: :delayed,
             responder: responder,
@@ -62,7 +67,12 @@ defmodule Sipper.Integration.AsteriskDeferredAckTest do
       end
 
     assert_receive {:ok, call}, 5000
-    assert_receive {:answer_needed, exchange}, 5_000
+
+    exchange =
+      unless ctx[:reliable_offer] do
+        assert_receive {:answer_needed, exchange}, 5_000
+        exchange
+      end
 
     %{
       ua: ua,
@@ -72,6 +82,16 @@ defmodule Sipper.Integration.AsteriskDeferredAckTest do
       owner: owner,
       fallback: fallback
     }
+  end
+
+  @tag reliable_offer: true
+  test "601 missing offer in the first reliable 180 is acknowledged and cancelled", c do
+    assert_receive {:sipper_call, _, {:reliable, _, _}}, 3000
+
+    assert_receive {:sipper_call, _, {:ended, {:failed, %{kind: :missing_offer}}, :cancelled}},
+                   3000
+
+    assert :ok = Sipper.close(c.ua)
   end
 
   @tag separate_owner: true

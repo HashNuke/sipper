@@ -29,6 +29,27 @@ defmodule Sipper.OfferAnswer do
           early: %{binary() => {binary(), binary() | nil}}
         }
 
+  # RFC 3262 §§3–5. The 100 Trying exception precedes negotiation.
+  @doc false
+  @spec provisional(Sipper.CallFlow.reliable(), boolean()) :: :incompatible | :preview | :reliable
+  def provisional(:required, required), do: if(required, do: :reliable, else: :incompatible)
+  def provisional(:disabled, required), do: if(required, do: :incompatible, else: :preview)
+  def provisional(:supported, required), do: if(required, do: :reliable, else: :preview)
+
+  # RFC 3261 §8.1.3.5. Dropping a mandatory extension on retry
+  # would silently change the policy selected by the application.
+  @doc false
+  @spec failure_kind(300..699, boolean()) :: :reliable_required | :sip_final
+  def failure_kind(420, true), do: :reliable_required
+  def failure_kind(421, true), do: :reliable_required
+  def failure_kind(_, _), do: :sip_final
+
+  @doc false
+  @spec prack_action(:delayed | {binary(), binary()}, pos_integer() | nil, boolean()) ::
+          :offer | :missing | :empty
+  def prack_action(:delayed, nil, body), do: if(body, do: :offer, else: :missing)
+  def prack_action(_, _, _), do: :empty
+
   # RFC 3262 §4, verified errata 4601–4604. Inputs are validated
   # sequence numbers for the same dialog and initial INVITE CSeq.
   @doc false

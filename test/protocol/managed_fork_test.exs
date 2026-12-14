@@ -247,6 +247,96 @@ defmodule Sipper.Protocol.ManagedForkTest do
     expect_packet(ctx.peer, "ACK", "a")
   end
 
+  test "an unknown reliability policy is rejected at admission", ctx do
+    assert {:error, %{kind: :invalid_option, stage: :admit}} =
+             Sipper.call(ctx.ua, "sip:600@127.0.0.1", offer: "other", reliable: :sometimes)
+
+    assert_quiet(ctx.peer)
+  end
+
+  for {status, header, policy} <- [{420, "Unsupported", :required}, {421, "Require", :disabled}] do
+    @status status
+    @header header
+    @tag reliable: policy
+    test "#{status} identifies the extension failure and never changes policy", ctx do
+      final =
+        Message.response(ctx.invite, @status, "Extension")
+        |> Message.put_first("To", Message.get(ctx.invite, "To") <> ";tag=a")
+        |> Message.add(@header, "timer, 100Rel")
+
+      send_packet(ctx.peer, final)
+      expect_packet(ctx.peer, "ACK", "a")
+
+      assert_receive {:sipper_call, _,
+                      {:ended, {:failed, %{kind: :reliable_required, status: @status}},
+                       :final_acked}}
+
+      assert_quiet(ctx.peer)
+    end
+  end
+
+  @tag reliable: :required
+  test "required 100rel permits a direct success after 100 Trying", ctx do
+    assert "100rel" in Message.get_all(ctx.invite, "Require")
+    assert "100rel" in Message.get_all(ctx.invite, "Supported")
+
+    send_packet(
+      ctx.peer,
+      Message.response(ctx.invite, 100, "Trying") |> Message.add("Require", "100rel")
+    )
+
+    send_packet(ctx.peer, success(ctx.peer, ctx.invite, "a"))
+    expect_packet(ctx.peer, "ACK", "a")
+    assert_receive {:sipper_call, _, {:connected, "a"}}
+  end
+
+  for policy <- [:disabled, :required] do
+    @policy policy
+    @tag reliable: policy
+    test "#{policy} refuses incompatible provisional reliability", ctx do
+      msg = if @policy == :required, do: progress(ctx, "a", 180), else: reliable(ctx, "a", "1")
+      send_packet(ctx.peer, msg)
+      assert_receive {:sipper_call, _, {:ending, {:failed, %{kind: :reliable_required}}}}, 500
+      {cancel, _} = expect_packet(ctx.peer, "CANCEL", nil)
+      send_packet(ctx.peer, Message.response(cancel, 200, "OK"))
+
+      send_packet(
+        ctx.peer,
+        Message.response(ctx.invite, 487, "Terminated")
+        |> Message.put_first("To", Message.get(ctx.invite, "To") <> ";tag=a")
+      )
+
+      expect_packet(ctx.peer, "ACK", "a")
+
+      assert_receive {:sipper_call, _,
+                      {:ended, {:failed, %{kind: :reliable_required}}, :cancelled}}
+    end
+  end
+
+  for status <- [183, 200], space <- ["\v", "\u00a0", "\r\n \u2002"] do
+    @status status
+    @space space
+    @tag reliable: :supported
+    test "#{status} refuses #{inspect(space)} before tag separator", ctx do
+      msg =
+        if @status == 183, do: reliable(ctx, "a", "1"), else: success(ctx.peer, ctx.invite, "a")
+
+      send_packet(
+        ctx.peer,
+        Message.put_first(msg, "To", "<sip:600@127.0.0.1>" <> @space <> ";tag=a")
+      )
+
+      assert_quiet(ctx.peer)
+      refute_received {:sipper_call, _, _}
+    end
+  end
+
+  test "folded whitespace before and after the tag separator is legal", ctx do
+    msg = success(ctx.peer, ctx.invite, "a")
+    send_packet(ctx.peer, Message.put_first(msg, "To", "<sip:600@127.0.0.1>\r\n \t;\r\n tag=a"))
+    expect_packet(ctx.peer, "ACK", "a")
+  end
+
   @spec reliable(map(), binary(), binary()) :: Message.t()
   defp reliable(ctx, tag, seq) do
     progress(ctx, tag, 183) |> Message.add("Require", "100rel") |> Message.add("RSeq", seq)

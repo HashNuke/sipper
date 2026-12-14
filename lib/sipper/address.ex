@@ -60,11 +60,14 @@ defmodule Sipper.Address do
   end
 
   @doc false
-  @spec parameter_source(binary()) :: binary()
+  @spec parameter_source(binary()) :: binary() | :invalid
   def parameter_source(value) do
     case angle_brackets(value) do
-      {_, _, suffix} -> suffix
-      nil -> value
+      {_, _, suffix} ->
+        if Regex.match?(~r/\A[ \t]*(?:;|\z)/, suffix), do: suffix, else: :invalid
+
+      nil ->
+        value
     end
   end
 
