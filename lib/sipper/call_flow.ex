@@ -1975,10 +1975,12 @@ defmodule Sipper.CallFlow do
     error = Error.new(:prack_failed, :prack, opts)
     state = drop_pending(state, ref)
 
-    if OfferAnswer.current_invite?({state.invite_ref, state.invite_cseq}, generation) do
-      {:noreply, prack_failed(state, leg, error)}
-    else
+    current = OfferAnswer.current_invite?({state.invite_ref, state.invite_cseq}, generation)
+
+    if OfferAnswer.private_prack?(state.phase, current) do
       {:noreply, state |> report_private_failure(error) |> arm_retirement()}
+    else
+      {:noreply, prack_failed(state, leg, error)}
     end
   end
 
@@ -2040,7 +2042,7 @@ defmodule Sipper.CallFlow do
       handle_provisional(ref, pending, response, state)
     else
       header = if response.status == 420, do: "Unsupported", else: "Require"
-      kind = OfferAnswer.failure_kind(response.status, rel_option?(response, header))
+      kind = OfferAnswer.failure_kind(response.status, OfferAnswer.rel_option?(response, header))
       error = Error.new(kind, :invite, status: response.status)
       finish(release_losers(state), {:failed, error}, :final_acked, ref)
     end
@@ -2118,20 +2120,12 @@ defmodule Sipper.CallFlow do
     end
   end
 
-  @spec rel_option?(Message.t(), binary()) :: boolean()
-  defp rel_option?(response, header) do
-    response
-    |> Message.get_all(header)
-    |> Enum.flat_map(&String.split(&1, ","))
-    |> Enum.any?(&Regex.match?(~r/\A[ \t]*100rel[ \t]*\z/i, &1))
-  end
-
   @spec reliability(t(), Message.t(), binary() | nil) ::
           :preview | :discard | :incompatible | {:gap, pos_integer()} | pos_integer()
   defp reliability(_, %{status: 100}, _), do: :preview
 
   defp reliability(state, response, leg) do
-    case OfferAnswer.provisional(state.reliable, rel_option?(response, "Require")) do
+    case OfferAnswer.provisional(state.reliable, OfferAnswer.rel_option?(response, "Require")) do
       mode when mode in [:reliable, :unsolicited] -> reliable_sequence(state, response, leg)
       action -> action
     end
@@ -2142,10 +2136,7 @@ defmodule Sipper.CallFlow do
   defp reliable_sequence(state, response, leg) do
     with true <- is_binary(leg),
          false <- get_in(state.early, [leg, :prack_answer]) == :waiting,
-         [value] <- Message.get_all(response, "RSeq"),
-         digits = String.trim_leading(value, "0"),
-         true <- Regex.match?(~r/\A[0-9]{1,10}\z/, digits),
-         {n, ""} <- Integer.parse(digits) do
+         n when is_integer(n) <- OfferAnswer.rseq(response) do
       previous = get_in(state.early, [leg, :rseq])
 
       cond do
@@ -3978,8 +3969,7 @@ defmodule Sipper.CallFlow do
   defp arm_retirement(state) do
     pending_private? =
       Enum.any?(state.pending, fn {_, op} ->
-        op.kind == :fork_bye or
-          (op.kind == :prack and op.generation != {state.invite_ref, state.invite_cseq})
+        op.kind in [:fork_bye, :prack]
       end)
 
     outstanding? =

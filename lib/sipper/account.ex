@@ -2693,13 +2693,6 @@ defmodule Sipper.Account do
   @spec handle_server_request(Message.t(), term(), t()) :: t()
   defp handle_server_request(%Message{method: "ACK"}, _key, state), do: state
 
-  # This profile never generates reliable provisional responses.
-  defp handle_server_request(%Message{method: "PRACK"} = request, key, state) do
-    status = Sipper.Responder.prack_status(nil, Sipper.Responder.receipt(request))
-    respond(state, key, Message.response(request, status, Message.reason_phrase(status)))
-    state
-  end
-
   defp handle_server_request(%Message{method: "BYE"} = request, key, state) do
     status = Endpoint.bye_status(false, Message.cseq(request))
     respond(state, key, Message.response(request, status, "Call/Transaction Does Not Exist"))

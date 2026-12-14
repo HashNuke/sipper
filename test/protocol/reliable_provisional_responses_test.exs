@@ -17,7 +17,7 @@ defmodule Sipper.Protocol.ReliableProvisionalResponsesTest do
       |> Message.put_first("To", Message.get(inv, "To") <> ";tag=a")
 
     rel = msg |> Message.add("Require", "100rel") |> Message.add("RSeq", "7")
-    %{s: s, p: p, src: src, call: call, inv: inv, msg: msg, rel: rel}
+    %{s: s, p: p, src: src, ua: ua, call: call, inv: inv, msg: msg, rel: rel}
   end
 
   test "unsolicited reliable progress is acknowledged once before cancellation", ctx do
@@ -94,6 +94,65 @@ defmodule Sipper.Protocol.ReliableProvisionalResponsesTest do
         ] do
       assert Sipper.Responder.prack_status(pending, other) == 481
     end
+  end
+
+  @tag policy: :supported, review: true
+  test "an invalid RSeq cannot authorize a dialog request", ctx do
+    wire(ctx, Message.put_first(ctx.rel, "RSeq", "0"))
+    wire(ctx, peer_request(ctx, "OPTIONS", 2))
+    assert %{status: 481} = packet(ctx)
+    wire(ctx, ctx.rel)
+    assert %{method: "PRACK"} = packet(ctx)
+    wire(ctx, peer_request(ctx, "OPTIONS", 1))
+    assert %{status: 200} = packet(ctx)
+  end
+
+  @tag policy: :supported, review: true
+  test "unsupported PRACK requirements take precedence over a missing match", ctx do
+    wire(ctx, ctx.rel)
+    assert %{method: "PRACK"} = packet(ctx)
+    wire(ctx, peer_request(ctx, "PRACK", 1) |> Message.add("Require", "unknown"))
+    assert %{status: 420} = response = packet(ctx)
+    assert Message.get(response, "Unsupported") == "unknown"
+  end
+
+  @tag policy: :supported, review: true
+  test "a second To address cannot create or settle a PRACK transaction", ctx do
+    ambiguous = "sip:b@example.test;tag=b, " <> Message.get(ctx.rel, "To")
+    wire(ctx, Message.put_first(ctx.rel, "To", ambiguous))
+    assert {:error, :timeout} = :gen_udp.recv(ctx.s, 0, 100)
+    wire(ctx, ctx.rel)
+    assert %{method: "PRACK"} = prack = packet(ctx)
+    wire(ctx, Message.response(prack, 481, "Gone") |> Message.put_first("To", ambiguous))
+    refute_receive {:sipper_call, _, {:ending, _}}, 100
+    wire(ctx, Message.response(prack, 200, "OK"))
+  end
+
+  @tag policy: :supported, review: true
+  test "a non-success INVITE final cannot abandon PRACK before Timer F", ctx do
+    wire(ctx, ctx.rel)
+    assert %{method: "PRACK"} = prack = packet(ctx)
+    wire(ctx, %{ctx.msg | status: 486, reason: "Busy Here"})
+    assert %{method: "ACK"} = packet(ctx)
+    assert_receive {:sipper_call, _, {:ended, _, :final_acked}}, 500
+    ep = :sys.get_state(ctx.ua).endpoint
+    monitor = Process.monitor(ctx.call.flow)
+    refute_receive {:DOWN, ^monitor, :process, _, _}, 100
+    send(ep, {:timer, {Message.top_via_branch(prack), "PRACK"}, :f})
+    ref = ctx.call.ref
+    assert {:error, %{kind: :drain_incomplete, incomplete: [^ref]}} = Sipper.close(ctx.ua, 1500)
+    refute_received {:sipper_call, _, {:ended, _, _}}
+  end
+
+  @spec peer_request(map(), binary(), pos_integer()) :: Message.t()
+  defp peer_request(ctx, method, n) do
+    Message.request(method, "sip:caller@127.0.0.1:#{ctx.src}")
+    |> Message.add("Via", "SIP/2.0/UDP 127.0.0.1:#{ctx.p};branch=z9hG4bKpeer#{n};rport")
+    |> Message.add("To", Message.get(ctx.inv, "From"))
+    |> Message.add("From", Message.get(ctx.rel, "To"))
+    |> Message.add("Call-ID", Message.call_id(ctx.inv))
+    |> Message.add("CSeq", "#{n} #{method}")
+    |> Message.add("Max-Forwards", "70")
   end
 
   @spec wire(map(), Message.t()) :: :ok

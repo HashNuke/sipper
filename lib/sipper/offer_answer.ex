@@ -54,6 +54,34 @@ defmodule Sipper.OfferAnswer do
   def refresh_target(old, nil, true), do: old
   def refresh_target(_, target, true), do: target
 
+  @doc false
+  @spec private_prack?(Sipper.CallFlow.phase(), boolean()) :: boolean()
+  def private_prack?(:ended, _), do: true
+  def private_prack?(:ending, _), do: true
+  def private_prack?(_, current), do: not current
+
+  @doc false
+  @spec rel_option?(Message.t(), binary()) :: boolean()
+  def rel_option?(response, header) do
+    response
+    |> Message.get_all(header)
+    |> Enum.flat_map(&String.split(&1, ","))
+    |> Enum.any?(&Regex.match?(~r/\A[ \t]*100rel[ \t]*\z/i, &1))
+  end
+
+  @doc false
+  @spec rseq(Message.t()) :: pos_integer() | nil
+  def rseq(response) do
+    with [value] <- Message.get_all(response, "RSeq"),
+         digits = String.trim_leading(value, "0"),
+         true <- Regex.match?(~r/\A[0-9]{1,10}\z/, digits),
+         {n, ""} <- Integer.parse(digits) do
+      n
+    else
+      _ -> nil
+    end
+  end
+
   # RFC 3262 §§3–5. The 100 Trying exception precedes negotiation.
   @doc false
   @spec provisional(Sipper.CallFlow.reliable(), boolean()) ::

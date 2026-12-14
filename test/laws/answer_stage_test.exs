@@ -5,6 +5,13 @@ defmodule Sipper.Laws.AnswerStageTest do
 
   # RFC 6337 §3.1.1. Phase and opaque body presence per dialog.
   laws "initial answer delivery" do
+    law(ended_duty(current),
+      ensures: OfferAnswer.private_prack?(:ended, current) == true,
+      proof: ~LEAN"""
+      simp [«ended_duty:ensures/1», Elixir.Sipper.OfferAnswer.«private_prack?/2»]
+      """
+    )
+
     law(wrong_receipt(expected, received),
       requires: expected !== received,
       ensures: Sipper.Responder.prack_status(expected, received) == 481,

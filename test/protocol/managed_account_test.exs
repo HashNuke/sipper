@@ -203,6 +203,51 @@ defmodule Sipper.Protocol.ManagedAccountTest do
     assert_receive {:sipper_call, ^call, {:ended, {:failed, ^error}, {:unconfirmed, ^error}}}, 500
   end
 
+  @tag :review
+  test "an unmatched PRACK uses the discovered TCP endpoint" do
+    ip = {127, 0, 0, 1}
+    {:ok, listener} = :gen_tcp.listen(0, [:binary, active: false, ip: ip])
+    {:ok, port} = :inet.port(listener)
+
+    zone =
+      start_supervised!(
+        {Zone,
+         %{
+           {"_sip._tcp.voice.example.test", :srv} => [{:srv, 0, 1, port, "edge.example.test"}],
+           {"edge.example.test", :a} => [{:a, ip}]
+         }}
+      )
+
+    resolver = DNS.resolver(nameservers: [Zone.address(zone)], timeout: 500)
+    {:ok, ua} = start_discovery(resolver, [])
+    {:ok, _} = Sipper.call(ua, "sip:600@voice.example.test;transport=tcp", offer: "local")
+    {:ok, stream} = :gen_tcp.accept(listener, 1500)
+    {inv, ""} = read_frame(stream, "")
+    to = Message.get(inv, "To") <> ";tag=early"
+
+    msg =
+      Message.response(inv, 180, "Ringing", [
+        {"Contact", "<sip:b@127.0.0.1:#{port};transport=tcp>"}
+      ])
+      |> Message.put_first("To", to)
+
+    :ok = :gen_tcp.send(stream, Message.encode(msg))
+    assert_receive {:sipper_call, _, {:progress, "early", 180}}, 1000
+
+    req =
+      Message.request("PRACK", "sip:600@127.0.0.1;transport=tcp")
+      |> Message.add("Via", "SIP/2.0/TCP 127.0.0.1:#{port};branch=z9hG4bKpeer")
+      |> Message.add("To", Message.get(inv, "From"))
+      |> Message.add("From", to)
+      |> Message.add("Call-ID", Message.call_id(inv))
+      |> Message.add("CSeq", "1 PRACK")
+      |> Message.add("RAck", "1 1 INVITE")
+      |> Message.add("Max-Forwards", "70")
+
+    :ok = :gen_tcp.send(stream, Message.encode(req))
+    assert {%Message{status: 481}, ""} = read_frame(stream, "")
+  end
+
   @tag :learned_service
   test "a private fork keeps duplicate receipts through M and releases its dialog" do
     owner = self()
