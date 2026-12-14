@@ -1728,12 +1728,31 @@ defmodule Sipper.Endpoint do
   @spec remove_dialog(t(), Sipper.Dialog.t()) :: t()
   defp remove_dialog(state, dialog) do
     key = {dialog.call_id, dialog.local_tag, dialog.remote_tag}
+    state = retain_ack_routes(state, key, state.dialogs[key] || dialog)
 
     %{
       state
       | dialogs: Map.delete(state.dialogs, key),
         managed_dialogs: Map.delete(state.managed_dialogs, key)
     }
+  end
+
+  # RFC 3261 §13.2.2.4. The INVITE transaction still owes ACKs after
+  # dialog teardown, including a lookup held beyond Timer M.
+  @spec retain_ack_routes(t(), dialog_id(), Dialog.t()) :: t()
+  defp retain_ack_routes(state, {id, local, remote}, dialog) do
+    Enum.reduce(state.by_ref, state, fn
+      {ref, %{reinvite: %Dialog{call_id: ^id, local_tag: ^local, remote_tag: ^remote}} = record},
+      acc ->
+        record = put_in(record.reinvite.remote_target, dialog.remote_target)
+
+        if record[:held_effects],
+          do: put_in(acc.by_ref[ref], record),
+          else: store_invite(acc, record)
+
+      _, acc ->
+        acc
+    end)
   end
 
   @spec cached_ack_reply(
@@ -1848,23 +1867,37 @@ defmodule Sipper.Endpoint do
       opts = Keyword.put(opts, :stop_ref, record[:stop_ref])
 
       case route_ack(state, ack, dialog, opts, key) do
-        {{:ok, _} = result, state} when record.managed_dialog? ->
-          id = {dialog.call_id, dialog.local_tag, dialog.remote_tag}
-
-          owner =
-            Map.get(
-              state.managed_dialogs,
-              id,
-              new_binding(record, dialog.secure)
-            )
-
-          {_ack, destination} = Map.fetch!(state.acks, key)
-          bound = %{owner | socket: state.conns[destination]}
-          {result, put_in(state.managed_dialogs[id], bound)}
+        {{:ok, _} = result, state} ->
+          {result, install_ack_dialog(state, record, dialog, key)}
 
         other ->
           other
       end
+    end
+  end
+
+  @doc false
+  @spec install_dialog?(boolean(), boolean()) :: boolean()
+  def install_dialog?(reinvite, live), do: live or not reinvite
+
+  @spec install_ack_dialog(t(), map(), Dialog.t(), Sipper.Ack.key()) :: t()
+  defp install_ack_dialog(state, record, dialog, key) do
+    id = {dialog.call_id, dialog.local_tag, dialog.remote_tag}
+    live = Map.has_key?(state.dialogs, id)
+
+    if install_dialog?(record[:reinvite] != nil, live) do
+      state = put_in(state.dialogs[id], dialog)
+
+      if record.managed_dialog? do
+        owner = state.managed_dialogs[id] || new_binding(record, dialog.secure)
+
+        {_, destination} = Map.fetch!(state.acks, key)
+        put_in(state.managed_dialogs[id], %{owner | socket: state.conns[destination]})
+      else
+        state
+      end
+    else
+      state
     end
   end
 
@@ -1925,9 +1958,6 @@ defmodule Sipper.Endpoint do
     case send_datagram(state, destination, ack) do
       :ok ->
         state = put_in(state.acks[key], {ack, destination})
-
-        state =
-          put_in(state.dialogs[{dialog.call_id, dialog.local_tag, dialog.remote_tag}], dialog)
 
         {{:ok, %{dialog: dialog, ack: ack}}, state}
 
@@ -2782,6 +2812,8 @@ defmodule Sipper.Endpoint do
   # RFC 3261 §13.2.2.4 preserves sequence state across confirmation.
   # A retransmission must never restore a dialog removed after ACK.
   @spec track_early_dialog(t(), map(), Message.t(), [Transaction.effect()]) :: t()
+  defp track_early_dialog(state, %{reinvite: %Dialog{}}, _, _), do: state
+
   defp track_early_dialog(
          state,
          %{managed_dialog?: true, request: %{method: "INVITE"}} = record,
@@ -2890,7 +2922,7 @@ defmodule Sipper.Endpoint do
           record = state.transactions[key]
           ack_key = Sipper.Ack.key(success)
           count = Sipper.Ack.with_duplicate(record.deferred_acks[ack_key])
-          state = accept_invite_target(state, record, success, ack_key)
+          {state, record} = accept_invite_target(state, record, success, ack_key)
           original = record.failed_offers[ack_key] || success
           {state, record} = acknowledge_offer(state, record, original, count)
           store_invite(state, record)
@@ -2965,12 +2997,21 @@ defmodule Sipper.Endpoint do
 
   # RFC 6141 §§4.7–4.8. Commit at receipt once. The ACK can wait for
   # routing while another accepted request changes the target again.
-  @spec accept_invite_target(t(), map(), Message.t(), Sipper.Ack.key()) :: t()
+  @spec accept_invite_target(t(), map(), Message.t(), Sipper.Ack.key()) :: {t(), map()}
   defp accept_invite_target(state, record, response, key) do
     if record[:reinvite] && !Map.has_key?(record.deferred_acks, key) do
-      accept_response_target(state, record.request, response, record.pid)
+      state = accept_response_target(state, record.request, response, record.pid)
+
+      target =
+        Sipper.OfferAnswer.refresh_target(
+          record.reinvite.remote_target,
+          Dialog.remote_target(response),
+          SecureRoute.refresh_contact?(response)
+        )
+
+      {state, put_in(record.reinvite.remote_target, target)}
     else
-      state
+      {state, record}
     end
   end
 

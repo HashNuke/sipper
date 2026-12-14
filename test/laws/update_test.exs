@@ -3,6 +3,15 @@ defmodule Sipper.Laws.UpdateTest do
   use Lynx.Case
 
   laws "UPDATE admission and exclusion" do
+    law(reinvite_never_reopens_a_dialog(reinvite),
+      requires: is_boolean(reinvite),
+      ensures: Sipper.Endpoint.install_dialog?(reinvite, false) == not reinvite,
+      proof: ~LEAN"""
+      simp only [«reinvite_never_reopens_a_dialog:requires/1», Erlang.erlang.«is_boolean/1»] at requires
+      split at requires <;> simp_all [«reinvite_never_reopens_a_dialog:ensures/1», Elixir.Sipper.Endpoint.«install_dialog?/2», Erlang.erlang.«not/1», Lynx.Term.true, Lynx.Term.false]
+      """
+    )
+
     law(retired_transaction_does_not_lock(same_leg),
       ensures: Sipper.Update.occupied?(false, same_leg) == false,
       proof: ~LEAN"""

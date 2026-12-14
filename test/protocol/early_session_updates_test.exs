@@ -750,6 +750,53 @@ defmodule Sipper.Protocol.EarlySessionUpdatesTest do
     :ok
   end
 
+  for ordering <- [:after_bye, :pending_ack, :without_contact] do
+    @tag dns_change: ordering, after_bye: true
+    test "a re-INVITE ACK #{ordering} retains its route without reopening the dialog", ctx do
+      {:ok, second} = :gen_udp.open(0, [:binary, ip: @ip, active: false])
+      {:ok, p} = :inet.port(second)
+      old = "sip:a@first.example.test:#{elem(:inet.port(ctx.s), 1)}"
+      target = "sip:b@127.0.0.1:#{p}"
+      {:ok, _} = Sipper.reoffer(ctx.call, "outgoing")
+      inv = packet(ctx)
+
+      contact =
+        case ctx.dns_change do
+          :pending_ack -> [{"Contact", "<#{old}>"}]
+          :after_bye -> [{"Contact", "<#{target}>"}]
+          :without_contact -> []
+        end
+
+      final =
+        Message.response(inv, 200, "OK", contact) |> Message.set_body("answer", "application/sdp")
+
+      worker =
+        if ctx.dns_change == :pending_ack do
+          wire(ctx, final)
+          assert_receive {:waiting, pid}, 500
+          pid
+        end
+
+      remote_target(ctx, 1, target)
+      :ok = Sipper.hangup(ctx.call)
+      other = %{ctx | s: second}
+      assert %{method: "BYE", request_uri: ^target} = bye = packet(other)
+      wire(other, Message.response(bye, 200, "OK"))
+      assert_receive {:sipper_call, _, {:ended, :local, {:bye, :confirmed, _}}}, 500
+      if worker, do: send(worker, :release), else: wire(ctx, final)
+      assert %{method: "ACK", request_uri: ^target} = ack = packet(other)
+      wire(ctx, final)
+      assert ^ack = packet(other)
+      wire(ctx, incoming(ctx, 2, :none))
+      assert %{status: 481} = packet(ctx)
+      ep = :sys.get_state(ctx.ua).endpoint
+      assert :sys.get_state(ep).dialogs == %{}
+      assert :sys.get_state(ep).managed_dialogs == %{}
+      :ok = Sipper.TestInviteTimers.expire_accepted(ctx.ua)
+      assert :ok = Sipper.close(ctx.ua, 1000)
+    end
+  end
+
   for operation <- [:update, :reinvite, :bye, :ack, :contact_ack] do
     @tag dns_change: operation
     test "a refresh replaces the lookup for #{operation} already in flight",
