@@ -224,8 +224,20 @@ defmodule Sipper.Protocol.EarlySessionUpdatesTest do
     wire(ctx, ctx.final)
     assert %{method: "ACK"} = packet(ctx)
     assert_receive {:sipper_call, _, {:connected, "a"}}, 500
+    # Check the scheduled deadline independently of when this process runs after receipt.
+    endpoint = :sys.get_state(ctx.ua).endpoint
+    servers = :sys.get_state(endpoint).servers
+
+    assert [timer] =
+             for({_, %{decision: timer, request: %{method: "UPDATE"}}} <- servers, do: timer)
+
+    before_read = System.monotonic_time(:millisecond)
+    remaining = Process.read_timer(timer)
+    after_read = System.monotonic_time(:millisecond)
+    assert is_integer(remaining)
+    assert deadline in (before_read + remaining - 1)..(after_read + remaining + 1)
     assert %{status: 504} = packet(ctx)
-    assert_in_delta System.monotonic_time(:millisecond), deadline, 150
+    assert System.monotonic_time(:millisecond) >= deadline
   end
 
   @spec ready_leg(map()) :: :ok
