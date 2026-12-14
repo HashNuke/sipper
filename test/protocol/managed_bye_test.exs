@@ -57,7 +57,11 @@ defmodule Sipper.Protocol.ManagedByeTest do
       end)
 
     start_call = fn ->
-      Sipper.call(ua, "sip:600@127.0.0.1", offer: :delayed, responder: r, fallback: f)
+      Sipper.call(
+        ua,
+        "sip:600@127.0.0.1",
+        (ctx[:timers] || []) ++ [offer: :delayed, responder: r, fallback: f]
+      )
     end
 
     owner =
@@ -372,6 +376,73 @@ defmodule Sipper.Protocol.ManagedByeTest do
     assert_receive {:sipper_call, _, {:ended, :remote, :remote_bye}}, 500
   end
 
+  @tag t1: 20
+  test "an offer queued behind a suspended flow uses its original receipt and local T1", %{
+    peer: c
+  } do
+    ep = :sys.get_state(c.ua).endpoint
+    :ok = :sys.suspend(c.call.flow)
+
+    try do
+      success(c, "a", "offer")
+      assert_receipt(ep, {Message.top_via_branch(c.inv), "INVITE"}, 50)
+      latest = System.monotonic_time(:millisecond) + 1260
+      Process.sleep(120)
+      send(self(), {:latest, latest})
+    after
+      :sys.resume(c.call.flow)
+    end
+
+    assert_receive {:latest, latest}
+    assert_receive {_, {:sipper_call, _, {:offer, "a", x, :ack, _, deadline}}}, 500
+    assert deadline <= latest
+    assert deadline >= latest - 100
+    select_a(c, x)
+    end_a(c)
+  end
+
+  @tag timers: [ring_timeout: 1200]
+  test "the remaining ring budget limits a delayed decision", %{peer: c} do
+    respond_progress(c)
+    last = System.monotonic_time(:millisecond) + 1200
+    Process.sleep(100)
+    success(c, "a", "offer")
+    assert_receive {_, {:sipper_call, _, {:offer, "a", x, :ack, _, deadline}}}, 500
+    assert deadline <= last + 1
+    select_a(c, x)
+    end_a(c)
+  end
+
+  @tag timers: [answer_timeout: 800]
+  test "primary expires at the configured guard and fallback still has time", %{peer: c} do
+    success(c, "a", "offer")
+    assert_receive {_, {:sipper_call, _, {:offer, "a", x, :ack, _, deadline}}}, 500
+    assert_receive {_, {:sipper_fallback, _, {:decline_needed, "a", ^x, _, ^deadline}}}
+    assert (deadline - System.monotonic_time(:millisecond)) in 650..800
+    assert :timeout = wire(c, 500)
+    assert {:error, %{kind: :expired_exchange}} = reply(c, c.r, x, "late")
+    assert {:ok, :reserved} = reply(c, c.f, x, {:decline, "reserve"})
+    assert {"ACK", "reserve"} = wire(c, 150)
+    respond(c, bye(c), 200)
+  end
+
+  @tag timers: [answer_timeout: 750]
+  test "a fallback queued before the deadline cannot commit after it", %{peer: c} do
+    x = offer(c)
+    :ok = :sys.suspend(c.call.flow)
+
+    try do
+      send(c.f, {:reply, c.ua, c.call, x, {:decline, "too late"}})
+      Process.sleep(850)
+    after
+      :sys.resume(c.call.flow)
+    end
+
+    assert_receive {:out, {:error, %{kind: :expired_exchange}}}, 500
+    assert {"ACK", ""} = wire(c, 300)
+    respond(c, bye(c), 200)
+  end
+
   @tag auth: true
   test "old Timer D preserves the challenged retry's early sequence", %{peer: c} do
     challenge =
@@ -649,6 +720,7 @@ defmodule Sipper.Protocol.ManagedByeTest do
       select_a(c, offer(c))
       end_a(c)
       watch = Process.monitor(c.call.flow)
+      if @expiry == :real, do: Process.sleep(700)
       y = second(c)
       success(c, "b", "second")
       ep = :sys.get_state(c.ua).endpoint
@@ -658,7 +730,7 @@ defmodule Sipper.Protocol.ManagedByeTest do
       if @expiry == :injected do
         send(ep, {:timer, key, :m})
       else
-        Process.sleep(1350)
+        Process.sleep(650)
       end
 
       state = :sys.get_state(ep)

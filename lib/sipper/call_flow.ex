@@ -8,10 +8,9 @@ defmodule Sipper.CallFlow do
   alias Sipper.{Ack, Call, CallCancellation, CallContentType, Dialog, Endpoint, Error, Message}
 
   @answer_timeout 5_000
-  @answer_guard 500
 
   @type phase :: :calling | :answering | :confirmed | :ending | :ended
-  @typep invite_ack :: {:ok, Dialog.t()} | :error | :deferred
+  @typep invite_ack :: {:ok, Dialog.t()} | :error | {:deferred, integer()}
   @typep ack_result :: :ok | {:error, Error.t()}
   @typep bye_cause :: CallCancellation.cause() | :media_failed | :closing | {:failed, Error.t()}
   @typep cleanup ::
@@ -316,7 +315,8 @@ defmodule Sipper.CallFlow do
     role =
       answer_role(caller, state.opts[:responder], state.opts[:fallback], state.owner, decline?)
 
-    mode = if answer[:retrying], do: :retrying, else: answer.mode
+    live = retry_ack?(System.monotonic_time(:millisecond), answer.deadline)
+    mode = if answer[:retrying] || not live, do: :retrying, else: answer.mode
 
     case answer_decision(mode, role, prepared) do
       :reject ->
@@ -345,11 +345,10 @@ defmodule Sipper.CallFlow do
         {:reply, {:error, Error.new(:expired_exchange, :negotiate)}, state}
 
       {:answer, body} ->
-        if not answer_eligible?(System.monotonic_time(:millisecond), answer.deadline) and
-             Map.has_key?(answer, :fallback) do
-          expired_primary(state, answer)
-        else
+        if primary_open?(state, answer) do
           prepared_answer(state, answer, body, decline?)
+        else
+          expired_primary(state, answer)
         end
     end
   end
@@ -372,7 +371,12 @@ defmodule Sipper.CallFlow do
       :reserve ->
         reserved = Map.put(answer, :fallback, {prepared, true})
         answers = Map.put(state.answers, answer.exchange, reserved)
-        {:reply, {:ok, :reserved}, %{state | answers: answers}}
+        state = %{state | answers: answers}
+
+        state =
+          if primary_open?(state, reserved), do: state, else: timeout_answer(state, reserved)
+
+        {:reply, {:ok, :reserved}, state}
 
       :reject ->
         {:reply, {:error, Error.new(:expired_exchange, :negotiate)}, state}
@@ -383,7 +387,8 @@ defmodule Sipper.CallFlow do
   # it and leaves the exchange closed for answers.
   @spec expired_primary(t(), answer_entry()) :: {:reply, result(), t()}
   defp expired_primary(state, answer) do
-    {:reply, {:error, Error.new(:expired_exchange, :negotiate)}, timeout_answer(state, answer)}
+    state = if Map.has_key?(answer, :fallback), do: timeout_answer(state, answer), else: state
+    {:reply, {:error, Error.new(:expired_exchange, :negotiate)}, state}
   end
 
   @spec prepared_answer(t(), answer_entry(), {binary(), binary()}, boolean()) ::
@@ -644,6 +649,16 @@ defmodule Sipper.CallFlow do
   end
 
   def handle_info(:owner_down, state), do: process_loss(:owner, state)
+
+  def handle_info({:primary_cutoff, exchange}, state) do
+    state = check_answerers(state)
+
+    case state.answers[exchange] do
+      %{mode: :candidate, fallback: _, retrying: true} -> {:noreply, state}
+      %{mode: :candidate, fallback: _} = answer -> {:noreply, timeout_answer(state, answer)}
+      _ -> {:noreply, state}
+    end
+  end
 
   def handle_info({:answer_timeout, exchange}, state) do
     state = check_answerers(state)
@@ -1053,8 +1068,8 @@ defmodule Sipper.CallFlow do
   def missing_offer_mode(true, _), do: :loser
   def missing_offer_mode(false, error), do: {:cancelled, {:failed, error}}
 
-  @spec deferred_offer(reference(), Message.t(), t()) :: t()
-  defp deferred_offer(ref, response, state) do
+  @spec deferred_offer(reference(), Message.t(), integer(), t()) :: t()
+  defp deferred_offer(ref, response, received, state) do
     case body(response) do
       nil ->
         pending = Enum.any?(state.answers, fn {_, entry} -> entry.mode == :candidate end)
@@ -1069,7 +1084,7 @@ defmodule Sipper.CallFlow do
         if Map.has_key?(state.answers, exchange) do
           state
         else
-          deadline = System.monotonic_time(:millisecond) + @answer_timeout
+          deadline = answer_deadline(state, received, :candidate)
           event = {:offer, leg, exchange, :ack, offer, deadline}
 
           monitor = state.monitors.responder || Process.monitor(state.opts[:responder])
@@ -1081,12 +1096,11 @@ defmodule Sipper.CallFlow do
             {:sipper_fallback, state.call, {:decline_needed, leg, exchange, offer, deadline}}
           )
 
-          timer =
-            Process.send_after(
-              self(),
-              {:answer_timeout, exchange},
-              @answer_timeout - @answer_guard
-            )
+          Process.send_after(self(), {:primary_cutoff, exchange}, deadline - state.opts[:t1],
+            abs: true
+          )
+
+          timer = Process.send_after(self(), {:answer_timeout, exchange}, deadline, abs: true)
 
           entry = %{
             arrival: System.unique_integer([:monotonic]),
@@ -1118,8 +1132,8 @@ defmodule Sipper.CallFlow do
   defp notify_answerer(_pid, _call, _event), do: :ok
 
   @spec handle_invite_success(reference(), Message.t(), invite_ack(), t()) :: t()
-  defp handle_invite_success(ref, response, :deferred, %{offer: :delayed} = state),
-    do: deferred_offer(ref, response, state)
+  defp handle_invite_success(ref, response, {:deferred, received}, %{offer: :delayed} = state),
+    do: deferred_offer(ref, response, received, state)
 
   defp handle_invite_success(ref, response, ack, state) do
     case ack do
@@ -1155,13 +1169,13 @@ defmodule Sipper.CallFlow do
   @spec late_success(t(), reference(), Message.t(), invite_ack()) :: t()
   defp late_success(state, _ref, _response, :error), do: state
 
-  defp late_success(state, ref, response, :deferred) do
+  defp late_success(state, ref, response, {:deferred, received}) do
     case body(response) do
       nil ->
         missing_offer_ack(state, response, :loser)
 
       {_content_type, _bytes} = offer ->
-        register_late_answer(state, ref, response, offer, :loser)
+        register_late_answer(state, ref, response, received, offer, :loser)
     end
   end
 
@@ -1202,16 +1216,23 @@ defmodule Sipper.CallFlow do
   # RFC 3261 §13.2.2.4: a 2xx on an unwanted fork still owes an ACK and a
   # BYE for that leg. Reuse the private answer exchange so the fallback can
   # supply the declining answer without disturbing the selected dialog.
-  @spec register_late_answer(t(), reference(), Message.t(), {binary(), binary()}, answer_mode()) ::
+  @spec register_late_answer(
+          t(),
+          reference(),
+          Message.t(),
+          integer(),
+          {binary(), binary()},
+          answer_mode()
+        ) ::
           t()
-  defp register_late_answer(state, ref, response, offer, mode) do
+  defp register_late_answer(state, ref, response, received, offer, mode) do
     leg = Message.to_tag(response)
     exchange = exchange(state, leg)
 
     if Map.has_key?(state.answers, exchange) do
       state
     else
-      deadline = System.monotonic_time(:millisecond) + @answer_timeout
+      deadline = answer_deadline(state, received, mode)
 
       send(
         state.opts[:fallback],
@@ -1219,7 +1240,7 @@ defmodule Sipper.CallFlow do
       )
 
       timer =
-        Process.send_after(self(), {:answer_timeout, exchange}, @answer_timeout - @answer_guard)
+        Process.send_after(self(), {:answer_timeout, exchange}, deadline, abs: true)
 
       entry = %{
         arrival: System.unique_integer([:monotonic]),
@@ -1880,10 +1901,20 @@ defmodule Sipper.CallFlow do
   end
 
   @spec cancelled_success(t(), Message.t(), invite_ack() | :not_applicable, bye_cause()) :: t()
-  defp cancelled_success(state, response, :deferred, cause) do
+  defp cancelled_success(state, response, {:deferred, received}, cause) do
     case body(response) do
-      nil -> missing_offer_ack(state, response, {:cancelled, cause})
-      offer -> register_late_answer(state, state.invite_ref, response, offer, {:cancelled, cause})
+      nil ->
+        missing_offer_ack(state, response, {:cancelled, cause})
+
+      offer ->
+        register_late_answer(
+          state,
+          state.invite_ref,
+          response,
+          received,
+          offer,
+          {:cancelled, cause}
+        )
     end
   end
 
@@ -1936,8 +1967,34 @@ defmodule Sipper.CallFlow do
   def reserve_action(false, true), do: :reserve
 
   @doc false
-  @spec answer_eligible?(integer(), integer()) :: boolean()
-  def answer_eligible?(now, deadline), do: now < deadline - @answer_guard
+  @spec answer_eligible?(integer(), integer(), pos_integer()) :: boolean()
+  def answer_eligible?(now, deadline, t1), do: now < deadline - t1
+
+  @spec primary_open?(t(), answer_entry()) :: boolean()
+  defp primary_open?(state, answer),
+    do: answer_eligible?(System.monotonic_time(:millisecond), answer.deadline, state.opts[:t1])
+
+  @doc false
+  @spec earlier(integer(), integer()) :: integer()
+  def earlier(a, b), do: if(a < b, do: a, else: b)
+
+  # RFC 3261 §13.2.2.4. This local estimate cannot know the peer's T1.
+  @spec answer_deadline(t(), integer(), answer_mode()) :: integer()
+  defp answer_deadline(state, received, mode) do
+    limit = earlier(31_500, 63 * state.opts[:t1])
+    bound = received + earlier(limit, Keyword.get(state.opts, :answer_timeout, @answer_timeout))
+
+    if mode == :candidate do
+      now = System.monotonic_time(:millisecond)
+
+      Enum.reduce([state.deadlines.setup_timer, state.deadlines.ring_timer], bound, fn
+        nil, acc -> acc
+        timer, acc -> earlier(acc, now + (Process.read_timer(timer) || 0))
+      end)
+    else
+      bound
+    end
+  end
 
   @doc false
   @spec retirement_action(phase(), invite_window(), boolean()) :: :keep | :retire

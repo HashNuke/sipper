@@ -59,19 +59,31 @@ defmodule Sipper.Laws.DelayedAnswerTest do
       """
     )
 
+    law(earlier_budget(a, b),
+      requires: is_integer(a) and is_integer(b),
+      ensures: CallFlow.earlier(a, b) == if(a < b, do: a, else: b),
+      proof: ~LEAN"""
+      simp only [«earlier_budget:requires/2», Lynx.Term.true, Lynx.Except.andAlso_eq_true] at requires
+      cases a <;> simp [Erlang.erlang.«is_integer/1», Lynx.Term.true, Lynx.Term.false] at requires
+      cases b <;> simp [Erlang.erlang.«is_integer/1», Lynx.Term.true, Lynx.Term.false] at requires
+      simp [«earlier_budget:ensures/2», Elixir.Sipper.CallFlow.«earlier/2», Erlang.erlang.«</2», Erlang.erlang.«==/2»]
+      split <;> simp_all
+      """
+    )
+
     law(primary_eligible_before_guard(),
-      ensures: CallFlow.answer_eligible?(1000, 2000) == true,
+      ensures: CallFlow.answer_eligible?(1000, 2000, 500) == true,
       proof: ~LEAN"""
       simp [«primary_eligible_before_guard:ensures/0»,
-        Elixir.Sipper.CallFlow.«answer_eligible?/2»]
+        Elixir.Sipper.CallFlow.«answer_eligible?/3»]
       """
     )
 
     law(primary_closed_at_guard(),
-      ensures: CallFlow.answer_eligible?(1500, 2000) == false,
+      ensures: CallFlow.answer_eligible?(1500, 2000, 500) == false,
       proof: ~LEAN"""
       simp [«primary_closed_at_guard:ensures/0»,
-        Elixir.Sipper.CallFlow.«answer_eligible?/2»]
+        Elixir.Sipper.CallFlow.«answer_eligible?/3»]
       """
     )
   end

@@ -1587,7 +1587,12 @@ defmodule Sipper.Endpoint do
 
     case Sipper.Ack.deferred_receipt(state.acks[key], pending, response) do
       {:defer, offer, count} ->
-        send(record.pid, {:sipper, record.ref, {:invite_ack, offer, :deferred}})
+        receipt =
+          if record.managed_dialog?,
+            do: {:deferred, System.monotonic_time(:millisecond)},
+            else: :deferred
+
+        send(record.pid, {:sipper, record.ref, {:invite_ack, offer, receipt}})
         put_in(record.deferred_acks[key], {:pending, count})
 
       {:queue, count} ->

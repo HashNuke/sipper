@@ -2104,6 +2104,7 @@ defmodule Sipper.Account do
     :content_type,
     :setup_timeout,
     :ring_timeout,
+    :answer_timeout,
     :reliable,
     :responder,
     :fallback,
@@ -2153,8 +2154,12 @@ defmodule Sipper.Account do
   defp validate_call_timers(opts) do
     setup = Keyword.get(opts, :setup_timeout, 60_000)
     ring = Keyword.get(opts, :ring_timeout, :infinity)
+    answer = Keyword.get(opts, :answer_timeout, 5000)
 
     cond do
+      not is_integer(answer) or answer < 1 ->
+        {:error, Error.new(:invalid_option, :admit, summary: "invalid answer_timeout")}
+
       not is_integer(setup) or setup < 1 ->
         {:error, Error.new(:invalid_option, :admit, summary: "invalid setup_timeout")}
 
@@ -2179,6 +2184,7 @@ defmodule Sipper.Account do
 
       call_opts =
         opts
+        |> Keyword.put(:t1, state.t1)
         |> Keyword.put_new(:credentials, credentials_for(uri, opts, state))
         |> Keyword.put_new(:from_uri, state.aor)
         |> Keyword.put_new(:user, state.user)

@@ -38,10 +38,15 @@ defmodule Sipper.Integration.AsteriskDeferredAckTest do
     end)
 
     start_call = fn ->
-      Sipper.call(ua, "sip:600@#{host}:#{port}",
-        offer: :delayed,
-        responder: responder,
-        fallback: fallback
+      Sipper.call(
+        ua,
+        "sip:600@#{host}:#{port}",
+        (ctx[:timers] || []) ++
+          [
+            offer: :delayed,
+            responder: responder,
+            fallback: fallback
+          ]
       )
     end
 
@@ -67,6 +72,29 @@ defmodule Sipper.Integration.AsteriskDeferredAckTest do
       owner: owner,
       fallback: fallback
     }
+  end
+
+  @tag timers: [setup_timeout: 2200]
+  test "600 advertises the remaining setup window for the ACK", c do
+    assert_receive {:deadline, deadline}
+    assert deadline - System.monotonic_time(:millisecond) <= 2200
+    send(c.fallback, {:reserve, c.call, c.exchange})
+    assert_receive {:reserved, {:ok, :reserved}}, 500
+    assert_receive {:sipper_call, _, {:ended, :media_failed, {:bye, :confirmed, _}}}, 2200
+    :ok = Sipper.TestInviteTimers.expire_accepted(c.ua)
+    assert :ok = Sipper.close(c.ua)
+  end
+
+  test "600 accepts a fallback during the final T1 after rejecting the primary", c do
+    assert_receive {:deadline, deadline}
+    Process.sleep(max(0, deadline - System.monotonic_time(:millisecond) - 350))
+    send(c.responder, {:answer, c.call, c.exchange})
+    assert_receive {:answer_result, {:error, %{kind: :expired_exchange}}}, 300
+    send(c.fallback, {:reserve, c.call, c.exchange})
+    assert_receive {:reserved, {:ok, :reserved}}, 300
+    assert_receive {:sipper_call, _, {:ended, :media_failed, {:bye, :confirmed, _}}}, 1500
+    :ok = Sipper.TestInviteTimers.expire_accepted(c.ua)
+    assert :ok = Sipper.close(c.ua)
   end
 
   @tag separate_owner: true
@@ -237,7 +265,8 @@ defmodule Sipper.Integration.AsteriskDeferredAckTest do
   @spec respond(pid(), pid()) :: no_return()
   defp respond(parent, ua) do
     receive do
-      {:sipper_call, _, {:offer, _, exchange, :ack, _, _}} ->
+      {:sipper_call, _, {:offer, _, exchange, :ack, _, deadline}} ->
+        send(parent, {:deadline, deadline})
         send(parent, {:answer_needed, exchange})
         respond(parent, ua)
 
