@@ -1,34 +1,41 @@
 # Low-level SIP transactions
 
 Use `Sipper.Client` for direct access to requests, responses and dialogs.
-The process submitting a request owns its transaction messages. Keep it
+The process submitting an INVITE owns its transaction messages.
+Even if another process requests cancellation, CANCEL events go to
+the original INVITE recipient. Keep it
 and the endpoint alive until every dialog and transaction is settled.
 The examples below share one endpoint. Use a dedicated test account.
 
 ## Check your SIP peer
 
-In `iex -S mix`, use a local SIP account to send OPTIONS. Set
-`SIPPER_ASTERISK_USER` and `SIPPER_ASTERISK_PASSWORD` before starting IEx.
+Use these fragments in a local script with separately provisioned
+`SIPPER_ASTERISK_USER` and `SIPPER_ASTERISK_PASSWORD` environment variables.
+The lease from `scripts/asterisk` is private to the runner and does not
+populate a separate shell. Read the password inside each operation.
+Avoid printing credentials, raw headers or SIP messages in IEx.
 The [Asterisk setup](https://github.com/HashNuke/sipper/blob/main/dev/asterisk/README.md) describes the local peer.
 
 ```elixir
 alias Sipper.Client
 
 user = System.fetch_env!("SIPPER_ASTERISK_USER")
-password = System.fetch_env!("SIPPER_ASTERISK_PASSWORD")
 peer = "127.0.0.1:15060"
-credentials = [username: user, password: password]
+credentials = fn ->
+  [scope: :origin, realm: "asterisk", username: user,
+   password: System.fetch_env!("SIPPER_ASTERISK_PASSWORD")]
+end
 
 {:ok, client} = Client.start_link(ip: {127, 0, 0, 1})
 
-{:ok, ref} =
+{:ok, options_ref} =
   Client.options(client, "sip:600@#{peer}",
     from_uri: "sip:#{user}@#{peer}",
     user: user,
-    credentials: credentials
+    credentials: credentials.()
   )
 
-{:ok, %{status: 200}} = Client.await_response(ref)
+{:ok, %{status: 200}} = Client.await_response(options_ref)
 ```
 
 ## Register with a SIP peer
@@ -42,7 +49,7 @@ before dialing.
     aor: "sip:#{user}@#{peer}",
     registrar: "sip:#{peer}",
     user: user,
-    credentials: credentials
+    credentials: credentials.()
   )
 ```
 
@@ -58,16 +65,18 @@ Pass the SDP offer produced by your application’s media stack as `offer_sdp`.
 Give `answer_sdp` to your media stack to start the audio.
 
 ```elixir
-{:ok, %{dialog: dialog, answer: answer_sdp}} =
+{:ok, %{dialog: dialog, answer: answer_sdp, invite_ref: invite_ref}} =
   Client.dial(client, "sip:600@#{peer}",
     from_uri: "sip:#{user}@#{peer}",
     user: user,
-    credentials: credentials,
+    credentials: credentials.(),
     body: offer_sdp
   )
 ```
 
-The raw client leaves late responses in the calling process’s mailbox.
+Keep `invite_ref` even after a successful dial. Late forks can produce
+another 2xx with a new To tag. Read `Client.await_event(invite_ref, timeout)`
+on the original owner while the transaction can deliver more successes.
 A local timeout returns the INVITE reference and the result of attempting
 CANCEL. A 200 can still arrive. Keep the reference, use `Client.await_event/2`
 to receive later responses and ACK each new successful dialog with
@@ -79,8 +88,8 @@ the wait without cancelling the INVITE.
 When the call is finished, end the dialog.
 
 ```elixir
-{:ok, ref} = Client.bye(client, dialog, credentials: credentials)
-{:ok, %{status: 200}} = Client.await_response(ref)
+{:ok, bye_ref} = Client.bye(client, dialog, credentials: credentials.())
+{:ok, %{status: 200}} = Client.await_response(bye_ref)
 ```
 
 ## Choose a wait
@@ -109,8 +118,8 @@ Raw registration returns a `Sipper.Registration` snapshot. Pass the
 latest snapshot and authentication options to each operation.
 
 ```elixir
-{:ok, renewed} = Client.refresh(client, registration, credentials: credentials)
-{:ok, %{state: :inactive}} = Client.unregister(client, renewed, credentials: credentials)
+{:ok, renewed} = Client.refresh(client, registration, credentials: credentials.())
+{:ok, %{state: :inactive}} = Client.unregister(client, renewed, credentials: credentials.())
 ```
 
 A registrar transaction expiry can surface as
@@ -188,8 +197,9 @@ busy checks can fail first.
 For managed transfer enable `transfer: true` and use `Sipper.refer(call, target)`.
 The handle-first three-argument form accepts only `[]`. It uses GRUU and
 Target-Dialog for an out-of-dialog REFER, returns a transfer handle and
-reports `{:sipper_transfer, transfer, event}`. Acceptance precedes the final
-outcome. The legacy `Sipper.refer(account, call, target)` sends an in-dialog
+reports `{:sipper_transfer, transfer, event}`. Acceptance alone does not establish success.
+Rejection, Timer F or transport failure can deliver
+`{:ended, {:failed, error}}` without an earlier `:accepted`. The legacy `Sipper.refer(account, call, target)` sends an in-dialog
 request, returns a reference and reports `{:sipper_call, call, {:transfer, event}}`
 without that reference. A negative final can end the call. Verify peer
 capabilities and change event handling before migrating. Both forms remain

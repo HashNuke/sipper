@@ -29,21 +29,34 @@ defmodule TrunkExample.FirstCallTest do
     opts = [name: :desk, admin: self(), account: Lab.account()]
     account = start_supervised!({Sipper, opts})
     monitor = Sipper.monitor(account)
-    assert {:ok, binding} = Sipper.register(account, refresh: :manual)
-    assert_receive {:sipper_registration, ^binding, {:registered, grant}}, 5000
-    assert grant.expires > 0
-    foreign = Task.async(fn -> Sipper.refresh(binding) end)
-    assert {:error, %Sipper.Error{kind: :not_owner}} = Task.await(foreign)
-    assert :ok = Sipper.refresh(binding)
-    assert_receive {:sipper_registration, ^binding, {:refreshed, next}}, 5000
-    assert next.generation > grant.generation
-    assert :ok = Sipper.unregister(binding)
-    assert_receive {:sipper_registration, ^binding, {:ended, :removed}}, 5000
-    assert :ok = Sipper.close(account, 5000)
-    assert_receive {:DOWN, ^monitor, :process, ^account, :normal}, 2000
+
+    binding =
+      try do
+        assert {:ok, binding} = Sipper.register(account, refresh: :manual)
+        assert_receive {:sipper_registration, ^binding, {:registered, grant}}, 5000
+        assert grant.expires > 0
+        foreign = Task.async(fn -> Sipper.refresh(binding) end)
+        assert {:error, %Sipper.Error{kind: :not_owner}} = Task.await(foreign)
+        assert :ok = Sipper.refresh(binding)
+        assert_receive {:sipper_registration, ^binding, {:refreshed, next}}, 5000
+        assert next.generation > grant.generation
+        assert :ok = Sipper.unregister(binding)
+        assert_receive {:sipper_registration, ^binding, {:ended, :removed}}, 5000
+        binding
+      after
+        assert :ok = Sipper.close(account, 5000)
+        assert_receive {:DOWN, ^monitor, :process, ^account, :normal}, 2000
+      end
+
     replacement = start_supervised!({Sipper, opts}, id: :replacement)
-    assert replacement != account
-    assert {:error, %Sipper.Error{kind: :stale_handle}} = Sipper.refresh(:desk, binding)
-    assert :ok = Sipper.close(replacement, 5000)
+    replacement_monitor = Sipper.monitor(replacement)
+
+    try do
+      assert replacement != account
+      assert {:error, %Sipper.Error{kind: :stale_handle}} = Sipper.refresh(:desk, binding)
+    after
+      assert :ok = Sipper.close(replacement, 5000)
+      assert_receive {:DOWN, ^replacement_monitor, :process, ^replacement, :normal}, 2000
+    end
   end
 end
