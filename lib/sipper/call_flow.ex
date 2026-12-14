@@ -1091,18 +1091,12 @@ defmodule Sipper.CallFlow do
           %{clear_early_timers(state) | early: %{}}
         end
 
-      opts =
-        if state.opts[:outbound_enabled] do
-          Keyword.put(
-            state.opts,
-            :contact,
-            Message.get(request, "Contact")
-            |> String.trim_leading("<")
-            |> String.trim_trailing(">")
-          )
-        else
-          state.opts
-        end
+      # The endpoint knows the selected transport and advertised address.
+      # Use the actual INVITE Contact for both sides of target refresh.
+      contact =
+        Message.get(request, "Contact") |> String.trim_leading("<") |> String.trim_trailing(">")
+
+      opts = Keyword.put(state.opts, :contact, contact)
 
       {:noreply, %{state | opts: opts, invite: request, invite_cseq: cseq}}
     else

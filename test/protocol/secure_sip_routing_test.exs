@@ -130,6 +130,26 @@ defmodule Sipper.Protocol.SecureSipRoutingTest do
     %{peer: peer, account: account}
   end
 
+  for scheme <- ["sip", "sips"] do
+    @tag contact: "sips:callee@voice.example.test", direct_refresh: scheme
+    test "direct #{scheme} TLS re-INVITE retains the advertised address on a secure target",
+         ctx do
+      {:ok, ua} = Sipper.start_link(account: ctx.account, advertised: @advertised)
+
+      {:ok, call} =
+        Sipper.call(ua, "#{ctx.direct_refresh}:601@voice.example.test",
+          offer: "first",
+          transfer: true
+        )
+
+      assert_receive {:wire, %{method: "INVITE"}}, 1000
+      assert_receive {:sipper_call, ^call, {:connected, _}}, 1000
+      assert {:ok, _} = Sipper.reoffer(call, "next")
+      assert_receive {:wire, %{method: "INVITE"} = request}, 1000
+      assert Message.get(request, "Contact") == "<sips:600@ua.example.test:5091>"
+    end
+  end
+
   @spec invite_response(Message.t(), binary() | :absent | nil) :: Message.t()
   defp invite_response(req, nil) do
     Message.response(req, 486, "Busy Here")
