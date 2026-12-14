@@ -352,14 +352,14 @@ defmodule Sipper.CallFlow do
 
       {:"$gen_call", from, {:command, _, {:answer, key, _}} = command}
       when is_map_key(state.answers, key) ->
-        {:reply, result, state} = handle_call(command, from, state)
-        GenServer.reply(from, result)
+        state = private_command(state, command, from)
         await_setup(state, stage, token, monitor)
 
       {:answer_timeout, key} when is_map_key(state.answers, key) ->
-        {answer, remaining} = Map.pop(state.answers, key)
-        state = timeout_answer(%{state | answers: remaining}, answer)
-        await_setup(state, stage, token, monitor)
+        await_setup(private_timeout(state, key), stage, token, monitor)
+
+      {:DOWN, ref, :process, _, _} when is_reference(ref) and ref == state.monitors.responder ->
+        stop_setup(state, stage, token, :media_failed)
 
       {:stop_call, ^stop, cause} ->
         stop_setup(state, stage, token, cause)
@@ -384,9 +384,22 @@ defmodule Sipper.CallFlow do
     end
   end
 
+  @spec private_command(t(), {:command, Call.t(), command()}, GenServer.from()) :: t()
+  defp private_command(state, command, from) do
+    {:reply, result, state} = handle_call(command, from, state)
+    GenServer.reply(from, result)
+    state
+  end
+
+  @spec private_timeout(t(), reference()) :: t()
+  defp private_timeout(state, key) do
+    {answer, remaining} = Map.pop(state.answers, key)
+    timeout_answer(%{state | answers: remaining}, answer)
+  end
+
   @spec stop_setup(t(), wait_stage(), reference() | pid(), CallCancellation.cause()) ::
           {t(), submission()}
-  defp stop_setup(state, :submit, token, cause), do: {state, withdraw(state, token, cause)}
+  defp stop_setup(state, :submit, token, cause), do: withdraw(state, token, cause)
   defp stop_setup(state, _, _, cause), do: {state, {:stopped, cause}}
 
   @spec lost_setup(t(), wait_stage(), reference() | pid()) :: {t(), submission()}
@@ -408,6 +421,9 @@ defmodule Sipper.CallFlow do
 
       not Process.alive?(state.owner) ->
         {:stopped, :owner_down, state}
+
+      is_reference(state.monitors.responder) and not Process.alive?(state.opts[:responder]) ->
+        {:stopped, :media_failed, state}
 
       not Call.may_send?(state.stop_ref, :accept) ->
         {:stopped, :local, state}
@@ -1298,35 +1314,42 @@ defmodule Sipper.CallFlow do
     end
   end
 
-  @spec withdraw(t(), reference(), CallCancellation.cause()) ::
-          submission()
+  @spec withdraw(t(), reference(), CallCancellation.cause()) :: {t(), submission()}
   defp withdraw(state, gate, cause) do
     if Endpoint.withdraw_invite(gate) do
-      {:stopped, cause}
+      {state, {:stopped, cause}}
     else
-      emit_ending(state, cause)
-      await_write(state, gate, cause)
+      state = emit_ending(state, cause)
+      await_write(state, gate, cause, System.monotonic_time(:millisecond) + 500)
     end
   end
 
-  @spec await_write(t(), reference(), CallCancellation.cause()) :: submission()
-  defp await_write(state, gate, cause) do
+  @spec await_write(t(), reference(), CallCancellation.cause(), integer()) :: {t(), submission()}
+  defp await_write(state, gate, cause, deadline) do
     endpoint = state.monitors.endpoint
+    remaining = max(0, deadline - System.monotonic_time(:millisecond))
 
     receive do
       {:invite_submission, ^gate, {:ok, ref}} ->
-        {:sent, ref, cause}
+        {state, {:sent, ref, cause}}
 
       {:invite_submission, ^gate, {:error, _}} ->
-        {:uncertain, cause}
+        {state, {:uncertain, cause}}
+
+      {:"$gen_call", from, {:command, _, {:answer, key, _}} = command}
+      when remaining > 0 and is_map_key(state.answers, key) ->
+        await_write(private_command(state, command, from), gate, cause, deadline)
+
+      {:answer_timeout, key} when remaining > 0 and is_map_key(state.answers, key) ->
+        await_write(private_timeout(state, key), gate, cause, deadline)
 
       {:DOWN, ^endpoint, :process, _, _} ->
         fence_write(state, gate)
-        {:uncertain, cause}
+        {state, {:uncertain, cause}}
     after
-      500 ->
+      remaining ->
         fence_write(state, gate)
-        {:uncertain, cause}
+        {state, {:uncertain, cause}}
     end
   end
 
@@ -1499,11 +1522,10 @@ defmodule Sipper.CallFlow do
     old = %{old | invite_ref: nil}
     prior = attempt_cleanup(old.discovery.previous_cleanup, cleanup)
 
+    old = if match?({:unconfirmed, _}, cleanup), do: report_private_failure(old, error), else: old
+
     case old.discovery.candidates do
       [_, _ | _] ->
-        old =
-          if match?({:unconfirmed, _}, cleanup), do: report_private_failure(old, error), else: old
-
         old = put_in(old.discovery.previous_cleanup, prior)
         next = %{old | early: %{}}
         continue_invite(next, error, prior)
@@ -3177,6 +3199,10 @@ defmodule Sipper.CallFlow do
   # Actor commands go straight to this worker. The account may still be
   # waiting to forward the owner's DOWN when a reply or timer arrives.
   @spec check_answerers(t()) :: t()
+  # During failover the setup wait owns termination. Only private
+  # decisions remain and there is no active transaction to CANCEL.
+  defp check_answerers(%{phase: :calling, invite_ref: nil} = state), do: state
+
   defp check_answerers(%{phase: :answering} = state) do
     cond do
       not Process.alive?(state.owner) -> abandon_answers(state, :owner_down)

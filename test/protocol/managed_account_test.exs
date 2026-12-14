@@ -726,7 +726,7 @@ defmodule Sipper.Protocol.ManagedAccountTest do
     end
   end
 
-  for scenario <- [:stalled_backup, :refused_backup] do
+  for scenario <- [:stalled_backup, :refused_backup, :lost_responder, :claimed_write] do
     @tag :retry_review
     @tag scenario: scenario
     test "PRACK remains private and live during #{scenario}", ctx do
@@ -800,11 +800,16 @@ defmodule Sipper.Protocol.ManagedAccountTest do
       :ok = Peer.send_message(first, offer)
       assert_receive :requested, 500
 
-      if ctx.scenario == :stalled_backup do
-        :sys.suspend(tcp)
-      else
-        send(fallback, :release)
-        assert_receive {:decline, {:ok, :reserved}}, 500
+      case ctx.scenario do
+        :refused_backup ->
+          send(fallback, :release)
+          assert_receive {:decline, {:ok, :reserved}}, 500
+
+        :claimed_write ->
+          :sys.replace_state(ua, &put_in(&1.endpoints.tcp, owner))
+
+        _ ->
+          :sys.suspend(tcp)
       end
 
       failed =
@@ -814,20 +819,46 @@ defmodule Sipper.Protocol.ManagedAccountTest do
       :ok = Peer.send_message(first, failed)
       assert_receive {:primary_request, %{method: "ACK"}}, 500
 
-      if ctx.scenario == :stalled_backup do
-        try do
+      case ctx.scenario do
+        :claimed_write ->
+          assert_receive {:"$gen_cast", {:prepare_invite, dial, _, _, flow}}, 500
+          send(flow, {:sipper, dial, :stream_ready})
+          assert_receive {:"$gen_cast", {:queue_invite, gate, _, _, ^flow}}, 500
+          :ok = :atomics.compare_exchange(gate, 1, 0, 1)
+          :sys.replace_state(ua, &put_in(&1.endpoints.tcp, tcp))
+          :ok = Sipper.hangup(call)
+          assert_receive {:sipper_call, ^call, {:ending, :local}}, 500
           send(fallback, :release)
-          assert_receive {:decline, {:ok, :declined}}, 500
-        after
-          :sys.resume(tcp)
-        end
+          assert_receive {:decline, {:ok, :declined}}, 250
+          send(flow, {:invite_submission, gate, {:error, :send_failed}})
+
+        :refused_backup ->
+          :ok
+
+        other ->
+          try do
+            if other == :lost_responder do
+              monitor = Process.monitor(responder)
+              Process.unlink(responder)
+              Process.exit(responder, :kill)
+              assert_receive {:DOWN, ^monitor, :process, _, _}
+            end
+
+            send(fallback, :release)
+            assert_receive {:decline, {:ok, :declined}}, 500
+          after
+            :sys.resume(tcp)
+          end
       end
 
       assert_receive {:primary_request, %{method: "PRACK", body: "decline"} = prack}, 500
+      assert_receive {:sipper_call, ^call, {:ended, cause, cleanup}}, 1000
 
-      assert_receive {:sipper_call, ^call,
-                      {:ended, {:failed, %{kind: :transport}}, :final_acked}},
-                     1000
+      case ctx.scenario do
+        :claimed_write -> assert {:local, {:unconfirmed, _}} = {cause, cleanup}
+        :lost_responder -> assert {:media_failed, :final_acked} = {cause, cleanup}
+        _ -> assert {{:failed, %{kind: :transport}}, :final_acked} = {cause, cleanup}
+      end
 
       assert Process.alive?(call.flow)
       monitor = Process.monitor(call.flow)
@@ -836,6 +867,28 @@ defmodule Sipper.Protocol.ManagedAccountTest do
       ref = call.ref
       assert {:error, %{kind: :drain_incomplete, incomplete: [^ref]}} = Sipper.close(ua)
     end
+  end
+
+  @tag :retry_review
+  test "an ACKed 503 followed by a silent backup survives retirement in drain" do
+    first =
+      Peer.start(fn
+        %{method: "INVITE"} = inv -> Message.response(inv, 503, "Busy")
+        _ -> nil
+      end)
+
+    silent = Peer.start(fn _ -> nil end)
+    {:ok, ua} = start_discovery(two_candidate_resolver([first, silent]), t1: 10)
+    {:ok, call} = Sipper.call(ua, "sip:600@voice.example.test", offer: "local")
+    monitor = Process.monitor(call.flow)
+
+    assert_receive {:sipper_call, ^call,
+                    {:ended, {:failed, %{kind: :timer_b}}, {:unconfirmed, %{kind: :timer_b}}}},
+                   2000
+
+    assert_receive {:DOWN, ^monitor, :process, _, :normal}, 500
+    ref = call.ref
+    assert {:error, %Error{kind: :drain_incomplete, incomplete: [^ref]}} = Sipper.close(ua)
   end
 
   @tag :retry_review
