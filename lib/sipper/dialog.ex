@@ -152,7 +152,7 @@ defmodule Sipper.Dialog do
     response
     |> Message.get_all("Record-Route")
     |> Enum.flat_map(&Address.split_list/1)
-    |> Enum.map(&String.trim/1)
+    |> Enum.map(&Message.trim_ows/1)
     |> Enum.reverse()
   end
 

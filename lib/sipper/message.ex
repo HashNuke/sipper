@@ -493,8 +493,9 @@ defmodule Sipper.Message do
     end
   end
 
+  @doc false
   @spec trim_ows(binary()) :: binary()
-  defp trim_ows(value), do: String.replace(value, ~r/^[ \t]+|[ \t]+$/u, "")
+  def trim_ows(value), do: String.replace(value, ~r/\A[ \t]+|[ \t]+\z/, "")
 
   @spec valid_header_name?(binary()) :: boolean()
   defp valid_header_name?(name) do

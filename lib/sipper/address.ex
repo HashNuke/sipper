@@ -71,31 +71,64 @@ defmodule Sipper.Address do
   @spec route_entry?(binary()) :: boolean()
   def route_entry?(entry) do
     case angle_brackets(entry) do
-      {display, _, suffix} ->
-        display_valid?(display) and parameters_valid?(Message.split_unquoted(suffix, ?;))
+      {display, inside, suffix} ->
+        raw_route?(inside) and display_valid?(display) and
+          parameters_valid?(Message.split_unquoted(suffix, ?;))
 
       nil ->
         false
     end
   end
 
+  # The secure profile excludes passwords and URI headers. Check the
+  # original octets before the general URI parser normalizes parameters.
+  @user ~r/\A(?:[a-zA-Z0-9_.!~*'()&=+$,;?\/-]|%[\da-fA-F]{2})+\z/
+  @param ~r/\A(?:[a-zA-Z0-9_.!~*'()\[\]\/:&+$-]|%[\da-fA-F]{2})+\z/
+  @authority ~r/\A(?:[a-zA-Z0-9.-]+|\[[a-fA-F0-9:.]+\])(?::[0-9]+)?\z/
+
+  @spec raw_route?(binary()) :: boolean()
+  defp raw_route?(inside) do
+    with [_, rest] <- :binary.split(inside, ":"),
+         [user, target] <- split_route_user(rest),
+         true <- user == nil or Regex.match?(@user, user) do
+      [authority | params] = :binary.split(target, ";", [:global])
+      Regex.match?(@authority, authority) and Enum.all?(params, &route_param?/1)
+    else
+      _ -> false
+    end
+  end
+
+  @spec split_route_user(binary()) :: [binary() | nil]
+  defp split_route_user(rest) do
+    case :binary.split(rest, "@") do
+      [target] -> [nil, target]
+      parts -> parts
+    end
+  end
+
+  @spec route_param?(binary()) :: boolean()
+  defp route_param?(param) do
+    param |> :binary.split("=") |> Enum.all?(&Regex.match?(@param, &1))
+  end
+
   @spec display_valid?(binary()) :: boolean()
   defp display_valid?(display) do
     String.valid?(display) and
-      (Regex.match?(@quoted, String.trim(display)) or
-         Enum.all?(String.split(display, [" ", "\t"], trim: true), &Regex.match?(@token, &1)))
+      (Regex.match?(@quoted, Message.trim_ows(display)) or display == "" or
+         (String.ends_with?(display, [" ", "\t"]) and
+            Enum.all?(String.split(display, [" ", "\t"], trim: true), &Regex.match?(@token, &1))))
   end
 
   @spec parameters_valid?(nonempty_list(binary())) :: boolean()
   defp parameters_valid?([start | params]) do
     entries =
       Enum.map(params, fn param ->
-        param |> String.split("=", parts: 2) |> Enum.map(&String.trim/1)
+        param |> String.split("=", parts: 2) |> Enum.map(&Message.trim_ows/1)
       end)
 
     names = Enum.map(entries, &String.downcase(hd(&1), :ascii))
 
-    String.trim(start) == "" and names == Enum.uniq(names) and
+    Message.trim_ows(start) == "" and names == Enum.uniq(names) and
       Enum.all?(entries, &parameter_valid?/1)
   end
 
@@ -112,7 +145,7 @@ defmodule Sipper.Address do
   defp ipv6_value?("[" <> rest) do
     case :binary.split(rest, "]") do
       [ip, ""] ->
-        String.valid?(ip) and
+        Regex.match?(~r/\A[a-fA-F0-9:.]+\z/, ip) and
           match?({:ok, _}, :inet.parse_ipv6strict_address(String.to_charlist(ip)))
 
       _ ->

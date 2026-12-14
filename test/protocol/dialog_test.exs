@@ -36,6 +36,29 @@ defmodule Sipper.Protocol.DialogTest do
     assert dialog.route_set == ["<sips:user,day@voice.example.test;lr>"]
   end
 
+  for entry <- [
+        "Edge<sip:voice.example.test;lr>",
+        "<sip:voice.example.test;lr>\u00A0;flag",
+        "<sip:voice.example.test;lr>\u00A0",
+        "<sip:voice.example.test;lr>;v=[fe80::1%test]",
+        "<sip:voice.example.test;lr >",
+        "<sip:voice.example.test;lr;;x>",
+        "<sip:user%zz@voice.example.test>"
+      ] do
+    @tag entry: entry
+    test "validate raw route before normalization #{inspect(entry)}", %{entry: entry} do
+      inv = invite_request()
+
+      response =
+        success_response(inv, [{"Record-Route", entry <> ", <sip:voice.example.test;lr>"}])
+
+      dialog = Dialog.from_response(inv, response)
+      dialog = %{dialog | remote_target: "sips:a@voice.example.test"}
+      policy = %{origin: Sipper.URI.parse("sips:voice.example.test"), proxy: nil, socket: nil}
+      assert {:error, :secure_route_required} = Sipper.SecureRoute.plan(dialog, policy, false)
+    end
+  end
+
   test "UAC route set is the reversed list of individual Record-Route URIs" do
     invite = invite_request()
 
