@@ -974,8 +974,15 @@ defmodule Sipper.Endpoint do
         end
 
       socket ->
-        with {:ok, {_, local_port}} <- :ssl.sockname(socket),
-             do: {:ok, %{state | port: local_port}}
+        # A queued submission can precede ssl_closed after the socket
+        # has already gone away. No write has been claimed here.
+        prepared = opts[:stream_ready]
+
+        case :ssl.sockname(socket) do
+          {:ok, {_, local_port}} -> {:ok, %{state | port: local_port}}
+          {:error, _} when prepared == true -> {:error, :stream_lost_before_write}
+          {:error, _} = failure -> failure
+        end
     end
   end
 

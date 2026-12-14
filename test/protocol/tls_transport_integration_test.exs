@@ -940,6 +940,93 @@ defmodule Sipper.Protocol.TLSTransportIntegrationTest do
   end
 
   @tag :invite_dial
+  test "TLS loss before the queued INVITE write advances before the close notification", ctx do
+    owner = self()
+
+    first =
+      TLSPeer.start(
+        fn req ->
+          send(owner, {:primary, req})
+          nil
+        end,
+        ctx.cert,
+        ctx.key
+      )
+
+    backup =
+      TLSPeer.start(
+        fn req ->
+          send(owner, {:backup, req})
+
+          if req.method == "INVITE",
+            do:
+              Message.response(req, 486, "Busy")
+              |> Message.put_first("To", Message.get(req, "To") <> ";tag=busy")
+        end,
+        ctx.cert,
+        ctx.key
+      )
+
+    on_exit(fn ->
+      TLSPeer.stop(first)
+      TLSPeer.stop(backup)
+    end)
+
+    resolver =
+      sips_resolver(%{
+        {"_sips._tcp.voice.example.test", :srv} => [
+          srv(0, first.port, "first.test"),
+          srv(1, backup.port, "second.test")
+        ],
+        {"first.test", :a} => [a_record()],
+        {"second.test", :a} => [a_record()]
+      })
+
+    {:ok, ua} =
+      Account.start_link(
+        [account: discovery_tls_account(ctx.ca), advertised: {"ua.example.test", 5091}],
+        resolver
+      )
+
+    endpoint = :sys.get_state(ua).endpoint
+    :sys.suspend(endpoint)
+
+    {:ok, call} =
+      Sipper.call(ua, "sips:601@voice.example.test", offer: "local", setup_timeout: 5000)
+
+    wait_until(fn ->
+      {:messages, msgs} = Process.info(endpoint, :messages)
+      Enum.any?(msgs, &match?({:"$gen_cast", {:prepare_invite, _, _, _, _}}, &1))
+    end)
+
+    :erlang.suspend_process(call.flow)
+    :sys.resume(endpoint)
+    wait_until(fn -> map_size(:sys.get_state(endpoint).conns) == 1 end)
+    {_, socket} = endpoint_connection(endpoint)
+    :sys.suspend(endpoint)
+    :erlang.resume_process(call.flow)
+
+    try do
+      wait_until(fn ->
+        {:messages, msgs} = Process.info(endpoint, :messages)
+        Enum.any?(msgs, &match?({:"$gen_cast", {:queue_invite, _, _, _, _}}, &1))
+      end)
+
+      :ok = :ssl.close(socket)
+      assert {:error, _} = :ssl.sockname(socket)
+      send(endpoint, {:ssl_closed, socket})
+    after
+      :sys.resume(endpoint)
+    end
+
+    assert_receive {:backup, %{method: "INVITE"}}, 1500
+    assert_receive {:backup, %{method: "ACK"}}, 500
+    assert_receive {:sipper_call, ^call, {:ended, _, :final_acked}}, 500
+    refute_received {:primary, _}
+    :ok = Sipper.close(ua)
+  end
+
+  @tag :invite_dial
   test "a refused TLS dial advances the INVITE to the next verified SRV address", ctx do
     {:ok, closed} = :gen_tcp.listen(0, [:binary, ip: {127, 0, 0, 1}])
     {:ok, port} = :inet.port(closed)
