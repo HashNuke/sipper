@@ -9,6 +9,10 @@ defmodule Sipper.Protocol.ManagedForkTest do
   setup ctx do
     {:ok, socket} = :gen_udp.open(0, [:binary, active: false, ip: @ip])
     {:ok, port} = :inet.port(socket)
+
+    service =
+      if ctx[:authenticate] && !ctx[:changed_service], do: "127.0.0.1:#{port}", else: "127.0.0.1"
+
     account = [aor: "sip:600@127.0.0.1", next_hop: {@ip, port}, t1: 300, t2: 600]
 
     account =
@@ -22,7 +26,7 @@ defmodule Sipper.Protocol.ManagedForkTest do
             scope: :origin,
             realm: "lab",
             username: "600",
-            service: "sip:127.0.0.1",
+            service: "sip:#{service}",
             source: {:env, variable}
           )
 
@@ -34,15 +38,81 @@ defmodule Sipper.Protocol.ManagedForkTest do
     {:ok, ua} = Sipper.Account.start_link([account: account], fn _, _ -> {:error, :nodata} end)
 
     {:ok, call} =
-      Sipper.call(ua, "sip:600@127.0.0.1",
-        offer: "local-offer",
-        reliable: ctx[:reliable] || :disabled
+      Sipper.call(
+        ua,
+        "sip:600@#{service}",
+        [offer: "local-offer", reliable: ctx[:reliable] || :disabled] ++ (ctx[:extra] || [])
       )
 
     {:ok, {@ip, source, raw}} = :gen_udp.recv(socket, 0, 1_000)
     invite = Message.parse!(raw, framing: :datagram)
     assert invite.method == "INVITE"
     %{peer: {socket, port, source}, ua: ua, call: call, invite: invite}
+  end
+
+  @tag :holder
+  @tag authenticate: true, extra: [auth: :none]
+  test "auth none keeps the holder out of the call", ctx do
+    endpoint = :sys.get_state(:sys.get_state(ctx.ua).endpoint)
+    record = endpoint.transactions[{Message.top_via_branch(ctx.invite), "INVITE"}]
+    refute record.auth
+  end
+
+  @tag :holder
+  @tag authenticate: true, changed_service: true
+  test "a Contact with a different service port grants no BYE authority", ctx do
+    send_packet(ctx.peer, success(ctx.peer, ctx.invite, "a"))
+    expect_packet(ctx.peer, "ACK", "a")
+    assert_receive {:sipper_call, _, {:connected, "a"}}
+    :ok = Sipper.hangup(ctx.call)
+    {bye, _} = expect_packet(ctx.peer, "BYE", "a")
+
+    send_packet(
+      ctx.peer,
+      Message.response(bye, 401, "Unauthorized")
+      |> Message.add("WWW-Authenticate", ~s(Digest realm="lab", nonce="abc", qop="auth"))
+    )
+
+    assert_receive {:sipper_call, _, {:ended, :local, {:failed, %{status: 401}}}}, 500
+    assert_quiet(ctx.peer)
+  end
+
+  @tag :authenticate
+  @tag :holder
+  test "the call and endpoint retain only credential descriptors", ctx do
+    account = :sys.get_state(ctx.ua)
+    flow = :sys.get_state(ctx.call.flow)
+    endpoint = :sys.get_state(account.endpoint)
+    tx = endpoint.transactions[{Message.top_via_branch(ctx.invite), "INVITE"}]
+    assert is_pid(account.holder)
+    assert tx.auth.holder == account.holder
+    assert flow.opts[:credential_holder] == account.holder
+    assert Enum.all?(flow.opts[:credentials], &is_struct(&1, Sipper.Credential))
+    assert Enum.all?(tx.auth.credentials, &is_struct(&1, Sipper.Credential))
+  end
+
+  @tag :authenticate
+  @tag :holder
+  test "a lost holder ends a challenged call after the transaction ACK", ctx do
+    holder = :sys.get_state(ctx.ua).holder
+    ref = Process.monitor(holder)
+    Process.exit(holder, :kill)
+    assert_receive {:DOWN, ^ref, :process, ^holder, _}
+
+    challenge =
+      Message.response(ctx.invite, 401, "Unauthorized", [
+        {"WWW-Authenticate", ~s(Digest realm="lab", nonce="abc", qop="auth")}
+      ])
+      |> Message.put_first("To", Message.get(ctx.invite, "To") <> ";tag=auth")
+
+    send_packet(ctx.peer, challenge)
+    expect_packet(ctx.peer, "ACK", "auth")
+
+    assert_receive {:sipper_call, _,
+                    {:ended, {:failed, %{kind: :auth_unavailable, stage: :authenticate}}, _}},
+                   500
+
+    assert_quiet(ctx.peer)
   end
 
   test "legal tag whitespace on a retransmission replays the original ACK", ctx do

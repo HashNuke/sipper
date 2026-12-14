@@ -240,6 +240,51 @@ defmodule Sipper.Integration.AsteriskManagedTest do
     :ok = Sipper.close(ua)
   end
 
+  test "600 starts while the account credential holder is paused", _ctx do
+    env = env()
+    {:ok, ua} = Sipper.start_link(account: account(env))
+    %{holder: holder, endpoint: endpoint} = :sys.get_state(ua)
+    socket = :sys.get_state(endpoint).socket
+    parent = self()
+    :ok = :sys.suspend(holder)
+
+    owner =
+      spawn_link(fn ->
+        result = Sipper.call(ua, target(env, "600"), offer: pcmu_offer(1, 40_000))
+        send(parent, {:admitted, result})
+
+        receive do
+          {:sipper_call, call, {:connected, _}} ->
+            send(parent, :connected)
+            :ok = Sipper.hangup(call)
+
+            receive do
+              {:sipper_call, ^call, {:ended, :local, cleanup}} -> send(parent, {:ended, cleanup})
+            end
+        end
+      end)
+
+    on_exit(fn -> Process.exit(owner, :kill) end)
+
+    try do
+      assert Enum.any?(1..50, fn _ ->
+               Process.sleep(5)
+               {:ok, [send_cnt: count]} = :inet.getstat(socket, [:send_cnt])
+               count > 0
+             end),
+             "expected an unsigned INVITE before credential resolution"
+
+      assert_receive {:admitted, {:ok, %Call{}}}, 250
+    after
+      :ok = :sys.resume(holder)
+    end
+
+    assert_receive :connected, 5000
+    assert_receive {:ended, {:bye, :confirmed, _}}, 5000
+    :ok = Sipper.TestInviteTimers.expire_accepted(ua)
+    :ok = Sipper.close(ua)
+  end
+
   test "managed INVITE 600 establishes and a re-INVITE commits" do
     env = env()
     {:ok, ua} = Sipper.start_link(account: account(env))

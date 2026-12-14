@@ -2344,6 +2344,7 @@ defmodule Sipper.Account do
   end
 
   @allowed_call_options [
+    :auth,
     :offer,
     :content_type,
     :setup_timeout,
@@ -2367,6 +2368,7 @@ defmodule Sipper.Account do
   defp validate_call_keys(opts) do
     if Keyword.keyword?(opts) and Enum.all?(Keyword.keys(opts), &(&1 in @allowed_call_options)) and
          Enum.uniq_by(opts, &elem(&1, 0)) == opts and
+         Keyword.get(opts, :auth, :account) in [:none, :account] and
          Keyword.get(opts, :reliable, :disabled) in [:disabled, :supported, :required] and
          Sipper.CallContentType.valid?(Keyword.get(opts, :content_type, "application/sdp")) do
       :ok
@@ -2416,6 +2418,14 @@ defmodule Sipper.Account do
     end
   end
 
+  # Freeze account descriptors at admission. Only the holder resolves
+  # their environment locators when a matching challenge arrives.
+  @spec call_credentials(binary(), keyword(), t()) :: [Credential.t()] | nil
+  defp call_credentials(uri, opts, state) do
+    unless opts[:auth] == :none or is_nil(state.holder),
+      do: filter_credentials({:ok, state.credentials}, uri, state)
+  end
+
   @spec start_call(binary(), keyword(), pid(), t()) ::
           {:ok, Call.t(), t()} | {:error, Error.t()}
   defp start_call(uri, opts, owner, state) do
@@ -2430,7 +2440,8 @@ defmodule Sipper.Account do
       call_opts =
         opts
         |> Keyword.put(:t1, state.t1)
-        |> Keyword.put_new(:credentials, credentials_for(uri, opts, state))
+        |> Keyword.put(:credentials, call_credentials(uri, opts, state))
+        |> Keyword.put(:credential_holder, unless(opts[:auth] == :none, do: state.holder))
         |> Keyword.put_new(:from_uri, state.aor)
         |> Keyword.put_new(:user, state.user)
         |> Keyword.put_new(:contact, state.bind.local_contact)

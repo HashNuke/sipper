@@ -2408,6 +2408,7 @@ defmodule Sipper.Endpoint do
         %{
           credentials: credentials,
           holder: opts[:credential_holder],
+          deadline: opts[:options_deadline] || opts[:commit_before],
           attempts: attempts,
           counts: counts,
           signed: %{},
@@ -2427,6 +2428,7 @@ defmodule Sipper.Endpoint do
          true <- Message.final_response?(response),
          scope when not is_nil(scope) <- Sipper.Auth.scope(response.status),
          {:ok, request, counts, challenge} <- sign_retry(state, record, response, auth),
+         :ok <- check_write(auth.deadline),
          :ok <- check_signed_size(record, request),
          true <- Sipper.Call.may_send?(record[:stop_ref], :retry) do
       challenge_key = {scope, challenge.realm}
@@ -2487,7 +2489,7 @@ defmodule Sipper.Endpoint do
 
       {:retried, state}
     else
-      {:error, :auth_unavailable} when is_integer(record.options_deadline) ->
+      {:error, :auth_unavailable} ->
         finish_retry(state, key, record, effects, :auth_unavailable)
 
       {:error, :limit} ->
@@ -2518,13 +2520,13 @@ defmodule Sipper.Endpoint do
   end
 
   defp sign_retry(state, record, response, auth) do
-    Sipper.CredentialHolder.sign_options(
+    Sipper.CredentialHolder.sign_request(
       auth.holder,
       record.request,
       response,
       auth,
       new_branch(state),
-      record.options_deadline
+      auth.deadline
     )
   end
 

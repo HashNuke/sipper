@@ -1044,7 +1044,8 @@ defmodule Sipper.CallFlow do
         from_uri: state.opts[:from_uri] || state.uri,
         to_uri: state.uri,
         user: state.opts[:user],
-        credentials: state.opts[:credentials] || [],
+        credential_holder: state.opts[:credential_holder],
+        credentials: state.opts[:credentials],
         body: body,
         content_type: content_type,
         tls_reference: state.tls_reference,
@@ -1363,6 +1364,15 @@ defmodule Sipper.CallFlow do
   end
 
   @spec handle_transaction(reference(), map(), term(), t()) :: {:noreply, t()}
+  defp handle_transaction(ref, %{kind: :invite}, :auth_unavailable, state) do
+    failure = {:failed, Error.new(:auth_unavailable, :authenticate)}
+    {:noreply, finish(release_losers(state), state.cancel_cause || failure, :final_acked, ref)}
+  end
+
+  defp handle_transaction(ref, %{kind: :bye}, :auth_unavailable, state) do
+    {:noreply, finish(state, :local, {:failed, Error.new(:auth_unavailable, :bye)}, ref)}
+  end
+
   defp handle_transaction(_ref, %{kind: :fork_bye}, {:response, %{status: status}}, state)
        when status < 200,
        do: {:noreply, state}
@@ -2222,6 +2232,7 @@ defmodule Sipper.CallFlow do
   defp private_bye_error({:error, reason}),
     do: Error.new(SecureRoute.failure(reason, :transport), :bye)
 
+  defp private_bye_error(:auth_unavailable), do: Error.new(:auth_unavailable, :bye)
   defp private_bye_error({:timeout, _}), do: Error.new(:timer_f, :bye)
   defp private_bye_error(_), do: Error.new(:transport, :bye)
 
@@ -2251,7 +2262,8 @@ defmodule Sipper.CallFlow do
   defp private_bye(state, dialog) do
     case Endpoint.managed_bye(state.endpoint, dialog,
            tls_route: state.opts[:tls_route],
-           credentials: state.opts[:credentials] || []
+           credential_holder: state.opts[:credential_holder],
+           credentials: state.opts[:credentials]
          ) do
       {:ok, ref} ->
         put_in(state.pending[ref], %{kind: :fork_bye, leg: dialog.remote_tag, auth: :unchallenged})
@@ -2704,7 +2716,8 @@ defmodule Sipper.CallFlow do
 
     case Endpoint.managed_bye(state.endpoint, state.dialog,
            tls_route: state.opts[:tls_route],
-           credentials: state.opts[:credentials] || []
+           credential_holder: state.opts[:credential_holder],
+           credentials: state.opts[:credentials]
          ) do
       {:ok, ref} ->
         state = %{state | phase: :ending, cancel_cause: cause}

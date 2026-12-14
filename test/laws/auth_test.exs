@@ -7,6 +7,23 @@ defmodule Sipper.Laws.AuthTest do
   # A validated service and a scope/realm pair identify at most one account
   # credential. A selected address, endpoint or operation never changes it.
   laws "managed nonce identity" do
+    law(frozen_scope_only(service),
+      ensures: Sipper.CredentialHolder.eligible?(false, service, service) == false,
+      proof: ~LEAN"""
+      simp [«frozen_scope_only:ensures/1», Elixir.Sipper.CredentialHolder.«eligible?/3»]
+      """
+    )
+
+    law(service_change_denied(original, current),
+      requires: original !== current,
+      ensures: Sipper.CredentialHolder.eligible?(true, original, current) == false,
+      proof: ~LEAN"""
+      simp [«service_change_denied:requires/2», «service_change_denied:ensures/2»,
+        Elixir.Sipper.CredentialHolder.«eligible?/3», Erlang.erlang.«=/=/2», Erlang.erlang.«=:=/2», Lynx.Term.true] at *
+      split <;> simp_all
+      """
+    )
+
     law(scoped_counter(service, scope, realm, nonce),
       ensures:
         Sipper.CredentialHolder.nonce_key(service, {scope, realm, nonce}) ==

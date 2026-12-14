@@ -24,14 +24,14 @@ defmodule Sipper.CredentialHolder do
   @spec nonce_key(Credential.service_key(), {Auth.scope(), binary(), binary()}) :: key()
   def nonce_key(service, {scope, realm, nonce}), do: {service, scope, realm, nonce}
 
-  @spec sign_options(pid(), Message.t(), Message.t(), map(), binary(), integer()) ::
+  @spec sign_request(pid(), Message.t(), Message.t(), map(), binary(), integer() | nil) ::
           Auth.retry_result()
-  def sign_options(holder, request, response, progress, branch, deadline) do
+  def sign_request(holder, request, response, progress, branch, deadline) do
     now = System.monotonic_time(:millisecond)
-    timeout = min(1_000, deadline - now)
+    timeout = if deadline, do: min(1_000, deadline - now), else: 1_000
 
     if timeout > 0 do
-      job = {:options, request, response, progress, branch, now + timeout}
+      job = {:sign, request, response, progress, branch, now + timeout}
       GenServer.call(holder, job, timeout)
     else
       {:error, :auth_unavailable}
@@ -70,17 +70,18 @@ defmodule Sipper.CredentialHolder do
 
   @impl true
   @spec handle_call(term(), GenServer.from(), map()) :: {:reply, term(), map()}
-  # Only the owning account uses the legacy call and binding path.
+  # Only the owning account uses the legacy binding path.
   def handle_call(:credentials, {owner, _}, %{owner: owner} = state) do
     {:reply, resolve(state.credentials), state}
   end
 
   def handle_call(
-        {:options, %Message{method: "OPTIONS"} = request, response, progress, branch, deadline},
+        {:sign, %Message{method: method} = request, response, progress, branch, deadline},
         {pid, _},
         state
       ) do
-    if pid in state.endpoints and Process.alive?(state.owner) and
+    if method in ["OPTIONS", "INVITE", "BYE"] and pid in state.endpoints and
+         Process.alive?(state.owner) and
          Sipper.Endpoint.write_open?(System.monotonic_time(:millisecond), deadline) do
       sign(request, response, progress, branch, state)
     else
@@ -89,6 +90,12 @@ defmodule Sipper.CredentialHolder do
   end
 
   def handle_call(_request, _from, state), do: {:reply, {:error, :auth_unavailable}, state}
+
+  @doc false
+  @spec eligible?(boolean(), Credential.service_key(), Credential.service_key() | nil) ::
+          boolean()
+  def eligible?(false, _, _), do: false
+  def eligible?(true, authorized, current), do: authorized === current
 
   # The entire read, signed increment and publication is one GenServer call.
   # Select by the logical service, never a resolved endpoint or SRV port.
@@ -99,8 +106,11 @@ defmodule Sipper.CredentialHolder do
 
     eligible =
       Enum.filter(state.credentials, fn credential ->
-        credential in progress.credentials and
-          Account.service_key(credential.service) == services[credential.scope]
+        eligible?(
+          credential in progress.credentials,
+          Account.service_key(credential.service),
+          services[credential.scope]
+        )
       end)
 
     counts = scoped_counts(state.counts, services, progress, response)
