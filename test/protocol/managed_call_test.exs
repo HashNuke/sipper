@@ -210,6 +210,7 @@ defmodule Sipper.Protocol.ManagedCallTest do
     Process.sleep(50)
     ack = Enum.find(Peer.requests(peer), &(&1.method == "ACK"))
     assert ack.body == "app-answer"
+    :ok = Sipper.TestInviteTimers.expire_accepted(ua)
     assert :ok = Sipper.close(ua)
   end
 
@@ -273,6 +274,7 @@ defmodule Sipper.Protocol.ManagedCallTest do
     ack = Enum.find(requests, &(&1.method == "ACK"))
     assert ack.body == "decline-body"
     assert Enum.any?(requests, &(&1.method == "BYE"))
+    :ok = Sipper.TestInviteTimers.expire_accepted(ua)
     assert :ok = Sipper.close(ua)
   end
 
@@ -308,6 +310,7 @@ defmodule Sipper.Protocol.ManagedCallTest do
     send(responder, {:answer, ua, call, exchange, "answer-two"})
     assert_receive {:answer_result, {:error, %Sipper.Error{kind: :expired_exchange}}}, 1_000
 
+    :ok = Sipper.TestInviteTimers.expire_accepted(ua)
     assert :ok = Sipper.close(ua)
   end
 
@@ -344,6 +347,7 @@ defmodule Sipper.Protocol.ManagedCallTest do
 
     send(responder, {:answer, ua, call, exchange, "valid-answer"})
     assert_receive {:answer_result, {:ok, :connected}}, 2_000
+    :ok = Sipper.TestInviteTimers.expire_accepted(ua)
     assert :ok = Sipper.close(ua)
   end
 
@@ -380,6 +384,7 @@ defmodule Sipper.Protocol.ManagedCallTest do
     assert :sys.get_state(call.flow).phase == :ended
     refute_receive {:sipper_call, ^call, {:connected, _}}, 100
     assert Enum.count(Peer.requests(peer), &(&1.method == "ACK")) == 1
+    :ok = Sipper.TestInviteTimers.expire_accepted(ua)
     assert :ok = Sipper.close(ua)
   end
 
@@ -435,6 +440,7 @@ defmodule Sipper.Protocol.ManagedCallTest do
     requests = Peer.requests(peer)
     assert Enum.any?(requests, &(&1.method == "ACK" and Message.to_tag(&1) == "b"))
     assert Enum.any?(requests, &(&1.method == "BYE" and Message.to_tag(&1) == "b"))
+    :ok = Sipper.TestInviteTimers.expire_accepted(ua)
     assert :ok = Sipper.close(ua)
   end
 
@@ -497,6 +503,7 @@ defmodule Sipper.Protocol.ManagedCallTest do
 
     assert Enum.any?(replays, &(&1.body == "decline-b"))
     refute_receive {:sipper_call, ^call, {:connected, _}}, 100
+    :ok = Sipper.TestInviteTimers.expire_accepted(ua)
     assert :ok = Sipper.close(ua)
   end
 
@@ -536,6 +543,7 @@ defmodule Sipper.Protocol.ManagedCallTest do
     requests = Peer.requests(peer)
     ack = Enum.find(requests, &(&1.method == "ACK"))
     assert ack.body == "first"
+    :ok = Sipper.TestInviteTimers.expire_accepted(ua)
     assert :ok = Sipper.close(ua)
   end
 
@@ -570,6 +578,7 @@ defmodule Sipper.Protocol.ManagedCallTest do
 
     send(responder, {:answer, ua, call, exchange, "valid-answer"})
     assert_receive {:answer_result, {:ok, :connected}}, 2_000
+    :ok = Sipper.TestInviteTimers.expire_accepted(ua)
     assert :ok = Sipper.close(ua)
   end
 
@@ -607,6 +616,7 @@ defmodule Sipper.Protocol.ManagedCallTest do
 
     send(responder, {:answer, ua, call, exchange, "valid-answer"})
     assert_receive {:answer_result, {:ok, :connected}}, 2_000
+    :ok = Sipper.TestInviteTimers.expire_accepted(ua)
     assert :ok = Sipper.close(ua)
   end
 
@@ -693,6 +703,7 @@ defmodule Sipper.Protocol.ManagedCallTest do
     assert_receive {:foreign_hangup, {:error, %Sipper.Error{kind: :not_owner}}}, 1_000
     assert_receive {:foreign_reoffer, {:error, %Sipper.Error{kind: :not_owner}}}, 1_000
     assert :ok = Sipper.hangup(ua, call)
+    :ok = Sipper.TestInviteTimers.expire_accepted(ua)
     assert :ok = Sipper.close(ua)
   end
 
@@ -727,6 +738,7 @@ defmodule Sipper.Protocol.ManagedCallTest do
     assert_receive {:sipper_call, ^call, {:ended, :local, {:bye, :confirmed, _}}}, 2_000
     assert {:error, %Sipper.Error{kind: :stale_handle}} = Sipper.hangup(ua, call)
     assert Enum.map(Peer.requests(peer), & &1.method) == ["INVITE", "ACK", "BYE"]
+    :ok = Sipper.TestInviteTimers.expire_accepted(ua)
     assert :ok = Sipper.close(ua)
     assert :ok = Sipper.close(other)
   end
@@ -758,6 +770,7 @@ defmodule Sipper.Protocol.ManagedCallTest do
     assert :binary.match(status, "v=0") == :nomatch
     assert :binary.match(status, "sip:600@127.0.0.1") == :nomatch
     assert :ok = Sipper.hangup(ua, call)
+    :ok = Sipper.TestInviteTimers.expire_accepted(ua)
     assert :ok = Sipper.close(ua)
   end
 

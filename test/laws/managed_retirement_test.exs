@@ -2,7 +2,42 @@ defmodule Sipper.Laws.ManagedRetirementTest do
   use ExUnit.Case, async: true
   use Lynx.Case
 
-  alias Sipper.CallFlow
+  alias Sipper.{Account, CallFlow}
+
+  # Remaining time is signed milliseconds. The account tracks local call
+  # references until each worker retires after all its wire obligations.
+  laws "account drain follows monitored retirement" do
+    law(no_outstanding_calls(ms),
+      ensures: Account.drain_action([], ms) == :done,
+      proof: ~LEAN"""
+      simp [«no_outstanding_calls:ensures/1», Elixir.Sipper.Account.«drain_action/2»]
+      """
+    )
+
+    law(wait_for_retirement(ref, ms),
+      requires: is_integer(ms) and ms > 0,
+      ensures: Account.drain_action([ref], ms) == :wait,
+      proof: ~LEAN"""
+      simp only [«wait_for_retirement:requires/2», Lynx.Term.true,
+        Lynx.Except.andAlso_eq_true] at requires
+      cases ms <;> simp [Erlang.erlang.«is_integer/1», Lynx.Term.true, Lynx.Term.false] at requires
+      simp [«wait_for_retirement:ensures/2», Elixir.Sipper.Account.«drain_action/2»]
+      split <;> first | omega | simp_all
+      """
+    )
+
+    law(expiry_retains_both_references(first, second, ms),
+      requires: is_integer(ms) and ms <= 0,
+      ensures: Account.drain_action([first, second], ms) == {:expired, [first, second]},
+      proof: ~LEAN"""
+      simp only [«expiry_retains_both_references:requires/3», Lynx.Term.true,
+        Lynx.Except.andAlso_eq_true] at requires
+      cases ms <;> simp [Erlang.erlang.«is_integer/1», Lynx.Term.true, Lynx.Term.false] at requires
+      simp [«expiry_retains_both_references:ensures/3», Elixir.Sipper.Account.«drain_action/2»]
+      split <;> first | omega | simp_all
+      """
+    )
+  end
 
   # RFC 6026 §7.2. The endpoint owns the actual Timer M. Once the call
   # has visibly ended, both M and private BYE transactions constrain exit.

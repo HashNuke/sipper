@@ -52,6 +52,7 @@ defmodule Sipper.Protocol.CallCancellationTest do
     assert_receive {:request, ^ack}, 1_000
     refute_receive {:request, %{method: "BYE"}}, 100
     refute_receive {:sipper_call, ^call, _}, 100
+    :ok = Sipper.TestInviteTimers.expire_accepted(ua)
     assert :ok = Sipper.close(ua)
   end
 
