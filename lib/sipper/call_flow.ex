@@ -908,6 +908,7 @@ defmodule Sipper.CallFlow do
         tls_reference: state.tls_reference,
         notify_request: true,
         stop_ref: state.stop_ref,
+        secure_contact: state.opts[:secure_contact],
         managed_invite: true,
         managed_dialog: true,
         headers: reliable_headers(state) ++ timer_headers(state)
@@ -928,6 +929,9 @@ defmodule Sipper.CallFlow do
            | invite_ref: ref,
              pending: Map.put(state.pending, ref, pending)
          }}
+
+      {:error, {kind, _}} when kind in [:tls_handshake, :tls_identity] ->
+        {:error, Error.new(kind, :route)}
 
       {:error, :limit} ->
         {:error, Error.new(:limit, :invite)}

@@ -1550,7 +1550,7 @@ defmodule Sipper.Endpoint do
     user = opts[:user] || "sipper"
 
     cond do
-      state.transport == :tls ->
+      state.transport == :tls and opts[:secure_contact] != false ->
         "sips:#{user}@#{advertised_host(state)}:#{advertised_port(state)}"
 
       state.transport == :tcp ->

@@ -24,6 +24,7 @@ defmodule Sipper.Account do
     Outbound,
     Probe,
     Retry,
+    SecureRoute,
     URI
   }
 
@@ -2216,10 +2217,25 @@ defmodule Sipper.Account do
 
   @spec admit_call(binary(), keyword(), pid(), t()) :: {:ok, Call.t(), t()} | {:error, Error.t()}
   defp admit_call(uri, opts, owner, state) do
-    with :ok <- validate_call_offer(opts, owner) do
+    with :ok <- validate_call_offer(opts, owner),
+         {:ok, opts} <- bind_reference(uri, opts, state),
+         {:ok, opts} <- prepare_call_contact(uri, opts, state) do
       start_call(uri, opts, owner, state)
     end
   end
+
+  @spec prepare_call_contact(binary(), keyword(), t()) :: {:ok, keyword()} | {:error, Error.t()}
+  defp prepare_call_contact(_, _, %{transport: :tls, bind: %{advertised: nil}}),
+    do: {:error, Error.new(:invalid_option, :admit, summary: "advertised is required")}
+
+  defp prepare_call_contact(uri, opts, %{transport: :tls} = state) do
+    with {:ok, _} <- prepare_options(uri, opts, state, make_ref()) do
+      secure = SecureRoute.secure_contact?(URI.parse(uri).scheme == "sips", false)
+      {:ok, Keyword.put(opts, :secure_contact, secure)}
+    end
+  end
+
+  defp prepare_call_contact(_, opts, _), do: {:ok, opts}
 
   @allowed_call_options [
     :offer,
@@ -2336,7 +2352,7 @@ defmodule Sipper.Account do
           limit: nil,
           ring_started?: false
         },
-        tls_reference: state.tls_reference,
+        tls_reference: opts[:tls_reference],
         account: self()
       }
 
