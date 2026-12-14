@@ -116,29 +116,31 @@ defmodule Sipper.Protocol.SIPDigestAuthenticationTest do
   test "a stale 401 with a new nonce is retried" do
     first = challenge("lab", "nonce-old")
     second = %{challenge("lab", "nonce-new") | stale: true}
-    {:ok, state} = Agent.start_link(fn -> 0 end)
+    {:ok, seen} = Agent.start_link(fn -> MapSet.new() end)
 
     peer =
       TestLoopbackPeer.start(fn request ->
-        count = Agent.get_and_update(state, fn count -> {count + 1, count + 1} end)
-        value = Message.get(request, "Authorization")
+        branch = Message.top_via_branch(request)
+
+        duplicate =
+          Agent.get_and_update(seen, &{MapSet.member?(&1, branch), MapSet.put(&1, branch)})
 
         cond do
-          count == 1 ->
-            challenge_response(request, 401, "WWW-Authenticate", first)
-
-          value &&
-              Digest.verify(value, @origin, request.method, request.request_uri,
-                challenge: second
-              ) ->
+          authenticated?(request, second, @origin, "Authorization") ->
             Message.response(request, 200, "OK", [])
+
+          not duplicate ->
+            nil
+
+          Message.get(request, "Authorization") == nil ->
+            challenge_response(request, 401, "WWW-Authenticate", first)
 
           true ->
             challenge_response(request, 401, "WWW-Authenticate", second)
         end
       end)
 
-    {:ok, client} = Client.start_link(ip: {127, 0, 0, 1})
+    {:ok, client} = Client.start_link(ip: {127, 0, 0, 1}, t1: 50)
 
     {:ok, ref} =
       Client.options(client, "sip:600@127.0.0.1:#{peer.port}",
@@ -147,7 +149,17 @@ defmodule Sipper.Protocol.SIPDigestAuthenticationTest do
       )
 
     assert {:ok, %{status: 200}} = Client.await(ref, 2_000)
-    assert length(TestLoopbackPeer.requests(peer)) == 3
+    # RFC 3261 §§17.1.2.2 and 22.2. Timer E repeats an unchanged
+    # transaction. Each response to a challenge starts a fresh branch.
+    groups = TestLoopbackPeer.requests(peer) |> Enum.chunk_by(&Message.top_via_branch/1)
+    assert [[initial, initial | _], [old, old | _], [new | _]] = groups
+    assert Enum.all?(groups, &(length(Enum.uniq(&1)) == 1))
+    requests = [initial, old, new]
+    assert length(Enum.uniq_by(requests, &Message.top_via_branch/1)) == 3
+    assert Enum.map(requests, &Message.cseq/1) == [{1, "OPTIONS"}, {2, "OPTIONS"}, {3, "OPTIONS"}]
+    refute Message.get(initial, "Authorization")
+    assert authenticated?(old, first, @origin, "Authorization")
+    assert authenticated?(new, second, @origin, "Authorization")
   end
 
   test "a late 401 after a delivered 200 does not start another authentication" do
