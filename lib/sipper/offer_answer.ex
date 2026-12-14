@@ -29,6 +29,13 @@ defmodule Sipper.OfferAnswer do
           early: %{binary() => {binary(), binary() | nil}}
         }
 
+  # RFC 6141 §4.7. Only an unambiguous Contact replaces the target.
+  @doc false
+  @spec refresh_target(binary(), binary() | nil, boolean()) :: binary()
+  def refresh_target(old, _, false), do: old
+  def refresh_target(old, nil, true), do: old
+  def refresh_target(_, target, true), do: target
+
   # RFC 3262 §§3–5. The 100 Trying exception precedes negotiation.
   @doc false
   @spec provisional(Sipper.CallFlow.reliable(), boolean()) :: :incompatible | :preview | :reliable

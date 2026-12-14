@@ -75,6 +75,7 @@ defmodule Sipper.CallFlow do
            optional(:stage) => OfferAnswer.stage(),
            optional(:description) => OfferAnswer.description(),
            optional(:mismatch?) => boolean(),
+           optional(:last_mismatch) => Sipper.Exchange.t(),
            optional(:gap) => pos_integer() | nil,
            optional(:rseq) => pos_integer(),
            optional(:local_cseq) => pos_integer()
@@ -1500,6 +1501,7 @@ defmodule Sipper.CallFlow do
       exchange: exchange,
       body: body,
       stage: :none,
+      seen: MapSet.new(),
       reinvite: dialog,
       tls_route: state.opts[:tls_route],
       tls_reference: route[:tls_reference],
@@ -1835,6 +1837,16 @@ defmodule Sipper.CallFlow do
 
   defp handle_transaction(ref, %{kind: :invite} = pending, {:response, response}, state) do
     {:noreply, handle_invite_response(ref, pending, response, state)}
+  end
+
+  # The endpoint continues ACK replay independently of the owner's BYE.
+  defp handle_transaction(ref, %{kind: :reinvite}, _, %{phase: phase} = state)
+       when phase in [:ending, :ended], do: {:noreply, drop_pending(state, ref)}
+
+  defp handle_transaction(ref, %{kind: :reinvite} = pending, {:transport_error, _}, state) do
+    error = Error.new(:transport, :negotiate)
+    next = commit_failure(state, pending, error, ref)
+    {:noreply, finish(next, {:failed, error}, {:unconfirmed, error})}
   end
 
   defp handle_transaction(
@@ -2826,12 +2838,27 @@ defmodule Sipper.CallFlow do
        )
        when status < 200 do
     description = OfferAnswer.description(response)
+    leg = state.dialog.remote_tag
+
+    state =
+      if MapSet.member?(pending.seen, status) do
+        state
+      else
+        state
+        |> put_in([Access.key(:pending), ref, :seen], MapSet.put(pending.seen, status))
+        |> emit({:progress, Message.to_tag(response), status})
+      end
 
     if OfferAnswer.delivery(pending.stage, :preview, description != nil) == :deliver do
-      state = put_in(state.pending[ref].stage, :preview)
-      emit(state, {:answer, state.dialog.remote_tag, pending.exchange, :preview, description})
+      state =
+        update_in(
+          state.pending[ref],
+          &Map.merge(&1, %{stage: :preview, description: description})
+        )
+
+      emit(state, {:answer, leg, pending.exchange, :preview, description})
     else
-      state
+      record_difference(state, pending, description)
     end
   end
 
@@ -2854,6 +2881,13 @@ defmodule Sipper.CallFlow do
         error = Error.new(:sip_final, stage(pending.kind), status: response.status)
         commit_failure(state, pending, error, ref)
     end
+  end
+
+  @spec record_difference(t(), map(), OfferAnswer.description() | nil) :: t()
+  defp record_difference(state, pending, copy) do
+    if answer_mismatch?(pending, copy),
+      do: put_in(state.early[state.dialog.remote_tag][:last_mismatch], pending.exchange),
+      else: state
   end
 
   @spec acknowledged_change(t(), reference(), map(), Message.t(), Dialog.t()) :: t()
@@ -2880,6 +2914,7 @@ defmodule Sipper.CallFlow do
             else: {:answer, leg, pending.exchange, :final, answer}
 
         state
+        |> record_difference(pending, answer)
         |> emit(event)
         |> apply_change(pending, :answered, dialog.remote_target)
         |> emit({:change, leg, pending.exchange, :committed})

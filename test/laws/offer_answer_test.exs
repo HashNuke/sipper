@@ -5,6 +5,13 @@ defmodule Sipper.Laws.OfferAnswerTest do
   alias Sipper.OfferAnswer
 
   laws "re-INVITE session and target commitment" do
+    law(ambiguous_target(old, candidate),
+      ensures: OfferAnswer.refresh_target(old, candidate, false) == old,
+      proof: ~LEAN"""
+      simp [«ambiguous_target:ensures/2», Elixir.Sipper.OfferAnswer.«refresh_target/3»]
+      """
+    )
+
     law(glare_window(now, deadline),
       requires: is_integer(now) and is_integer(deadline),
       ensures: OfferAnswer.glare_wait?(now, deadline) == now < deadline,

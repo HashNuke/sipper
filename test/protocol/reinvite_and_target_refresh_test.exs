@@ -218,6 +218,97 @@ defmodule Sipper.Protocol.ReinviteAndTargetRefreshTest do
     finish(ctx, ctx.peer, 2)
   end
 
+  test "returning to the original service restores its original socket", %{call: call} = ctx do
+    {other, port} = listener()
+
+    for {source, destination, target} <- [
+          {ctx.peer, other, "sip:600@127.0.0.1:#{port}"},
+          {other, ctx.peer, ctx.target}
+        ] do
+      {:ok, x} = Sipper.reoffer(call, "another")
+      {inv, _, _} = recv(source, "INVITE")
+      final = success(inv, target)
+
+      for _ <- 1..2 do
+        reply(source, ctx.port, final)
+        {ack, _, _} = recv(destination, "ACK")
+        assert ack.request_uri == target
+      end
+
+      assert_receive {:sipper_call, ^call, {:change, _, ^x, :committed}}, 500
+    end
+
+    finish(ctx, ctx.peer, 4)
+  end
+
+  for status <- [200, 481] do
+    @tag status: status
+    test "late #{status} cannot replace pending BYE", %{call: call, status: status} = ctx do
+      {:ok, _} = Sipper.reoffer(call, "another")
+      {inv, _, _} = recv(ctx.peer, "INVITE")
+      :ok = Sipper.hangup(call)
+      {bye, port, _} = recv(ctx.peer, "BYE")
+      assert_receive {:sipper_call, ^call, {:ending, :local}}, 500
+
+      reply(
+        ctx.peer,
+        ctx.port,
+        Message.response(inv, status, "Final", [{"Contact", "<#{ctx.target}>"}])
+      )
+
+      recv(ctx.peer, "ACK")
+      assert {:error, :timeout} = :gen_udp.recv(ctx.peer, 0, 100)
+      refute_receive {:sipper_call, ^call, _}, 50
+      reply(ctx.peer, port, Message.response(bye, 200, "OK"))
+      assert_receive {:sipper_call, ^call, {:ended, :local, {:bye, :confirmed, _}}}, 500
+    end
+  end
+
+  for contacts <- [[], ["<sip:a@127.0.0.1:9>", "<sip:b@127.0.0.1:10>"]] do
+    @tag contacts: contacts
+    test "retain target with #{length(contacts)} Contacts",
+         %{call: call, contacts: contacts} = ctx do
+      {:ok, x} = Sipper.reoffer(call, "another")
+      {inv, _, _} = recv(ctx.peer, "INVITE")
+
+      final =
+        Message.response(inv, 200, "OK", Enum.map(contacts, &{"Contact", &1}))
+        |> Message.set_body(@bytes, @mime)
+
+      reply(ctx.peer, ctx.port, final)
+      {ack, _, _} = recv(ctx.peer, "ACK")
+      assert ack.request_uri == ctx.target
+      assert_receive {:sipper_call, ^call, {:change, _, ^x, :committed}}, 500
+      refute_received {:sipper_call, ^call, {:target_changed, _, _}}
+      finish(ctx, ctx.peer, 3)
+    end
+  end
+
+  test "progress precedes preview and changed copies leave an exchange diagnostic",
+       %{call: call} = ctx do
+    {:ok, x} = Sipper.reoffer(call, "another")
+    {inv, _, _} = recv(ctx.peer, "INVITE")
+    ringing = Message.response(inv, 180, "Ringing")
+    progress = Message.response(inv, 183, "Progress") |> Message.set_body("original", @mime)
+    for msg <- [ringing, ringing, progress, progress, ringing], do: reply(ctx.peer, ctx.port, msg)
+    reply(ctx.peer, ctx.port, success(inv, ctx.target))
+    recv(ctx.peer, "ACK")
+
+    for expected <- [
+          {:progress, "winner", 180},
+          {:progress, "winner", 183},
+          {:answer, "winner", x, :preview, {@mime, "original"}},
+          {:answer_confirmed, "winner", x, :final},
+          {:change, "winner", x, :committed}
+        ] do
+      assert_receive {:sipper_call, ^call, event}, 500
+      assert event == expected
+    end
+
+    assert :sys.get_state(call.flow).early["winner"].last_mismatch == x
+    finish(ctx, ctx.peer, 3)
+  end
+
   @spec listener() :: {:gen_udp.socket(), :inet.port_number()}
   defp listener do
     {:ok, socket} = :gen_udp.open(0, [:binary, active: false, ip: @ip])

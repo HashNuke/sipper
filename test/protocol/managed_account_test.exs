@@ -176,6 +176,33 @@ defmodule Sipper.Protocol.ManagedAccountTest do
     end
   end
 
+  @tag :refresh_loss
+  test "TCP loss after a reoffer fails the exchange before unconfirmed cleanup" do
+    {:ok, listener} = :gen_tcp.listen(0, [:binary, active: false, ip: {127, 0, 0, 1}])
+    {:ok, port} = :inet.port(listener)
+    {:ok, ua} = start_discovery(fn _, _ -> {:error, :nodata} end, transport: :tcp)
+    target = "sip:600@127.0.0.1:#{port};transport=tcp"
+    {:ok, call} = Sipper.call(ua, target, offer: "local")
+    {:ok, stream} = :gen_tcp.accept(listener, 1000)
+    {inv, ""} = read_frame(stream, "")
+
+    final =
+      Message.response(inv, 200, "OK", [{"Contact", "<#{target}>"}])
+      |> Message.put_first("To", Message.get(inv, "To") <> ";tag=winner")
+      |> Message.set_body("answer", "application/sdp")
+
+    :ok = :gen_tcp.send(stream, Message.encode(final))
+    {%{method: "ACK"}, ""} = read_frame(stream, "")
+    assert_receive {:sipper_call, ^call, {:answer, _, _, _, _}}, 500
+    assert_receive {:sipper_call, ^call, {:connected, _}}, 500
+    {:ok, x} = Sipper.reoffer(call, "another")
+    {%{method: "INVITE"}, ""} = read_frame(stream, "")
+    :gen_tcp.close(stream)
+    assert_receive {:sipper_call, ^call, event}, 1000
+    assert {:change, "winner", ^x, {:failed, %Sipper.Error{kind: :transport} = error}} = event
+    assert_receive {:sipper_call, ^call, {:ended, {:failed, ^error}, {:unconfirmed, ^error}}}, 500
+  end
+
   @tag :learned_service
   test "a private fork keeps duplicate receipts through M and releases its dialog" do
     owner = self()

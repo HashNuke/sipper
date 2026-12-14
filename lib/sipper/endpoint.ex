@@ -1881,7 +1881,7 @@ defmodule Sipper.Endpoint do
       managed_invite?: Keyword.get(opts, :managed_invite, false),
       reinvite: opts[:reinvite],
       tls_route: opts[:tls_route],
-      authorized_hop: {opts[:route_service], destination},
+      authorized_hop: opts[:prack_hop] || {opts[:route_service], destination},
       managed_dialog?: Keyword.get(opts, :managed_dialog, false),
       notify_request?: Keyword.get(opts, :notify_request, false)
     }
@@ -2370,7 +2370,7 @@ defmodule Sipper.Endpoint do
       Message.to_tag(response) == nil ->
         {:error, :missing_to_tag}
 
-      dialog.remote_target == nil ->
+      dialog.remote_target == nil and is_nil(record[:reinvite]) ->
         {:error, :missing_contact}
 
       true ->
@@ -2881,7 +2881,12 @@ defmodule Sipper.Endpoint do
             do: %{
               previous
               | invite_cseq: dialog.invite_cseq,
-                remote_target: dialog.remote_target,
+                remote_target:
+                  Sipper.OfferAnswer.refresh_target(
+                    previous.remote_target,
+                    dialog.remote_target,
+                    SecureRoute.single_contact?(response)
+                  ),
                 route_set: routes
             },
             else: %{dialog | route_set: routes}
