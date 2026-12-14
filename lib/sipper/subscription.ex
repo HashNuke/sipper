@@ -15,6 +15,7 @@ defmodule Sipper.Subscription do
     :timer,
     :limit,
     :deadline,
+    :rebuild_until,
     :target,
     :routes,
     accepted: false,
@@ -34,8 +35,9 @@ defmodule Sipper.Subscription do
           tag: binary(),
           peer: binary() | nil,
           timer: reference() | nil,
-          limit: integer(),
-          deadline: integer(),
+          limit: integer() | nil,
+          deadline: integer() | nil,
+          rebuild_until: integer(),
           target: binary() | nil,
           routes: [binary()] | nil,
           accepted: boolean(),
@@ -53,10 +55,9 @@ defmodule Sipper.Subscription do
           reference(),
           TransferRoute.t(),
           {binary(), binary()},
-          integer(),
-          pos_integer()
+          integer()
         ) :: t()
-  def start(handle, channel, owner, gate, plan, {id, tag}, now, t1) do
+  def start(handle, channel, owner, gate, plan, {id, tag}, now) do
     %__MODULE__{
       handle: handle,
       channel: channel,
@@ -65,10 +66,15 @@ defmodule Sipper.Subscription do
       plan: plan,
       id: id,
       tag: tag,
-      limit: now + 120_000,
-      deadline: now + min(120_000, 64 * t1)
+      rebuild_until: now + 5000
     }
   end
+
+  # RFC 6665 §4.1.2.4. Reserve correlation before transmission but
+  # measure Timer N and the lifetime cap from the committed write.
+  @spec written(t(), integer(), pos_integer()) :: t()
+  def written(sub, now, t1),
+    do: %{sub | limit: now + 120_000, deadline: now + min(120_000, 64 * t1)}
 
   @spec source?(t(), term()) :: boolean()
   def source?(s, source) do

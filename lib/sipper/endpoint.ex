@@ -894,7 +894,7 @@ defmodule Sipper.Endpoint do
     id = state.id_source.() <> "@sipper"
     tag = state.id_source.()
     now = System.monotonic_time(:millisecond)
-    sub = Subscription.start(handle, channel, owner, gate, plan, {id, tag}, now, state.t1)
+    sub = Subscription.start(handle, channel, owner, gate, plan, {id, tag}, now)
     {:noreply, submit_transfer(state, sub)}
   end
 
@@ -1146,7 +1146,10 @@ defmodule Sipper.Endpoint do
       true ->
         case submit_request(state, "REFER", plan.remote, opts, self()) do
           {:reply, {:ok, _}, next} ->
-            advance_transfer(next, {sub, []})
+            advance_transfer(
+              next,
+              {Subscription.written(sub, System.monotonic_time(:millisecond), state.t1), []}
+            )
 
           {:reply, {:error, :transfer_changed}, next} ->
             rebuild_transfer(next, sub)
@@ -1159,7 +1162,7 @@ defmodule Sipper.Endpoint do
 
   @spec rebuild_transfer(t(), Subscription.t()) :: t()
   defp rebuild_transfer(state, sub) do
-    if System.monotonic_time(:millisecond) < sub.deadline do
+    if System.monotonic_time(:millisecond) < sub.rebuild_until do
       submit_transfer(state, sub)
     else
       advance_transfer(state, {sub, [Subscription.failure(:no_gruu, :refer)]})

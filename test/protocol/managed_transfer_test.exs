@@ -872,8 +872,8 @@ defmodule Sipper.Protocol.ManagedTransferTest do
     refer(fresh)
   end
 
-  for change <- [:route, :identity, :unpublished] do
-    @tag first_write: change
+  for change <- [:route, :identity, :unpublished, :slow, :delayed] do
+    @tag first_write: change, t1: if(change in [:slow, :delayed], do: 10, else: 500)
     test "renewal during REFER Via construction checks #{change} before sending", ctx do
       b = ctx.b
       [f] = :sys.get_state(b.flow).flows
@@ -881,7 +881,10 @@ defmodule Sipper.Protocol.ManagedTransferTest do
       send(b.flow, {:timeout, f.renew_timer, {:lease, :renew, 1, f.generation}})
       {src, reg} = packet(ctx.s)
       :sys.suspend(b.flow)
-      local = if ctx.first_write == :route, do: ctx.local, else: ctx.local <> "s"
+
+      local =
+        if ctx.first_write in [:route, :slow, :delayed], do: ctx.local, else: ctx.local <> "s"
+
       grant(ctx, reg, src, local)
       wait_for_response(b.flow, 100)
       parent = self()
@@ -909,6 +912,8 @@ defmodule Sipper.Protocol.ManagedTransferTest do
       try do
         assert {:ok, t} = Sipper.refer(ctx.call, @target)
         assert_receive :building, 500
+        if ctx.first_write == :slow, do: Process.sleep(740)
+        if ctx.first_write == :delayed, do: Process.sleep(450)
         if ctx.first_write == :unpublished, do: :sys.suspend(ctx.ua)
         :sys.resume(b.flow)
 
@@ -924,9 +929,14 @@ defmodule Sipper.Protocol.ManagedTransferTest do
 
         send(f.endpoint, :proceed)
 
-        if ctx.first_write == :route do
+        if ctx.first_write in [:route, :slow, :delayed] do
           assert {^src, %{method: "REFER"} = sent} = packet(ctx.s)
           assert Message.get(sent, "Route") == "<sip:new.example.test;lr>"
+          final(ctx, sent, 200)
+          assert_receive {:sipper_transfer, ^t, :accepted}, 500
+          if ctx.first_write == :delayed, do: Process.sleep(300)
+          deliver(ctx, notify(ctx, sent, 1, 200), 200)
+          assert_receive {:sipper_transfer, ^t, {:ended, :succeeded}}, 500
         else
           assert {:error, :timeout} = :gen_udp.recv(ctx.s, 0, 100)
           :sys.resume(ctx.ua)
