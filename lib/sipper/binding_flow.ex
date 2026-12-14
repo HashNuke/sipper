@@ -1596,6 +1596,7 @@ defmodule Sipper.BindingFlow do
           socket: flow.socket,
           reference: registration_reference(state, flow),
           identities: state.identities,
+          registered_contact: flow.contact,
           gruu: flow.gruu,
           headers: Sipper.RegistrationRoute.headers(flow.service_routes, state.transport)
         }

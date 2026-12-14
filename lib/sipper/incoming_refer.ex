@@ -1,0 +1,216 @@
+defmodule Sipper.IncomingRefer do
+  @moduledoc false
+  alias Sipper.{
+    Account,
+    Address,
+    Dialog,
+    Error,
+    Gruu,
+    Message,
+    Referral,
+    SecureRoute,
+    Target,
+    Transfer,
+    TransferRoute,
+    URI
+  }
+
+  @derive {Inspect, only: []}
+  defstruct [
+    :key,
+    :endpoint,
+    :source,
+    :request,
+    :deadline,
+    :target,
+    :relation,
+    :tag,
+    :seq,
+    :handle,
+    :timer,
+    :call,
+    :plan
+  ]
+
+  @type id :: {binary(), binary(), binary()}
+  @type t :: %__MODULE__{
+          key: term(),
+          endpoint: pid(),
+          source: term(),
+          request: Message.t(),
+          deadline: integer(),
+          target: binary(),
+          relation: id(),
+          tag: binary(),
+          seq: non_neg_integer(),
+          handle: Transfer.t() | nil,
+          timer: reference() | nil,
+          call: Sipper.Call.t() | nil,
+          plan: TransferRoute.t() | nil
+        }
+
+  # RFC 3515 §2.4 and RFC 8217 §3. Inspect the original field before
+  # URI parsing can lose an embedded header or a second destination.
+  @spec parse(Message.t(), term(), map(), pos_integer(), non_neg_integer()) ::
+          {:ok, t()} | 400 | 403
+  def parse(req, key, record, t1, seq) do
+    with [field] <- Message.get_all(req, "Refer-To"),
+         [^field] <- Address.split_list(field),
+         true <- SecureRoute.refresh_contact?(req),
+         true <- is_binary(Message.from_tag(req)),
+         {:ok, target} <- destination(field) do
+      case relation(req) do
+        nil ->
+          403
+
+        id ->
+          {:ok,
+           %__MODULE__{
+             key: key,
+             endpoint: self(),
+             source: record.source,
+             request: req,
+             deadline: record.started_at + min(5000, 64 * t1),
+             tag: record.to_tag,
+             seq: seq,
+             target: target,
+             relation: id
+           }}
+      end
+    else
+      :denied -> 403
+      _ -> 400
+    end
+  end
+
+  @spec destination(binary()) :: {:ok, binary()} | :denied | :invalid
+  defp destination(field) do
+    case Address.angle_brackets(field) do
+      {display, uri, ""} ->
+        if Address.display_valid?(display), do: validate_target(uri), else: :invalid
+
+      nil ->
+        if String.contains?(field, ["<", ">", ";", ",", "?"]),
+          do: :invalid,
+          else: validate_target(field)
+
+      _ ->
+        :denied
+    end
+  end
+
+  @spec validate_target(binary()) :: {:ok, binary()} | :denied
+  defp validate_target(uri), do: if(TransferRoute.target?(uri), do: {:ok, uri}, else: :denied)
+
+  @spec relation(Message.t()) :: id() | nil
+  defp relation(req) do
+    with [value] <- Message.get_all(req, "Target-Dialog"),
+         [id | params] <- Message.split_unquoted(value, ?;),
+         true <- Address.parameters_valid?(["" | params]),
+         {_, pairs} <- Message.parameters(value),
+         tags = Map.new(pairs, fn {name, v} -> {Message.ascii_downcase(name), v} end),
+         %{"local-tag" => local, "remote-tag" => remote}
+         when is_binary(local) and is_binary(remote) <- tags do
+      {Message.trim_ows(id), local, remote}
+    else
+      _ -> nil
+    end
+  end
+
+  @spec authorize(Account.t(), t()) :: {:ok, t()} | :deny
+  def authorize(state, inc) do
+    with true <- enabled?(state, inc),
+         [record] <- Enum.filter(Map.values(state.calls), &related?(&1, inc)),
+         {dialog, local, _} = record.refer_dialog,
+         {:ok, plan} <- TransferRoute.select(state, dialog, local, inc.endpoint, inc.target),
+         true <- Referral.authorized?(identity?(inc, plan, state), peer?(inc, plan)) do
+      {:ok, %{inc | call: record.call, plan: plan}}
+    else
+      _ -> :deny
+    end
+  end
+
+  @spec enabled?(Account.t(), t()) :: boolean()
+  defp enabled?(state, inc) do
+    owner = state.bind.refer_owner
+
+    state.closing == false and is_pid(owner) and Process.alive?(owner) and
+      System.monotonic_time(:millisecond) < inc.deadline and
+      Account.service_key(inc.target) == Account.service_key(state.aor) and
+      SecureRoute.supports_hop?(URI.parse(inc.target), state.transport)
+  end
+
+  @spec related?(map(), t()) :: boolean()
+  defp related?(%{refer_dialog: {dialog, _, endpoint}, first_cause: nil} = record, inc) do
+    endpoint == inc.endpoint and
+      {dialog.call_id, dialog.local_tag, dialog.remote_tag} == inc.relation and
+      Process.alive?(record.flow) and :atomics.get(record.stop_ref, 1) == 0
+  end
+
+  defp related?(_, _), do: false
+
+  @spec identity?(t(), TransferRoute.t(), Account.t()) :: boolean()
+  defp identity?(%{request: req}, plan, state) do
+    req.request_uri in [plan.local, plan.route.registered_contact] and
+      Message.to_tag(req) == nil and
+      address(req, "To") in [plan.local, state.aor] and
+      address(req, "From") == plan.dialog.remote_uri and
+      Enum.all?(["Refer-Sub", "Replaces"], &(Message.get_all(req, &1) == [])) and
+      Enum.all?(Message.get_all(req, "Require"), &(Message.ascii_downcase(&1) == "tdialog"))
+  end
+
+  @spec address(Message.t(), binary()) :: binary() | nil
+  defp address(req, name), do: req |> Message.get(name) |> Address.parse() |> Address.uri_string()
+
+  @spec peer?(t(), TransferRoute.t()) :: boolean()
+  defp peer?(inc, plan) do
+    route = plan.route
+    expected = if route.transport == :tls, do: {:tls, route.socket}, else: route.destination
+    contact = Dialog.remote_target(inc.request)
+    inc.source == expected and contact == plan.remote and Gruu.valid?(contact)
+  end
+
+  @spec receive_request(Account.t(), t()) :: Account.t()
+  def receive_request(state, inc) do
+    with true <- map_size(state.bind.incoming) < 128,
+         {:ok, checked} <- authorize(state, inc),
+         false <- Enum.any?(state.bind.incoming, fn {_, other} -> other.call == checked.call end) do
+      ref = make_ref()
+      handle = %Transfer{account: self(), incarnation: state.incarnation, ref: ref}
+      timer = :erlang.start_timer(inc.deadline, self(), {:refer_decision, ref}, abs: true)
+
+      send(
+        state.bind.refer_owner,
+        {:sipper_refer, handle,
+         {:requested, checked.call, %Target{uri: inc.target}, inc.deadline}}
+      )
+
+      put_in(state.bind.incoming[ref], %{checked | handle: handle, timer: timer})
+    else
+      _ ->
+        respond(inc, 403)
+        state
+    end
+  end
+
+  @spec respond(t(), 403 | 603) :: :ok
+  defp respond(inc, status),
+    do: GenServer.cast(inc.endpoint, {:refer_reply, inc.key, inc.tag, status})
+
+  @spec decline(Account.t(), t()) :: Account.t()
+  def decline(state, inc) do
+    Process.cancel_timer(inc.timer)
+    respond(inc, 603)
+
+    send(
+      state.bind.refer_owner,
+      {:sipper_transfer, inc.handle, {:ended, {:failed, Error.new(:refer_denied, :refer)}}}
+    )
+
+    update_in(state.bind.incoming, &Map.delete(&1, inc.handle.ref))
+  end
+
+  @spec decline_all(Account.t()) :: Account.t()
+  def decline_all(state),
+    do: Enum.reduce(state.bind.incoming, state, fn {_, inc}, acc -> decline(acc, inc) end)
+end

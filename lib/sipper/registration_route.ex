@@ -15,6 +15,7 @@ defmodule Sipper.RegistrationRoute do
           reference: binary() | nil,
           socket: Sipper.StreamProbe.socket() | nil,
           identities: :ets.tid(),
+          registered_contact: binary(),
           gruu: Sipper.Gruu.t() | nil,
           headers: [{binary(), binary()}]
         }

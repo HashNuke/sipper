@@ -20,6 +20,7 @@ defmodule Sipper.Account do
     Discovery,
     Endpoint,
     Error,
+    IncomingRefer,
     Message,
     Outbound,
     Probe,
@@ -57,6 +58,10 @@ defmodule Sipper.Account do
           transfers: %{reference() => map()},
           session_timer: Sipper.SessionTimer.config(),
           bind: %{
+            refer_owner: pid() | nil,
+            refer_monitor: reference() | nil,
+            refer_channel: reference(),
+            incoming: %{reference() => IncomingRefer.t()},
             retired_failures: [reference()],
             profile: :standard | :loopback_lab,
             local_contact: binary(),
@@ -305,6 +310,11 @@ defmodule Sipper.Account do
             endpoints: endpoints,
             bind:
               config.bind
+              |> Map.put(
+                :refer_monitor,
+                config.bind.refer_owner && Process.monitor(config.bind.refer_owner)
+              )
+              |> Map.put(:incoming, %{})
               |> Map.put(:retired_failures, [])
               |> Map.put(
                 :edge_contacts,
@@ -380,6 +390,7 @@ defmodule Sipper.Account do
          {:ok, advertised} <-
            validate_advertised(Keyword.get(opts, :advertised), ip),
          {:ok, observer} <- validate_observer(Keyword.get(opts, :observer)),
+         {:ok, refer_owner} <- validate_observer(Keyword.get(opts, :refer_owner)),
          {:ok, aor, uri} <- validate_aor(account),
          {:ok, transport} <- validate_transport(account, uri),
          {:ok, routing} <- validate_routing(account),
@@ -392,7 +403,15 @@ defmodule Sipper.Account do
        %{
          aor: aor,
          user: uri.user,
-         bind: %{ip: ip, port: port, advertised: advertised, observer: observer, profile: profile},
+         bind: %{
+           ip: ip,
+           port: port,
+           advertised: advertised,
+           observer: observer,
+           profile: profile,
+           refer_owner: refer_owner,
+           refer_channel: make_ref()
+         },
          credentials: credentials,
          routing: routing,
          next_hop: next_hop,
@@ -726,6 +745,7 @@ defmodule Sipper.Account do
         (config |> Map.take([:tls, :tls_reference, :tls_listen]) |> Map.to_list()) ++
         [
           handler: {:managed, self()},
+          refer_channel: config.bind.refer_channel,
           dialog_resolver: config.resolver,
           advertised: config.bind.advertised,
           tls_pool_id: config.tls_pool_id
@@ -801,6 +821,19 @@ defmodule Sipper.Account do
     end
   end
 
+  def handle_call({:refer_decision, handle, :decline}, {caller, _}, state) do
+    case state.bind.incoming[handle.ref] do
+      %{handle: ^handle} when caller != state.bind.refer_owner ->
+        {:reply, {:error, Error.new(:not_owner, :refer)}, state}
+
+      %{handle: ^handle} = inc ->
+        {:reply, :ok, IncomingRefer.decline(state, inc)}
+
+      _ ->
+        {:reply, {:error, Error.new(:stale_handle, :refer)}, state}
+    end
+  end
+
   def handle_call({:transfer, call, dialog, local, endpoint, target}, {flow, _}, state) do
     with false <- state.closing != false,
          %{flow: ^flow, call: ^call, ending_delivered?: false, first_cause: nil} = record <-
@@ -872,6 +905,7 @@ defmodule Sipper.Account do
   end
 
   def handle_call({:close, deadline}, from, state) do
+    state = IncomingRefer.decline_all(state)
     Process.send_after(self(), :check_drain, deadline, abs: true)
 
     state = %{
@@ -1318,6 +1352,33 @@ defmodule Sipper.Account do
       :error ->
         {:noreply, state}
     end
+  end
+
+  def handle_info({:refer_dialog, ref, stop, dialog, local, endpoint}, state) do
+    case state.calls[ref] do
+      %{stop_ref: ^stop} = record ->
+        {:noreply,
+         put_in(state.calls[ref], Map.put(record, :refer_dialog, {dialog, local, endpoint}))}
+
+      _ ->
+        {:noreply, state}
+    end
+  end
+
+  def handle_info({:incoming_refer, channel, inc}, %{bind: %{refer_channel: channel}} = state),
+    do: {:noreply, IncomingRefer.receive_request(state, inc)}
+
+  def handle_info({:timeout, timer, {:refer_decision, ref}}, state) do
+    case state.bind.incoming[ref] do
+      %{timer: ^timer} = inc -> {:noreply, IncomingRefer.decline(state, inc)}
+      _ -> {:noreply, state}
+    end
+  end
+
+  def handle_info({:DOWN, ref, :process, _, _}, %{bind: %{refer_monitor: ref}} = state)
+      when is_reference(ref) do
+    next = IncomingRefer.decline_all(state)
+    {:noreply, %{next | bind: %{next.bind | refer_owner: nil, refer_monitor: nil}}}
   end
 
   def handle_info({:transfer_retired, ref, channel}, state) do

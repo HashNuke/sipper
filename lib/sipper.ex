@@ -17,6 +17,7 @@ defmodule Sipper do
           | {:account, keyword()}
           | {:admin, pid()}
           | {:observer, pid()}
+          | {:refer_owner, pid()}
           | {:ip, :inet.ip_address()}
           | {:port, :inet.port_number()}
           | {:advertised, {binary(), 1..65_535}}
@@ -147,6 +148,14 @@ defmodule Sipper do
     do: Sipper.CallFlow.command(call.account, call, {:transfer, target, opts})
 
   def refer(ua, call, target), do: Account.refer(ua, call, target)
+
+  @doc "Declines an inbound transfer as the configured decision owner."
+  @spec decline_refer(Sipper.Transfer.t()) :: :ok | {:error, Error.t()}
+  def decline_refer(%Sipper.Transfer{} = handle) do
+    GenServer.call(handle.account, {:refer_decision, handle, :decline})
+  catch
+    :exit, _ -> {:error, Error.new(:admission_unknown, :refer)}
+  end
 
   @doc "Starts a managed registration binding."
   @spec register(ua(), keyword()) :: {:ok, Binding.t()} | {:error, Error.t()}

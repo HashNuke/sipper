@@ -37,6 +37,7 @@ defmodule Sipper.Endpoint do
   @typep lookup_key :: reference() | {reference(), Sipper.Ack.key()}
   @typep continuation :: {:reply, GenServer.from(), tuple()} | {:offer, Message.t()}
   @typep routing :: %{
+           refer_channel: reference() | nil,
            subscriptions: %{reference() => Subscription.t()},
            pings: Sipper.StreamProbe.t(),
            probes: Sipper.UdpProbe.t(),
@@ -56,6 +57,7 @@ defmodule Sipper.Endpoint do
 
   defstruct transport: :udp,
             routing: %{
+              refer_channel: nil,
               subscriptions: %{},
               pings: %{},
               probes: %{},
@@ -453,6 +455,7 @@ defmodule Sipper.Endpoint do
   defp start_tls(ip, port, opts) do
     state = %__MODULE__{
       transport: :tls,
+      routing: %{__MODULE__.__struct__().routing | refer_channel: opts[:refer_channel]},
       stream_registry: :ets.new(:sipper_tls_transports, [:set, :protected]),
       ip: ip,
       advertised: Keyword.get(opts, :advertised),
@@ -557,6 +560,7 @@ defmodule Sipper.Endpoint do
           t2: Keyword.get(opts, :t2, 4_000),
           t4: Keyword.get(opts, :t4, 5_000),
           routing: %{
+            refer_channel: opts[:refer_channel],
             subscriptions: %{},
             pings: %{},
             probes: %{},
@@ -595,6 +599,7 @@ defmodule Sipper.Endpoint do
           t2: Keyword.get(opts, :t2, 4_000),
           t4: Keyword.get(opts, :t4, 5_000),
           routing: %{
+            refer_channel: opts[:refer_channel],
             subscriptions: %{},
             pings: %{},
             probes: %{},
@@ -865,6 +870,7 @@ defmodule Sipper.Endpoint do
   @spec handle_cast(
           {:transfer, Sipper.Transfer.t(), reference(), pid(), reference(),
            Sipper.TransferRoute.t()}
+          | {:refer_reply, term(), binary(), 403 | 603}
           | {:retire_transfer, reference()}
           | {:drain_transfer, Sipper.Transfer.t(), reference()}
           | {:prepare_invite, reference(), binary(), keyword(), pid()}
@@ -885,6 +891,16 @@ defmodule Sipper.Endpoint do
     now = System.monotonic_time(:millisecond)
     sub = Subscription.start(handle, channel, owner, gate, plan, {id, tag}, now, state.t1)
     {:noreply, submit_transfer(state, sub)}
+  end
+
+  def handle_cast({:refer_reply, key, tag, status}, state) do
+    case state.servers[key] do
+      %{to_tag: ^tag, request: req, tx: %{state: phase}} when phase in [:trying, :proceeding] ->
+        {:noreply, dialog_response(state, key, req, status)}
+
+      _ ->
+        {:noreply, state}
+    end
   end
 
   def handle_cast({:drain_transfer, handle, channel}, state) do
@@ -5412,6 +5428,9 @@ defmodule Sipper.Endpoint do
   end
 
   @spec unmatched_managed(t(), {:request, Message.t(), term()}) :: t()
+  defp unmatched_managed(state, {:request, %{method: "REFER"} = req, key}),
+    do: receive_refer(state, key, req)
+
   defp unmatched_managed(state, {:request, %{method: "NOTIFY"} = request, key}),
     do: transfer_notify(state, request, key)
 
@@ -5764,7 +5783,19 @@ defmodule Sipper.Endpoint do
   def remote_cseq(false, previous, _), do: previous
   def remote_cseq(true, _, incoming), do: incoming
 
-  @spec dialog_response(t(), term(), Message.t(), 200 | 400 | 481 | 500 | 501) :: t()
+  @spec receive_refer(t(), term(), Message.t()) :: t()
+  defp receive_refer(%{handler: {:managed, account}} = state, key, request) do
+    with {:ok, seq} <- remote_sequence(request),
+         {:ok, inc} <- Sipper.IncomingRefer.parse(request, key, state.servers[key], state.t1, seq) do
+      send(account, {:incoming_refer, state.routing.refer_channel, inc})
+      state
+    else
+      403 -> dialog_response(state, key, request, 403)
+      _ -> dialog_response(state, key, request, 400)
+    end
+  end
+
+  @spec dialog_response(t(), term(), Message.t(), 200 | 400 | 403 | 481 | 500 | 501 | 603) :: t()
   defp dialog_response(state, key, request, status) do
     reason = Message.reason_phrase(status)
     response = Message.response(request, status, reason)
@@ -5809,6 +5840,9 @@ defmodule Sipper.Endpoint do
 
       "BYE" ->
         dialog_response(state, key, request, bye_status(false, Message.cseq(request)))
+
+      "REFER" ->
+        receive_refer(state, key, request)
 
       "OPTIONS" ->
         allowed_response(state, key, request, 200, "OPTIONS, INVITE, BYE, PRACK, REFER, NOTIFY")

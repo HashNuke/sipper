@@ -20,7 +20,24 @@ defmodule Sipper.Protocol.ManagedTransferTest do
       next_hop: {@ip, port}
     ]
 
-    {:ok, ua} = Sipper.Account.start_link([account: config], fn _, _ -> {:error, :nodata} end)
+    parent = self()
+
+    receiver =
+      if ctx[:receiver] == :worker,
+        do:
+          spawn_link(fn ->
+            receive do
+              msg -> send(parent, msg)
+            end
+          end),
+        else: if(ctx[:receiver], do: self())
+
+    {:ok, ua} =
+      Sipper.Account.start_link(
+        [account: config, refer_owner: receiver],
+        fn _, _ -> {:error, :nodata} end
+      )
+
     {:ok, b} = Sipper.register(ua)
     {src, reg} = packet(s)
     local = "sip:local@127.0.0.1:#{port};gr=local"
@@ -368,5 +385,109 @@ defmodule Sipper.Protocol.ManagedTransferTest do
     deliver(ctx, notify(ctx, req, 2, 200), 481)
     deliver(ctx, Message.put(notify(ctx, req, 3, 200), "From", Message.get(first, "From")), 200)
     assert_receive {:sipper_transfer, ^t, {:ended, :succeeded}}, 500
+  end
+
+  @spec incoming(map()) :: Message.t()
+  defp incoming(ctx) do
+    Message.request("REFER", ctx.local)
+    |> Message.add("Via", "SIP/2.0/UDP 127.0.0.1:#{ctx.port};branch=z9hG4bK-inc;rport")
+    |> Message.add("Max-Forwards", "70")
+    |> Message.add("From", Message.get(ctx.inv, "To") <> ";tag=initiator")
+    |> Message.add("To", "<#{ctx.local}>")
+    |> Message.add("Call-ID", "incoming@example.test")
+    |> Message.add("CSeq", "7 REFER")
+    |> Message.add("Contact", "<#{ctx.remote}>")
+    |> Message.add(
+      "Target-Dialog",
+      "#{Message.call_id(ctx.inv)};local-tag=#{Message.from_tag(ctx.inv)};remote-tag=leg"
+    )
+    |> Message.add("Require", "tdialog")
+    |> Message.add("Refer-To", "<sip:other@127.0.0.1>")
+  end
+
+  test "inbound transfer is off by default", ctx do
+    deliver(ctx, incoming(ctx), 403)
+    refute_received {:sipper_refer, _, _}
+  end
+
+  for {field, value, status} <- [
+        {"Refer-To", nil, 400},
+        {"r", "<sip:other@127.0.0.1>", 400},
+        {"Refer-To", "<sip:other@elsewhere.test>", 403},
+        {"Refer-To", "<sip:other@127.0.0.1?Replaces=unrelated>", 403},
+        {"Refer-Sub", "false", 403},
+        {"Target-Dialog", "other;local-tag=tag;remote-tag=leg", 403},
+        {"From", "<sip:someone@127.0.0.1>;tag=initiator", 403},
+        {"To", "<sip:someone@127.0.0.1>", 403}
+      ] do
+    @tag receiver: true, field: field, value: value, status: status
+    test "deny #{field} #{inspect(value)} without an application decision", ctx do
+      req =
+        case ctx.field do
+          "r" -> Message.add(incoming(ctx), "r", ctx.value)
+          _ when is_nil(ctx.value) -> Message.delete(incoming(ctx), ctx.field)
+          _ -> Message.put(incoming(ctx), ctx.field, ctx.value)
+        end
+
+      deliver(ctx, req, ctx.status)
+      refute_received {:sipper_refer, _, _}
+      assert {:error, :timeout} = :gen_udp.recv(ctx.s, 0, 30)
+    end
+  end
+
+  @tag :receiver
+  test "only the designated owner can decline a compact REFER and duplicates replay", ctx do
+    req = incoming(ctx) |> Message.delete("Refer-To") |> Message.add("r", "<sip:other@127.0.0.1>")
+    wire(ctx.s, ctx.src, req)
+    assert_receive {:sipper_refer, t, {:requested, related, target, deadline}}, 500
+    assert related == ctx.call
+    assert Sipper.Target.uri(target) == "sip:other@127.0.0.1"
+    refute inspect(target) =~ "other"
+    assert deadline > System.monotonic_time(:millisecond)
+
+    assert {:error, %{kind: :not_owner}} =
+             Task.async(fn -> Sipper.decline_refer(t) end) |> Task.await()
+
+    assert :ok = Sipper.decline_refer(t)
+    assert {_, %{status: 603}} = packet(ctx.s)
+    assert_receive {:sipper_transfer, ^t, {:ended, {:failed, %{kind: :refer_denied}}}}, 500
+    deliver(ctx, req, 603)
+    refute_received {:sipper_refer, _, _}
+    assert {:error, :timeout} = :gen_udp.recv(ctx.s, 0, 30)
+  end
+
+  @tag receiver: :worker
+  test "a decision owner exiting before approval creates no call", ctx do
+    wire(ctx.s, ctx.src, incoming(ctx))
+    assert_receive {:sipper_refer, _, {:requested, _, _, _}}, 500
+    assert {_, %{status: 603}} = packet(ctx.s)
+    assert {:error, :timeout} = :gen_udp.recv(ctx.s, 0, 50)
+  end
+
+  @tag receiver: true, t1: 5
+  test "an unanswered decision expires within the transaction budget", ctx do
+    wire(ctx.s, ctx.src, incoming(ctx))
+    assert_receive {:sipper_refer, t, {:requested, _, _, deadline}}, 500
+    assert deadline <= System.monotonic_time(:millisecond) + 320
+    assert_receive {:sipper_transfer, ^t, {:ended, {:failed, %{kind: :refer_denied}}}}, 1000
+    {_, response} = packet(ctx.s)
+
+    if response.status == 100 do
+      assert {_, %{status: 603}} = packet(ctx.s)
+    else
+      assert response.status == 603
+    end
+
+    assert {:error, %{kind: :stale_handle}} = Sipper.decline_refer(t)
+    assert {:error, :timeout} = :gen_udp.recv(ctx.s, 0, 30)
+  end
+
+  @tag :receiver
+  test "the exact registered Contact can receive a retargeted request", ctx do
+    [route] = :sys.get_state(ctx.ua).bindings[ctx.b.ref].routes
+    wire(ctx.s, ctx.src, %{incoming(ctx) | request_uri: route.registered_contact})
+    assert_receive {:sipper_refer, t, {:requested, _, _, _}}, 500
+    assert :ok = Sipper.decline_refer(t)
+    assert {_, %{status: 603}} = packet(ctx.s)
   end
 end

@@ -6,6 +6,17 @@ defmodule Sipper.Laws.ReferralTest do
   # RFC 3515 §§2.4.5–7. Only a terminated notification with
   # successful sipfrag can complete an accepted action.
   laws "REFER evidence" do
+    law(require_authority(matched, trusted),
+      requires: is_boolean(matched) and is_boolean(trusted),
+      ensures: Referral.authorized?(matched, trusted) == (matched and trusted),
+      proof: ~LEAN"""
+      simp only [«require_authority:requires/2», Erlang.erlang.«is_boolean/1»] at requires
+      repeat' first | split at requires | contradiction
+      all_goals simp_all [«require_authority:ensures/2», Elixir.Sipper.Referral.«authorized?/2»,
+        Erlang.erlang.«==/2»]
+      """
+    )
+
     law(hold_before_acceptance(event),
       ensures: Referral.release(false, event) == [],
       proof: ~LEAN"""

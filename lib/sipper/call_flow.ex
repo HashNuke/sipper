@@ -5451,6 +5451,14 @@ defmodule Sipper.CallFlow do
 
   @spec emit(t(), term()) :: t()
   defp emit(state, event) do
+    if match?({:connected, _}, event) and state.opts[:transfer] == true and is_pid(state.account) do
+      send(
+        state.account,
+        {:refer_dialog, state.call.ref, state.stop_ref, state.dialog, state.opts[:contact],
+         state.endpoint}
+      )
+    end
+
     send(state.account || state.owner, {:sipper_call, state.call, event})
     state
   end

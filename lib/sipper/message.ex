@@ -47,6 +47,7 @@ defmodule Sipper.Message do
     "t" => "to",
     "v" => "via",
     "x" => "session-expires",
+    "r" => "refer-to",
     "o" => "event"
   }
 

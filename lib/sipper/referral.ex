@@ -15,6 +15,10 @@ defmodule Sipper.Referral do
   def outcome(_, status) when status < 200, do: :progress
   def outcome(_, _), do: :invalid_notify
 
+  @spec authorized?(boolean(), boolean()) :: boolean()
+  def authorized?(true, true), do: true
+  def authorized?(_, _), do: false
+
   @spec release(boolean(), [Sipper.Transfer.event()]) :: [Sipper.Transfer.event()]
   def release(false, _), do: []
   def release(true, events), do: events
