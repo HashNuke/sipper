@@ -153,4 +153,34 @@ defmodule Sipper.Protocol.ReferralRequestsTest do
       assert Referral.evidence(msg) == {:ok, :terminated, 200, nil}
     end
   end
+
+  for {name, value} <- [
+        duplicate: "Content-Type: text/plain;a=1;A=2",
+        disposition: "Content-Disposition: ;",
+        retry: "Retry-After: never",
+        extension: "X-Test: " <> <<255>>,
+        leading: " X-Test: value",
+        expires: "Contact: <sip:a@example.test>;expires=no",
+        route: "Record-Route: sip:server.test;lr",
+        bracket: "Via: SIP/2.0/UDP [abc]",
+        received: "Via: SIP/2.0/UDP host;received=server.test",
+        ttl: "Via: SIP/2.0/UDP host;ttl=foo"
+      ] do
+    @tag malformed_header: value
+    test "reject malformed optional #{name}", ctx do
+      msg = notification("terminated", "SIP/2.0 200 OK\r\n#{ctx.malformed_header}\r\n")
+      assert Referral.evidence(msg) == :invalid_notify
+    end
+  end
+
+  @tag :ipv6_via
+  test "received permits unbracketed IPv6" do
+    msg =
+      notification(
+        "terminated",
+        "SIP/2.0 200 OK\r\nVia: SIP/2.0/UDP host;received=2001:db8::1\r\n"
+      )
+
+    assert Referral.evidence(msg) == {:ok, :terminated, 200, nil}
+  end
 end

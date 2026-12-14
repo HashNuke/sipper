@@ -7,7 +7,7 @@ defmodule Sipper.Sipfrag do
   @line ~r/\Asip\/2\.0 ([1-6][0-9]{2}) (?:[A-Za-z0-9;\/?:@&=+$,_.!~*'() \t-]|%[0-9A-Fa-f]{2}|[\x80-\xbf]|[\xc0-\xdf][\x80-\xbf]|[\xe0-\xef][\x80-\xbf]{2}|[\xf0-\xf7][\x80-\xbf]{3}|[\xf8-\xfb][\x80-\xbf]{4}|[\xfc-\xfd][\x80-\xbf]{5})*\z/i
   @word ~S|[a-zA-Z0-9.!%*_+\x60'~()<>:\\"/\[\]?{}-]+|
   @id ~r/\A#{@word}(?:@#{@word})?\z/
-  @single ~w(call-id cseq from to content-type content-length max-forwards expires)
+  @single ~w(call-id cseq from to content-type content-length max-forwards expires content-disposition retry-after)
 
   @spec status(binary()) :: 100..699 | nil
   def status(body) when byte_size(body) <= 4096 do
@@ -24,6 +24,7 @@ defmodule Sipper.Sipfrag do
 
   @spec fields?(binary()) :: boolean()
   defp fields?(""), do: true
+  defp fields?(<<c, _::binary>>) when c in [32, 9], do: false
 
   defp fields?(rest) do
     case :binary.split("\r\n" <> rest, "\r\n\r\n") do
@@ -42,7 +43,7 @@ defmodule Sipper.Sipfrag do
                 Message.get(msg, "Content-Length") != nil),
          true <- Enum.all?(@single, &(length(Message.get_all(msg, &1)) <= 1)) do
       Enum.all?(msg.headers, fn {name, value} ->
-        not Regex.match?(~r/[\x00-\x08\x0a-\x1f\x7f]/, value) and
+        String.valid?(value) and not Regex.match?(~r/[\x00-\x08\x0a-\x1f\x7f]/, value) and
           valid?(Message.normalize_name(name), value)
       end)
     else
@@ -52,7 +53,19 @@ defmodule Sipper.Sipfrag do
 
   @spec valid?(binary(), binary()) :: boolean()
   defp valid?("call-id", value), do: Regex.match?(@id, value)
-  defp valid?("content-type", value), do: CallContentType.valid?(value)
+
+  defp valid?("content-type", value),
+    do: CallContentType.valid?(value) and unique_parameters?(value)
+
+  defp valid?("content-disposition", value) do
+    [kind | fields] = Message.split_unquoted(value, ?;)
+
+    Regex.match?(~r/\A[a-zA-Z0-9.!%*_+\x60'~-]+\z/, Message.trim_ows(kind)) and
+      params?("content-disposition", Enum.map_join(fields, &(";" <> &1)))
+  end
+
+  defp valid?("retry-after", value),
+    do: Sipper.Retry.delay_seconds([value]) != nil and unique_parameters?(value)
 
   defp valid?("cseq", value) do
     case Regex.run(~r/\A([0-9]+)[ \t]+[A-Za-z0-9.!%*_+\x60'~-]+\z/, value) do
@@ -61,11 +74,11 @@ defmodule Sipper.Sipfrag do
     end
   end
 
-  defp valid?(name, value) when name in ["to", "from"], do: address?(value)
+  defp valid?(name, value) when name in ["to", "from"], do: address?(name, value)
   defp valid?("contact", "*"), do: true
 
   defp valid?(name, value) when name in ["contact", "route", "record-route"],
-    do: Enum.all?(Address.split_list(value), &address?(Message.trim_ows(&1)))
+    do: Enum.all?(Address.split_list(value), &address?(name, Message.trim_ows(&1)))
 
   defp valid?("via", value), do: Enum.all?(Address.split_list(value), &via?(Message.trim_ows(&1)))
 
@@ -74,15 +87,25 @@ defmodule Sipper.Sipfrag do
 
   defp valid?(_, _), do: true
 
-  @spec address?(binary()) :: boolean()
-  defp address?(value) do
+  @spec unique_parameters?(binary()) :: boolean()
+  defp unique_parameters?(value) do
+    {_, params} = Message.parameters(value)
+    names = Enum.map(params, fn {name, _} -> Message.ascii_downcase(name) end)
+    names == Enum.uniq(names)
+  end
+
+  @spec address?(binary(), binary()) :: boolean()
+  defp address?(name, value) do
     case Address.angle_brackets(value) do
       {display, uri, suffix} ->
-        Address.display_valid?(display) and uri?(uri) and params?(suffix)
+        Address.display_valid?(display) and uri?(uri) and params?(name, suffix)
+
+      nil when name in ["route", "record-route"] ->
+        false
 
       nil ->
         [uri | fields] = Message.split_unquoted(value, ?;)
-        uri?(Message.trim_ows(uri)) and params?(Enum.map_join(fields, &(";" <> &1)))
+        uri?(Message.trim_ows(uri)) and params?(name, Enum.map_join(fields, &(";" <> &1)))
     end
   end
 
@@ -115,32 +138,65 @@ defmodule Sipper.Sipfrag do
   defp via?(value) do
     case Regex.run(@via, value) do
       [_, host, port, params] ->
-        Sipper.Credential.strict_host?(
-          String.trim_leading(host, "[")
-          |> String.trim_trailing("]")
-        ) and
-          (port == "" or String.to_integer(port) in 1..65_535) and params?(params)
+        host?(host) and (port == "" or String.to_integer(port) in 1..65_535) and
+          params?("via", params)
 
       _ ->
         false
     end
   end
 
-  @spec params?(binary()) :: boolean()
-  defp params?(suffix) do
-    [_ | fields] = parts = Message.split_unquoted(suffix, ?;)
+  @spec host?(binary()) :: boolean()
+  defp host?("[" <> _ = value) do
+    case Regex.run(~r/\A\[([0-9a-fA-F:.]+)\]\z/, value) do
+      [_, host] -> match?({:ok, _}, :inet.parse_ipv6strict_address(:binary.bin_to_list(host)))
+      _ -> false
+    end
+  end
 
-    Address.parameters_valid?(parts) and
-      Enum.all?(fields, fn field ->
-        [name | rest] = :binary.split(field, "=")
+  defp host?(host), do: Sipper.Credential.strict_host?(host)
 
-        case Message.ascii_downcase(Message.trim_ows(name)) do
-          key when key in ["tag", "branch"] ->
-            Regex.match?(~r/\A#{@token}\z/, Message.trim_ows(List.first(rest, "")))
+  @spec params?(binary(), binary()) :: boolean()
+  defp params?(context, suffix) do
+    [start | fields] = Message.split_unquoted(suffix, ?;)
 
-          _ ->
-            true
-        end
+    names =
+      for field <- fields,
+          do:
+            field |> :binary.split("=") |> hd() |> Message.trim_ows() |> Message.ascii_downcase()
+
+    Message.trim_ows(start) == "" and names == Enum.uniq(names) and
+      Enum.all?(Enum.zip(names, fields), fn {name, field} ->
+        [_ | rest] = :binary.split(field, "=")
+        value = Message.trim_ows(List.first(rest, ""))
+        parameter?(context, name, value, field)
       end)
   end
+
+  @spec parameter?(binary(), binary(), binary(), binary()) :: boolean()
+  defp parameter?("via", "received", value, _),
+    do: match?({:ok, _}, :inet.parse_strict_address(:binary.bin_to_list(value)))
+
+  defp parameter?("via", "ttl", value, _),
+    do: Regex.match?(~r/\A[0-9]{1,3}\z/, value) and String.to_integer(value) <= 255
+
+  defp parameter?("via", "maddr", value, _), do: host?(value)
+  defp parameter?("via", "branch", value, _), do: Regex.match?(~r/\A#{@token}\z/, value)
+
+  defp parameter?("via", "rport", value, field) do
+    if String.contains?(field, "="), do: Regex.match?(~r/\A[0-9]+\z/, value), else: true
+  end
+
+  defp parameter?("contact", "expires", value, _), do: Regex.match?(~r/\A[0-9]+\z/, value)
+
+  defp parameter?("contact", "q", value, _),
+    do: Regex.match?(~r/\A(?:0(?:\.[0-9]{0,3})?|1(?:\.0{0,3})?)\z/, value)
+
+  defp parameter?(name, "tag", value, _) when name in ["to", "from"],
+    do: Regex.match?(~r/\A#{@token}\z/, value)
+
+  defp parameter?("content-disposition", "handling", value, _),
+    do: Regex.match?(~r/\A#{@token}\z/, value)
+
+  defp parameter?(_, _, _, field), do: Address.parameters_valid?(["", field])
 end
