@@ -21,6 +21,7 @@ defmodule Sipper.BindingFlow do
           physical: reference(),
           physical_guard: reference(),
           failure: Error.t() | nil,
+          gruu: Sipper.Gruu.t() | nil,
           path: [binary()],
           service_routes: [binary()],
           expires_at: integer() | nil,
@@ -312,6 +313,7 @@ defmodule Sipper.BindingFlow do
         grant: nil,
         generation: make_ref(),
         expires_at: nil,
+        gruu: nil,
         path: [],
         service_routes: [],
         expiry_timer: nil,
@@ -511,6 +513,7 @@ defmodule Sipper.BindingFlow do
         physical: make_ref(),
         physical_guard: :atomics.new(2, []),
         failure: nil,
+        gruu: nil,
         path: [],
         service_routes: [],
         expires_at: nil,
@@ -546,6 +549,7 @@ defmodule Sipper.BindingFlow do
             physical: make_ref(),
             physical_guard: :atomics.new(2, []),
             failure: nil,
+            gruu: nil,
             path: [],
             service_routes: [],
             expires_at: nil,
@@ -716,7 +720,7 @@ defmodule Sipper.BindingFlow do
 
   @spec supported_headers(t()) :: [{binary(), binary()}]
   defp supported_headers(%{outbound: nil}), do: []
-  defp supported_headers(_state), do: [{"Supported", "path, outbound"}]
+  defp supported_headers(_state), do: [{"Supported", "path, outbound"}, {"Supported", "gruu"}]
 
   @spec handle_event(reference(), map(), term(), t()) :: t()
   defp handle_event(ref, %{lookup: _} = pending, {:resolved, result}, state) do
@@ -1198,7 +1202,8 @@ defmodule Sipper.BindingFlow do
     if Outbound.negotiated?(response) do
       flow = %{
         flow
-        | path: Message.get_all(response, "Path"),
+        | gruu: BindingGrant.gruu(response, flow.contact, {state.outbound[:instance], flow.id}),
+          path: Message.get_all(response, "Path"),
           interval: flow_interval(response),
           service_routes: Message.get_all(response, "Service-Route")
       }
@@ -1259,6 +1264,7 @@ defmodule Sipper.BindingFlow do
         expiry_timer: nil,
         grant: nil,
         expires_at: nil,
+        gruu: nil,
         path: [],
         service_routes: [],
         generation: make_ref()
@@ -1584,6 +1590,7 @@ defmodule Sipper.BindingFlow do
           transport: state.transport,
           socket: flow.socket,
           reference: registration_reference(state, flow),
+          gruu: flow.gruu,
           headers: Sipper.RegistrationRoute.headers(flow.service_routes, state.transport)
         }
       end

@@ -128,6 +128,23 @@ defmodule Sipper.BindingGrant do
   def outcome(_, n) when is_integer(n), do: {:grant, n}
   def outcome(_, error), do: error
 
+  # Called only after resolve/5 proves a single positive Outbound grant.
+  @spec gruu(Message.t(), binary(), {binary(), pos_integer()}) :: Sipper.Gruu.t() | nil
+  def gruu(response, ours, identity) do
+    matches =
+      for row <- Message.get_all(response, "Contact"),
+          entry <- Address.split_list(row),
+          raw = Message.trim_ows(entry),
+          match?({:match, _}, parse_entry(raw, ours, canonical(identity))),
+          {_, suffix} = parts(raw),
+          do: suffix
+
+    case matches do
+      [suffix] -> Sipper.Gruu.from_contact(suffix)
+      _ -> nil
+    end
+  end
+
   @spec parse_entry(binary(), binary(), identity()) ::
           :foreign | :protocol | {:match | :counterpart, expiry() | :invalid_expiry | nil}
   defp parse_entry(entry, ours, identity) do

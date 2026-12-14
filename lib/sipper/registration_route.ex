@@ -14,6 +14,7 @@ defmodule Sipper.RegistrationRoute do
           destination: {:inet.ip_address(), :inet.port_number()},
           reference: binary() | nil,
           socket: Sipper.StreamProbe.socket() | nil,
+          gruu: Sipper.Gruu.t() | nil,
           headers: [{binary(), binary()}]
         }
 
