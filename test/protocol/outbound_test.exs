@@ -70,4 +70,10 @@ defmodule Sipper.Protocol.OutboundTest do
   end
 
   defp generation(_name), do: make_ref()
+
+  test "short Flow-Timer bounds retain fractional seconds" do
+    assert {:stun, 800} = Outbound.keepalive(:udp, 1, fn _ -> 0 end)
+    assert {:stun, 1000} = Outbound.keepalive(:udp, 1, fn high -> high end)
+    assert {:crlf, 2400} = Outbound.keepalive(:tcp, 3, fn _ -> 0 end)
+  end
 end

@@ -28,6 +28,23 @@ defmodule Sipper.Laws.OutboundTest do
       """
     )
 
+    law(retry_floor(jitter, minimum),
+      requires: is_integer(jitter) and is_integer(minimum) and minimum > jitter,
+      ensures: Outbound.retry_delay(jitter, minimum) === minimum,
+      proof: ~LEAN"""
+      simp only [«retry_floor:requires/2», Lynx.Term.true] at requires
+      cases jitter <;> cases minimum <;> simp [Erlang.erlang.«is_integer/1», Lynx.Term.true, Lynx.Term.false] at requires
+      simp [«retry_floor:ensures/2», Elixir.Sipper.Outbound.«retry_delay/2», requires]
+      """
+    )
+
+    law(stale_probe(current, token),
+      ensures: Outbound.live_probe?(current, token, true) == (current === token),
+      proof: ~LEAN"""
+      simp [«stale_probe:ensures/2», Elixir.Sipper.Outbound.«live_probe?/3», Erlang.erlang.«==/2», Erlang.erlang.«=:=/2»]
+      """
+    )
+
     law(named_pin(port),
       ensures: Outbound.same_port?(port, port) == true,
       proof: ~LEAN"""

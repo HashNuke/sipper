@@ -35,6 +35,7 @@ defmodule Sipper.Endpoint do
   @typep lookup_key :: reference() | {reference(), Sipper.Ack.key()}
   @typep continuation :: {:reply, GenServer.from(), tuple()} | {:offer, Message.t()}
   @typep routing :: %{
+           probes: Sipper.UdpProbe.t(),
            tcp_switch: boolean(),
            resolver: Sipper.Discovery.resolver() | nil,
            jobs: %{
@@ -49,7 +50,7 @@ defmodule Sipper.Endpoint do
           }
 
   defstruct transport: :udp,
-            routing: %{tcp_switch: false, resolver: nil, jobs: %{}, answer: nil},
+            routing: %{probes: %{}, tcp_switch: false, resolver: nil, jobs: %{}, answer: nil},
             socket: nil,
             ip: nil,
             advertised: nil,
@@ -144,6 +145,14 @@ defmodule Sipper.Endpoint do
 
   @spec local_ip(GenServer.server()) :: :inet.ip_address()
   def local_ip(endpoint), do: GenServer.call(endpoint, :local_ip)
+
+  @doc false
+  @spec monitor_udp(pid(), Sipper.UdpProbe.spec()) :: :ok
+  def monitor_udp(endpoint, spec), do: GenServer.cast(endpoint, {:monitor_udp, spec})
+
+  @doc false
+  @spec stop_probe(pid(), reference()) :: :ok
+  def stop_probe(endpoint, key), do: GenServer.cast(endpoint, {:stop_probe, key})
 
   @doc false
   @spec abort_registration(pid(), reference()) :: :ok
@@ -501,6 +510,7 @@ defmodule Sipper.Endpoint do
           t2: Keyword.get(opts, :t2, 4_000),
           t4: Keyword.get(opts, :t4, 5_000),
           routing: %{
+            probes: %{},
             resolver: opts[:dialog_resolver],
             jobs: %{},
             answer: nil,
@@ -535,6 +545,7 @@ defmodule Sipper.Endpoint do
           t2: Keyword.get(opts, :t2, 4_000),
           t4: Keyword.get(opts, :t4, 5_000),
           routing: %{
+            probes: %{},
             resolver: opts[:dialog_resolver],
             jobs: %{},
             answer: nil,
@@ -787,6 +798,8 @@ defmodule Sipper.Endpoint do
           {:prepare_invite, reference(), binary(), keyword(), pid()}
           | {:queue_invite, reference(), binary(), keyword(), pid()}
           | {:abort, reference()}
+          | {:monitor_udp, Sipper.UdpProbe.spec()}
+          | {:stop_probe, reference()}
           | {:abort_registration, reference()}
           | {:submit_register, reference(), binary(), keyword(), pid()}
           | {:submit_options, reference(), binary(), keyword(), pid()},
@@ -860,7 +873,17 @@ defmodule Sipper.Endpoint do
     end
   end
 
+  def handle_cast({:monitor_udp, spec}, %{transport: :udp} = state) do
+    {:noreply, update_in(state.routing.probes, &Sipper.UdpProbe.enable(&1, spec))}
+  end
+
+  def handle_cast({:stop_probe, key}, state) do
+    {:noreply, update_in(state.routing.probes, &Sipper.UdpProbe.remove(&1, key))}
+  end
+
   def handle_cast({:abort_registration, guard}, state) do
+    state = update_in(state.routing.probes, &Sipper.UdpProbe.remove(&1, guard))
+
     state =
       Enum.reduce(state.stream_dials, state, fn
         {ref, %{registration: {^guard, _, _}}}, acc -> cancel_stream_dial(acc, ref)
@@ -985,6 +1008,21 @@ defmodule Sipper.Endpoint do
 
   def handle_info({:tcp_error, socket, reason}, state) do
     {:noreply, fail_tcp_socket(state, socket, reason)}
+  end
+
+  def handle_info({:timeout, timer, {:stun, key}}, state) do
+    {:noreply,
+     update_in(state.routing.probes, &Sipper.UdpProbe.tick(&1, state.socket, key, timer))}
+  end
+
+  def handle_info({:udp_error, socket, _}, %{socket: socket} = state) do
+    {:noreply, update_in(state.routing.probes, &Sipper.UdpProbe.socket_error/1)}
+  end
+
+  def handle_info({:udp, socket, ip, port, <<byte, _::binary>> = data}, %{socket: socket} = state)
+      when byte in [0, 1] do
+    {:noreply,
+     update_in(state.routing.probes, &Sipper.UdpProbe.receive_packet(&1, {ip, port}, data))}
   end
 
   def handle_info({:udp, socket, ip, port, data}, %{socket: socket} = state) do

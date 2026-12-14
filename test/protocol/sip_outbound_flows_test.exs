@@ -598,4 +598,254 @@ defmodule Sipper.Protocol.SipOutboundFlowsTest do
       assert :ok = Sipper.close(ua)
     end
   end
+
+  @tag :udp_probe
+  test "same-socket STUN mapping change retires only that generation and schedules recovery" do
+    {s, _} = a = edge()
+    b = edge()
+    {ua, binding} = register_edges([a, b], a, :required)
+    {_, src, first} = p = request(a)
+    grant(p, 60, [{"Require", "outbound"}, {"Flow-Timer", "1"}])
+    assert_receive {:sipper_registration, ^binding, {:flow, 1, g, :up}}, 500
+    grant(request(b), 90)
+    assert_receive {:sipper_registration, ^binding, {:flow, 2, other, :up}}, 500
+
+    assert {:ok, {@ip, ^src, <<1::16, 0::16, 0x2112A442::32, id::binary-size(12)>> = bytes}} =
+             :gen_udp.recv(s, 0, 1500)
+
+    mapped(elem(b, 0), src, id, 10)
+    mapped(s, src, <<0::96>>, 10)
+    assert {:ok, {@ip, ^src, ^bytes}} = :gen_udp.recv(s, 0, 800)
+    mapped(s, src, id, 10)
+
+    assert {:ok, {@ip, ^src, <<1::16, 0::16, 0x2112A442::32, next::binary-size(12)>>}} =
+             :gen_udp.recv(s, 0, 1600)
+
+    refute id == next
+    mapped(s, src, next, 11)
+
+    assert_receive {:sipper_registration, ^binding,
+                    {:flow, 1, ^g, {:down, %Error{kind: :flow_failed}}}},
+                   500
+
+    refute_receive {:sipper_registration, ^binding, {:lost, _}}, 80
+    flow = hd(:sys.get_state(binding.flow).flows)
+    assert Process.read_timer(flow.recovery) in 89_000..180_000
+    send(binding.flow, {:timeout, flow.recovery, {:recover, 1, g}})
+    {_, _, retry} = replacement = request(a)
+    assert Message.call_id(first) == Message.call_id(retry)
+    assert Message.cseq(retry) == {2, "REGISTER"}
+    grant(replacement, 60)
+    assert_receive {:sipper_registration, ^binding, {:flow, 1, new, :up}}, 500
+    refute new in [g, other]
+    send(binding.flow, {:timeout, flow.recovery, {:recover, 1, g}})
+    assert {:error, :timeout} = :gen_udp.recv(s, 0, 80)
+    assert :ok = Sipper.unregister(binding)
+    reply(request(a), 200, [])
+    reply(request(b), 200, [])
+    assert_receive {:sipper_registration, ^binding, {:ended, :removed}}, 500
+    assert :ok = Sipper.close(ua)
+  end
+
+  @tag :udp_probe
+  test "a matched Binding error loses the last flow once and retains targeted removal" do
+    {s, _} = a = edge()
+    {_, binding} = register_edges([a], a, :required)
+    {_, src, _} = p = request(a)
+    grant(p, 60, [{"Require", "outbound"}, {"Flow-Timer", "1"}])
+    assert_receive {:sipper_registration, ^binding, {:flow, 1, g, :up}}, 500
+
+    assert {:ok, {@ip, ^src, <<1::16, 0::16, 0x2112A442::32, id::binary-size(12)>>}} =
+             :gen_udp.recv(s, 0, 1500)
+
+    for _ <- 1..2,
+        do: :gen_udp.send(s, @ip, src, <<0x111::16, 0::16, 0x2112A442::32, id::binary>>)
+
+    assert_receive {:sipper_registration, ^binding, {:flow, 1, ^g, {:down, error}}}, 500
+    assert_receive {:sipper_registration, ^binding, {:lost, ^error}}, 500
+    refute_receive {:sipper_registration, ^binding, {:lost, _}}, 80
+    assert :ok = Sipper.unregister(binding)
+    {_, _, zero} = removal = request(a)
+    assert Message.get(zero, "Expires") == "0"
+    reply(removal, 200, [])
+    assert_receive {:sipper_registration, ^binding, {:ended, :removed}}, 500
+  end
+
+  @spec mapped(:gen_udp.socket(), :inet.port_number(), binary(), integer()) :: :ok
+  defp mapped(s, src, id, port) do
+    :ok =
+      :gen_udp.send(
+        s,
+        @ip,
+        src,
+        <<0x101::16, 12::16, 0x2112A442::32, id::binary, 32::16, 8::16, 0, 1,
+          Bitwise.bxor(port, 0x2112)::16, 0x5E12A443::32>>
+      )
+  end
+
+  @tag :udp_probe
+  test "renewal cannot move outstanding STUN deadlines and unregister fences retries" do
+    {s, _} = a = edge()
+    {ua, b} = register_edges([a], a, :required)
+    {_, src, _} = p = request(a)
+    grant(p, 60, [{"Require", "outbound"}, {"Flow-Timer", "1"}])
+    assert_receive {:sipper_registration, ^b, {:flow, 1, g, :up}}, 500
+    assert {:ok, {@ip, ^src, <<1::16, _::binary>> = bytes}} = :gen_udp.recv(s, 0, 1500)
+    f = hd(:sys.get_state(b.flow).flows)
+    send(b.flow, {:timeout, f.renew_timer, {:lease, :renew, 1, f.generation}})
+    grant(request(a), 120, [{"Require", "outbound"}, {"Flow-Timer", "60"}])
+    assert_receive {:sipper_registration, ^b, {:refreshed, _}}, 500
+    assert {:ok, {@ip, ^src, ^bytes}} = :gen_udp.recv(s, 0, 800)
+    send(b.flow, {:probe, f.endpoint, 1, make_ref(), :failed})
+    refute_receive {:sipper_registration, ^b, {:flow, 1, ^g, {:down, _}}}, 100
+    :ok = Sipper.unregister(b)
+    reply(request(a), 200, [])
+    assert_receive {:sipper_registration, ^b, {:ended, :removed}}, 500
+    assert {:error, :timeout} = :gen_udp.recv(s, 0, 1100)
+    assert :ok = Sipper.close(ua)
+  end
+
+  @tag :probe_loss
+  test "an initial 503 delays recovery without an aggregate loss or downgrade" do
+    a = edge()
+    {_, b} = register_edges([a], a, :preferred)
+    reply(request(a), 503, [{"Retry-After", "99"}])
+    assert_receive {:sipper_registration, ^b, {:flow, 1, g, {:down, %Error{status: 503}}}}, 500
+    refute_receive {:sipper_registration, ^b, _}, 80
+    f = hd(:sys.get_state(b.flow).flows)
+    assert Process.read_timer(f.recovery) in 98_000..99_000
+    send(b.flow, {:timeout, f.recovery, {:recover, 1, g}})
+    grant(request(a), 60)
+    assert_receive {:sipper_registration, ^b, {:flow, 1, new, :up}}, 500
+    refute new == g
+    assert_receive {:sipper_registration, ^b, {:registered, _}}, 500
+    assert hd(:sys.get_state(b.flow).flows).failures == 1
+  end
+
+  @tag :probe_loss
+  test "503 renewal preserves the probe and deadline until expiry" do
+    {s, _} = a = edge()
+    {_, b} = register_edges([a], a, :required)
+    {_, src, _} = req = request(a)
+    grant(req, 3, [{"Require", "outbound"}, {"Flow-Timer", "2"}])
+    assert_receive {:sipper_registration, ^b, {:flow, 1, g, :up}}, 500
+    assert_receive {:sipper_registration, ^b, {:registered, info}}, 500
+    f = hd(:sys.get_state(b.flow).flows)
+    send(b.flow, {:timeout, f.renew_timer, {:lease, :renew, 1, f.generation}})
+    reply(request(a), 503, [{"Retry-After", "200"}])
+    assert_receive {:sipper_registration, ^b, {:refresh_failed, %Error{status: 503}, ^info}}, 500
+    assert %{state: :registered, physical: ^g} = hd(:sys.get_state(b.flow).flows)
+
+    assert {:ok, {@ip, ^src, <<1::16, 0::16, 0x2112A442::32, id::binary-size(12)>>}} =
+             :gen_udp.recv(s, 0, 2200)
+
+    mapped(s, src, id, 10)
+    assert_receive {:sipper_registration, ^b, {:flow, 1, ^g, {:down, _}}}, 1700
+    assert_receive {:sipper_registration, ^b, {:lost, _}}, 500
+    assert Process.read_timer(hd(:sys.get_state(b.flow).flows).recovery) in 196_000..198_000
+  end
+
+  @tag :probe_loss
+  test "failed probe fences a crossing renewal before replacement and removal" do
+    {s, _} = a = edge()
+    {_, b} = register_edges([a], a, :required)
+    {_, src, _} = req = request(a)
+    grant(req, 60, [{"Require", "outbound"}, {"Flow-Timer", "1"}])
+    assert_receive {:sipper_registration, ^b, {:flow, 1, g, :up}}, 500
+
+    assert {:ok, {@ip, ^src, <<1::16, 0::16, 0x2112A442::32, id::binary-size(12)>>}} =
+             :gen_udp.recv(s, 0, 1500)
+
+    f = hd(:sys.get_state(b.flow).flows)
+    send(b.flow, {:timeout, f.renew_timer, {:lease, :renew, 1, f.generation}})
+    renewal = request(a)
+    :ok = :gen_udp.send(s, @ip, src, <<0x111::16, 0::16, 0x2112A442::32, id::binary>>)
+    assert_receive {:sipper_registration, ^b, {:flow, 1, ^g, {:down, _}}}, 500
+    grant(renewal, 60)
+    refute_receive {:sipper_registration, ^b, {:refreshed, _}}, 100
+    :ok = Sipper.unregister(b)
+    {_, _, zero} = removal = request(a)
+    assert Message.cseq(zero) == {3, "REGISTER"}
+    assert Message.get(zero, "Expires") == "0"
+    reply(removal, 200, [])
+    assert_receive {:sipper_registration, ^b, {:ended, :removed}}, 500
+  end
+
+  @tag :probe_loss
+  test "the seventh identical retransmission ends with a final eight second wait" do
+    {s, _} = a = edge()
+    {_, b} = register_edges([a], a, :required)
+    {_, src, _} = req = request(a)
+    grant(req, 120)
+    assert_receive {:sipper_registration, ^b, {:flow, 1, g, :up}}, 500
+    ep = hd(:sys.get_state(b.flow).flows).endpoint
+
+    bytes =
+      Enum.map(0..7, fn n ->
+        probe = :sys.get_state(ep).routing.probes[g]
+        send(ep, {:timeout, probe.timer, {:stun, g}})
+        assert {:ok, {@ip, ^src, <<1::16, _::binary>> = data}} = :gen_udp.recv(s, 0, 300)
+        next = :sys.get_state(ep).routing.probes[g]
+
+        assert Process.read_timer(next.timer) in (Sipper.Stun.delay(n) - 250)..Sipper.Stun.delay(
+                 n
+               )
+
+        data
+      end)
+
+    assert length(Enum.uniq(bytes)) == 1
+    send(ep, {:timeout, :sys.get_state(ep).routing.probes[g].timer, {:stun, g}})
+    assert_receive {:sipper_registration, ^b, {:lost, %Error{kind: :flow_failed}}}, 500
+  end
+
+  for failure <- [:missing, 430] do
+    @tag probe_expiry: true, failure: failure
+    test "renewal #{failure} cannot tear down the healthy sibling", ctx do
+      a = edge()
+      other = edge()
+      {ua, b} = register_edges([a, other], a, :required)
+      grant(request(a), 60)
+      assert_receive {:sipper_registration, ^b, {:flow, 1, g, :up}}, 500
+      grant(request(other), 90)
+      assert_receive {:sipper_registration, ^b, {:flow, 2, _, :up}}, 500
+      f = hd(:sys.get_state(b.flow).flows)
+      send(b.flow, {:timeout, f.renew_timer, {:lease, :renew, 1, f.generation}})
+
+      if ctx.failure == :missing do
+        reply(request(a), 200, [{"Require", "outbound"}])
+      else
+        reply(request(a), 430, [])
+      end
+
+      assert_receive {:sipper_registration, ^b, {:flow, 1, ^g, {:down, _}}}, 500
+      refute_receive {:sipper_registration, ^b, {:lost, _}}, 80
+      :ok = Sipper.unregister(b)
+      if ctx.failure == 430, do: reply(request(a), 200, [])
+      reply(request(other), 200, [])
+      assert_receive {:sipper_registration, ^b, {:ended, :removed}}, 500
+      assert :ok = Sipper.close(ua)
+    end
+  end
+
+  @tag :probe_expiry
+  test "an overdue final STUN response cannot restore a stalled endpoint" do
+    {s, _} = a = edge()
+    {_, b} = register_edges([a], a, :required)
+    {_, src, _} = req = request(a)
+    grant(req, 120)
+    assert_receive {:sipper_registration, ^b, {:flow, 1, g, :up}}, 500
+    ep = hd(:sys.get_state(b.flow).flows).endpoint
+    send(ep, {:timeout, :sys.get_state(ep).routing.probes[g].timer, {:stun, g}})
+
+    assert {:ok, {@ip, ^src, <<1::16, 0::16, 0x2112A442::32, id::binary-size(12)>>}} =
+             :gen_udp.recv(s, 0, 500)
+
+    :sys.replace_state(ep, fn state ->
+      update_in(state.routing.probes[g].start, &(&1 - 72_000))
+    end)
+
+    mapped(s, src, id, 42)
+    assert_receive {:sipper_registration, ^b, {:lost, %Error{kind: :flow_failed}}}, 500
+  end
 end

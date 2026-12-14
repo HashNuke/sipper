@@ -24,6 +24,8 @@ defmodule Sipper.BindingFlow do
           generation: reference(),
           expiry_timer: reference() | nil,
           renew_timer: reference() | nil,
+          interval: pos_integer() | nil,
+          recovery: reference() | nil,
           failures: non_neg_integer()
         }
 
@@ -48,6 +50,7 @@ defmodule Sipper.BindingFlow do
           proxy_configured: boolean(),
           auth_profile: :standard | :loopback_lab,
           outbound: keyword() | nil,
+          transport: Sipper.Account.transport(),
           edge_endpoints: %{pos_integer() => {pid(), binary()}},
           cleaned: boolean(),
           fallback_route:
@@ -80,6 +83,7 @@ defmodule Sipper.BindingFlow do
             proxy_configured: false,
             auth_profile: :standard,
             outbound: nil,
+            transport: :udp,
             edge_endpoints: %{},
             cleaned: false,
             fallback_route: nil,
@@ -178,14 +182,143 @@ defmodule Sipper.BindingFlow do
     {:noreply, lease_timer(state, flow, kind, generation, timer)}
   end
 
+  def handle_info({:probe, endpoint, id, token, result}, state) do
+    state = expire_due(state)
+    flow = Enum.find(state.flows, &(&1.id == id and &1.endpoint == endpoint))
+    {:noreply, probe_result(state, flow, token, result)}
+  end
+
+  def handle_info({:timeout, timer, {:recover, id, token}}, state) do
+    state = expire_due(state)
+    flow = Enum.find(state.flows, &(&1.id == id))
+
+    case flow do
+      %{physical: ^token, recovery: ^timer} when is_reference(timer) ->
+        {:noreply, recover(state, flow)}
+
+      _ ->
+        {:noreply, state}
+    end
+  end
+
   def handle_info(_message, state), do: {:noreply, state}
+
+  @spec probe_result(t(), flow() | nil, reference(), :ok | :failed) :: t()
+  defp probe_result(state, %{state: :registered} = flow, token, result) do
+    if Outbound.live_probe?(flow.physical, token, not stopped?(state)) do
+      case result do
+        :ok -> %{state | flows: replace_flow(state.flows, %{flow | failures: 0})}
+        :failed -> lose_flow(state, flow)
+      end
+    else
+      state
+    end
+  end
+
+  defp probe_result(state, _, _, _), do: state
+
+  @spec recover(t(), flow()) :: t()
+  defp recover(state, flow) do
+    if stopped?(state) do
+      state
+    else
+      flow =
+        if flow.state == :registered do
+          %{flow | recovery: nil}
+        else
+          %{flow | physical: make_ref(), recovery: nil, state: :new, failure: nil}
+        end
+
+      refresh_flow(%{state | flows: replace_flow(state.flows, flow)}, flow)
+    end
+  end
+
+  @spec lose_flow(t(), flow()) :: t()
+  defp lose_flow(state, flow), do: outage(state, flow, Error.new(:flow_failed, :register))
+
+  @spec outage(t(), flow(), Error.t()) :: t()
+  defp outage(state, flow, error) do
+    if flow.expiry_timer, do: Process.cancel_timer(flow.expiry_timer)
+    if flow.renew_timer, do: Process.cancel_timer(flow.renew_timer)
+    Endpoint.stop_probe(flow.endpoint, flow.physical)
+    active = flow.state == :registered
+    last = not Enum.any?(state.flows, &(&1.id != flow.id and &1.state == :registered))
+    state = withdraw_refresh(state, flow)
+    possible = if active, do: MapSet.put(state.possible, flow.id), else: state.possible
+    flow = schedule_recovery(flow, last, error)
+
+    flow = %{
+      flow
+      | state: :failed,
+        failure: error,
+        grant: nil,
+        generation: make_ref(),
+        expires_at: nil,
+        path: [],
+        service_routes: [],
+        expiry_timer: nil,
+        renew_timer: nil
+    }
+
+    state = %{state | flows: replace_flow(state.flows, flow), possible: possible}
+    state = flow_event(state, flow, {:down, error})
+    if active and last, do: emit(state, {:lost, error}), else: state
+  end
+
+  @spec withdraw_refresh(t(), flow()) :: t()
+  defp withdraw_refresh(state, flow) do
+    pending =
+      Map.reject(state.pending, fn {ref, p} ->
+        if p.flow_id == flow.id and p.expires > 0 do
+          :atomics.compare_exchange(p.gate, 1, 0, 2)
+          Endpoint.abort_async(flow.endpoint, ref)
+          true
+        else
+          false
+        end
+      end)
+
+    %{state | pending: pending}
+  end
+
+  @spec schedule_recovery(flow(), boolean(), Error.t()) :: flow()
+  defp schedule_recovery(%{recovery: timer} = flow, _, _) when is_reference(timer), do: flow
+
+  defp schedule_recovery(flow, last, error) do
+    failures = flow.failures + 1
+    jitter = Outbound.recovery_delay(last, min(failures, 30), &Sipper.UdpProbe.draw/1)
+    delay = Outbound.retry_delay(jitter, (error.retry_after || 0) * 1000)
+    timer = :erlang.start_timer(delay, self(), {:recover, flow.id, flow.physical})
+    %{flow | failures: failures, recovery: timer}
+  end
+
+  @spec start_probe(t(), flow()) :: :ok
+  defp start_probe(%{outbound: policy, transport: :udp} = state, flow) when policy != nil do
+    Endpoint.monitor_udp(flow.endpoint, %{
+      owner: self(),
+      guard: state.stop_ref,
+      generation: flow.physical,
+      id: flow.id,
+      peer: flow.destination,
+      interval: flow.interval,
+      expires: flow.expires_at
+    })
+  end
+
+  defp start_probe(_, _), do: :ok
 
   @spec lease_timer(t(), flow() | nil, atom(), reference(), reference()) :: t()
   defp lease_timer(state, %{renew_timer: timer} = flow, :renew, generation, timer) do
     current = flow.generation == generation and not stopped?(state)
     busy = Enum.any?(state.pending, fn {_, p} -> p.flow_id == flow.id end)
     live = is_integer(flow.expires_at) and RegistrationPolicy.live?(now(), flow.expires_at)
-    if RegistrationPolicy.renew?(current, live, busy), do: refresh_flow(state, flow), else: state
+
+    if RegistrationPolicy.renew?(current, live, busy) do
+      flow = %{flow | renew_timer: nil}
+      refresh_flow(%{state | flows: replace_flow(state.flows, flow)}, flow)
+    else
+      state
+    end
   end
 
   defp lease_timer(state, _, _, _, _), do: state
@@ -206,7 +339,22 @@ defmodule Sipper.BindingFlow do
     end
   end
 
+  defp expire_due(%{outbound: policy} = state) when policy != nil do
+    if stopped?(state) do
+      state
+    else
+      Enum.reduce(state.flows, state, &expire_edge/2)
+    end
+  end
+
   defp expire_due(state), do: state
+
+  @spec expire_edge(flow(), t()) :: t()
+  defp expire_edge(%{state: :registered} = flow, state) do
+    if RegistrationPolicy.live?(now(), flow.expires_at), do: state, else: lose_flow(state, flow)
+  end
+
+  defp expire_edge(_, state), do: state
 
   @spec expire_grant(t(), flow(), boolean()) :: t()
   defp expire_grant(state, flow, pending) do
@@ -301,6 +449,8 @@ defmodule Sipper.BindingFlow do
         expires_at: nil,
         grant: nil,
         generation: make_ref(),
+        interval: nil,
+        recovery: nil,
         failures: 0
       }
     end)
@@ -325,6 +475,8 @@ defmodule Sipper.BindingFlow do
             expires_at: nil,
             grant: nil,
             generation: make_ref(),
+            interval: nil,
+            recovery: nil,
             failures: 0
           }
         ]
@@ -625,7 +777,7 @@ defmodule Sipper.BindingFlow do
       :unconfirmed ->
         finish_removal(state, Error.new(:protocol, :remove))
 
-      :binding_missing when flow.grant != nil ->
+      :binding_missing when flow.grant != nil and is_nil(state.outbound) ->
         emit(state, {:lost, :binding_missing})
         emit(state, {:ended, {:failed, Error.new(:binding_missing, :register)}})
 
@@ -649,12 +801,21 @@ defmodule Sipper.BindingFlow do
       flow = %{
         flow
         | path: Message.get_all(response, "Path"),
+          interval: flow_interval(response),
           service_routes: Message.get_all(response, "Service-Route")
       }
 
       commit_grant(state, flow, deadline, expires)
     else
       unsupported_edge(state, flow, response.status, true)
+    end
+  end
+
+  @spec flow_interval(Message.t()) :: pos_integer() | nil
+  defp flow_interval(response) do
+    case BindingGrant.seconds(Message.get_all(response, "Flow-Timer")) do
+      n when is_integer(n) and n > 0 -> n
+      _ -> nil
     end
   end
 
@@ -666,21 +827,7 @@ defmodule Sipper.BindingFlow do
 
   @spec cleanup_edge(t(), flow(), :unsupported | :failed, Error.t(), boolean()) :: t()
   defp cleanup_edge(state, flow, phase, error, cleanup \\ true) do
-    if flow.expiry_timer, do: Process.cancel_timer(flow.expiry_timer)
-    if flow.renew_timer, do: Process.cancel_timer(flow.renew_timer)
-
-    flow = %{
-      flow
-      | state: phase,
-        grant: nil,
-        expires_at: nil,
-        path: [],
-        service_routes: [],
-        generation: make_ref()
-    }
-
-    state = %{state | flows: replace_flow(state.flows, %{flow | failure: error})}
-    state = flow_event(state, flow, {:down, error})
+    state = retire_edge(state, flow, phase, error)
 
     if cleanup do
       case send_register(state, flow, 0) do
@@ -690,6 +837,30 @@ defmodule Sipper.BindingFlow do
     else
       settle_edges(state)
     end
+  end
+
+  @spec retire_edge(t(), flow(), :failed | :unsupported, Error.t()) :: t()
+  defp retire_edge(state, flow, phase, error) do
+    Endpoint.stop_probe(flow.endpoint, flow.physical)
+    if flow.recovery, do: Process.cancel_timer(flow.recovery)
+    if flow.expiry_timer, do: Process.cancel_timer(flow.expiry_timer)
+    if flow.renew_timer, do: Process.cancel_timer(flow.renew_timer)
+
+    flow = %{
+      flow
+      | state: phase,
+        recovery: nil,
+        renew_timer: nil,
+        expiry_timer: nil,
+        grant: nil,
+        expires_at: nil,
+        path: [],
+        service_routes: [],
+        generation: make_ref()
+    }
+
+    state = %{state | flows: replace_flow(state.flows, %{flow | failure: error})}
+    flow_event(state, flow, {:down, error})
   end
 
   @spec finish_cleanup(t(), flow(), Error.t() | nil) :: t()
@@ -710,10 +881,14 @@ defmodule Sipper.BindingFlow do
     end
   end
 
+  @spec waiting_edge?(flow()) :: boolean()
+  defp waiting_edge?(flow), do: flow.state in [:registered, :new] or flow.recovery != nil
+
   @spec settle_edges(t()) :: t()
   defp settle_edges(state) do
     waiting =
-      map_size(state.pending) > 0 or Enum.any?(state.flows, &(&1.state in [:registered, :new]))
+      map_size(state.pending) > 0 or
+        Enum.any?(state.flows, &waiting_edge?/1)
 
     failed = Enum.find(state.flows, &(&1.state == :failed))
 
@@ -820,12 +995,13 @@ defmodule Sipper.BindingFlow do
       | state: :registered,
         expires_at: deadline,
         grant: expires,
-        failures: 0,
+        failures: if(state.outbound, do: flow.failures, else: 0),
         generation: generation,
         expiry_timer: timer,
         renew_timer: nil
     }
 
+    start_probe(state, flow)
     success(state, flow)
   end
 
@@ -865,6 +1041,36 @@ defmodule Sipper.BindingFlow do
   end
 
   @spec mark_failed(t(), flow(), Error.t()) :: t()
+  defp mark_failed(
+         %{outbound: policy} = state,
+         %{state: :registered} = flow,
+         %{status: 503} = error
+       )
+       when policy != nil do
+    emit(state, {:refresh_failed, error, info(state, flow)})
+    flow = schedule_recovery(flow, false, error)
+    %{state | flows: replace_flow(state.flows, flow)}
+  end
+
+  defp mark_failed(%{outbound: policy} = state, flow, error)
+       when policy != nil and (error.status == 503 or error.kind in [:timer_f, :transport]) do
+    outage(state, flow, error)
+  end
+
+  defp mark_failed(%{outbound: policy} = state, %{state: :registered} = flow, error)
+       when policy != nil do
+    last = not Enum.any?(state.flows, &(&1.id != flow.id and &1.state == :registered))
+
+    state =
+      if error.kind == :binding_missing,
+        do: state,
+        else: %{state | possible: MapSet.put(state.possible, flow.id)}
+
+    state = retire_edge(state, flow, :failed, error)
+    if last, do: emit(state, {:lost, error})
+    settle_edges(state)
+  end
+
   defp mark_failed(%{outbound: policy} = state, %{state: :new} = flow, error)
        when policy != nil do
     flow = %{flow | state: :failed, failures: flow.failures + 1, failure: error}

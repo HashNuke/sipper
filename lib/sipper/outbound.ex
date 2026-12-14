@@ -45,6 +45,15 @@ defmodule Sipper.Outbound do
   def unnegotiated(_, _), do: :unsupported
 
   @doc false
+  @spec retry_delay(integer(), integer()) :: integer()
+  def retry_delay(jitter, minimum), do: if(minimum > jitter, do: minimum, else: jitter)
+
+  @doc false
+  @spec live_probe?(reference(), reference(), boolean()) :: boolean()
+  def live_probe?(current, token, true), do: current === token
+  def live_probe?(_, _, false), do: false
+
+  @doc false
   @spec cleanup_confirmed?(Sipper.BindingGrant.decision(), Sipper.BindingGrant.decision()) ::
           boolean()
   def cleanup_confirmed?(:removed, :removed), do: true
@@ -202,6 +211,10 @@ defmodule Sipper.Outbound do
   defp seconds_to_ms(seconds), do: max(seconds * 1_000, 1)
 
   @spec jittered(pos_integer(), draw()) :: pos_integer()
+  defp jittered(flow_timer, draw) when rem(flow_timer, 5) != 0 do
+    flow_timer * 800 + bounded(draw, flow_timer * 200)
+  end
+
   defp jittered(flow_timer, draw) do
     lower = div(flow_timer * 80, 100)
     upper = flow_timer

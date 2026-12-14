@@ -3074,6 +3074,7 @@ defmodule Sipper.Account do
       auth_profile: state.bind.profile,
       outbound: outbound,
       fallback_route: fallback_route(state, registrar, outbound),
+      transport: state.transport,
       edge_endpoints: edge_endpoints(state, opts),
       expires: opts[:expires] || 60,
       refresh: opts[:refresh] || :manual,
