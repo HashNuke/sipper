@@ -658,7 +658,7 @@ defmodule Sipper.Account do
   @spec start_endpoints(map()) ::
           {:ok, endpoints()} | {:error, Error.t()}
   defp start_endpoints(config) do
-    keys = config.transports ++ extra_edges(config.outbound)
+    keys = config.transports ++ extra_edges(config.outbound, config.transport)
 
     Enum.reduce_while(keys, {:ok, %{}}, fn key, {:ok, acc} ->
       case open_endpoint(config, key) do
@@ -669,12 +669,13 @@ defmodule Sipper.Account do
   end
 
   # RFC 5626 §2.1. Coincident next hops still require distinct associations.
-  @spec extra_edges(term()) :: [{:edge, pos_integer()}]
-  defp extra_edges(nil), do: []
+  @spec extra_edges(term(), transport()) :: [{:edge, pos_integer()}]
+  defp extra_edges(nil, _), do: []
 
-  defp extra_edges(policy) do
+  defp extra_edges(policy, transport) do
     if validate_outbound(policy) == :ok do
-      for {id, _} <- tl(policy[:flows]), Outbound.valid_reg_id?(id), uniq: true, do: {:edge, id}
+      edges = if transport == :udp, do: policy[:flows], else: tl(policy[:flows])
+      for {id, _} <- edges, Outbound.valid_reg_id?(id), uniq: true, do: {:edge, id}
     else
       []
     end

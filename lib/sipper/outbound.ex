@@ -52,6 +52,10 @@ defmodule Sipper.Outbound do
   def pong_deadline(true, false), do: :fail
 
   @doc false
+  @spec timer_chunk(non_neg_integer()) :: non_neg_integer()
+  def timer_chunk(delay), do: if(delay > 86_400_000, do: 86_400_000, else: delay)
+
+  @doc false
   @spec retry_delay(integer(), integer()) :: integer()
   def retry_delay(jitter, minimum), do: if(minimum > jitter, do: minimum, else: jitter)
 

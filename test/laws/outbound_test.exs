@@ -35,6 +35,16 @@ defmodule Sipper.Laws.OutboundTest do
       """
     )
 
+    law(retry_chunk(delay),
+      requires: is_integer(delay) and delay > 86_400_000,
+      ensures: Outbound.timer_chunk(delay) == 86_400_000,
+      proof: ~LEAN"""
+      simp only [«retry_chunk:requires/1», Lynx.Term.true] at requires
+      cases delay <;> simp [Erlang.erlang.«is_integer/1», Lynx.Term.true, Lynx.Term.false] at requires
+      simp [«retry_chunk:ensures/1», Elixir.Sipper.Outbound.«timer_chunk/1», requires]
+      """
+    )
+
     law(retry_floor(jitter, minimum),
       requires: is_integer(jitter) and is_integer(minimum) and minimum > jitter,
       ensures: Outbound.retry_delay(jitter, minimum) === minimum,

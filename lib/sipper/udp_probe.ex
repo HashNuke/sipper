@@ -11,36 +11,33 @@ defmodule Sipper.UdpProbe do
           interval: pos_integer() | nil,
           expires: integer()
         }
+  @typep request :: %{start: integer(), timer: reference(), attempt: 0..7, bytes: binary()}
   @typep probe :: %{
            spec: spec(),
            timer: reference(),
            start: integer(),
-           attempt: 0..7,
            mapping: Stun.mapping() | nil,
-           transaction: {Stun.id(), binary()} | nil
+           requests: %{optional(Stun.id()) => request()}
          }
   @type t :: %{optional(key()) => probe()}
 
   @spec enable(t(), spec()) :: t()
   def enable(probes, spec) do
-    case probes[spec.generation] do
-      nil ->
-        schedule(probes, spec, nil, now())
+    probe =
+      case probes[spec.generation] do
+        nil -> %{spec: spec, start: now(), mapping: nil, requests: %{}, timer: make_ref()}
+        p -> %{p | spec: spec}
+      end
 
-      %{transaction: nil} = p ->
-        cancel(p)
-        schedule(probes, spec, p.mapping, p.start)
-
-      p ->
-        Map.put(probes, spec.generation, %{p | spec: spec})
-    end
+    Map.put(probes, spec.generation, schedule(probe))
   end
 
   @spec remove(t(), reference()) :: t()
   def remove(probes, ref) do
     Map.reject(probes, fn {key, p} ->
       if key == ref or p.spec.guard == ref do
-        cancel(p)
+        Process.cancel_timer(p.timer)
+        Enum.each(p.requests, &cancel/1)
         true
       else
         false
@@ -48,30 +45,25 @@ defmodule Sipper.UdpProbe do
     end)
   end
 
-  @spec cancel(probe()) :: :ok
-  defp cancel(p) do
-    Process.cancel_timer(p.timer)
-    :ok
-  end
+  @spec cancel({Stun.id(), request()}) :: non_neg_integer() | false
+  defp cancel({_, r}), do: Process.cancel_timer(r.timer)
 
   @spec now() :: integer()
   defp now, do: System.monotonic_time(:millisecond)
 
-  @spec schedule(t(), spec(), Stun.mapping() | nil, integer()) :: t()
-  defp schedule(probes, spec, mapping, start) do
-    {:stun, delay} = Outbound.keepalive(:udp, spec.interval, &draw/1)
+  # A short Flow-Timer can overlap multiple independent STUN transactions.
+  # At the one second minimum, the 71.5 second cutoff bounds the set at 90.
+  @spec schedule(probe()) :: probe()
+  defp schedule(p) do
+    Process.cancel_timer(p.timer)
+    {:stun, delay} = Outbound.keepalive(:udp, p.spec.interval, &draw/1)
 
     timer =
-      :erlang.start_timer(max(now(), start + delay), self(), {:stun, spec.generation}, abs: true)
+      :erlang.start_timer(max(now(), p.start + delay), self(), {:stun, p.spec.generation},
+        abs: true
+      )
 
-    Map.put(probes, spec.generation, %{
-      spec: spec,
-      timer: timer,
-      start: start,
-      attempt: 0,
-      mapping: mapping,
-      transaction: nil
-    })
+    %{p | timer: timer}
   end
 
   @spec draw(non_neg_integer()) :: non_neg_integer()
@@ -84,37 +76,52 @@ defmodule Sipper.UdpProbe do
   @spec tick(t(), :gen_udp.socket(), key(), reference()) :: t()
   def tick(probes, socket, key, timer) do
     case probes[key] do
-      %{timer: ^timer} = p -> advance(probes, socket, p)
-      _ -> probes
+      nil -> probes
+      p -> advance(probes, socket, p, timer)
     end
   end
 
-  @spec advance(t(), :gen_udp.socket(), probe()) :: t()
-  defp advance(probes, socket, p) do
+  @spec advance(t(), :gen_udp.socket(), probe(), reference()) :: t()
+  defp advance(probes, socket, p, timer) do
     cond do
       not active?(p.spec) ->
         remove(probes, p.spec.generation)
 
-      p.transaction == nil ->
-        transmit(probes, socket, %{p | start: now(), transaction: Stun.request()})
-
-      p.attempt == 7 or not timely?(p) ->
+      Enum.any?(p.requests, &expired?/1) ->
         fail(probes, p)
 
+      p.timer == timer ->
+        {id, bytes} = Stun.request()
+        start = now()
+        request = %{start: start, timer: timer, attempt: 0, bytes: bytes}
+        transmit(probes, socket, schedule(%{p | start: start}), id, request)
+
       true ->
-        transmit(probes, socket, %{p | attempt: p.attempt + 1})
+        retry(probes, socket, p, timer)
     end
   end
 
-  @spec transmit(t(), :gen_udp.socket(), probe()) :: t()
-  defp transmit(probes, socket, p) do
-    {_, bytes} = p.transaction
+  @spec expired?({Stun.id(), request()}) :: boolean()
+  defp expired?({_, r}), do: not Sipper.RegistrationPolicy.live?(now(), r.start + 71_500)
+
+  @spec retry(t(), :gen_udp.socket(), probe(), reference()) :: t()
+  defp retry(probes, socket, p, timer) do
+    case Enum.find(p.requests, fn {_, r} -> r.timer == timer end) do
+      nil -> probes
+      {_, %{attempt: 7}} -> fail(probes, p)
+      {id, r} -> transmit(probes, socket, p, id, %{r | attempt: r.attempt + 1})
+    end
+  end
+
+  @spec transmit(t(), :gen_udp.socket(), probe(), Stun.id(), request()) :: t()
+  defp transmit(probes, socket, p, id, r) do
     {ip, port} = p.spec.peer
 
-    case :gen_udp.send(socket, ip, port, bytes) do
+    case :gen_udp.send(socket, ip, port, r.bytes) do
       :ok ->
-        timer = :erlang.start_timer(Stun.delay(p.attempt), self(), {:stun, p.spec.generation})
-        Map.put(probes, p.spec.generation, %{p | timer: timer})
+        delay = min(Stun.delay(r.attempt), max(0, r.start + 71_500 - now()))
+        timer = :erlang.start_timer(delay, self(), {:stun, p.spec.generation})
+        Map.put(probes, p.spec.generation, put_in(p.requests[id], %{r | timer: timer}))
 
       {:error, _} ->
         fail(probes, p)
@@ -122,39 +129,43 @@ defmodule Sipper.UdpProbe do
   end
 
   @spec receive_packet(t(), {:inet.ip_address(), :inet.port_number()}, binary()) :: t()
-  def receive_packet(probes, peer, bytes) do
+  def receive_packet(probes, peer, <<_::64, id::binary-size(12), _::binary>> = bytes) do
     Enum.reduce(probes, probes, fn
-      {_, %{spec: %{peer: ^peer}, transaction: {id, _}} = p}, acc ->
-        result(acc, p, Stun.response(bytes, id))
+      {_, %{spec: %{peer: ^peer}, requests: %{^id => r}} = p}, acc ->
+        result(acc, p, {id, r}, Stun.response(bytes, id))
 
       _, acc ->
         acc
     end)
   end
 
-  @spec result(t(), probe(), Stun.result()) :: t()
-  defp result(probes, _, :discard), do: probes
+  def receive_packet(probes, _, _), do: probes
 
-  defp result(probes, p, {:ok, mapping}) when p.mapping == nil or p.mapping == mapping do
-    if timely?(p) do
-      cancel(p)
-      notify(p.spec, :ok)
-      schedule(probes, p.spec, mapping, p.start)
-    else
+  @spec result(t(), probe(), {Stun.id(), request()}, Stun.result()) :: t()
+  defp result(probes, _, _, :discard), do: probes
+
+  defp result(probes, p, {id, _} = pair, {:ok, mapping})
+       when p.mapping == nil or p.mapping == mapping do
+    if Enum.any?(p.requests, &expired?/1) do
       fail(probes, p)
+    else
+      cancel(pair)
+      notify(p.spec, :ok)
+
+      Map.put(probes, p.spec.generation, %{
+        p
+        | mapping: mapping,
+          requests: Map.delete(p.requests, id)
+      })
     end
   end
 
-  defp result(probes, p, _), do: fail(probes, p)
-
-  # RFC 5626 §4.4.2. Seven retransmissions plus the final 16 RTO wait.
-  @spec timely?(probe()) :: boolean()
-  defp timely?(p), do: Sipper.RegistrationPolicy.live?(now(), p.start + 71_500)
+  defp result(probes, p, _, _), do: fail(probes, p)
 
   @spec socket_error(t()) :: t()
   def socket_error(probes) do
     Enum.reduce(probes, probes, fn
-      {_, %{transaction: nil}}, acc -> acc
+      {_, %{requests: requests}}, acc when map_size(requests) == 0 -> acc
       {_, p}, acc -> fail(acc, p)
     end)
   end

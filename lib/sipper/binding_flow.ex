@@ -26,6 +26,7 @@ defmodule Sipper.BindingFlow do
           renew_timer: reference() | nil,
           socket: Sipper.StreamProbe.socket() | nil,
           interval: pos_integer() | nil,
+          retry_remaining: non_neg_integer(),
           recovery: reference() | nil,
           failures: non_neg_integer()
         }
@@ -219,6 +220,10 @@ defmodule Sipper.BindingFlow do
   defp probe_result(state, _, _, _), do: state
 
   @spec recover(t(), flow()) :: t()
+  defp recover(state, %{retry_remaining: delay} = flow) when delay > 0 do
+    %{state | flows: replace_flow(state.flows, arm_retry(flow, delay))}
+  end
+
   defp recover(state, flow) do
     if stopped?(state) do
       state
@@ -268,18 +273,22 @@ defmodule Sipper.BindingFlow do
 
   @spec withdraw_refresh(t(), flow()) :: t()
   defp withdraw_refresh(state, flow) do
-    pending =
-      Map.reject(state.pending, fn {ref, p} ->
-        if p.flow_id == flow.id and p.expires > 0 do
-          :atomics.compare_exchange(p.gate, 1, 0, 2)
-          Endpoint.abort_async(flow.endpoint, ref)
-          true
-        else
-          false
-        end
-      end)
+    Enum.reduce(state.pending, state, fn {ref, p}, acc ->
+      if p.flow_id == flow.id and p.expires > 0 do
+        :atomics.compare_exchange(p.gate, 1, 0, 2)
+        GenServer.cast(flow.endpoint, {:withdraw_register, ref, self()})
+        put_in(acc.pending[ref][:withdrawn], true)
+      else
+        acc
+      end
+    end)
+  end
 
-    %{state | pending: pending}
+  @spec arm_retry(flow(), non_neg_integer()) :: flow()
+  defp arm_retry(flow, delay) do
+    chunk = Outbound.timer_chunk(delay)
+    timer = :erlang.start_timer(chunk, self(), {:recover, flow.id, flow.physical})
+    %{flow | recovery: timer, retry_remaining: delay - chunk}
   end
 
   @spec schedule_recovery(flow(), boolean(), Error.t()) :: flow()
@@ -289,8 +298,7 @@ defmodule Sipper.BindingFlow do
     failures = flow.failures + 1
     jitter = Outbound.recovery_delay(last, min(failures, 30), &Sipper.UdpProbe.draw/1)
     delay = Outbound.retry_delay(jitter, (error.retry_after || 0) * 1000)
-    timer = :erlang.start_timer(delay, self(), {:recover, flow.id, flow.physical})
-    %{flow | failures: failures, recovery: timer}
+    arm_retry(%{flow | failures: failures}, delay)
   end
 
   @spec start_probe(t(), flow()) :: :ok
@@ -456,6 +464,7 @@ defmodule Sipper.BindingFlow do
         generation: make_ref(),
         socket: nil,
         interval: nil,
+        retry_remaining: 0,
         recovery: nil,
         failures: 0
       }
@@ -483,6 +492,7 @@ defmodule Sipper.BindingFlow do
             generation: make_ref(),
             socket: nil,
             interval: nil,
+            retry_remaining: 0,
             recovery: nil,
             failures: 0
           }
@@ -534,6 +544,7 @@ defmodule Sipper.BindingFlow do
 
     opts =
       [
+        replace_udp: flow.state == :new and flow.failures > 0 and expires > 0 and retries == 0,
         destination: flow.destination,
         from_uri: aor,
         to_uri: aor,
@@ -601,6 +612,39 @@ defmodule Sipper.BindingFlow do
     state = put_in(state.pending[ref].sent_at, sent)
     %{state | flows: replace_flow(state.flows, %{flow | cseq: seq})}
   end
+
+  defp handle_event(ref, pending, {:edge_contact, contact}, state) do
+    flow = Enum.find(state.flows, &(&1.id == pending.flow_id))
+    state = put_in(state.pending[ref].contact, contact)
+    %{state | flows: replace_flow(state.flows, %{flow | contact: contact})}
+  end
+
+  # Preserve earlier endpoint sends and Retry-After before its ordered abort
+  # acknowledgement, without allowing a fenced 2xx to reactivate the flow.
+  defp handle_event(ref, %{withdrawn: true}, :withdrawn, state) do
+    state = drop_pending(state, ref)
+    if state.retiring, do: maybe_remove(state), else: state
+  end
+
+  defp handle_event(
+         _,
+         %{withdrawn: true} = pending,
+         {:response, %{status: 503} = response},
+         state
+       ) do
+    flow = Enum.find(state.flows, &(&1.id == pending.flow_id))
+    seconds = Sipper.Retry.delay_seconds(Message.get_all(response, "Retry-After")) || 0
+    left = Process.read_timer(flow.recovery) || 0
+
+    if seconds * 1000 > left + flow.retry_remaining do
+      Process.cancel_timer(flow.recovery)
+      %{state | flows: replace_flow(state.flows, arm_retry(flow, seconds * 1000))}
+    else
+      state
+    end
+  end
+
+  defp handle_event(_, %{withdrawn: true}, _, state), do: state
 
   defp handle_event(ref, %{cleanup: true} = pending, event, state) do
     flow = Enum.find(state.flows, &(&1.id == pending.flow_id))
@@ -724,7 +768,12 @@ defmodule Sipper.BindingFlow do
         retry_min_expires(state, flow, response, pending)
 
       response.status == 439 and state.outbound != nil ->
-        unsupported_edge(state, flow, 439, flow.grant != nil)
+        unsupported_edge(
+          state,
+          flow,
+          439,
+          flow.grant != nil or MapSet.member?(state.possible, flow.id)
+        )
 
       true ->
         delay =
@@ -845,6 +894,9 @@ defmodule Sipper.BindingFlow do
   @spec cleanup_edge(t(), flow(), :unsupported | :failed, Error.t(), boolean()) :: t()
   defp cleanup_edge(state, flow, phase, error, cleanup \\ true) do
     state = retire_edge(state, flow, phase, error)
+
+    if flow.state == :registered and not Enum.any?(state.flows, &(&1.state == :registered)),
+      do: emit(state, {:lost, error})
 
     if cleanup do
       case send_register(state, flow, 0) do
@@ -1022,16 +1074,21 @@ defmodule Sipper.BindingFlow do
     success(state, flow)
   end
 
-  @spec success(t(), flow()) :: t()
-  defp success(state, flow) do
-    state = %{state | flows: replace_flow(state.flows, flow), generation: state.generation + 1}
-
+  @spec aggregate(t(), flow()) :: Binding.Info.t()
+  defp aggregate(state, flow) do
     earliest =
       state.flows
       |> Enum.filter(&(&1.state == :registered and &1.expires_at > now()))
       |> Enum.min_by(& &1.expires_at, fn -> flow end)
 
-    info = info(state, earliest)
+    info(state, earliest)
+  end
+
+  @spec success(t(), flow()) :: t()
+  defp success(state, flow) do
+    state = %{state | flows: replace_flow(state.flows, flow), generation: state.generation + 1}
+
+    info = aggregate(state, flow)
 
     event = if state.generation == 1, do: {:registered, info}, else: {:refreshed, info}
     state = emit(state, event)
@@ -1064,7 +1121,7 @@ defmodule Sipper.BindingFlow do
          %{status: 503} = error
        )
        when policy != nil do
-    emit(state, {:refresh_failed, error, info(state, flow)})
+    emit(state, {:refresh_failed, error, aggregate(state, flow)})
     flow = schedule_recovery(flow, false, error)
     %{state | flows: replace_flow(state.flows, flow)}
   end
@@ -1090,9 +1147,13 @@ defmodule Sipper.BindingFlow do
 
   defp mark_failed(%{outbound: policy} = state, %{state: :new} = flow, error)
        when policy != nil do
-    flow = %{flow | state: :failed, failures: flow.failures + 1, failure: error}
-    state = %{state | flows: replace_flow(state.flows, flow)}
-    state |> flow_event(flow, {:down, error}) |> settle_edges()
+    if MapSet.member?(state.possible, flow.id) and flow.failures > 0 do
+      cleanup_edge(state, flow, :failed, error)
+    else
+      flow = %{flow | state: :failed, failures: flow.failures + 1, failure: error}
+      state = %{state | flows: replace_flow(state.flows, flow)}
+      state |> flow_event(flow, {:down, error}) |> settle_edges()
+    end
   end
 
   defp mark_failed(state, flow, error) do

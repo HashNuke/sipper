@@ -812,6 +812,7 @@ defmodule Sipper.Endpoint do
   @spec handle_cast(
           {:prepare_invite, reference(), binary(), keyword(), pid()}
           | {:queue_invite, reference(), binary(), keyword(), pid()}
+          | {:withdraw_register, reference(), pid()}
           | {:abort, reference()}
           | {:monitor_stream, Sipper.StreamProbe.socket(), Sipper.UdpProbe.spec()}
           | {:monitor_udp, Sipper.UdpProbe.spec()}
@@ -863,6 +864,9 @@ defmodule Sipper.Endpoint do
     cond do
       not registration_ready?(flow, opts) ->
         {:noreply, state}
+
+      state.transport == :udp and opts[:outbound_identity] != nil ->
+        udp_registration(state, flow, ref, target, opts)
 
       reliable_transport?(state.transport) and not Map.has_key?(state.conns, key) ->
         dial_registration(state, flow, ref, target, opts)
@@ -926,6 +930,12 @@ defmodule Sipper.Endpoint do
     {:noreply, next}
   end
 
+  def handle_cast({:withdraw_register, ref, flow}, state) do
+    next = abort_request(state, ref)
+    send(flow, {:sipper, ref, :withdrawn})
+    {:noreply, next}
+  end
+
   def handle_cast({:abort, ref}, state), do: {:noreply, abort_request(state, ref)}
 
   @spec registration_ready?(pid(), keyword()) :: boolean()
@@ -958,6 +968,33 @@ defmodule Sipper.Endpoint do
         {:noreply, state}
     end
   end
+
+  # Each UDP edge has a dedicated endpoint. Allocate before closing the old
+  # socket so even a same-destination recovery changes the association.
+  @spec udp_registration(t(), pid(), reference(), binary(), keyword()) :: {:noreply, t()}
+  defp udp_registration(state, flow, ref, target, opts) do
+    case replace_socket(state, opts[:replace_udp]) do
+      {:ok, next} ->
+        contact = default_contact_uri(next, opts) <> ";ob"
+        send(flow, {:sipper, ref, {:edge_contact, contact}})
+        submit_registration(next, flow, ref, target, Keyword.put(opts, :contact, contact))
+
+      {:error, reason} ->
+        send(flow, {:sipper, ref, {:transport_error, reason}})
+        {:noreply, state}
+    end
+  end
+
+  @spec replace_socket(t(), boolean() | nil) :: {:ok, t()} | {:error, term()}
+  defp replace_socket(state, true) do
+    with {:ok, socket} <- :gen_udp.open(0, [:binary, active: true, ip: state.ip]) do
+      {:ok, port} = :inet.port(socket)
+      :gen_udp.close(state.socket)
+      {:ok, %{state | socket: socket, port: port}}
+    end
+  end
+
+  defp replace_socket(state, _), do: {:ok, state}
 
   @spec submit_registration(t(), pid(), reference(), binary(), keyword()) :: {:noreply, t()}
   defp submit_registration(state, flow, ref, target, opts) do
