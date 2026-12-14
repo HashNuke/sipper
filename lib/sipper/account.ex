@@ -366,7 +366,7 @@ defmodule Sipper.Account do
          routing: routing,
          next_hop: next_hop,
          outbound_proxy: outbound_proxy,
-         registrar: Keyword.get(account, :registrar),
+         registrar: Keyword.get_lazy(account, :registrar, fn -> default_registrar(aor) end),
          outbound: Keyword.get(account, :outbound),
          resolver: if(routing == :rfc3263, do: resolver),
          supported: supported_transports(account, routing, transport),
@@ -2784,7 +2784,7 @@ defmodule Sipper.Account do
   @spec admit_binding(keyword(), pid(), reference(), t()) ::
           {:ok, Binding.t(), t()} | {:error, Error.t()}
   defp admit_binding(opts, owner, ref, state) do
-    registrar = state.registrar || default_registrar(state)
+    registrar = state.registrar
 
     with :ok <- binding_options(opts, registrar),
          outbound = Keyword.get(opts, :outbound, state.outbound),
@@ -2866,6 +2866,7 @@ defmodule Sipper.Account do
   defp registration_hops(state, registrar, outbound) do
     with true <- is_binary(registrar),
          %URI{user: nil, password: nil, headers: []} = uri <- URI.parse(registrar),
+         true <- Credential.strict_host?(uri.host),
          :ok <- registration_transport(uri, state, outbound) do
       case outbound && outbound[:flows] do
         [_ | _] = flows -> registration_edges(state, flows)
@@ -2956,11 +2957,11 @@ defmodule Sipper.Account do
     end
   end
 
-  @spec default_registrar(t()) :: binary()
-  defp default_registrar(state) do
-    case URI.parse(state.aor) do
+  @spec default_registrar(binary()) :: binary()
+  defp default_registrar(aor) do
+    case URI.parse(aor) do
       %URI{} = uri -> URI.to_string(%URI{scheme: uri.scheme, host: uri.host})
-      nil -> state.aor
+      nil -> aor
     end
   end
 

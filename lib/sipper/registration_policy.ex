@@ -4,6 +4,16 @@ defmodule Sipper.RegistrationPolicy do
   """
 
   @doc false
+  @spec failure(boolean(), boolean()) :: :end | :wait | :refresh_failed
+  def failure(true, _), do: :refresh_failed
+  def failure(false, true), do: :wait
+  def failure(false, false), do: :end
+
+  @doc false
+  @spec provisional?(100..699) :: boolean()
+  def provisional?(status), do: status < 200
+
+  @doc false
   @spec valid_expiry?(term()) :: boolean()
   def valid_expiry?(seconds), do: is_integer(seconds) and seconds > 0 and seconds <= 4_294_967_295
 

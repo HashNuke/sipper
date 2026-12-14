@@ -5,6 +5,28 @@ defmodule Sipper.Laws.RegistrationPolicyTest do
   alias Sipper.RegistrationPolicy
 
   laws "registration admission" do
+    law(first_failure(pending),
+      requires: is_integer(pending),
+      ensures:
+        RegistrationPolicy.failure(false, pending > 0) == if(pending > 0, do: :wait, else: :end),
+      proof: ~LEAN"""
+      cases pending <;> simp [«first_failure:requires/1», Erlang.erlang.«is_integer/1», Lynx.Term.true, Lynx.Term.false] at requires
+      simp [«first_failure:ensures/1», Elixir.Sipper.RegistrationPolicy.«failure/2», Lynx.Term.true, Lynx.Term.false]
+      rename_i n
+      by_cases h : 0 < n <;> simp [h]
+      """
+    )
+
+    law(provisional(status),
+      requires: is_integer(status) and status >= 100 and status < 200,
+      ensures: RegistrationPolicy.provisional?(status),
+      proof: ~LEAN"""
+      cases status <;> simp [«provisional:requires/1», Erlang.erlang.«is_integer/1», Lynx.Term.true, Lynx.Term.false, Lynx.Except.andAlso] at requires
+      simp [«provisional:ensures/1», Elixir.Sipper.RegistrationPolicy.«provisional?/1», Lynx.Term.true, Lynx.Term.false]
+      split at requires <;> simp_all
+      """
+    )
+
     law(valid_expiry(seconds),
       requires: is_integer(seconds),
       ensures:

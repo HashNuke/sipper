@@ -148,7 +148,8 @@ defmodule Sipper do
   def refresh(ua, binding), do: Account.refresh(ua, binding)
 
   @doc "Monitors the exact account process."
-  @spec monitor(ua() | Call.t() | Probe.t()) :: reference() | nil
+  @spec monitor(ua() | Call.t() | Probe.t() | Binding.t()) :: reference() | nil
+  def monitor(%Binding{account: pid}), do: Process.monitor(pid)
   def monitor(%Call{account: pid}), do: Process.monitor(pid)
   def monitor(ua), do: Account.monitor(ua)
 

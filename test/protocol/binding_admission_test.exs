@@ -43,6 +43,99 @@ defmodule Sipper.Protocol.BindingAdmissionTest do
     end
   end
 
+  @tag :admission_review
+  test "a provisional response keeps the original transaction and binding key", ctx do
+    {:ok, b} = Sipper.register(ctx.ua)
+    assert_receive {:request, req}, 500
+    Peer.send_message(ctx.peer, Message.response(req, 100, "Trying"))
+    refute_receive {:sipper_registration, ^b, _}, 100
+    assert {:error, %Error{kind: :busy}} = Sipper.register(ctx.ua)
+
+    Peer.send_message(
+      ctx.peer,
+      Message.response(req, 200, "OK", [
+        {"Contact", Message.get(req, "Contact")},
+        {"Expires", "60"}
+      ])
+    )
+
+    assert_receive {:sipper_registration, ^b, {:registered, _}}, 500
+  end
+
+  @tag :admission_review
+  test "binding monitor follows the account", ctx do
+    {:ok, b} = Sipper.register(ctx.ua)
+    ref = Sipper.monitor(b)
+    ua = ctx.ua
+    GenServer.stop(ua)
+    assert_receive {:DOWN, ^ref, :process, ^ua, :normal}
+  end
+
+  for registrar <- [false, nil, "sip:127.1", "sip:invalid..test"] do
+    @tag admission_review: true, registrar: registrar
+    test "refuse configured registrar #{inspect(registrar)} even with pinned peer", ctx do
+      {:ok, ua} =
+        Sipper.start_link(
+          account: [
+            aor: "sip:600@127.0.0.1",
+            registrar: ctx.registrar,
+            next_hop: {ctx.peer.ip, ctx.peer.port}
+          ]
+        )
+
+      assert {:error, %Error{kind: :invalid_target, stage: :admit}} = Sipper.register(ua)
+      refute_receive {:request, _}, 50
+    end
+  end
+
+  for {transport, kind} <- [udp: :timer_f, tcp: :transport] do
+    @tag admission_review: true, transport: transport, kind: kind
+    test "initial #{transport} failure releases the key", ctx do
+      {:ok, listener} = :gen_tcp.listen(0, ip: ctx.peer.ip)
+      {:ok, port} = :inet.port(listener)
+      :gen_tcp.close(listener)
+      target = if ctx.transport == :udp, do: ctx.peer.port, else: port
+
+      {:ok, ua} =
+        Sipper.Account.start_link(
+          [
+            account: [
+              aor: "sip:600@127.0.0.1",
+              registrar: "sip:127.0.0.1:#{target}",
+              transport: ctx.transport,
+              t1: 10
+            ]
+          ],
+          fn _, _ -> {:error, :nodata} end
+        )
+
+      {:ok, b} = Sipper.register(ua)
+      assert_receive {:sipper_registration, ^b, event}, 2000
+      assert {:ended, {:failed, %Error{kind: kind}}} = event
+      assert kind == ctx.kind
+      assert {:error, %Error{kind: :stale_handle}} = Sipper.refresh(b)
+      assert {:ok, _} = Sipper.register(ua)
+    end
+  end
+
+  @tag :worker_status
+  test "worker status hides the command channel", ctx do
+    {:ok, b} = Sipper.register(ctx.ua)
+    assert_receive {:request, _}, 500
+    channel = :sys.get_state(b.flow).channel
+    refute inspect(:sys.get_status(b.flow), limit: :infinity) =~ inspect(channel)
+  end
+
+  @tag :worker_status
+  test "endpoint exit during submission retires the worker normally", ctx do
+    ep = :sys.get_state(ctx.ua).endpoint
+    :sys.suspend(ep)
+    {:ok, b} = Sipper.register(ctx.ua)
+    mon = Process.monitor(b.flow)
+    GenServer.stop(ep)
+    assert_receive {:DOWN, ^mon, :process, _, :normal}, 1000
+  end
+
   test "lookup loss is certain and correlated" do
     assert {:error, %Error{kind: :ua_down, correlation: ref}} =
              Sipper.register(:missing_binding_account)

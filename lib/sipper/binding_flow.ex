@@ -4,7 +4,7 @@ defmodule Sipper.BindingFlow do
 
   use GenServer
 
-  alias Sipper.{Binding, Endpoint, Error, Message}
+  alias Sipper.{Binding, Endpoint, Error, Message, RegistrationPolicy}
 
   @type flow :: %{
           id: pos_integer(),
@@ -62,6 +62,10 @@ defmodule Sipper.BindingFlow do
 
   @spec command(pid(), reference(), :refresh | :unregister | :retire) :: :ok
   def command(flow, channel, command), do: GenServer.cast(flow, {channel, command})
+
+  @impl true
+  @spec format_status(:normal | :terminate, [list() | t()]) :: [%{state: :redacted}]
+  def format_status(_reason, [_pdict, _state]), do: [%{state: :redacted}]
 
   @impl true
   @spec init(map()) :: {:ok, t(), {:continue, :start}}
@@ -238,6 +242,8 @@ defmodule Sipper.BindingFlow do
       {:error, _reason} ->
         {:error, Error.new(:transport, :register, summary: "REGISTER rejected"), state}
     end
+  catch
+    :exit, _ -> {:error, Error.new(:transport, :register), state}
   end
 
   @spec supported_headers(t(), boolean()) :: [{binary(), binary()}]
@@ -266,8 +272,28 @@ defmodule Sipper.BindingFlow do
 
   @spec handle_event(reference(), map(), term(), t()) :: t()
   defp handle_event(ref, pending, {:response, response}, state) do
+    if RegistrationPolicy.provisional?(response.status) do
+      state
+    else
+      final_response(drop_pending(state, ref), pending, response)
+    end
+  end
+
+  defp handle_event(ref, pending, {:timeout, _reason}, state) do
     flow = Enum.find(state.flows, &(&1.id == pending.flow_id))
-    state = drop_pending(state, ref)
+    mark_failed(drop_pending(state, ref), flow, Error.new(:timer_f, :register))
+  end
+
+  defp handle_event(ref, pending, {:transport_error, _reason}, state) do
+    flow = Enum.find(state.flows, &(&1.id == pending.flow_id))
+    mark_failed(drop_pending(state, ref), flow, Error.new(:transport, :register))
+  end
+
+  defp handle_event(ref, _pending, _other, state), do: drop_pending(state, ref)
+
+  @spec final_response(t(), map(), Message.t()) :: t()
+  defp final_response(state, pending, response) do
+    flow = Enum.find(state.flows, &(&1.id == pending.flow_id))
 
     cond do
       response.status in 200..299 ->
@@ -286,22 +312,6 @@ defmodule Sipper.BindingFlow do
         state
     end
   end
-
-  defp handle_event(ref, pending, {:timeout, _reason}, state) do
-    flow = Enum.find(state.flows, &(&1.id == pending.flow_id))
-    state = drop_pending(state, ref)
-    emit(state, {:refresh_failed, Error.new(:timer_f, :register), info(state, flow)})
-    state
-  end
-
-  defp handle_event(ref, pending, {:transport_error, _reason}, state) do
-    flow = Enum.find(state.flows, &(&1.id == pending.flow_id))
-    state = drop_pending(state, ref)
-    emit(state, {:refresh_failed, Error.new(:transport, :register), info(state, flow)})
-    state
-  end
-
-  defp handle_event(ref, _pending, _other, state), do: drop_pending(state, ref)
 
   @spec handle_success(t(), flow() | nil, Message.t(), map()) :: t()
   defp handle_success(state, nil, _response, _pending), do: state
@@ -379,8 +389,15 @@ defmodule Sipper.BindingFlow do
   defp mark_failed(state, flow, error) do
     flow = %{flow | state: :failed, failures: flow.failures + 1, generation: make_ref()}
     state = %{state | flows: replace_flow(state.flows, flow)}
-    emit(state, {:refresh_failed, error, info(state, flow)})
-    state
+
+    case RegistrationPolicy.failure(
+           state.generation > 0,
+           Enum.any?(state.flows, &(&1.state == :new))
+         ) do
+      :end -> emit(state, {:ended, {:failed, error}})
+      :wait -> state
+      :refresh_failed -> emit(state, {:refresh_failed, error, info(state, flow)})
+    end
   end
 
   @spec schedule_refresh(t(), flow(), pos_integer()) :: t()
