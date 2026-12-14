@@ -1214,16 +1214,16 @@ defmodule Sipper.CallFlow do
   def handle_info({:timer_final, ref, grant, received}, %{phase: :confirmed} = state)
       when grant != :invalid do
     case state.pending[ref] do
-      %{kind: :reinvite, refresh: token} when state.session.generation == token ->
-        if Sipper.SessionTimer.timely?(received, state.session.expires_at) do
+      # A crossing peer refresh supersedes the tick, but a re-INVITE
+      # already on the wire still owes its answer and ACK.
+      %{kind: :reinvite, refresh: _} ->
+        if is_nil(state.session) or
+             Sipper.SessionTimer.timely?(received, state.session.expires_at) do
           next = put_in(state.pending[ref][:accepted_refresh], true)
           {:noreply, install_session(next, grant, received)}
         else
           {:noreply, refresh_failed(drop_pending(state, ref))}
         end
-
-      %{kind: :reinvite, refresh: _} ->
-        {:noreply, state}
 
       %{kind: :reinvite} ->
         {:noreply, install_session(state, grant, received)}
@@ -4208,7 +4208,7 @@ defmodule Sipper.CallFlow do
          {:invite_ack, response, {:ok, dialog}},
          _
        ) do
-    if pending.stage == :preview or OfferAnswer.description(response) != nil do
+    if OfferAnswer.description(response) != nil do
       acknowledged_change(state, ref, pending, response, dialog)
     else
       state

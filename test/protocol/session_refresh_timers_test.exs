@@ -1064,7 +1064,7 @@ defmodule Sipper.Protocol.SessionRefreshTimersTest do
     assert {%{method: "UPDATE"}, _} = packet(ctx)
   end
 
-  for reason <- [:unavailable, 405, 501, :rejected, :missing, :retry] do
+  for reason <- [:unavailable, 405, 501, :rejected, :missing, :retry, :crossed, :preview_missing] do
     @tag fallback: reason
     test "automatic re-INVITE uses only the approved pair for #{reason}", ctx do
       body = {"application/sdp;profile=opaque", <<0, 255, 1, 13, 10>>}
@@ -1109,6 +1109,30 @@ defmodule Sipper.Protocol.SessionRefreshTimersTest do
           req
         end
 
+      if ctx.fallback == :crossed do
+        wire(
+          ctx,
+          src,
+          incoming(ctx, inv, src, 1, [
+            {"Supported", "timer"},
+            {"Session-Expires", "180;refresher=uac"}
+          ])
+        )
+
+        assert {%{status: 200}, _} = packet(ctx)
+        assert_receive {:sipper_call, ^call, {:session, :remote, 180, _}}, 500
+      end
+
+      if ctx.fallback == :preview_missing do
+        wire(
+          ctx,
+          src,
+          Message.response(req, 183, "Progress") |> Message.set_body("preview", "application/sdp")
+        )
+
+        assert_receive {:sipper_call, ^call, {:answer, "a", _, :preview, _}}, 500
+      end
+
       interval = if ctx.fallback == :retry, do: 150, else: 120
 
       final =
@@ -1119,14 +1143,15 @@ defmodule Sipper.Protocol.SessionRefreshTimersTest do
 
       case ctx.fallback do
         :rejected -> wire(ctx, src, Message.response(req, 405, "Unavailable"))
-        :missing -> wire(ctx, src, final)
+        kind when kind in [:missing, :preview_missing] -> wire(ctx, src, final)
         _ -> wire(ctx, src, Message.set_body(final, "new", "application/sdp"))
       end
 
       assert {%{method: "ACK"}, _} = packet(ctx)
 
-      if ctx.fallback in [:missing, :rejected] do
+      if ctx.fallback in [:missing, :rejected, :preview_missing] do
         assert {%{method: "BYE"} = bye, _} = packet(ctx)
+        refute_receive {:sipper_call, ^call, {:ended, _, _}}, 60
         wire(ctx, src, Message.response(bye, 200, "OK"))
 
         assert_receive {:sipper_call, ^call,
@@ -1231,6 +1256,28 @@ defmodule Sipper.Protocol.SessionRefreshTimersTest do
       refute_receive {:sipper_call, ^call, {:session, :remote, _, _}}, 100
       assert {%{method: "BYE"}, _} = packet(ctx)
     end
+  end
+
+  @tag :cross_auto
+  test "an automatic UPDATE retains its grant through a rejected crossed UPDATE", ctx do
+    {call, inv, src} = established(ctx, [{"Session-Expires", "120;refresher=uac"}])
+    assert_receive {:sipper_call, ^call, {:session, :local, 120, _}}, 500
+    Sipper.TestSessionClock.advance(call, 60_000)
+    assert {%{method: "UPDATE"} = req, _} = packet(ctx)
+
+    wire(
+      ctx,
+      src,
+      incoming(ctx, inv, src, 1, [
+        {"Supported", "timer"},
+        {"Session-Expires", "180;refresher=uac"}
+      ])
+    )
+
+    assert {%{status: 491}, _} = packet(ctx)
+    refute_received {:sipper_call, ^call, {:session, :remote, 180, _}}
+    wire(ctx, src, Message.response(req, 200, "OK", [{"Session-Expires", "120;refresher=uac"}]))
+    assert_receive {:sipper_call, ^call, {:session, :local, 120, _}}, 500
   end
 
   @spec established(map(), [{binary(), binary()}]) ::
