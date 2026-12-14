@@ -2108,23 +2108,37 @@ defmodule Sipper.Endpoint do
   defp claim_registration(nil), do: true
   defp claim_registration(gate), do: :atomics.compare_exchange(gate, 1, 0, 1) == :ok
 
-  @spec registration_open?(map()) :: boolean()
-  defp registration_open?(%{registration_guard: guard} = record) when is_reference(guard) do
+  @spec registration_open?(map(), :new | :retransmit) :: boolean()
+  defp registration_open?(record, kind \\ :new)
+
+  defp registration_open?(%{registration_guard: guard} = record, kind) when is_reference(guard) do
     stopped = :atomics.get(guard, 1) == 1
 
     live =
       Sipper.RegistrationPolicy.live?(System.monotonic_time(:millisecond), :atomics.get(guard, 2))
 
-    Process.alive?(record.pid) and
-      Sipper.RegistrationPolicy.write?(stopped, is_nil(record.stop_ref), live)
+    action =
+      cond do
+        kind == :retransmit -> :retransmit
+        is_nil(record.stop_ref) -> :remove
+        true -> :positive
+      end
+
+    Process.alive?(record.pid) and Sipper.RegistrationPolicy.transmit?(stopped, action, live)
   end
 
-  defp registration_open?(_), do: true
+  defp registration_open?(_, _), do: true
 
-  @spec write_request(t(), map(), Message.t(), port() | nil) :: :ok | {:error, term()}
-  defp write_request(state, record, message, socket) do
+  @spec write_request(
+          t(),
+          map(),
+          Message.t(),
+          port() | :ssl.sslsocket() | nil,
+          :new | :retransmit
+        ) :: :ok | {:error, term()}
+  defp write_request(state, record, message, socket, kind \\ :new) do
     with :ok <- check_write(record.options_deadline),
-         true <- registration_open?(record),
+         true <- registration_open?(record, kind),
          true <- probe_active?(record[:probe_ref]),
          true <- is_nil(record[:options_owner]) or Process.alive?(record.options_owner) do
       if socket,
@@ -3122,7 +3136,7 @@ defmodule Sipper.Endpoint do
   @spec run_client_effect(t(), map(), Sipper.Transaction.effect()) ::
           :ok | {:error, term()} | {:sipper, reference(), term()}
   defp run_client_effect(state, record, {:send_request, request}) do
-    write_request(state, record, request, nil)
+    write_request(state, record, request, nil, :retransmit)
   end
 
   defp run_client_effect(state, record, {:send_ack, ack}) do

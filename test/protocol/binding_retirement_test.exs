@@ -204,6 +204,67 @@ defmodule Sipper.Protocol.BindingRetirementTest do
     refute_receive {:request, _}, 150
   end
 
+  for result <- [:timeout, :reject] do
+    @tag result: result
+    test "close before queued initial #{result} preserves the actual grant uncertainty", ctx do
+      {:ok, b} = Sipper.register(ctx.ua)
+      assert_receive {:request, req}, 500
+      ep = :sys.get_state(ctx.ua).endpoint
+      ref = make_ref()
+      :sys.suspend(ctx.ua)
+
+      try do
+        send(
+          ctx.ua,
+          {:"$gen_call", {self(), ref}, {:close, System.monotonic_time(:millisecond) + 1600}}
+        )
+
+        if ctx.result == :timeout do
+          send(ep, {:timer, {Message.top_via_branch(req), "REGISTER"}, :f})
+          :sys.get_state(ep)
+        else
+          reply(ctx, req, 403)
+        end
+
+        Process.sleep(75)
+        assert :sys.get_state(b.flow).pending == %{}
+      after
+        :sys.resume(ctx.ua)
+      end
+
+      if ctx.result == :timeout do
+        assert_receive {:request, zero}, 500
+        assert Message.get(zero, "Expires") == "0"
+        assert Message.cseq(zero) == {2, "REGISTER"}
+        reply(ctx, zero, 200)
+        assert_receive {:sipper_registration, ^b, {:ended, :removed}}, 500
+      else
+        assert_receive {:sipper_registration, ^b, {:ended, :cancelled}}, 500
+        refute_received {:request, _}
+      end
+
+      assert_receive {^ref, :ok}, 500
+    end
+  end
+
+  test "retirement allows Timer E to repeat an outstanding positive REGISTER", ctx do
+    {:ok, b} = Sipper.register(ctx.ua)
+    assert_receive {:request, req}, 500
+    reply(ctx, req, 100)
+    :ok = Sipper.unregister(b)
+    ep = :sys.get_state(ctx.ua).endpoint
+    key = {Message.top_via_branch(req), "REGISTER"}
+    Process.sleep(75)
+    assert :sys.get_state(ep).transactions[key].tx.state == :proceeding
+    send(ep, {:timer, key, :e})
+    assert_receive {:request, ^req}, 300
+    reply(ctx, req, 200)
+    assert_receive {:request, zero}, 500
+    assert Message.get(zero, "Expires") == "0"
+    reply(ctx, zero, 200)
+    assert_receive {:sipper_registration, ^b, {:ended, :removed}}, 500
+  end
+
   @spec read_request(:gen_tcp.socket(), binary()) :: Message.t()
   defp read_request(socket, buffer) do
     {:ok, bytes} = :gen_tcp.recv(socket, 0, 1000)

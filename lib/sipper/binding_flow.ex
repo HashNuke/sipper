@@ -405,8 +405,15 @@ defmodule Sipper.BindingFlow do
     do: finish_removal(state, Error.new(kind, :remove))
 
   defp failed_request(state, pending, kind) do
+    # The account can already have close queued ahead of the failure.
+    # Retain send evidence until the account decides which intent won.
+    state =
+      if pending.sent_at,
+        do: %{state | possible: MapSet.put(state.possible, pending.flow_id)},
+        else: state
+
     if stopped?(state) do
-      consume_pending(state, pending, pending.sent_at != nil)
+      consume_pending(state, pending, false)
     else
       flow = Enum.find(state.flows, &(&1.id == pending.flow_id))
       mark_failed(state, flow, Error.new(kind, :register))

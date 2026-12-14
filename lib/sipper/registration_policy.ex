@@ -12,6 +12,12 @@ defmodule Sipper.RegistrationPolicy do
   def activation(_, true), do: :activate
 
   @doc false
+  # RFC 3261 §17.1.2.2. Timer E repeats the existing transaction.
+  @spec transmit?(boolean(), :retransmit | :positive | :remove, boolean()) :: boolean()
+  def transmit?(_, :retransmit, live), do: live
+  def transmit?(stopped, action, live), do: write?(stopped, action == :remove, live)
+
+  @doc false
   @spec write?(boolean(), boolean(), boolean()) :: boolean()
   def write?(_, _, false), do: false
   def write?(true, false, _), do: false

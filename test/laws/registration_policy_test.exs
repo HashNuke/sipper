@@ -13,6 +13,14 @@ defmodule Sipper.Laws.RegistrationPolicyTest do
       """
     )
 
+    law(proceeding_retransmit(live),
+      requires: is_boolean(live),
+      ensures: RegistrationPolicy.transmit?(true, :retransmit, live) == live,
+      proof: ~LEAN"""
+      simp [«proceeding_retransmit:ensures/1», Elixir.Sipper.RegistrationPolicy.«transmit?/3»]
+      """
+    )
+
     law(expired_generation(replacement_live),
       requires: is_boolean(replacement_live),
       ensures: RegistrationPolicy.activation(:expired, replacement_live) == :cleanup,
