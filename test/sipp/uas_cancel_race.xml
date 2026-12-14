@@ -37,8 +37,15 @@ SIP/2.0 200 OK
 [last_Call-ID:]
 CSeq: [cseq] INVITE
 Contact: <sip:sipp@[local_ip]:[relay]>
-Content-Length: 0
+Content-Type: application/sdp
+Content-Length: [len]
 
+v=0
+o=peer 1 1 IN IP4 127.0.0.1
+s=-
+c=IN IP4 127.0.0.1
+t=0 0
+m=audio 40002 RTP/AVP 0
 ]]>
   </send>
   <recv request="ACK"/>

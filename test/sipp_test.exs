@@ -8,6 +8,7 @@ defmodule Sipper.SIPp.RaceTest do
   alias Sipper.{Client, Message}
 
   @moduletag :sipp
+  @cancel_offer "v=0\r\no=ua 1 1 IN IP4 127.0.0.1\r\ns=-\r\nc=IN IP4 127.0.0.1\r\nt=0 0\r\nm=audio 40000 RTP/AVP 0\r\n"
 
   test "managed cancellation waits for 1xx and distinguishes CANCEL 200 from INVITE 487" do
     {socket, port, client, peer, ua, call, invite} = cancel_before_progress("uas_cancel_487.xml")
@@ -15,10 +16,14 @@ defmodule Sipper.SIPp.RaceTest do
     assert "SIP/2.0 487 " <> _ = final = forward_packet(socket, port, client)
     assert "ACK " <> _ = ack = forward_packet(socket, client, port)
     assert raw_via(ack) == raw_via(invite)
+    assert target(ack) == target(invite)
     assert_receive {:sipper_call, ^call, {:ended, :local, :cancelled}}, 500
+    assert {:error, :timeout} = :gen_udp.recv(socket, 0, 100)
     :ok = :gen_udp.send(socket, ip, client, final)
     assert ^ack = forward_packet(socket, client, port)
+    assert {:error, :timeout} = :gen_udp.recv(socket, 0, 100)
     assert {0, _} = wait_sipp(peer, 2000)
+    refute_received {:sipper_call, ^call, {:ending, _}}
     refute_received {:sipper_call, ^call, {:ended, _, _}}
     refute_received {:sipper_call, ^call, {:connected, _}}
     assert :ok = Sipper.close(ua)
@@ -30,19 +35,26 @@ defmodule Sipper.SIPp.RaceTest do
     assert "SIP/2.0 200 " <> _ = final = forward_packet(socket, port, client)
     assert final =~ "CSeq: 1 INVITE\r\n"
     assert "ACK " <> _ = ack = forward_packet(socket, client, port)
+    response = Message.parse!(final, framing: :datagram)
+    assert Message.get(response, "Content-Type") == "application/sdp"
+    assert response.body =~ "m=audio 40002 RTP/AVP 0"
+    assert Message.get(response, "Contact") == "<#{target(ack)}>"
     refute raw_via(ack) == raw_via(invite)
     invite_branch = Message.top_via_branch(Message.parse!(invite, framing: :datagram))
     ack_branch = Message.top_via_branch(Message.parse!(ack, framing: :datagram))
     assert "z9hG4bK" <> _ = ack_branch
     refute ack_branch == invite_branch
-    assert "BYE " <> _ = forward_packet(socket, client, port)
+    assert "BYE " <> _ = bye = forward_packet(socket, client, port)
+    assert target(bye) == target(ack)
     assert "SIP/2.0 200 " <> _ = forward_packet(socket, port, client)
     assert_receive {:sipper_call, ^call, {:ended, :local, {:bye, :confirmed, _}}}, 500
     assert {0, _} = wait_sipp(peer, 2000)
+    assert {:error, :timeout} = :gen_udp.recv(socket, 0, 100)
     :ok = :gen_udp.send(socket, ip, client, final)
     assert {:ok, {^ip, ^client, ^ack}} = :gen_udp.recv(socket, 0, 1000)
     assert {:error, :timeout} = :gen_udp.recv(socket, 0, 100)
     refute_received {:sipper_call, ^call, {:connected, _}}
+    refute_received {:sipper_call, ^call, {:ending, _}}
     refute_received {:sipper_call, ^call, {:ended, _, _}}
     :ok = Sipper.TestInviteTimers.expire_accepted(ua)
     assert :ok = Sipper.close(ua)
@@ -58,7 +70,7 @@ defmodule Sipper.SIPp.RaceTest do
     port = free_port()
     peer = start_sipp(scenario, port, ["-nr", "-key", "relay", Integer.to_string(proxy)])
     {:ok, ua} = Sipper.start_link(account: [aor: "sip:600@127.0.0.1", next_hop: {ip, proxy}])
-    {:ok, call} = Sipper.call(ua, "sip:600@127.0.0.1", offer: "local")
+    {:ok, call} = Sipper.call(ua, "sip:600@127.0.0.1", offer: @cancel_offer)
     assert {:ok, {^ip, client, "INVITE " <> _ = invite}} = :gen_udp.recv(socket, 0, 1000)
     assert :ok = Sipper.hangup(call)
     assert_receive {:sipper_call, ^call, {:ending, :local}}
@@ -67,11 +79,15 @@ defmodule Sipper.SIPp.RaceTest do
     assert "SIP/2.0 180 " <> _ = forward_packet(socket, port, client)
     assert "CANCEL " <> _ = cancel = forward_packet(socket, client, port)
     assert raw_via(cancel) == raw_via(invite)
+    assert target(cancel) == target(invite)
     assert "SIP/2.0 200 " <> _ = accepted = forward_packet(socket, port, client)
     assert accepted =~ "CSeq: 1 CANCEL\r\n"
     refute_receive {:sipper_call, ^call, {:ended, _, _}}, 80
     {socket, port, client, peer, ua, call, invite}
   end
+
+  @spec target(binary()) :: binary()
+  defp target(bytes), do: Message.parse!(bytes, framing: :datagram).request_uri
 
   @spec raw_via(binary()) :: binary()
   defp raw_via(bytes) do
@@ -210,7 +226,11 @@ defmodule Sipper.SIPp.RaceTest do
     {:ok, client} = Client.start_link(ip: {127, 0, 0, 1})
 
     {:ok, ref} =
-      Client.invite(client, "sip:600@127.0.0.1:#{port}", from_uri: "sip:sipper@127.0.0.1")
+      Client.invite(client, "sip:600@127.0.0.1:#{port}",
+        from_uri: "sip:sipper@127.0.0.1",
+        body: @cancel_offer,
+        content_type: "application/sdp"
+      )
 
     assert {:ok, %{status: 180}} = await_response(ref, 180, 5_000)
 
