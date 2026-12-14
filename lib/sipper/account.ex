@@ -778,6 +778,9 @@ defmodule Sipper.Account do
         drop_pending(acc, key)
       end)
 
+    state =
+      Enum.reduce(state.bindings, state, fn {_, record}, acc -> begin_removal(acc, record) end)
+
     send(self(), :check_drain)
     {:noreply, state}
   end
@@ -1100,11 +1103,21 @@ defmodule Sipper.Account do
 
   @impl true
   @spec handle_info(term(), t()) :: {:noreply, t()} | {:stop, :normal, t()}
+  def handle_info({:timeout, timer, {:binding_cutoff, ref}}, state) do
+    case state.bindings[ref] do
+      %{timer: ^timer} = record ->
+        force_binding(record)
+        {:noreply, release_binding(state, record, true)}
+
+      _ ->
+        {:noreply, state}
+    end
+  end
+
   def handle_info({:binding_event, channel, %Binding{} = binding, event}, state) do
     case state.bindings[binding.ref] do
       %{binding: ^binding, channel: ^channel} = record ->
-        send(record.owner, {:sipper_registration, binding, event})
-        {:noreply, binding_event(state, record, event)}
+        {:noreply, relay_binding(state, record, event)}
 
       _ ->
         {:noreply, state}
@@ -1282,7 +1295,7 @@ defmodule Sipper.Account do
   def handle_info(:check_drain, %{closing: %{deadline: deadline}} = state) do
     remaining = deadline - System.monotonic_time(:millisecond)
 
-    case drain_action(Map.keys(state.calls), remaining) do
+    case drain_action(Map.keys(state.calls) ++ Map.keys(state.bindings), remaining) do
       :wait -> {:noreply, state}
       :done -> finish_drain(state, [])
       {:expired, refs} -> finish_drain(state, refs)
@@ -1309,6 +1322,7 @@ defmodule Sipper.Account do
       do: Enum.each(Map.values(state.bind.stream_tables), &Endpoint.close_transports/1)
 
     Enum.each(state.calls, fn {_, record} -> Process.exit(record.flow, :kill) end)
+    Enum.each(state.bindings, fn {_, record} -> force_binding(record) end)
 
     shutdown =
       Enum.map(state.endpoints, fn {_, endpoint} ->
@@ -1475,14 +1489,14 @@ defmodule Sipper.Account do
       nil ->
         state
 
-      {ref, record} ->
+      {_ref, record} ->
         cause =
           if record.phase == :removing,
             do: {:removal_unconfirmed, Error.new(:ua_down, :remove)},
             else: {:failed, Error.new(:ua_down, :register)}
 
         send(record.owner, {:sipper_registration, record.binding, {:ended, cause}})
-        %{state | bindings: Map.delete(state.bindings, ref)}
+        release_binding(state, record, true)
     end
   end
 
@@ -1491,6 +1505,11 @@ defmodule Sipper.Account do
     case Map.pop(state.monitors, monitor) do
       {nil, _monitors} ->
         {:noreply, retire_monitored_call(state, monitor, flow, reason)}
+
+      {{:binding_owner, ref}, monitors} ->
+        state = %{state | monitors: monitors}
+
+        {:noreply, begin_removal(state, state.bindings[ref])}
 
       {{:call_owner, ref}, monitors} ->
         case Map.fetch(state.calls, ref) do
@@ -2722,29 +2741,74 @@ defmodule Sipper.Account do
 
   @spec format_ip(:inet.ip_address()) :: binary()
   defp format_ip(ip), do: ip |> :inet.ntoa() |> to_string()
-  @spec binding_event(t(), map(), term()) :: t()
-  defp binding_event(state, record, {:ended, _}) do
-    Process.demonitor(record.monitor, [:flush])
-    BindingFlow.command(record.flow, record.channel, :retire)
-    %{state | bindings: Map.delete(state.bindings, record.binding.ref)}
+
+  @spec force_binding(map()) :: :ok
+  defp force_binding(record) do
+    Process.exit(record.flow, :kill)
+    error = Error.new(:timer_f, :remove)
+
+    send(
+      record.owner,
+      {:sipper_registration, record.binding, {:ended, {:removal_unconfirmed, error}}}
+    )
+
+    :ok
   end
 
-  defp binding_event(state, %{phase: :removing}, _), do: state
+  @spec release_binding(t(), map(), boolean()) :: t()
+  defp release_binding(state, record, failed) do
+    if record.timer, do: Process.cancel_timer(record.timer)
+    Process.demonitor(record.monitor, [:flush])
+    Process.demonitor(record.owner_monitor, [:flush])
+    ref = record.binding.ref
 
-  defp binding_event(state, record, event)
-       when elem(event, 0) in [:registered, :refreshed, :refresh_failed],
-       do: put_in(state.bindings[record.binding.ref].phase, :active)
+    state = %{
+      state
+      | bindings: Map.delete(state.bindings, ref),
+        monitors: Map.delete(state.monitors, record.owner_monitor)
+    }
 
-  defp binding_event(state, _, _), do: state
+    if state.closing do
+      send(self(), :check_drain)
+      update_in(state.closing.failed, &retain_failure(not failed, ref, &1))
+    else
+      update_in(state.bind.retired_failures, &Enum.take(retain_failure(not failed, ref, &1), 128))
+    end
+  end
+
+  @spec relay_binding(t(), map(), term()) :: t()
+  defp relay_binding(state, record, {:ended, cause} = event) do
+    send(record.owner, {:sipper_registration, record.binding, event})
+    BindingFlow.command(record.flow, record.channel, :retire)
+    release_binding(state, record, match?({:removal_unconfirmed, _}, cause))
+  end
+
+  defp relay_binding(state, %{phase: :removing}, _), do: state
+
+  defp relay_binding(state, record, event) do
+    send(record.owner, {:sipper_registration, record.binding, event})
+
+    if elem(event, 0) in [:registered, :refreshed, :refresh_failed],
+      do: put_in(state.bindings[record.binding.ref].phase, :active),
+      else: state
+  end
+
+  @spec begin_removal(t(), map() | nil) :: t()
+  defp begin_removal(state, nil), do: state
+  defp begin_removal(state, %{phase: :removing}), do: state
+
+  defp begin_removal(state, record) do
+    :atomics.put(record.stop_ref, 1, 1)
+    ref = record.binding.ref
+    timer = :erlang.start_timer(65_000, self(), {:binding_cutoff, ref})
+    send(record.owner, {:sipper_registration, record.binding, {:ending, :remove}})
+    BindingFlow.command(record.flow, record.channel, :unregister)
+    put_in(state.bindings[ref], %{record | phase: :removing, timer: timer})
+  end
 
   @spec binding_intent(t(), map(), :remove | :register) ::
           {:reply, :ok | {:error, Error.t()}, t()}
-  defp binding_intent(state, %{phase: :removing}, :remove), do: {:reply, :ok, state}
-
-  defp binding_intent(state, record, :remove) do
-    BindingFlow.command(record.flow, record.channel, :unregister)
-    {:reply, :ok, put_in(state.bindings[record.binding.ref].phase, :removing)}
-  end
+  defp binding_intent(state, record, :remove), do: {:reply, :ok, begin_removal(state, record)}
 
   defp binding_intent(
          %{closing: false} = state,
@@ -2816,6 +2880,7 @@ defmodule Sipper.Account do
       endpoint: state.endpoint,
       binding: binding,
       channel: make_ref(),
+      stop_ref: :atomics.new(1, []),
       aor: state.aor,
       registrar: registrar,
       destinations: destinations,
@@ -2839,11 +2904,17 @@ defmodule Sipper.Account do
           binding: binding,
           monitor: monitor,
           channel: config.channel,
+          owner_monitor: Process.monitor(owner),
+          stop_ref: config.stop_ref,
+          timer: nil,
           phase: :registering,
           refresh: config.refresh
         }
 
-        {:ok, binding, %{state | bindings: Map.put(state.bindings, binding.ref, record)}}
+        monitors = Map.put(state.monitors, record.owner_monitor, {:binding_owner, binding.ref})
+
+        {:ok, binding,
+         %{state | monitors: monitors, bindings: Map.put(state.bindings, binding.ref, record)}}
 
       {:error, _reason} ->
         {:error, Error.new(:protocol, :admit, summary: "binding admission failed")}

@@ -543,6 +543,15 @@ defmodule Sipper.Integration.AsteriskManagedTest do
     assert removal == :removed
   end
 
+  test "account close consumes authenticated removal before releasing the binding" do
+    env = env()
+    {:ok, ua} = Sipper.start_link(account: account(env))
+    {:ok, b} = Sipper.register(ua)
+    assert_receive {:sipper_registration, ^b, {:registered, _}}, 5000
+    assert :ok = Sipper.close(ua, 3000)
+    assert_received {:sipper_registration, ^b, {:ended, :removed}}
+  end
+
   test "managed registration grants and removes a contact" do
     env = env()
     {:ok, ua} = Sipper.start_link(account: account(env))

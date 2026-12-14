@@ -42,6 +42,13 @@ defmodule Sipper.Laws.RegistrationPolicyTest do
   # Input domain: any non-negative Min-Expires value. Expected result: a
   # removal request (expiry 0) is never retried as a positive registration.
   laws "registration retry policy" do
+    law(wait_before_removal(possible),
+      ensures: RegistrationPolicy.retirement(true, possible) == :wait,
+      proof: ~LEAN"""
+      simp [«wait_before_removal:ensures/1», Elixir.Sipper.RegistrationPolicy.«retirement/2»]
+      """
+    )
+
     law(retry_cap(current, minimum),
       ensures: RegistrationPolicy.retry(current, minimum, 2) == :error,
       proof: ~LEAN"""

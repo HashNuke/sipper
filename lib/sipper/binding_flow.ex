@@ -23,6 +23,10 @@ defmodule Sipper.BindingFlow do
           endpoint: pid(),
           binding: Binding.t(),
           channel: reference(),
+          stop_ref: reference(),
+          retiring: boolean(),
+          possible: MapSet.t(pos_integer()),
+          removal_error: Error.t() | nil,
           account_monitor: reference(),
           endpoint_monitor: reference(),
           aor: binary(),
@@ -43,6 +47,10 @@ defmodule Sipper.BindingFlow do
   defstruct endpoint: nil,
             binding: nil,
             channel: nil,
+            stop_ref: nil,
+            retiring: false,
+            possible: MapSet.new(),
+            removal_error: nil,
             account_monitor: nil,
             endpoint_monitor: nil,
             aor: nil,
@@ -94,22 +102,8 @@ defmodule Sipper.BindingFlow do
   @spec handle_cast(term(), t()) :: {:noreply, t()} | {:stop, :normal, t()}
   def handle_cast({channel, :retire}, %{channel: channel} = state), do: {:stop, :normal, state}
 
-  def handle_cast({channel, :unregister}, %{channel: channel} = state) do
-    {state, refs} =
-      Enum.reduce(state.flows, {state, []}, fn flow, {state, refs} ->
-        case send_register(state, flow, 0) do
-          {:ok, state, ref} -> {state, [ref | refs]}
-          {:error, _error, state} -> {state, refs}
-        end
-      end)
-
-    if refs == [] do
-      emit(state, {:ended, {:removal_unconfirmed, Error.new(:transport, :remove)}})
-    else
-      emit(state, {:ending, :remove})
-    end
-
-    {:noreply, state}
+  def handle_cast({channel, :unregister}, %{channel: channel, retiring: false} = state) do
+    {:noreply, maybe_remove(%{state | retiring: true})}
   end
 
   def handle_cast({channel, :refresh}, %{channel: channel} = state) do
@@ -130,7 +124,10 @@ defmodule Sipper.BindingFlow do
     do: {:stop, :normal, state}
 
   def handle_info({:DOWN, ref, :process, _, _}, %{endpoint_monitor: ref} = state) do
-    emit(state, {:ended, {:failed, Error.new(:transport, :register)}})
+    if stopped?(state),
+      do: emit(state, {:ended, {:removal_unconfirmed, Error.new(:transport, :remove)}}),
+      else: emit(state, {:ended, {:failed, Error.new(:transport, :register)}})
+
     {:stop, :normal, state}
   end
 
@@ -149,6 +146,60 @@ defmodule Sipper.BindingFlow do
   end
 
   def handle_info(_message, state), do: {:noreply, state}
+
+  @spec stopped?(t()) :: boolean()
+  defp stopped?(state), do: :atomics.get(state.stop_ref, 1) == 1
+
+  @spec maybe_remove(t()) :: t()
+  defp maybe_remove(state) do
+    targets =
+      Enum.filter(state.flows, &(&1.grant != nil or MapSet.member?(state.possible, &1.id)))
+
+    case RegistrationPolicy.retirement(map_size(state.pending) > 0, targets != []) do
+      :wait ->
+        state
+
+      :cancel ->
+        emit(state, {:ended, :cancelled})
+
+      :remove ->
+        targets |> Enum.reduce(state, &remove_flow/2) |> finish_removal(nil)
+    end
+  end
+
+  @spec remove_flow(flow(), t()) :: t()
+  defp remove_flow(flow, state) do
+    case send_register(state, flow, 0) do
+      {:ok, next, _} -> next
+      {:error, _, next} -> %{next | removal_error: Error.new(:transport, :remove)}
+    end
+  end
+
+  @spec finish_removal(t(), Error.t() | nil) :: t()
+  defp finish_removal(state, error) do
+    state = %{state | removal_error: state.removal_error || error}
+
+    cond do
+      map_size(state.pending) > 0 ->
+        state
+
+      state.removal_error != nil ->
+        emit(state, {:ended, {:removal_unconfirmed, state.removal_error}})
+
+      true ->
+        emit(state, {:ended, :removed})
+    end
+  end
+
+  @spec consume_pending(t(), map(), boolean()) :: t()
+  defp consume_pending(state, pending, possible) do
+    state =
+      if possible,
+        do: %{state | possible: MapSet.put(state.possible, pending.flow_id)},
+        else: state
+
+    if state.retiring, do: maybe_remove(state), else: state
+  end
 
   @spec build_flows(t()) :: [flow()]
   defp build_flows(state) do
@@ -219,6 +270,7 @@ defmodule Sipper.BindingFlow do
   defp send_register(state, flow, expires, retries \\ 0) do
     aor = BindingGrant.address(state.aor)
     contact = contact(state)
+    stop = if expires > 0, do: state.stop_ref
     identity = if state.outbound, do: {state.outbound[:instance], flow.id}
     headers = supported_headers(state) ++ [{"Expires", Integer.to_string(expires)}]
 
@@ -230,6 +282,8 @@ defmodule Sipper.BindingFlow do
         call_id: flow.call_id,
         cseq: flow.cseq + 1,
         notify_request: true,
+        stop_ref: stop,
+        accept_ref: stop,
         user: state.user,
         credentials: state.credentials,
         auth_profile: state.auth_profile,
@@ -283,20 +337,39 @@ defmodule Sipper.BindingFlow do
     end
   end
 
-  defp handle_event(ref, pending, {:timeout, _reason}, state) do
-    flow = Enum.find(state.flows, &(&1.id == pending.flow_id))
-    mark_failed(drop_pending(state, ref), flow, Error.new(:timer_f, :register))
-  end
+  defp handle_event(ref, pending, {:timeout, _}, state),
+    do: failed_request(drop_pending(state, ref), pending, :timer_f)
 
-  defp handle_event(ref, pending, {:transport_error, _reason}, state) do
-    flow = Enum.find(state.flows, &(&1.id == pending.flow_id))
-    mark_failed(drop_pending(state, ref), flow, Error.new(:transport, :register))
-  end
+  defp handle_event(ref, pending, {:transport_error, _}, state),
+    do: failed_request(drop_pending(state, ref), pending, :transport)
 
-  defp handle_event(ref, _pending, _other, state), do: drop_pending(state, ref)
+  defp handle_event(ref, pending, _, state),
+    do: failed_request(drop_pending(state, ref), pending, :protocol)
+
+  @spec failed_request(t(), map(), Error.kind()) :: t()
+  defp failed_request(state, %{expires: 0}, kind),
+    do: finish_removal(state, Error.new(kind, :remove))
+
+  defp failed_request(state, pending, kind) do
+    if stopped?(state) do
+      consume_pending(state, pending, pending.sent_at != nil)
+    else
+      flow = Enum.find(state.flows, &(&1.id == pending.flow_id))
+      mark_failed(state, flow, Error.new(kind, :register))
+    end
+  end
 
   @spec final_response(t(), map(), Message.t()) :: t()
   defp final_response(state, pending, response) do
+    if pending.expires > 0 and stopped?(state) do
+      consume_pending(state, pending, response.status in 200..299)
+    else
+      apply_final(state, pending, response)
+    end
+  end
+
+  @spec apply_final(t(), map(), Message.t()) :: t()
+  defp apply_final(state, pending, response) do
     flow = Enum.find(state.flows, &(&1.id == pending.flow_id))
 
     cond do
@@ -304,11 +377,7 @@ defmodule Sipper.BindingFlow do
         handle_success(state, flow, response, pending)
 
       pending.expires == 0 ->
-        emit(
-          state,
-          {:ended,
-           {:removal_unconfirmed, Error.new(:sip_final, :remove, status: response.status)}}
-        )
+        finish_removal(state, Error.new(:sip_final, :remove, status: response.status))
 
       response.status == 423 ->
         retry_min_expires(state, flow, response, pending)
@@ -336,10 +405,10 @@ defmodule Sipper.BindingFlow do
            pending.identity
          ) do
       :removed ->
-        emit(state, {:ended, :removed})
+        finish_removal(state, nil)
 
       :unconfirmed ->
-        emit(state, {:ended, {:removal_unconfirmed, Error.new(:protocol, :remove)}})
+        finish_removal(state, Error.new(:protocol, :remove))
 
       error when is_atom(error) ->
         emit(state, {:ended, {:failed, Error.new(error, :register)}})

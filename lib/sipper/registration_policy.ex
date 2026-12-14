@@ -4,6 +4,12 @@ defmodule Sipper.RegistrationPolicy do
   """
 
   @doc false
+  @spec retirement(boolean(), boolean()) :: :wait | :remove | :cancel
+  def retirement(true, _), do: :wait
+  def retirement(false, true), do: :remove
+  def retirement(false, false), do: :cancel
+
+  @doc false
   @spec failure(boolean(), boolean()) :: :end | :wait | :refresh_failed
   def failure(true, _), do: :refresh_failed
   def failure(false, true), do: :wait
