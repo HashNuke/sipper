@@ -70,7 +70,7 @@ defmodule Sipper.Protocol.ManagedDialogFeaturesTest do
              )
 
     assert_receive {:sipper_call, ^call, {:session, :local, 90, _expires}}, 2_000
-    send(call.flow, {:refresh, :sys.get_state(call.flow).session.generation})
+    :ok = Sipper.TestSessionClock.advance(call, 45_000)
     assert_receive {:sipper_call, ^call, {:session, :local, 90, _expires}}, 3_000
     assert :ok = Sipper.hangup(ua, call)
     assert_receive {:sipper_call, ^call, {:ended, _cause, _cleanup}}, 2_000
@@ -172,8 +172,8 @@ defmodule Sipper.Protocol.ManagedDialogFeaturesTest do
              )
 
     assert_receive {:sipper_call, ^call, {:session, :remote, 90, _expires}}, 2_000
-    send(call.flow, {:session_expiry, :sys.get_state(call.flow).session.generation})
-    assert_receive {:sipper_call, ^call, {:ended, :session_expired, _cleanup}}, 3_000
+    :ok = Sipper.TestSessionClock.advance(call, 60_000)
+    assert_receive {:sipper_call, ^call, {:ended, :session_expired, {:bye, :confirmed, _}}}, 3_000
   end
 
   defmodule PeerHandler do

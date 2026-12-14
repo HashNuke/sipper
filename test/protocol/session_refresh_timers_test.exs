@@ -818,6 +818,100 @@ defmodule Sipper.Protocol.SessionRefreshTimersTest do
     refute_receive {:sipper_call, ^call, {:offer, _, _, _, _, _}}, 50
   end
 
+  @tag :clock
+  test "remote expiry waits for the lead time and emits exactly one BYE", ctx do
+    {call, _, src} = established(ctx, [{"Session-Expires", "120;refresher=uas"}])
+    assert_receive {:sipper_call, ^call, {:session, :remote, 120, _}}, 500
+    Sipper.TestSessionClock.advance(call, 87_999)
+    assert {:error, :timeout} = :gen_udp.recv(ctx.s, 0, 40)
+    refute_received {:sipper_call, ^call, {:ended, _, _}}
+    Sipper.TestSessionClock.advance(call, 88_000)
+    assert {%{method: "BYE"} = bye, _} = packet(ctx)
+    wire(ctx, src, Message.response(bye, 200, "OK"))
+    assert_receive {:sipper_call, ^call, {:ended, :session_expired, {:bye, :confirmed, _}}}, 500
+    assert {:error, :timeout} = :gen_udp.recv(ctx.s, 0, 60)
+  end
+
+  @tag :clock
+  test "midpoint sends one bodyless UPDATE and replaces only on final success", ctx do
+    {call, _, src} = established(ctx, [{"Session-Expires", "120;refresher=uac"}])
+    assert_receive {:sipper_call, ^call, {:session, :local, 120, _}}, 500
+    old = :sys.get_state(call.flow).session.generation
+    Sipper.TestSessionClock.advance(call, 59_999)
+    assert {:error, :timeout} = :gen_udp.recv(ctx.s, 0, 40)
+    Sipper.TestSessionClock.advance(call, 60_000)
+    assert {%{method: "UPDATE", body: ""} = req, _} = packet(ctx)
+    assert Message.get(req, "Session-Expires") == "120;refresher=uac"
+    assert Message.get(req, "Contact") != nil
+    Sipper.TestSessionClock.advance(call, 60_001)
+    wire(ctx, src, Message.response(req, 100, "Trying"))
+    assert {:error, :timeout} = :gen_udp.recv(ctx.s, 0, 50)
+    assert map_size(:sys.get_state(call.flow).pending) == 1
+    reject_interval(ctx, src, req, 150)
+    assert {%{method: "UPDATE"} = retry, _} = packet(ctx)
+    assert Message.get(retry, "Session-Expires") == "150;refresher=uac"
+    assert :sys.get_state(call.flow).session.generation == old
+    wire(ctx, src, Message.response(retry, 200, "OK", [{"Session-Expires", "150;refresher=uas"}]))
+    assert_receive {:sipper_call, ^call, {:session, :remote, 150, _}}, 500
+    send(call.flow, {:session_expiry, old})
+    send(call.flow, {:refresh, old})
+    assert {:error, :timeout} = :gen_udp.recv(ctx.s, 0, 60)
+    assert :sys.get_state(call.flow).pending == %{}
+    refute_received {:sipper_call, ^call, {:change, _, _, _}}
+  end
+
+  for failure <- [408, 481, :timeout, :expiry, :unavailable] do
+    @tag clock: true, failure: failure
+    test "local timer failure #{failure} ends with one BYE and no invented offer", ctx do
+      {:ok, call} =
+        Sipper.call(ctx.ua, ctx.uri,
+          offer: "opaque",
+          update: ctx.failure != :unavailable,
+          session_timer: [interval: 120]
+        )
+
+      {inv, src} = packet(ctx)
+
+      wire(
+        ctx,
+        src,
+        success(ctx, inv, [{"Allow", "UPDATE, INVITE"}, {"Session-Expires", "120;refresher=uac"}])
+      )
+
+      assert {%{method: "ACK"}, _} = packet(ctx)
+      assert_receive {:sipper_call, ^call, {:session, :local, 120, _}}, 500
+      Sipper.TestSessionClock.advance(call, 60_000)
+
+      unless ctx.failure == :unavailable do
+        assert {%{method: "UPDATE"} = req, _} = packet(ctx)
+
+        case ctx.failure do
+          :expiry ->
+            Sipper.TestSessionClock.advance(call, 120_000)
+
+          :timeout ->
+            send(
+              :sys.get_state(ctx.ua).endpoint,
+              {:timer, {Message.top_via_branch(req), "UPDATE"}, :f}
+            )
+
+          status ->
+            wire(ctx, src, Message.response(req, status, "Failure"))
+        end
+      end
+
+      assert {%{method: "BYE"} = bye, _} = packet(ctx)
+      wire(ctx, src, Message.response(bye, 200, "OK"))
+
+      assert_receive {:sipper_call, ^call,
+                      {:ended, {:failed, %Error{kind: :refresh_failed}}, {:bye, :confirmed, _}}},
+                     500
+
+      refute_received {:sipper_call, ^call, {:change, _, _, _}}
+      assert {:error, :timeout} = :gen_udp.recv(ctx.s, 0, 80)
+    end
+  end
+
   @spec established(map(), [{binary(), binary()}]) ::
           {Sipper.Call.t(), Message.t(), :inet.port_number()}
   defp established(ctx, fields) do

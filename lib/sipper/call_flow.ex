@@ -24,7 +24,7 @@ defmodule Sipper.CallFlow do
   @type phase :: :calling | :answering | :confirmed | :ending | :ended
   @typep invite_ack :: {:ok, Dialog.t()} | :error | {:deferred, integer()}
   @typep ack_result :: :ok | {:error, Error.t()}
-  @typep bye_cause :: CallCancellation.cause()
+  @typep bye_cause :: CallCancellation.cause() | :session_expired
   @type cleanup ::
           :no_request
           | :final_acked
@@ -68,7 +68,9 @@ defmodule Sipper.CallFlow do
           interval: pos_integer(),
           role: session_role(),
           expires_at: integer(),
-          generation: reference()
+          generation: reference(),
+          clock: (-> integer()),
+          timers: %{optional(Sipper.SessionTimer.tick()) => reference()}
         }
 
   @typep early_leg :: %{
@@ -1209,27 +1211,14 @@ defmodule Sipper.CallFlow do
     end
   end
 
-  def handle_info(
-        {:reschedule_session, generation},
-        %{phase: :confirmed, session: %{generation: generation}} = state
-      ),
-      do: {:noreply, schedule_session(state)}
+  def handle_info({event, generation}, state) when event in [:refresh, :session_expiry] do
+    current =
+      state.phase == :confirmed and state.session != nil and
+        state.session.generation == generation
 
-  def handle_info({:refresh, generation}, state) do
-    if state.phase == :confirmed and state.session != nil and
-         state.session.generation == generation do
-      {:noreply, start_refresh(state)}
-    else
-      {:noreply, state}
-    end
-  end
-
-  def handle_info({:session_expiry, generation}, state) do
-    if state.phase == :confirmed and state.session != nil and
-         state.session.generation == generation do
-      {:noreply, finish(state, :session_expired, :no_request)}
-    else
-      {:noreply, state}
+    case Sipper.SessionTimer.callback(current, event) do
+      :ignore -> {:noreply, state}
+      tick -> {:noreply, session_tick(state, tick)}
     end
   end
 
@@ -2123,6 +2112,14 @@ defmodule Sipper.CallFlow do
   end
 
   @spec handle_transaction(reference(), map(), term(), t()) :: {:noreply, t()}
+  defp handle_transaction(ref, %{refresh: generation} = pending, event, state) do
+    current =
+      state.phase == :confirmed and state.session != nil and
+        state.session.generation == generation
+
+    {:noreply, refresh_event(state, ref, pending, event, current)}
+  end
+
   defp handle_transaction(ref, %{kind: kind} = pending, {:response, %{status: status}}, state)
        when kind in [:invite, :bye, :fork_bye] and status in [401, 407] do
     handle_transaction(ref, pending, {:auth_error, challenge_failure(state, status)}, state)
@@ -2384,10 +2381,6 @@ defmodule Sipper.CallFlow do
     else
       {:noreply, state}
     end
-  end
-
-  defp handle_transaction(ref, %{kind: :refresh} = pending, {:response, response}, state) do
-    {:noreply, handle_refresh_response(ref, pending, response, state)}
   end
 
   defp handle_transaction(ref, %{kind: kind} = pending, {:timeout, reason}, state)
@@ -3950,7 +3943,7 @@ defmodule Sipper.CallFlow do
   defp retry_change(state, ref, pending, count) do
     operation =
       pending
-      |> Map.take([:exchange, :write_deadline, :seen, :stage, :description])
+      |> Map.take([:exchange, :write_deadline, :seen, :stage, :description, :refresh])
       |> Map.put(:timer_retries, count)
 
     current = drop_pending(state, ref)
@@ -4107,6 +4100,8 @@ defmodule Sipper.CallFlow do
   end
 
   @spec commit_failure(t(), map(), Error.t(), reference()) :: t()
+  defp commit_failure(state, %{refresh: _}, _, ref), do: refresh_failed(drop_pending(state, ref))
+
   defp commit_failure(state, %{kind: :reinvite} = pending, error, ref) do
     next =
       state
@@ -4162,16 +4157,37 @@ defmodule Sipper.CallFlow do
     end
   end
 
-  @spec handle_refresh_response(reference(), map(), Message.t(), t()) :: t()
-  defp handle_refresh_response(ref, pending, response, state) do
-    if response.status in 200..299 do
-      state = renew_session(state)
-      drop_pending(state, %{pending | kind: pending.kind})
-    else
-      # A refused refresh leaves the current timer in place; the next expiry
-      # check ends the dialog.
-      drop_pending(state, ref)
+  @spec refresh_event(t(), reference(), map(), term(), boolean()) :: t()
+  defp refresh_event(state, ref, pending, {:response, response}, current) do
+    case Sipper.SessionTimer.refresh_result(current, response.status) do
+      :ignore -> drop_pending(state, ref)
+      :wait -> state
+      :replace -> replace_refresh(state, ref, pending, response)
+      :retry -> handle_change_response(ref, pending, response, state)
+      :fail -> refresh_failed(drop_pending(state, ref))
     end
+  end
+
+  defp refresh_event(state, ref, _, _, false), do: drop_pending(state, ref)
+  defp refresh_event(state, ref, _, _, true), do: refresh_failed(drop_pending(state, ref))
+
+  @spec replace_refresh(t(), reference(), map(), Message.t()) :: t()
+  defp replace_refresh(state, ref, pending, response) do
+    next =
+      state
+      |> apply_change(pending, :missing, update_target(state, response))
+      |> drop_pending(ref)
+
+    case Sipper.SessionTimer.grant(state.session_timer, pending.timer_request, response) do
+      :invalid -> refresh_failed(next)
+      grant -> install_session(next, grant, pending.received)
+    end
+  end
+
+  @spec refresh_failed(t()) :: t()
+  defp refresh_failed(state) do
+    {:noreply, next} = send_bye(state, {:failed, Error.new(:refresh_failed, :session)})
+    next
   end
 
   @spec handle_refer_notify(t(), Message.t(), boolean()) :: t()
@@ -4480,86 +4496,95 @@ defmodule Sipper.CallFlow do
 
   @spec install_session(t(), :off | {pos_integer(), session_role()}, integer() | nil) :: t()
   defp install_session(%{session: nil} = state, :off, _), do: state
-  defp install_session(state, :off, _), do: emit(%{state | session: nil}, {:session, :disabled})
+
+  defp install_session(state, :off, _) do
+    cancel_session(state.session)
+    emit(%{state | session: nil}, {:session, :disabled})
+  end
 
   defp install_session(state, {interval, role}, received) do
+    cancel_session(state.session)
+
     session = %{
       interval: interval,
       role: role,
       expires_at: received + interval * 1000,
-      generation: make_ref()
+      generation: make_ref(),
+      clock: &session_now/0,
+      timers: %{}
     }
 
-    %{state | session: session}
-    |> emit({:session, role, interval, session.expires_at})
-    |> schedule_session()
+    next =
+      %{state | session: session}
+      |> emit({:session, role, interval, session.expires_at})
+      |> arm_session(:session_expiry)
+
+    if role == :local, do: arm_session(next, :refresh), else: next
   end
 
-  @spec schedule_session(t()) :: t()
-  defp schedule_session(%{session: nil} = state), do: state
+  @spec session_now() :: integer()
+  defp session_now, do: System.monotonic_time(:millisecond)
 
-  defp schedule_session(%{session: session} = state) do
-    duration = session.interval * 1000
+  @spec cancel_session(session() | nil) :: :ok
+  defp cancel_session(nil), do: :ok
 
-    {event, lead} =
-      if session.role == :local,
-        do: {:refresh, div(duration, 2)},
-        else: {:session_expiry, min(32_000, div(duration, 3))}
+  defp cancel_session(session),
+    do: Enum.each(session.timers, fn {_, timer} -> Process.cancel_timer(timer) end)
 
-    delay = max(0, session.expires_at - lead - System.monotonic_time(:millisecond))
+  @spec arm_session(t(), Sipper.SessionTimer.tick(), non_neg_integer()) :: t()
+  defp arm_session(state, event, minimum \\ 0) do
+    session = state.session
+    if timer = session.timers[event], do: Process.cancel_timer(timer)
+    delay = max(minimum, Sipper.SessionTimer.due_at(session, event) - session.clock.())
+    timer = Process.send_after(self(), {event, session.generation}, min(4_294_967_295, delay))
+    put_in(state.session.timers[event], timer)
+  end
 
-    if delay > 4_294_967_295 do
-      Process.send_after(self(), {:reschedule_session, session.generation}, 4_294_967_295)
-    else
-      Process.send_after(self(), {event, session.generation}, delay)
+  @spec session_tick(t(), Sipper.SessionTimer.tick()) :: t()
+  defp session_tick(%{session: session} = state, event) do
+    now = session.clock.()
+
+    cond do
+      now >= Sipper.SessionTimer.due_at(session, :session_expiry) ->
+        expire_session(state, session.role)
+
+      event == :refresh and session.role != :local ->
+        state
+
+      now < Sipper.SessionTimer.due_at(session, event) ->
+        arm_session(state, event)
+
+      Enum.any?(state.pending, fn {_, p} -> p[:refresh] == session.generation end) ->
+        state
+
+      busy?(state) or glare_wait?(state.deadlines.glare_until) ->
+        arm_session(state, :refresh, 100)
+
+      true ->
+        start_refresh(state)
     end
+  end
 
-    state
+  @spec expire_session(t(), session_role()) :: t()
+  defp expire_session(state, :local), do: refresh_failed(state)
+
+  defp expire_session(state, :remote) do
+    {:noreply, next} = send_bye(state, :session_expired)
+    next
   end
 
   @spec start_refresh(t()) :: t()
   defp start_refresh(state) do
-    if state.allow_update do
-      request = Dialog.request(state.dialog, "UPDATE")
+    if state.allow_update and state.opts[:update] == true do
+      operation = %{refresh: state.session.generation, write_deadline: state.session.expires_at}
 
-      case send_in_dialog(state, request, %{kind: :refresh, method: :update}) do
-        {:ok, state} -> state
-        {:error, _error} -> start_reinvite_refresh(state)
+      case send_update(state, :none, state.dialog, operation) do
+        {:reply, {:ok, _}, next} -> next
+        {:reply, {:error, _}, next} -> refresh_failed(next)
       end
     else
-      start_reinvite_refresh(state)
+      refresh_failed(state)
     end
-  end
-
-  @spec start_reinvite_refresh(t()) :: t()
-  defp start_reinvite_refresh(state) do
-    {content_type, body} = state.committed
-
-    request =
-      Dialog.request(state.dialog, "INVITE", body: body, content_type: content_type)
-      |> Message.add("Contact", "<#{state.opts[:contact]}>")
-
-    case send_in_dialog(state, request, %{kind: :refresh, method: :reinvite}) do
-      {:ok, state} -> state
-      {:error, _error} -> state
-    end
-  end
-
-  @spec renew_session(t()) :: t()
-  defp renew_session(%{session: nil} = state), do: state
-
-  defp renew_session(state) do
-    session = state.session
-
-    session = %{
-      session
-      | expires_at: System.monotonic_time(:millisecond) + session.interval * 1_000,
-        generation: make_ref()
-    }
-
-    state = %{state | session: session}
-    state = emit(state, {:session, session.role, session.interval, session.expires_at})
-    schedule_session(state)
   end
 
   @spec body(Message.t()) :: {binary(), binary()} | nil
@@ -4986,6 +5011,7 @@ defmodule Sipper.CallFlow do
   defp finish(%{phase: :ended} = state, _cause, _cleanup, _ref), do: state
 
   defp finish(state, cause, cleanup, ref) do
+    cancel_session(state.session)
     state = state |> refuse_incoming(487) |> cancel_deadlines() |> retire_cancel_timer()
     # Private answers can arrive after the visible end, even after M
     # if their request was delivered before expiry.

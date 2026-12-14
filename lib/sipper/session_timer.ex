@@ -258,6 +258,30 @@ defmodule Sipper.SessionTimer do
      [{"Session-Expires", "#{interval};refresher=#{name}"} | required]}
   end
 
+  @type tick :: :refresh | :session_expiry
+  @spec callback(boolean(), tick()) :: tick() | :ignore
+  def callback(false, _), do: :ignore
+  def callback(true, event), do: event
+
+  @spec refresh_result(boolean(), 100..699) :: :ignore | :wait | :replace | :retry | :fail
+  def refresh_result(true, status) do
+    cond do
+      status < 200 -> :wait
+      status < 300 -> :replace
+      status == 422 -> :retry
+      true -> :fail
+    end
+  end
+
+  def refresh_result(_, _), do: :ignore
+
+  @spec due_at(Sipper.CallFlow.session(), tick()) :: integer()
+  def due_at(%{role: :remote} = session, _),
+    do: session.expires_at - min(32_000, div(session.interval * 1000, 3))
+
+  def due_at(session, :refresh), do: session.expires_at - session.interval * 500
+  def due_at(session, :session_expiry), do: session.expires_at
+
   @spec parse_grant(Message.t(), [binary()]) :: grant()
   defp parse_grant(request, fields) do
     with {seconds, %{"refresher" => value}} when is_binary(value) <- parse(fields),

@@ -390,6 +390,39 @@ defmodule Sipper.Integration.AsteriskManagedTest do
     assert :ok = Sipper.close(ua)
   end
 
+  test "600 answers an automatic session refresh at the negotiated midpoint" do
+    env = env()
+    {:ok, ua} = Sipper.start_link(account: account(env))
+
+    {:ok, call} =
+      Sipper.call(ua, target(env, "600"),
+        offer: pcmu_offer(1, 40_000),
+        update: true,
+        session_timer: [mode: :required, interval: 1800, min_se: 120, refresher: :local]
+      )
+
+    assert_receive {:sipper_call, ^call, {:session, :local, 1800, _}}, 3000
+    :ok = Sipper.TestSessionClock.advance(call, 900_000)
+    assert_receive {:sipper_call, ^call, {:session, :local, 1800, _}}, 3000
+    endpoint = :sys.get_state(ua).endpoint
+
+    assert [update] =
+             for(
+               {_, %{request: %{method: "UPDATE"} = request}} <-
+                 :sys.get_state(endpoint).transactions,
+               do: request
+             )
+
+    assert update.body == ""
+    assert Sipper.Message.get(update, "Session-Expires") == "1800;refresher=uac"
+    assert Sipper.Message.get(update, "Min-SE") == "120"
+    refute_received {:sipper_call, ^call, {:change, _, _, _}}
+    :ok = Sipper.hangup(call)
+    assert_receive {:sipper_call, ^call, {:ended, :local, {:bye, :confirmed, _}}}, 3000
+    :ok = Sipper.TestInviteTimers.expire_accepted(ua)
+    :ok = Sipper.close(ua)
+  end
+
   test "600 answers an enabled UPDATE and confirms a bodyless refresh" do
     env = env()
     {:ok, ua} = Sipper.start_link(account: account(env))

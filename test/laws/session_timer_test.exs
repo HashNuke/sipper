@@ -3,6 +3,29 @@ defmodule Sipper.Laws.SessionTimerTest do
   use Lynx.Case
 
   laws "RFC 4028 session interval" do
+    law(stale_timer(event),
+      ensures: Sipper.SessionTimer.callback(false, event) == :ignore,
+      proof: ~LEAN"""
+      simp [«stale_timer:ensures/1», Elixir.Sipper.SessionTimer.«callback/2»]
+      """
+    )
+
+    law(provisional_keeps_expiry(current),
+      ensures: Sipper.SessionTimer.refresh_result(current, 183) != :replace,
+      proof: ~LEAN"""
+      simp [«provisional_keeps_expiry:ensures/1», Elixir.Sipper.SessionTimer.«refresh_result/2», Erlang.erlang.«/=/2»]
+      split <;> simp_all
+      """
+    )
+
+    law(retry_keeps_expiry(current),
+      ensures: Sipper.SessionTimer.refresh_result(current, 422) != :replace,
+      proof: ~LEAN"""
+      simp [«retry_keeps_expiry:ensures/1», Elixir.Sipper.SessionTimer.«refresh_result/2», Erlang.erlang.«/=/2»]
+      split <;> simp_all
+      """
+    )
+
     law(peer_choice(current, choice),
       ensures: Sipper.SessionTimer.responder(true, {:explicit, choice}, current) == choice,
       proof: ~LEAN"""
