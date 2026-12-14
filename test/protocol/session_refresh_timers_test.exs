@@ -1057,15 +1057,46 @@ defmodule Sipper.Protocol.SessionRefreshTimersTest do
     assert {%{status: 100}, _} = packet(ctx)
     assert_receive {:sipper_call, ^call, {:offer, "a", x, _, _, _}}, 500
     :ok = Sipper.reject(call, x, :unacceptable)
-    assert {%{status: 488}, _} = packet(ctx)
+    assert {:ok, {@ip, ^src, rejection}} = :gen_udp.recv(ctx.s, 0, 1000)
+    assert %{status: 488} = Message.parse!(rejection, framing: :datagram)
     Sipper.TestSessionClock.advance(call, 60_000)
-    assert {:error, :timeout} = :gen_udp.recv(ctx.s, 0, 120)
+
+    assert {:error, :timeout} =
+             next_after_rejection(
+               ctx.s,
+               src,
+               rejection,
+               System.monotonic_time(:millisecond) + 120
+             )
+
     wire(ctx, src, %{req | method: "ACK"} |> Message.put_first("CSeq", "1 ACK"))
-    assert {%{method: "UPDATE"}, _} = packet(ctx)
+
+    assert {:ok, update} =
+             next_after_rejection(
+               ctx.s,
+               src,
+               rejection,
+               System.monotonic_time(:millisecond) + 1000
+             )
+
+    assert %{method: "UPDATE"} = Message.parse!(update, framing: :datagram)
 
     assert Enum.any?(:sys.get_state(call.flow).pending, fn {_, op} ->
              op.kind == :update and Map.has_key?(op, :refresh)
            end)
+  end
+
+  # RFC 3261 §17.2.1. Timer G can repeat the rejection before the ACK reaches the endpoint.
+  @spec next_after_rejection(:gen_udp.socket(), :inet.port_number(), binary(), integer()) ::
+          {:ok, binary()} | {:error, :timeout}
+  defp next_after_rejection(socket, src, rejection, deadline) do
+    remaining = max(deadline - System.monotonic_time(:millisecond), 0)
+
+    case :gen_udp.recv(socket, 0, remaining) do
+      {:ok, {@ip, ^src, ^rejection}} -> next_after_rejection(socket, src, rejection, deadline)
+      {:ok, {@ip, ^src, raw}} -> {:ok, raw}
+      {:error, :timeout} -> {:error, :timeout}
+    end
   end
 
   for reason <- [
