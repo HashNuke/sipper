@@ -48,7 +48,7 @@ defmodule Sipper.Account do
           supported: [Discovery.transport()],
           transport: transport(),
           outbound_proxy: URI.t() | nil,
-          closing: boolean(),
+          closing: false | %{from: GenServer.from(), deadline: integer(), failed: [reference()]},
           pending: %{reference() => map()},
           calls: %{reference() => map()},
           session_timer: keyword() | atom(),
@@ -227,7 +227,10 @@ defmodule Sipper.Account do
   @spec close(GenServer.server(), timeout()) :: :ok | {:error, Error.t()}
   def close(account, timeout) do
     budget = timeout |> max(1) |> min(65_000)
-    GenServer.call(account, {:close, budget}, budget + 1_000)
+    deadline = System.monotonic_time(:millisecond) + budget
+    GenServer.call(account, {:close, deadline}, budget + 1_000)
+  catch
+    :exit, _reason -> {:error, Error.new(:drain_incomplete, :drain)}
   end
 
   @spec monitor(GenServer.server() | Probe.t()) :: reference() | nil
@@ -623,11 +626,11 @@ defmodule Sipper.Account do
 
   @impl true
   @spec handle_call(term(), GenServer.from(), t()) ::
-          {:reply, term(), t()} | {:stop, term(), term(), t()}
+          {:reply, term(), t()} | {:noreply, t()}
   def handle_call(
         {:options, _uri, _opts, _owner, correlation, _deadline},
         _from,
-        %{closing: true} = state
+        %{closing: %{}} = state
       ) do
     {:reply, {:error, Error.new(:closing, :admit, correlation: correlation)}, state}
   end
@@ -639,7 +642,7 @@ defmodule Sipper.Account do
     end
   end
 
-  def handle_call({:call, _uri, _opts}, _from, %{closing: true} = state) do
+  def handle_call({:call, _uri, _opts}, _from, %{closing: %{}} = state) do
     {:reply, {:error, Error.new(:closing, :admit)}, state}
   end
 
@@ -650,7 +653,7 @@ defmodule Sipper.Account do
     end
   end
 
-  def handle_call({:register, _opts, _owner}, _from, %{closing: true} = state) do
+  def handle_call({:register, _opts, _owner}, _from, %{closing: %{}} = state) do
     {:reply, {:error, Error.new(:closing, :admit)}, state}
   end
 
@@ -661,29 +664,26 @@ defmodule Sipper.Account do
     end
   end
 
-  def handle_call({:close, budget}, {caller, _tag}, state) do
-    if caller == state.admin do
-      Enum.each(state.pending, fn {_key, pending} ->
+  def handle_call({:close, _deadline}, {caller, _}, %{admin: admin} = state)
+      when caller != admin do
+    {:reply, {:error, Error.new(:not_owner, :drain)}, state}
+  end
+
+  def handle_call({:close, _deadline}, _from, %{closing: %{}} = state) do
+    {:reply, {:error, Error.new(:closing, :drain)}, state}
+  end
+
+  def handle_call({:close, deadline}, from, state) do
+    state =
+      Enum.reduce(state.pending, state, fn {key, pending}, acc ->
         emit(pending, {:error, Error.new(:closing, :options)})
+        drop_pending(acc, key)
       end)
 
-      state =
-        Enum.reduce(Map.keys(state.pending), state, fn key, acc -> drop_pending(acc, key) end)
-
-      open_refs =
-        state.calls
-        |> Enum.filter(fn {_ref, record} -> record.invite_window == :open end)
-        |> Enum.map(fn {ref, _record} -> ref end)
-
-      {state, result} = drain_calls(state, System.monotonic_time(:millisecond) + budget)
-      result = incomplete_windows(open_refs, budget, result)
-      Enum.each(state.calls, fn {_ref, record} -> send(record.flow, :retire) end)
-
-      Enum.each(state.endpoints, fn {_transport, endpoint} -> stop_endpoint(endpoint) end)
-      {:stop, :normal, result, %{state | closing: true, pending: %{}, calls: %{}}}
-    else
-      {:reply, {:error, Error.new(:not_owner, :drain)}, state}
-    end
+    Enum.each(state.calls, fn {_ref, record} -> send(record.flow, :account_close) end)
+    Process.send_after(self(), :check_drain, deadline, abs: true)
+    send(self(), :check_drain)
+    {:noreply, %{state | closing: %{from: from, deadline: deadline, failed: []}}}
   end
 
   @doc false
@@ -967,7 +967,7 @@ defmodule Sipper.Account do
   defp put_correlation(%Error{} = error, correlation), do: %{error | correlation: correlation}
 
   @impl true
-  @spec handle_info(term(), t()) :: {:noreply, t()}
+  @spec handle_info(term(), t()) :: {:noreply, t()} | {:stop, :normal, t()}
   def handle_info({:start_probe, correlation}, state) do
     case find_pending(state, correlation) do
       {:ok, key, pending} ->
@@ -1051,14 +1051,14 @@ defmodule Sipper.Account do
     {:noreply, relay_call_event(state, call.ref, event)}
   end
 
-  def handle_info({:call_window, ref, status, _deadline}, state) do
-    calls =
-      case Map.fetch(state.calls, ref) do
-        {:ok, record} -> Map.put(state.calls, ref, %{record | invite_window: status})
-        :error -> state.calls
-      end
+  def handle_info(:check_drain, %{closing: %{deadline: deadline}} = state) do
+    remaining = deadline - System.monotonic_time(:millisecond)
 
-    {:noreply, %{state | calls: calls}}
+    case drain_action(Map.keys(state.calls), remaining) do
+      :wait -> {:noreply, state}
+      :done -> finish_drain(state, [])
+      {:expired, refs} -> finish_drain(state, refs)
+    end
   end
 
   def handle_info({:sipper_server, {:request, request, key}}, state) do
@@ -1067,61 +1067,45 @@ defmodule Sipper.Account do
 
   def handle_info(_message, state), do: {:noreply, state}
 
-  @spec incomplete_windows([reference()], integer(), :ok | {:error, Error.t()}) ::
-          :ok | {:error, Error.t()}
-  defp incomplete_windows([], _budget, result), do: result
+  # RFC 6026 §8.4. The flow retires only after Timer M and every
+  # outstanding fork BYE. A visible end does not release its reference.
+  @doc false
+  @spec drain_action([reference()], integer()) :: :done | :wait | {:expired, [reference()]}
+  def drain_action([], _remaining), do: :done
+  def drain_action(_refs, remaining) when remaining > 0, do: :wait
+  def drain_action(refs, _remaining), do: {:expired, refs}
 
-  defp incomplete_windows(refs, budget, :ok) when budget <= 1_000,
-    do: {:error, Error.new(:drain_incomplete, :drain, incomplete: refs)}
+  @spec finish_drain(t(), [reference()]) :: {:stop, :normal, t()}
+  defp finish_drain(state, refs) do
+    Enum.each(state.calls, fn {_, record} -> Process.exit(record.flow, :kill) end)
+    Enum.each(state.endpoints, fn {_, endpoint} -> stop_endpoint(endpoint) end)
 
-  defp incomplete_windows(_refs, _budget, result), do: result
+    result =
+      case refs ++ state.closing.failed do
+        [] -> :ok
+        outstanding -> {:error, Error.new(:drain_incomplete, :drain, incomplete: outstanding)}
+      end
 
-  @spec drain_calls(t(), integer()) :: {t(), :ok | {:error, Error.t()}}
-  defp drain_calls(state, deadline) do
-    Enum.each(state.calls, fn {_ref, record} -> send(record.flow, :account_close) end)
-    wait_ended(state, deadline)
+    GenServer.reply(state.closing.from, result)
+    {:stop, :normal, %{state | calls: %{}}}
   end
 
-  @spec wait_ended(t(), integer()) :: {t(), :ok | {:error, Error.t()}}
-  defp wait_ended(state, deadline) do
-    pending =
-      state.calls
-      |> Enum.reject(fn {_ref, record} -> record.ended_delivered? end)
-      |> Enum.map(fn {ref, _record} -> ref end)
+  @spec retire_call(t(), reference(), map(), term()) :: t()
+  defp retire_call(state, ref, record, reason) do
+    Process.demonitor(record.owner_monitor, [:flush])
+    state = %{state | monitors: Map.delete(state.monitors, record.owner_monitor)}
 
-    cond do
-      pending == [] ->
-        {state, :ok}
-
-      System.monotonic_time(:millisecond) >= deadline ->
-        {state, {:error, Error.new(:drain_incomplete, :drain)}}
-
-      true ->
-        remaining = deadline - System.monotonic_time(:millisecond)
-
-        receive do
-          {:sipper_call, call, event} ->
-            wait_ended(relay_call_event(state, call.ref, event), deadline)
-
-          {:DOWN, monitor, :process, _pid, _reason} ->
-            wait_ended(relay_crashed_call(state, monitor), deadline)
-        after
-          remaining -> {state, {:error, Error.new(:drain_incomplete, :drain)}}
-        end
-    end
-  end
-
-  @spec relay_crashed_call(t(), reference()) :: t()
-  defp relay_crashed_call(state, monitor) do
-    case Enum.find(state.calls, fn {_ref, record} -> record.monitor == monitor end) do
-      {ref, _record} ->
-        error = Error.new(:ua_down, :invite)
-        state = relay_call_event(state, ref, {:ending, {:failed, error}})
-        relay_call_event(state, ref, {:ended, {:failed, error}, {:unconfirmed, error}})
-
-      nil ->
+    state =
+      if record.ended_delivered? and reason == :normal do
         state
-    end
+      else
+        error = Error.new(:ua_down, :invite)
+        state = relay_call_event(state, ref, {:ended, {:failed, error}, {:unconfirmed, error}})
+        if state.closing, do: update_in(state.closing.failed, &[ref | &1]), else: state
+      end
+
+    if state.closing, do: send(self(), :check_drain)
+    %{state | calls: Map.delete(state.calls, ref)}
   end
 
   @spec relay_call_event(t(), reference(), term()) :: t()
@@ -1172,26 +1156,32 @@ defmodule Sipper.Account do
 
   defp call_events(record, event), do: {record, [event]}
 
-  @spec down_flow(t(), reference(), pid(), term()) :: {:noreply, t()}
-  defp down_flow(state, monitor, flow, _reason) do
-    calls = state.calls |> Enum.reject(fn {_ref, call} -> call.flow == flow end) |> Map.new()
+  @spec retire_monitored_call(t(), reference(), pid(), term()) :: t()
+  defp retire_monitored_call(state, monitor, flow, reason) do
+    case Enum.find(state.calls, fn {_, call} -> call.monitor == monitor and call.flow == flow end) do
+      {ref, record} -> retire_call(state, ref, record, reason)
+      nil -> state
+    end
+  end
 
+  @spec down_flow(t(), reference(), pid(), term()) :: {:noreply, t()}
+  defp down_flow(state, monitor, flow, reason) do
     case Map.pop(state.monitors, monitor) do
       {nil, _monitors} ->
-        {:noreply, %{state | calls: calls}}
+        {:noreply, retire_monitored_call(state, monitor, flow, reason)}
 
       {{:call_owner, ref}, monitors} ->
-        case Map.fetch(calls, ref) do
+        case Map.fetch(state.calls, ref) do
           {:ok, record} ->
             send(record.flow, :owner_down)
-            {:noreply, %{state | calls: calls, monitors: monitors}}
+            {:noreply, %{state | monitors: monitors}}
 
           :error ->
-            {:noreply, %{state | calls: calls, monitors: monitors}}
+            {:noreply, %{state | monitors: monitors}}
         end
 
       {correlation, monitors} ->
-        state = %{state | calls: calls, monitors: monitors}
+        state = %{state | monitors: monitors}
 
         case find_pending(state, correlation) do
           {:ok, key, _pending} -> {:noreply, drop_pending(state, key)}
@@ -2213,7 +2203,6 @@ defmodule Sipper.Account do
             monitor: monitor,
             owner_monitor: owner_monitor,
             first_cause: nil,
-            invite_window: :closed,
             ending_delivered?: false,
             ended_delivered?: false,
             cleanup: nil

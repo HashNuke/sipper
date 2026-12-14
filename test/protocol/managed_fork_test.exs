@@ -54,6 +54,7 @@ defmodule Sipper.Protocol.ManagedForkTest do
     accept_bye(peer, "a")
     assert_receive {:sipper_call, ^call, {:ended, :local, {:bye, :confirmed, _}}}
     assert_quiet(peer)
+    :ok = Sipper.TestInviteTimers.expire_accepted(ua)
     assert :ok = Sipper.close(ua)
   end
 
@@ -146,6 +147,7 @@ defmodule Sipper.Protocol.ManagedForkTest do
     assert {_, ^raw} = expect_packet(peer, "ACK", "a")
     refute_receive {:sipper_call, ^call, _}, 50
     assert_quiet(peer)
+    :ok = Sipper.TestInviteTimers.expire_accepted(ua)
     assert :ok = Sipper.close(ua)
   end
 
@@ -160,6 +162,7 @@ defmodule Sipper.Protocol.ManagedForkTest do
     check_loser(peer, invite, "b")
     refute_receive {:sipper_call, ^call, _}, 50
     assert_quiet(peer)
+    :ok = Sipper.TestInviteTimers.expire_accepted(ua)
     assert :ok = Sipper.close(ua)
   end
 

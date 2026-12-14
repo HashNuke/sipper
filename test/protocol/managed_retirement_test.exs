@@ -103,6 +103,105 @@ defmodule Sipper.Protocol.ManagedRetirementTest do
     assert_receive {:DOWN, ^monitor, :process, _, :normal}, 500
   end
 
+  for budget <- [100, 1_100] do
+    @budget budget
+    test "close at #{budget} ms reports the remaining ACK window after visible end", ctx do
+      {monitor, _ep, _key} = end_call(ctx, :connected)
+      ref = ctx.call.ref
+      start = System.monotonic_time(:millisecond)
+
+      assert {:error, %Sipper.Error{kind: :drain_incomplete, stage: :drain, incomplete: [^ref]}} =
+               Sipper.close(ctx.ua, @budget)
+
+      assert System.monotonic_time(:millisecond) - start >= @budget - 1
+      assert_receive {:DOWN, ^monitor, :process, _, _}, 500
+      refute_receive {:sipper_call, _, _}, 50
+    end
+  end
+
+  test "close after M settles a live winner without reporting a stale window", ctx do
+    {_monitor, ep, key} = confirm(ctx)
+    expire(ep, key)
+    peer = Task.async(fn -> accept_bye(ctx.peer, "a") end)
+    assert :ok = Sipper.close(ctx.ua, 900)
+    assert :ok = Task.await(peer)
+    assert_receive {:sipper_call, _, {:ended, :closing, {:bye, :confirmed, _}}}, 500
+  end
+
+  test "close continues ACK replay and fork cleanup until the actual M and BYE final", ctx do
+    {monitor, ep, key} = confirm(ctx)
+
+    peer =
+      Task.async(fn ->
+        # The winner BYE proves that administrative close has started.
+        accept_bye(ctx.peer, "a")
+        send_packet(ctx.peer, success(ctx.peer, ctx.invite, "a"))
+        expect_packet(ctx.peer, "ACK", "a")
+        send_packet(ctx.peer, success(ctx.peer, ctx.invite, "b"))
+        expect_packet(ctx.peer, "ACK", "b")
+        {bye, _} = expect_packet(ctx.peer, "BYE", "b")
+        expire(ep, key)
+        assert Process.alive?(ctx.call.flow)
+        send_packet(ctx.peer, Message.response(bye, 200, "OK"))
+      end)
+
+    assert :ok = Sipper.close(ctx.ua, 990)
+    assert :ok = Task.await(peer)
+    assert_receive {:DOWN, ^monitor, :process, _, :normal}, 500
+    assert_receive {:sipper_call, _, {:ended, :closing, {:bye, :confirmed, _}}}, 500
+    refute_receive {:sipper_call, _, {:connected, _}}, 50
+  end
+
+  test "close includes both a pending BYE and an ended call with M open", ctx do
+    end_call(ctx, :connected)
+    {:ok, other} = Sipper.call(ctx.ua, "sip:600@127.0.0.1", offer: "local-offer")
+    {socket, _, _} = ctx.peer
+    assert {:ok, {@ip, _, raw}} = :gen_udp.recv(socket, 0, 500)
+    confirm(%{ctx | call: other, invite: Message.parse!(raw, framing: :datagram)})
+
+    assert {:error, %Sipper.Error{kind: :drain_incomplete, stage: :drain, incomplete: refs}} =
+             Sipper.close(ctx.ua, 150)
+
+    assert Enum.sort(refs) == Enum.sort([other.ref, ctx.call.ref])
+    expect_packet(ctx.peer, "BYE", "a")
+  end
+
+  test "an unavailable drain report returns a typed error", ctx do
+    end_call(ctx, :connected)
+    :ok = :sys.suspend(ctx.ua)
+
+    try do
+      assert {:error, %Sipper.Error{kind: :drain_incomplete, stage: :drain}} =
+               Sipper.close(ctx.ua, 20)
+    after
+      :ok = :sys.resume(ctx.ua)
+    end
+  end
+
+  test "a second caller cannot admit work during an administrative drain", ctx do
+    {_monitor, ep, key} = confirm(ctx)
+
+    peer =
+      Task.async(fn ->
+        {bye, _} = expect_packet(ctx.peer, "BYE", "a")
+
+        admission =
+          try do
+            Sipper.call(ctx.ua, "sip:600@127.0.0.1", offer: "local-offer")
+          catch
+            :exit, _ -> :lost_account
+          end
+
+        send_packet(ctx.peer, Message.response(bye, 200, "OK"))
+        send(ep, {:timer, key, :m})
+        admission
+      end)
+
+    result = Sipper.close(ctx.ua, 900)
+    assert {:error, %Sipper.Error{kind: :closing, stage: :admit}} = Task.await(peer)
+    assert :ok = result
+  end
+
   test "a second private BYE can outlive the first until its own Timer F", ctx do
     {monitor, ep, key} = end_call(ctx, :connected)
     assert_quiet(ctx.peer)
