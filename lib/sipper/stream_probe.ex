@@ -153,8 +153,17 @@ defmodule Sipper.StreamProbe do
   end
 
   # RFC 3261 §§7.1–7.2. A trailing CR may only split a complete line.
-  @response ~r/\ASIP\/2\.0 [1-6][0-9]{2} [^\r\n]*\z/
-  @request ~r/\A[A-Za-z][a-zA-Z0-9.!%*_+`'~-]* [^\x00-\x20\x7f]+ SIP\/2\.0\z/
+  # RFC 3261 §25.1. Only a fragment may end inside an escape or UTF8 sequence.
+  @uric ~S"[a-zA-Z0-9.!~*'();/?:@&=+$,_-]|%[0-9a-fA-F]{2}"
+  @reason ~S"[ \t\x80-\xbf]|[\xc0-\xdf][\x80-\xbf]|[\xe0-\xef][\x80-\xbf]{2}|[\xf0-\xf7][\x80-\xbf]{3}|[\xf8-\xfb][\x80-\xbf]{4}|[\xfc-\xfd][\x80-\xbf]{5}"
+  @split_utf ~S"[\xc0-\xdf]|[\xe0-\xef][\x80-\xbf]?|[\xf0-\xf7][\x80-\xbf]{0,2}|[\xf8-\xfb][\x80-\xbf]{0,3}|[\xfc-\xfd][\x80-\xbf]{0,4}"
+  @response ~r/\ASIP\/2\.0 [1-6][0-9]{2} (?:#{@uric}|#{@reason})*\z/
+  @partial_status ~r/\A(?:[1-6][0-9]{0,2})?\z/
+  @partial_reason ~r/\A[1-6][0-9]{2} (?:#{@uric}|#{@reason})*(?:%[0-9a-fA-F]?|#{@split_utf})?\z/
+  @scheme ~r/\A[A-Za-z][A-Za-z0-9+.\-]*\z/
+  @absolute ~r/\A(?:#{@uric})+\z/
+  @sip_target ~r/\A(?:#{@uric}|[\[\]])+\z/
+  @target_fragment ~r/\A(?:#{@uric}|[\[\]])*(?:%[0-9a-fA-F]?)?\z/
   @method ~r/\A[A-Za-z][a-zA-Z0-9.!%*_+`'~-]*\z/
   @spec sip_prefix?(binary()) :: boolean()
   defp sip_prefix?(""), do: false
@@ -172,11 +181,18 @@ defmodule Sipper.StreamProbe do
   end
 
   @spec complete_line?(binary()) :: boolean()
-  defp complete_line?(line), do: Regex.match?(@response, line) or Regex.match?(@request, line)
+  defp complete_line?("SIP/2.0 " <> _ = line), do: Regex.match?(@response, line)
+
+  defp complete_line?(line) do
+    case String.split(line, " ", parts: 3) do
+      [method, uri, "SIP/2.0"] -> Regex.match?(@method, method) and target?(uri, false)
+      _ -> false
+    end
+  end
 
   @spec partial_line?(binary()) :: boolean()
   defp partial_line?("SIP/2.0 " <> status),
-    do: Regex.match?(~r/\A(?:[1-6](?:[0-9](?:[0-9](?: [^\r\n]*)?)?)?)?\z/, status)
+    do: Regex.match?(@partial_status, status) or Regex.match?(@partial_reason, status)
 
   defp partial_line?(line) do
     case String.split(line, " ", parts: 3) do
@@ -184,21 +200,49 @@ defmodule Sipper.StreamProbe do
         String.starts_with?("SIP/2.0", method) or Regex.match?(@method, method)
 
       [method, uri] ->
-        Regex.match?(@method, method) and valid_target_prefix?(uri)
+        Regex.match?(@method, method) and target?(uri, true)
 
       [method, uri, version] ->
-        Regex.match?(@method, method) and uri != "" and valid_target_prefix?(uri) and
+        Regex.match?(@method, method) and target?(uri, false) and
           String.starts_with?("SIP/2.0", version)
     end
   end
 
-  @spec valid_target_prefix?(binary()) :: boolean()
-  defp valid_target_prefix?(uri), do: not Regex.match?(~r/[\x00-\x20\x7f]/, uri)
+  @spec target?(binary(), boolean()) :: boolean()
+  defp target?(uri, partial) do
+    case :binary.split(uri, ":") do
+      [scheme] ->
+        partial and (scheme == "" or Regex.match?(@scheme, scheme))
 
-  @spec invalid_fragment?(t(), socket(), binary()) :: boolean()
-  def invalid_fragment?(pings, socket, buffer) do
-    match?(%{phase: :finishing}, pings[socket]) and finishing?(pings, socket) and
-      not sip_prefix?(buffer)
+      [scheme, rest] ->
+        Regex.match?(@scheme, scheme) and address?(String.downcase(scheme), rest, partial)
+    end
+  end
+
+  @spec address?(binary(), binary(), boolean()) :: boolean()
+  defp address?(scheme, rest, true) do
+    Regex.match?(@target_fragment, rest) and
+      (scheme in ["sip", "sips"] or not String.contains?(rest, ["[", "]"]))
+  end
+
+  defp address?(scheme, rest, false) when scheme in ["sip", "sips"] do
+    Regex.match?(@sip_target, rest) and Sipper.URI.parse(scheme <> ":" <> rest) != nil
+  end
+
+  defp address?(_, rest, false), do: Regex.match?(@absolute, rest)
+
+  @spec frame_allowed?(t(), socket(), binary()) :: boolean()
+  def frame_allowed?(pings, socket, buffer) do
+    case pings[socket] do
+      %{phase: :finishing} ->
+        Outbound.frame_allowed?(finishing?(pings, socket), sip_prefix?(buffer))
+
+      %{phase: :checking} ->
+        Outbound.frame_allowed?(finishing?(pings, socket), buffer in ["", "\r"])
+
+      _ ->
+        true
+    end
   end
 
   @spec before_read(t(), socket(), binary()) :: t() | :failed

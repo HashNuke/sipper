@@ -51,6 +51,11 @@ defmodule Sipper.Outbound do
   def recovery_action(false, false), do: :retry
 
   @doc false
+  @spec frame_allowed?(boolean(), boolean()) :: boolean()
+  def frame_allowed?(true, valid), do: valid
+  def frame_allowed?(false, _), do: true
+
+  @doc false
   @spec ping_due?(boolean(), :idle | :pending | :partial | :checking | :finishing) :: boolean()
   def ping_due?(_, :checking), do: false
   def ping_due?(current, _), do: current

@@ -315,4 +315,41 @@ defmodule Sipper.Protocol.OutboundStreamTest do
       end
     end
   end
+
+  for {prefix, suffix, valid} <- [
+        {"OPTIONS <sip:a@b> SIP/2.0\r\n", "", false},
+        {"OPTIONS <sip:", "", false},
+        {"OPTIONS abc SIP/2.0\r\n", "", false},
+        {"SIP/2.0 200 No\0", "", false},
+        {"SIP/2.0 ", "0200 OK", false},
+        {"SIP/2.0 ", "+200 OK", false},
+        {"SIP/2.0 200 %", "2Z", false},
+        {"SIP/2.0 200 %", "20", true},
+        {"OPTIONS tel:+12", "34 SIP/2.0", true},
+        {"OPTIONS sip:a@[::", "1] SIP/2.0", true}
+      ] do
+    @tag line_check: true, prefix: prefix, suffix: suffix, valid: valid
+    test "pong after deadline checks #{inspect(prefix)} and #{inspect(suffix)}", ctx do
+      {_, b, _, {:gen_tcp, s} = stream} = tcp()
+      grant(stream, "1")
+      assert_receive {:sipper_registration, ^b, {:flow, 1, g, :up}}, 500
+      assert {:ok, "\r\n\r\n"} = :gen_tcp.recv(s, 4, 1500)
+      ep = hd(:sys.get_state(b.flow).flows).endpoint
+      [socket] = Map.values(:sys.get_state(ep).conns)
+      probe = :sys.get_state(ep).routing.pings[socket]
+      send(ep, {:tcp, socket, ctx.prefix})
+      send(ep, {:timeout, probe.timer, {:pong, socket, g}})
+
+      if ctx.suffix != "" do
+        assert :sys.get_state(ep).routing.pings[socket].phase == :finishing
+        send(ep, {:tcp, socket, ctx.suffix <> "\r\nContent-Length: 0\r\n\r\n\r\n"})
+      end
+
+      if ctx.valid do
+        assert :sys.get_state(ep).routing.pings[socket].phase == :idle
+      else
+        assert_receive {:sipper_registration, ^b, {:lost, _}}, 500
+      end
+    end
+  end
 end

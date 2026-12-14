@@ -35,6 +35,13 @@ defmodule Sipper.Laws.OutboundTest do
       """
     )
 
+    law(finishing_frame(valid),
+      ensures: Outbound.frame_allowed?(true, valid) === valid,
+      proof: ~LEAN"""
+      simp [«finishing_frame:ensures/1», Elixir.Sipper.Outbound.«frame_allowed?/2», Erlang.erlang.«=:=/2»]
+      """
+    )
+
     law(finishing_cadence(current),
       ensures: Outbound.ping_due?(current, :finishing) === current,
       proof: ~LEAN"""

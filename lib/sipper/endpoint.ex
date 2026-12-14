@@ -5780,12 +5780,9 @@ defmodule Sipper.Endpoint do
   end
 
   defp consume_tcp(state, socket, buffer) do
-    if match?(%{phase: :checking}, state.routing.pings[socket]) and buffer not in ["", "\r"] and
-         Sipper.StreamProbe.finishing?(state.routing.pings, socket) do
-      probe_outcome(state, socket, :failed)
-    else
-      parse_stream(state, socket, buffer)
-    end
+    if Sipper.StreamProbe.frame_allowed?(state.routing.pings, socket, buffer),
+      do: parse_stream(state, socket, buffer),
+      else: probe_outcome(state, socket, :failed)
   end
 
   @spec parse_stream(t(), Sipper.StreamProbe.socket(), binary()) :: t()
@@ -5802,9 +5799,7 @@ defmodule Sipper.Endpoint do
         end
 
       {:incomplete, _needed} ->
-        if Sipper.StreamProbe.invalid_fragment?(state.routing.pings, socket, buffer),
-          do: probe_outcome(state, socket, :failed),
-          else: %{state | buffers: Map.put(state.buffers, socket, buffer)}
+        %{state | buffers: Map.put(state.buffers, socket, buffer)}
 
       {:error, _reason} ->
         if Sipper.StreamProbe.finishing?(state.routing.pings, socket),
