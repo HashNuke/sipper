@@ -41,6 +41,11 @@ defmodule Sipper.Outbound do
   def lease_deadline(true, _, current), do: current
   def lease_deadline(false, original, _), do: original
 
+  # A retained socket admits only traffic belonging to a pinned call.
+  @spec receive_on?(boolean(), boolean(), boolean()) :: boolean()
+  def receive_on?(_, true, matched), do: matched
+  def receive_on?(active, false, _), do: active
+
   @max_reg_id 2_147_483_647
   @default_max_time 1_800
   @default_all_failed_base 30

@@ -37,6 +37,7 @@ defmodule Sipper.Endpoint do
   @typep routing :: %{
            pings: Sipper.StreamProbe.t(),
            probes: Sipper.UdpProbe.t(),
+           udp_dialogs: Sipper.UdpDialogs.t(),
            tcp_switch: boolean(),
            resolver: Sipper.Discovery.resolver() | nil,
            jobs: %{
@@ -54,6 +55,7 @@ defmodule Sipper.Endpoint do
             routing: %{
               pings: %{},
               probes: %{},
+              udp_dialogs: %{},
               tcp_switch: false,
               resolver: nil,
               jobs: %{},
@@ -525,6 +527,7 @@ defmodule Sipper.Endpoint do
           routing: %{
             pings: %{},
             probes: %{},
+            udp_dialogs: %{},
             resolver: opts[:dialog_resolver],
             jobs: %{},
             answer: nil,
@@ -561,6 +564,7 @@ defmodule Sipper.Endpoint do
           routing: %{
             pings: %{},
             probes: %{},
+            udp_dialogs: %{},
             resolver: opts[:dialog_resolver],
             jobs: %{},
             answer: nil,
@@ -1002,7 +1006,7 @@ defmodule Sipper.Endpoint do
   defp replace_socket(state, true) do
     with {:ok, socket} <- :gen_udp.open(0, [:binary, active: true, ip: state.ip]) do
       {:ok, port} = :inet.port(socket)
-      :gen_udp.close(state.socket)
+      Sipper.UdpDialogs.close_unused(state.routing.udp_dialogs, state.socket)
       {:ok, %{state | socket: socket, port: port}}
     end
   end
@@ -1131,14 +1135,38 @@ defmodule Sipper.Endpoint do
      update_in(state.routing.probes, &Sipper.UdpProbe.receive_packet(&1, {ip, port}, data))}
   end
 
-  def handle_info({:udp, socket, ip, port, data}, %{socket: socket} = state) do
+  # Leave Timer D and server replay windows intact after CallFlow exits.
+  def handle_info({{:udp_call, id}, monitor, :process, _, _}, state) do
+    Process.send_after(self(), {:release_udp, id, monitor}, max(32_000, 64 * state.t1))
+    {:noreply, state}
+  end
+
+  def handle_info({:release_udp, id, monitor}, state) do
+    {:noreply,
+     update_in(
+       state.routing.udp_dialogs,
+       &Sipper.UdpDialogs.release(&1, id, monitor, state.socket)
+     )}
+  end
+
+  def handle_info({:udp, socket, ip, port, data}, state) do
     case Message.parse(data, framing: :datagram) do
       {:ok, message, _rest} ->
         state =
-          if Message.response?(message) do
-            handle_response(state, message, {ip, port})
-          else
-            handle_request(state, message, {ip, port})
+          cond do
+            not Sipper.UdpDialogs.accept?(
+              state.routing.udp_dialogs,
+              message,
+              socket,
+              state.socket
+            ) ->
+              state
+
+            Message.response?(message) ->
+              handle_response(state, message, {ip, port})
+
+            true ->
+              handle_request(state, message, {ip, port})
           end
 
         {:noreply, state}
@@ -2159,7 +2187,7 @@ defmodule Sipper.Endpoint do
         invite_branch,
         dialog.invite_cseq,
         advertised_host(state),
-        advertised_port(state),
+        advertised_port(state, record.request),
         state.transport
       )
 
@@ -2345,7 +2373,7 @@ defmodule Sipper.Endpoint do
       probe_ref: opts[:probe_ref],
       registration_guard: opts[:registration_guard],
       registered_route: opts[:registered_route],
-      original_socket: state.socket,
+      original_socket: udp_socket(state, message) || state.socket,
       outbound_binding?: opts[:outbound_identity] != nil,
       stop_ref: opts[:stop_ref],
       managed_invite?: Keyword.get(opts, :managed_invite, false),
@@ -2388,6 +2416,7 @@ defmodule Sipper.Endpoint do
         notify_prack_write(record, opts[:invite_generation])
         state = bind_early_request(state, record, opts[:invite_generation])
         state = remember_referral(state, record)
+        state = pin_udp(state, record)
         notify_initial_invite(record, ref, message)
 
         notify_timer_bounds(record)
@@ -2410,6 +2439,22 @@ defmodule Sipper.Endpoint do
         {{:ok, ref}, apply_client_effects(state, key, %{record | tx: tx}, effects)}
     end
   end
+
+  @spec pin_udp(t(), map()) :: t()
+  defp pin_udp(%{transport: :udp} = state, record),
+    do:
+      update_in(
+        state.routing.udp_dialogs,
+        &Sipper.UdpDialogs.pin(&1, record, state.socket, state.port)
+      )
+
+  defp pin_udp(state, _), do: state
+
+  @spec udp_socket(t(), Message.t()) :: :gen_udp.socket() | nil
+  defp udp_socket(%{transport: :udp} = state, message),
+    do: state.routing.udp_dialogs[Message.call_id(message)][:socket] || state.socket
+
+  defp udp_socket(_, _), do: nil
 
   @spec notify_timer_bounds(map()) :: :ok
   defp notify_timer_bounds(%{timer_receipt?: true, request: message} = record) do
@@ -2827,6 +2872,30 @@ defmodule Sipper.Endpoint do
 
   defp registration_open?(_, _), do: true
 
+  # Timer A belongs to the INVITE transaction. Its pinned socket outlives
+  # the registration lease, even if a replacement REGISTER has succeeded.
+  @spec check_association(t(), map(), port() | :ssl.sslsocket() | nil, :new | :retransmit) ::
+          :ok | {:error, :transport}
+  defp check_association(
+         %{transport: :udp} = state,
+         %{managed_invite?: true} = record,
+         nil,
+         :retransmit
+       ) do
+    if record.original_socket == udp_socket(state, record.request),
+      do: :ok,
+      else: {:error, :transport}
+  end
+
+  defp check_association(state, record, socket, kind) do
+    Sipper.RegistrationRoute.writable(
+      record[:registered_route],
+      kind,
+      record.original_socket == state.socket and
+        record[:registered_route][:socket] == (socket || state.conns[record[:conn_key]])
+    )
+  end
+
   @spec write_request(
           t(),
           map(),
@@ -2836,13 +2905,7 @@ defmodule Sipper.Endpoint do
         ) :: :ok | {:error, term()}
   defp write_request(state, record, message, socket, kind \\ :new) do
     with :ok <- check_write(record.options_deadline),
-         :ok <-
-           Sipper.RegistrationRoute.writable(
-             record[:registered_route],
-             kind,
-             record.original_socket == state.socket and
-               record[:registered_route][:socket] == (socket || state.conns[record[:conn_key]])
-           ),
+         :ok <- check_association(state, record, socket, kind),
          true <- registration_open?(record, kind),
          true <- probe_active?(record[:probe_ref]),
          true <- is_nil(record[:options_owner]) or Process.alive?(record.options_owner) do
@@ -2924,6 +2987,12 @@ defmodule Sipper.Endpoint do
   defp advertised_host(%{ip: ip}) when tuple_size(ip) == 8, do: "[" <> format_host(ip) <> "]"
   defp advertised_host(state), do: format_host(state.ip)
 
+  @spec advertised_port(t(), Message.t()) :: :inet.port_number()
+  defp advertised_port(%{advertised: nil, transport: :udp} = state, message),
+    do: state.routing.udp_dialogs[Message.call_id(message)][:port] || state.port
+
+  defp advertised_port(state, _), do: advertised_port(state)
+
   @spec advertised_port(t()) :: :inet.port_number()
   defp advertised_port(%{advertised: {_host, port}}), do: port
   defp advertised_port(state), do: state.port
@@ -2954,7 +3023,7 @@ defmodule Sipper.Endpoint do
         Message.add(
           message,
           "Via",
-          "SIP/2.0/#{transport} #{advertised_host(state)}:#{advertised_port(state)}#{rport};branch=#{branch}"
+          "SIP/2.0/#{transport} #{advertised_host(state)}:#{advertised_port(state, message)}#{rport};branch=#{branch}"
         )
 
       _existing ->
@@ -5742,7 +5811,7 @@ defmodule Sipper.Endpoint do
   @spec send_datagram(t(), Sipper.AckFields.destination(), Sipper.Message.t()) ::
           :ok | {:error, term()}
   defp send_datagram(%__MODULE__{transport: :udp} = state, {ip, port}, message) do
-    :gen_udp.send(state.socket, ip, port, Message.encode(message))
+    :gen_udp.send(udp_socket(state, message), ip, port, Message.encode(message))
   end
 
   defp send_datagram(

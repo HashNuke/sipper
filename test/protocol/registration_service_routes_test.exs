@@ -272,4 +272,113 @@ defmodule Sipper.Protocol.RegistrationServiceRoutesTest do
     {^port, retry} = receive_request(ctx, "OPTIONS")
     assert Message.get(retry, "Authorization")
   end
+
+  @spec rotate(map(), :inet.port_number()) :: :inet.port_number()
+  defp rotate(%{b: b} = ctx, port) do
+    [f] = :sys.get_state(b.flow).flows
+    send(b.flow, {:probe, f.endpoint, 1, f.physical, :failed})
+    assert_receive {:sipper_registration, ^b, {:lost, _}}, 500
+    [down] = :sys.get_state(b.flow).flows
+    send(b.flow, {:timeout, down.recovery, {:recover, 1, f.physical}})
+    replacement = grant(ctx, [])
+    refute replacement == port
+    replacement
+  end
+
+  @spec final(map(), :inet.port_number(), Message.t(), integer()) :: :ok
+  defp final(ctx, port, invite, status) do
+    response =
+      Message.response(invite, status, "Response", [{"Contact", "<#{ctx.target}>"}])
+      |> Message.put_first("To", Message.get(invite, "To") <> ";tag=leg")
+
+    response =
+      if status == 200,
+        do: Message.set_body(response, "answer", "application/sdp"),
+        else: response
+
+    :gen_udp.send(ctx.s, @ip, port, Message.encode(response))
+  end
+
+  for action <- [:cancel, :cancel_retry, :failure, :success, :local_bye, :remote_bye] do
+    @tag rotation: true, action: action
+    test "registration replacement preserves #{action} on its original UDP socket", ctx do
+      port = grant(ctx, [])
+      {:ok, call} = Sipper.call(ctx.ua, ctx.target, offer: "local")
+      {^port, invite} = receive_request(ctx, "INVITE")
+      :ok = final(ctx, port, invite, 180)
+      assert_receive {:sipper_call, ^call, {:progress, "leg", 180}}, 500
+
+      case ctx.action do
+        :cancel ->
+          rotate(ctx, port)
+          :ok = Sipper.hangup(call)
+          {^port, _} = receive_request(ctx, "CANCEL")
+
+        :cancel_retry ->
+          :ok = Sipper.hangup(call)
+          {^port, cancel} = receive_request(ctx, "CANCEL")
+          rotate(ctx, port)
+          {^port, ^cancel} = receive_request(ctx, "CANCEL")
+
+        :failure ->
+          rotate(ctx, port)
+          :ok = final(ctx, port, invite, 486)
+          {^port, _} = receive_request(ctx, "ACK")
+
+        :success ->
+          rotate(ctx, port)
+          :ok = final(ctx, port, invite, 200)
+          {^port, ack} = receive_request(ctx, "ACK")
+          assert Message.get(ack, "Via") =~ ":#{port};"
+          :ok = Sipper.hangup(call)
+          {^port, bye} = receive_request(ctx, "BYE")
+          assert Message.get(bye, "Via") =~ ":#{port};"
+
+        action ->
+          :ok = final(ctx, port, invite, 200)
+          {^port, _} = receive_request(ctx, "ACK")
+          assert_receive {:sipper_call, ^call, {:connected, "leg"}}, 500
+          established(ctx, action, call, port, invite)
+      end
+    end
+  end
+
+  @spec established(map(), atom(), Sipper.Call.t(), :inet.port_number(), Message.t()) :: term()
+  defp established(ctx, :local_bye, call, port, _) do
+    :ok = Sipper.hangup(call)
+    {^port, bye} = receive_request(ctx, "BYE")
+    rotate(ctx, port)
+    {^port, ^bye} = receive_request(ctx, "BYE")
+  end
+
+  defp established(ctx, :remote_bye, call, port, invite) do
+    rotate(ctx, port)
+    {:ok, p} = :inet.port(ctx.s)
+
+    bye =
+      Message.request("BYE", "sip:600@127.0.0.1:#{port};ob")
+      |> Message.add("Via", "SIP/2.0/UDP 127.0.0.1:#{p};branch=z9hG4bK-remote")
+      |> Message.add("From", Message.get(invite, "To") <> ";tag=leg")
+      |> Message.add("To", Message.get(invite, "From"))
+      |> Message.add("Call-ID", Message.call_id(invite))
+      |> Message.add("CSeq", "1 BYE")
+      |> Message.add("Max-Forwards", "70")
+
+    :ok = :gen_udp.send(ctx.s, @ip, port, Message.encode(bye))
+    assert {:ok, {@ip, ^port, <<"SIP/2.0 200 ", _::binary>>}} = :gen_udp.recv(ctx.s, 0, 800)
+    assert_receive {:sipper_call, ^call, {:ended, _, _}}, 500
+  end
+
+  @tag :rotation
+  test "a replacement cannot receive responses for an INVITE pinned to the old socket", ctx do
+    port = grant(ctx, [])
+    {:ok, call} = Sipper.call(ctx.ua, ctx.target, offer: "local")
+    {^port, invite} = receive_request(ctx, "INVITE")
+    fresh = rotate(ctx, port)
+    :ok = final(ctx, fresh, invite, 486)
+    {^port, ^invite} = receive_request(ctx, "INVITE")
+    :ok = final(ctx, port, invite, 486)
+    {^port, _} = receive_request(ctx, "ACK")
+    assert_receive {:sipper_call, ^call, {:ended, _, _}}, 500
+  end
 end
