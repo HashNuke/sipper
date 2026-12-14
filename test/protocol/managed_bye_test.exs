@@ -263,6 +263,67 @@ defmodule Sipper.Protocol.ManagedByeTest do
     respond(c, bye(c), 200)
   end
 
+  test "a delayed winner without provisional progress accepts remote BYE once", %{peer: c} do
+    select_a(c, offer(c))
+    req = remote_bye(c, "a", "first")
+    raw = request_status(c, req, 200)
+    assert_receive {:sipper_call, _, {:ending, :remote}}, 500
+    assert_receive {:sipper_call, _, {:ended, :remote, :remote_bye}}, 500
+    assert ^raw = request_status(c, req, 200)
+    request_status(c, remote_bye(c, "a", "new"), 481)
+    refute_receive {:sipper_call, _, _}, 100
+  end
+
+  test "foreign BYE tags and a malformed sequence cannot end the winner", %{peer: c} do
+    respond_progress(c)
+    select_a(c, offer(c))
+    request_status(c, remote_bye(c, "b", "foreign"), 481)
+    request_status(c, Message.put_first(remote_bye(c, "a", "bad"), "CSeq", "1 INVITE"), 400)
+    refute_receive {:sipper_call, _, {:ending, _}}, 80
+    end_a(c)
+  end
+
+  test "a remote BYE after local removal cannot complete the pending BYE transaction", %{peer: c} do
+    respond_progress(c)
+    select_a(c, offer(c))
+    assert :ok = Sipper.hangup(c.ua, c.call)
+    req = bye(c)
+    request_status(c, remote_bye(c, "a", "crossed"), 481)
+    refute_receive {:sipper_call, _, {:ended, _, _}}, 80
+    respond(c, req, 200)
+    assert_receive {:sipper_call, _, {:ended, :local, {:bye, :confirmed, _}}}, 500
+  end
+
+  @spec respond_progress(peer()) :: :ok
+  defp respond_progress(c) do
+    progress =
+      Message.response(c.inv, 180, "Ringing", [{"Contact", "<sip:a@127.0.0.1:#{c.port}>"}])
+      |> Message.put_first("To", Message.get(c.inv, "To") <> ";tag=a")
+
+    :ok = :gen_udp.send(c.s, @ip, c.src, Message.encode(progress))
+    assert_receive {:sipper_call, _, {:progress, "a", 180}}, 500
+    :ok
+  end
+
+  @spec remote_bye(peer(), binary(), binary()) :: Message.t()
+  defp remote_bye(c, tag, branch) do
+    Message.request("BYE", "sip:600@127.0.0.1:#{c.src}")
+    |> Message.add("Via", "SIP/2.0/UDP 127.0.0.1:#{c.port};branch=z9hG4bK#{branch}")
+    |> Message.add("From", Message.get(c.inv, "To") <> ";tag=" <> tag)
+    |> Message.add("To", Message.get(c.inv, "From"))
+    |> Message.add("Call-ID", Message.call_id(c.inv))
+    |> Message.add("CSeq", "1 BYE")
+    |> Message.add("Max-Forwards", "70")
+  end
+
+  @spec request_status(peer(), Message.t(), integer()) :: binary()
+  defp request_status(c, req, status) do
+    :ok = :gen_udp.send(c.s, @ip, c.src, Message.encode(req))
+    assert {:ok, {_, _, bytes}} = :gen_udp.recv(c.s, 0, 500)
+    assert Message.parse!(bytes, framing: :datagram).status == status
+    bytes
+  end
+
   @spec relay(pid()) :: no_return()
   defp relay(parent) do
     receive do

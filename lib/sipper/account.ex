@@ -2264,16 +2264,9 @@ defmodule Sipper.Account do
   end
 
   defp handle_server_request(%Message{method: "BYE"} = request, key, state) do
-    respond(state, key, Message.response(request, 200, "OK"))
-
-    case find_call(state, request) do
-      nil ->
-        state
-
-      record ->
-        send(record.flow, {:remote_bye, request})
-        state
-    end
+    status = Endpoint.bye_status(false, Message.cseq(request))
+    respond(state, key, Message.response(request, status, "Call/Transaction Does Not Exist"))
+    state
   end
 
   defp handle_server_request(%Message{method: "OPTIONS"} = request, key, state) do

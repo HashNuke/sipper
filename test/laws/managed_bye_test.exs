@@ -7,6 +7,25 @@ defmodule Sipper.Laws.ManagedByeTest do
   # RFC 3261 §§13.2.2.4, 17.1.2.2. The two cleanup arguments are opaque
   # to this selection. Production supplies a typed error and a disposition.
   laws "managed BYE disposition" do
+    law(unknown_dialog(sequence),
+      ensures: Sipper.Endpoint.bye_status(false, sequence) == 481,
+      proof: ~LEAN"""
+      simp [«unknown_dialog:ensures/1», Elixir.Sipper.Endpoint.«bye_status/2»]
+      """
+    )
+
+    law(valid_bye(number),
+      requires: is_integer(number) and number >= 0 and number < 2_147_483_648,
+      ensures: Sipper.Endpoint.bye_status(true, {number, "BYE"}) == 200,
+      proof: ~LEAN"""
+      simp only [«valid_bye:requires/1», Lynx.Term.true,
+        Lynx.Except.andAlso_eq_true] at requires
+      cases number <;> simp [Erlang.erlang.«is_integer/1», Lynx.Term.true, Lynx.Term.false] at requires
+      simp [«valid_bye:ensures/1», Elixir.Sipper.Endpoint.«bye_status/2»]
+      split <;> first | omega | simp_all
+      """
+    )
+
     law(retry_before_deadline(now, deadline),
       requires: is_integer(now) and is_integer(deadline),
       ensures: CallFlow.retry_ack?(now, deadline) == now < deadline,

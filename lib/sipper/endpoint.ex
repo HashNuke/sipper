@@ -31,6 +31,7 @@ defmodule Sipper.Endpoint do
             servers: %{},
             acks: %{},
             dialogs: %{},
+            managed_dialogs: %{},
             nonce_counts: %{},
             handler: nil,
             tls: [],
@@ -955,7 +956,12 @@ defmodule Sipper.Endpoint do
   @spec remove_dialog(t(), Sipper.Dialog.t()) :: t()
   defp remove_dialog(state, dialog) do
     key = {dialog.call_id, dialog.local_tag, dialog.remote_tag}
-    %{state | dialogs: Map.delete(state.dialogs, key)}
+
+    %{
+      state
+      | dialogs: Map.delete(state.dialogs, key),
+        managed_dialogs: Map.delete(state.managed_dialogs, key)
+    }
   end
 
   @spec cached_ack_reply(
@@ -996,11 +1002,18 @@ defmodule Sipper.Endpoint do
   defp build_and_send_ack(state, record, dialog, _response, opts, key) do
     ack = build_ack(state, record, dialog, opts)
 
-    if record.defer_ack and
+    if record.managed_dialog? and record.defer_ack and
          not fits_transport?(state.transport, IO.iodata_length(Message.encode(ack))) do
       {{:error, :limit}, state}
     else
-      route_ack(state, ack, dialog, opts, key)
+      case route_ack(state, ack, dialog, opts, key) do
+        {{:ok, _} = result, state} when record.managed_dialog? ->
+          id = {dialog.call_id, dialog.local_tag, dialog.remote_tag}
+          {result, put_in(state.managed_dialogs[id], record.pid)}
+
+        other ->
+          other
+      end
     end
   end
 
@@ -1153,6 +1166,7 @@ defmodule Sipper.Endpoint do
       options_deadline: opts[:options_deadline],
       options_owner: opts[:options_owner],
       managed_invite?: Keyword.get(opts, :managed_invite, false),
+      managed_dialog?: Keyword.get(opts, :managed_dialog, false),
       notify_request?: Keyword.get(opts, :notify_request, false)
     }
 
@@ -2239,7 +2253,42 @@ defmodule Sipper.Endpoint do
   end
 
   @spec notify_handler(t(), term()) :: t()
-  defp notify_handler(state, event) do
+  defp notify_handler(state, {:request, %Message{method: "BYE"} = request, key} = event) do
+    id = {Message.call_id(request), Message.to_tag(request), Message.from_tag(request)}
+
+    case Map.fetch(state.managed_dialogs, id) do
+      {:ok, flow} ->
+        status = bye_status(true, Message.cseq(request))
+
+        response =
+          Message.response(request, status, if(status == 200, do: "OK", else: "Bad Request"))
+
+        {_, state} = respond_to_server(state, key, Map.fetch!(state.servers, key), response)
+
+        if status == 200 do
+          send(flow, {:remote_bye, request})
+          remove_dialog(state, Map.fetch!(state.dialogs, id))
+        else
+          state
+        end
+
+      :error ->
+        dispatch_handler(state, event)
+    end
+  end
+
+  defp notify_handler(state, event), do: dispatch_handler(state, event)
+
+  # RFC 3261 §§8.1.1.5, 12.2.2, 15.1.2. The first accepted BYE consumes
+  # its dialog. Exact retransmissions are owned by the server transaction.
+  @doc false
+  @spec bye_status(boolean(), {integer(), binary()} | nil) :: 200 | 400 | 481
+  def bye_status(false, _), do: 481
+  def bye_status(true, {n, "BYE"}) when is_integer(n) and n >= 0 and n < 2_147_483_648, do: 200
+  def bye_status(true, _), do: 400
+
+  @spec dispatch_handler(t(), term()) :: t()
+  defp dispatch_handler(state, event) do
     case state.handler do
       nil ->
         default_handler(state, event)

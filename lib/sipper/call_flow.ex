@@ -615,8 +615,14 @@ defmodule Sipper.CallFlow do
     {:noreply, handle_notify(state, request)}
   end
 
-  def handle_info({:remote_bye, _request}, state) do
-    {:noreply, finish(state, :remote, :remote_bye)}
+  def handle_info({:remote_bye, request}, %{phase: :confirmed, dialog: dialog} = state) do
+    if Message.from_tag(request) == dialog.remote_tag and
+         Message.to_tag(request) == dialog.local_tag and
+         Message.call_id(request) == dialog.call_id do
+      {:noreply, finish(state, :remote, :remote_bye)}
+    else
+      {:noreply, state}
+    end
   end
 
   def handle_info({:call_deadline, kind}, %{phase: :calling} = state)
@@ -704,6 +710,7 @@ defmodule Sipper.CallFlow do
         tls_reference: state.tls_reference,
         notify_request: true,
         managed_invite: true,
+        managed_dialog: true,
         headers: reliable_headers(state) ++ timer_headers(state)
       ] ++ extra
 

@@ -73,6 +73,28 @@ defmodule Sipper.Protocol.DeferredAckTest do
     quiet(peer)
   end
 
+  test "manual ACK does not register the caller as a managed call worker", ctx do
+    %{peer: peer, invite: invite, client: client, ref: ref} = ctx
+    success(peer, invite, "a")
+    assert_receive {:sipper, ^ref, {:invite_ack, response, :deferred}}, 500
+    assert {:ok, _} = Client.ack(client, ref, response, body: "answer-a")
+    ack(peer, invite, "a")
+    {socket, port, source} = peer
+
+    bye =
+      Message.request("BYE", "sip:caller@127.0.0.1:#{source}")
+      |> Message.add("Via", "SIP/2.0/UDP 127.0.0.1:#{port};branch=z9hG4bKbye")
+      |> Message.add("From", Message.get(response, "To"))
+      |> Message.add("To", Message.get(response, "From"))
+      |> Message.add("Call-ID", Message.call_id(response))
+      |> Message.add("CSeq", "1 BYE")
+
+    :ok = :gen_udp.send(socket, @ip, source, Message.encode(bye))
+    assert {:ok, {_, _, bytes}} = :gen_udp.recv(socket, 0, 500)
+    assert Message.parse!(bytes, framing: :datagram).status == 200
+    refute_receive {:remote_bye, _}, 100
+  end
+
   @tag capture_log: true
   test "a fabricated response cannot consume another leg's pending answer", ctx do
     %{peer: peer, invite: invite, client: client, ref: ref} = ctx
