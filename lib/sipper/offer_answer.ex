@@ -71,6 +71,11 @@ defmodule Sipper.OfferAnswer do
   def reconsider?(:candidate, true), do: true
   def reconsider?(_, true), do: false
 
+  @doc false
+  @spec blocks_primary?(binary() | nil, binary(), boolean()) :: boolean()
+  def blocks_primary?(leg, leg, _), do: true
+  def blocks_primary?(_, _, private), do: not private
+
   # An accepted transaction can contain an ACKed, unusable sibling.
   # A still-deferred final must reach the worker before primary consent.
   @doc false

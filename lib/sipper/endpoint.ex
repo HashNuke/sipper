@@ -2118,16 +2118,24 @@ defmodule Sipper.Endpoint do
 
   defp bind_existing(state, _, _), do: state
 
-  @spec current_acceptance?(t(), nil | {reference(), pos_integer()}) :: boolean()
+  @spec current_acceptance?(
+          t(),
+          nil | {{reference(), pos_integer()}, binary(), MapSet.t(binary())}
+        ) :: boolean()
   defp current_acceptance?(_, nil), do: true
 
-  defp current_acceptance?(state, {ref, cseq}) do
+  defp current_acceptance?(state, {{ref, cseq}, leg, private}) do
     case state.by_ref[ref] do
       %{request: request, tx: %{state: phase}, deferred_acks: pending} ->
         {current, _} = Message.cseq(request)
 
+        blocked =
+          Enum.any?(pending, fn {{_, _, tag, _}, _} ->
+            Sipper.OfferAnswer.blocks_primary?(tag, leg, MapSet.member?(private, tag))
+          end)
+
         Sipper.OfferAnswer.current_invite?(current, cseq) and
-          Sipper.OfferAnswer.prack_window?(phase, map_size(pending) > 0)
+          Sipper.OfferAnswer.prack_window?(phase, blocked)
 
       _ ->
         false

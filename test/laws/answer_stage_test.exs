@@ -5,6 +5,13 @@ defmodule Sipper.Laws.AnswerStageTest do
 
   # RFC 6337 §3.1.1. Phase and opaque body presence per dialog.
   laws "initial answer delivery" do
+    law(same_leg_blocks_write(leg, private),
+      ensures: OfferAnswer.blocks_primary?(leg, leg, private) == true,
+      proof: ~LEAN"""
+      simp [«same_leg_blocks_write:ensures/2», Elixir.Sipper.OfferAnswer.«blocks_primary?/3»]
+      """
+    )
+
     law(closed_primary_never_retries(mode),
       ensures: OfferAnswer.reconsider?(mode, false) == false,
       proof: ~LEAN"""

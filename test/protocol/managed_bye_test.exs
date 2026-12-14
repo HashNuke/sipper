@@ -1384,6 +1384,65 @@ defmodule Sipper.Protocol.ManagedByeTest do
     assert {"CANCEL", ""} = wire(c, 500)
   end
 
+  @tag timers: [reliable: :supported], private_hold: true
+  test "a failed private ACK cannot block another leg's mandatory PRACK", %{peer: c} do
+    a = early_offer(c, "a")
+    b = early_offer(c, "b")
+    ep = :sys.get_state(c.ua).endpoint
+    :sys.suspend(c.call.flow)
+    success(c, "a", "")
+    assert_receipt(ep, {Message.top_via_branch(c.inv), "INVITE"}, 100)
+
+    interrupt_write(c, fn ->
+      :sys.resume(c.call.flow)
+      assert_receive {:sipper_account, _, {:cleanup_failed, _, %{kind: :ack_failed}}}, 500
+    end)
+
+    assert {:ok, :answered} = reply(c, c.r, b, "yes-b")
+    b_req = receive_request(c, "PRACK")
+    assert b_req.body == "yes-b"
+    respond(c, b_req, 200)
+    assert {:error, %{kind: :expired_exchange}} = reply(c, c.r, a, "stale")
+    assert {"ACK", ""} = wire(c, 500)
+    assert {:ok, :declined} = reply(c, c.f, a, {:decline, "no-a"})
+    a_req = receive_request(c, "PRACK")
+    assert a_req.body == "no-a"
+    respond(c, a_req, 200)
+    respond(c, bye(c), 200)
+    success(c, "b", "")
+    assert {"ACK", ""} = wire(c, 500)
+    assert_receive {:sipper_call, _, {:connected, "b"}}, 500
+    :ok = Sipper.hangup(c.call)
+    respond(c, bye(c), 200)
+  end
+
+  @tag timers: [reliable: :supported], private_hold: true
+  test "a fallback preceding endpoint DOWN still reports lost PRACKs after 486", %{peer: c} do
+    a = early_offer(c, "a")
+    assert {:ok, :answered} = reply(c, c.r, a, "yes")
+    receive_request(c, "PRACK")
+    b = early_offer(c, "b")
+    respond(c, c.inv, 486)
+    assert {"ACK", ""} = wire(c, 500)
+    assert_receive {:sipper_call, _, {:ended, _, :final_acked}}, 500
+    ep = :sys.get_state(c.ua).endpoint
+    :sys.suspend(c.call.flow)
+
+    task =
+      Task.async(fn ->
+        send(c.f, {:reply, c.ua, c.call, b, {:decline, "no-b"}})
+        Process.sleep(60)
+        GenServer.stop(ep)
+        :sys.resume(c.call.flow)
+      end)
+
+    ref = c.call.ref
+    assert {:error, %{kind: :drain_incomplete, incomplete: [^ref]}} = Sipper.close(c.ua, 1500)
+    Task.await(task)
+    assert_receive {:sipper_account, _, {:cleanup_failed, ^ref, %{stage: :prack}}}, 500
+    refute_received {:sipper_call, _, {:ended, _, _}}
+  end
+
   @tag timers: [reliable: :supported], ordered: true
   test "a queued sibling decision can follow the private final in the worker mailbox", %{peer: c} do
     a = early_offer(c, "a")
