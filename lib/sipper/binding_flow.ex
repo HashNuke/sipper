@@ -592,7 +592,7 @@ defmodule Sipper.BindingFlow do
 
     opts =
       [
-        replace_udp: flow.replace? and retries == 0,
+        replace_udp: flow.replace?,
         destination: flow.destination,
         from_uri: aor,
         to_uri: aor,

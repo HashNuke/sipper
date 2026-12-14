@@ -1285,7 +1285,7 @@ defmodule Sipper.Protocol.SipOutboundFlowsTest do
         for minimum <- ["80", "100"], do: reply(request(a), 423, [{"Min-Expires", minimum}])
       end
 
-      {_, _, req} = r = request(a)
+      {_, old_port, req} = r = request(a)
       :sys.suspend(f.endpoint)
 
       try do
@@ -1318,12 +1318,15 @@ defmodule Sipper.Protocol.SipOutboundFlowsTest do
         :sys.resume(f.endpoint)
       end
 
-      {_, _, next} = p = request(a)
+      {_, new_port, next} = p = request(a)
 
       if ctx.outcome == :minimum do
         assert Message.get(next, "Expires") == "150"
+        refute new_port == old_port
+        refute Message.get(next, "Contact") == Message.get(req, "Contact")
         reply(p, 423, [{"Min-Expires", "180"}])
-        {_, _, second} = q = request(a)
+        {_, ^new_port, second} = q = request(a)
+        assert Message.get(second, "Contact") == Message.get(next, "Contact")
         assert Message.get(second, "Expires") == "180"
         reply(q, 423, [{"Min-Expires", "200"}])
         {_, _, zero} = cleanup = request(a)
