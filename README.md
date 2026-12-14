@@ -114,6 +114,15 @@ Give `answer_sdp` to your media stack to start the audio.
   )
 ```
 
+The raw client leaves late responses in the calling process’s mailbox.
+A local timeout returns the INVITE reference and the result of attempting
+CANCEL. A 200 can still arrive. Keep the reference, use `Client.await_event/2`
+to receive later responses and ACK each new successful dialog with
+`Client.ack/3`. Send BYE for every unwanted dialog. The endpoint replays
+a cached ACK for duplicate successes. Keep application messages outside
+the `{:sipper, ref, event}` envelope because an unexpected event can end
+the wait without cancelling the INVITE.
+
 When the call is finished, end the dialog.
 
 ```elixir

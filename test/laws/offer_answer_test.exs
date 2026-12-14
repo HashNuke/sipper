@@ -4,10 +4,24 @@ defmodule Sipper.Laws.OfferAnswerTest do
 
   alias Sipper.OfferAnswer
 
-  # Input domain: any two distinct binary exchange identifiers. Expected
-  # result: an answer carrying another exchange identity cannot be treated as
-  # the answer for the outstanding offer.
   laws "offer answer exchange matching" do
+    # Client.start_dial/5 sets a local pending offer under the INVITE
+    # reference. Provisional answers only update the separate early map.
+    law(same_local_exchange_applies(id, agreed, pending, answer),
+      ensures:
+        OfferAnswer.decide_answer(id, id, true, agreed, pending, answer) ==
+          {:apply, answer, pending, agreed},
+      proof: ~LEAN"""
+      simp [«same_local_exchange_applies:ensures/4»,
+        Elixir.Sipper.OfferAnswer.«decide_answer/6»,
+        Elixir.Sipper.OfferAnswer.«matching_exchange?/2»,
+        Erlang.erlang.«==/2», Lynx.Term.true]
+      """
+    )
+
+    # Input domain: any two distinct binary exchange identifiers. Expected
+    # result: an answer carrying another exchange identity cannot be treated as
+    # the answer for the outstanding offer.
     law(unrelated_exchange_never_matches(pending_id, other_id),
       requires: is_binary(pending_id) and is_binary(other_id) and pending_id != other_id,
       ensures: not OfferAnswer.matching_exchange?(pending_id, other_id),

@@ -353,6 +353,64 @@ defmodule Sipper.Protocol.OfferAndAnswerStateTest do
     assert OfferAnswer.early_answer(state, "peer") == nil
   end
 
+  # Client.dial/3 at 266bac1:475-476 accepts any matching mailbox event.
+  # Inject locally after 180. No SIP response has this shape.
+  test "an unexpected dial event leaves the raw caller responsible for a late success" do
+    owner = self()
+
+    peer =
+      TestLoopbackPeer.start(fn req ->
+        send(owner, {:wire, req})
+
+        case req.method do
+          "INVITE" ->
+            Message.response(req, 180, "Ringing", [])
+            |> Message.put_first("To", Message.get(req, "To") <> ";tag=early")
+
+          "ACK" ->
+            nil
+
+          "BYE" ->
+            Message.response(req, 200, "OK")
+        end
+      end)
+
+    {:ok, client} = Client.start_link(ip: {127, 0, 0, 1})
+
+    inject = fn _, ref ->
+      send(self(), {:raw_ref, ref})
+      send(self(), {:sipper, ref, :injected})
+    end
+
+    assert {:error, {:unexpected, :injected}} =
+             Client.dial(client, "sip:600@127.0.0.1:#{peer.port}",
+               body: @offer,
+               on_provisional: inject,
+               from_uri: "sip:caller@127.0.0.1"
+             )
+
+    assert_receive {:raw_ref, ref}
+    assert_receive {:wire, %{method: "INVITE"} = inv}
+    refute_receive {:wire, _}, 100
+
+    final =
+      Message.response(inv, 200, "OK", [{"Contact", "<sip:600@127.0.0.1:#{peer.port}>"}])
+      |> Message.put_first("To", Message.get(inv, "To") <> ";tag=early")
+      |> Message.set_body(@answer, "application/sdp")
+
+    :ok = TestLoopbackPeer.send_message(peer, final)
+    assert {:ok, %{status: 200} = late} = await_final(ref)
+    assert {:ok, %{dialog: dialog}} = Client.ack(client, ref, late)
+    assert_receive {:wire, %{method: "ACK"} = ack}, 1000
+    :ok = TestLoopbackPeer.send_message(peer, final)
+    assert_receive {:wire, %{method: "ACK"} = replay}, 1000
+    assert Message.encode(ack) == Message.encode(replay)
+    assert {:ok, bye} = Client.bye(client, dialog)
+    assert_receive {:wire, %{method: "BYE"}}, 1000
+    assert {:ok, %{status: 200}} = await_final(bye)
+    refute_receive {:wire, _}, 100
+  end
+
   test "a dial timeout after 180 keeps the ref and can ACK and end a late 200" do
     {:ok, agent} = Agent.start_link(fn -> 0 end)
     {:ok, invite_agent} = Agent.start_link(fn -> nil end)
