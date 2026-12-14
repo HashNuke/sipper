@@ -88,6 +88,32 @@ defmodule Sipper.IncomingRefer do
   def malformed_relation?(request),
     do: Message.get(request, "Target-Dialog") != nil and is_nil(relation(request))
 
+  @spec requirements?(Message.t()) :: boolean()
+  def requirements?(req) do
+    req
+    |> Message.get_all("Require")
+    |> Enum.flat_map(&:binary.split(&1, ",", [:global]))
+    |> Enum.all?(&Regex.match?(~r/\A[a-zA-Z0-9.!%*_+\x60'~-]+\z/, Message.trim_ows(&1)))
+  end
+
+  @spec commit(Account.t(), pid(), tuple(), binary() | nil, binary() | nil) :: Account.t()
+  def commit(state, flow, id, local, target) do
+    Enum.reduce(state.calls, state, fn
+      {ref, %{flow: ^flow, refer_dialog: {dialog, _, endpoint, physical}}}, acc ->
+        if {dialog.call_id, dialog.local_tag, dialog.remote_tag} == id do
+          put_in(
+            acc.calls[ref].refer_dialog,
+            {%{dialog | remote_target: target}, local, endpoint, physical}
+          )
+        else
+          acc
+        end
+
+      _, acc ->
+        acc
+    end)
+  end
+
   @spec fields?(Message.t()) :: boolean()
   defp fields?(req) do
     with [hops] <- Message.get_all(req, "Max-Forwards"),
@@ -108,7 +134,10 @@ defmodule Sipper.IncomingRefer do
   defp field?(name, value) do
     Sipper.Sipfrag.valid_field?(name, value) and
       (name not in ["from", "to", "contact"] or Address.angle_brackets(value) != nil or
-         not Regex.match?(~r/[;?](?:gr|ob|transport|user|ttl|maddr|method|lr)(?:[=;]|$)/i, value))
+         not Regex.match?(
+           ~r/[;?][ \t]*(?:gr|ob|transport|user|ttl|maddr|method|lr)[ \t]*(?:[=;]|$)/i,
+           value
+         ))
   end
 
   @spec destination(binary()) :: {:ok, binary()} | :denied | :invalid

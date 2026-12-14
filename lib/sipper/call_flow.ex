@@ -1095,7 +1095,6 @@ defmodule Sipper.CallFlow do
     if is_reference(state.opts[:formation_guard]) and state.opts[:transfer] == true do
       next = %{state | opts: Keyword.put(state.opts, :contact, contact)}
 
-      publish_dialog(next)
       {:noreply, next}
     else
       {:noreply, state}
@@ -4495,8 +4494,6 @@ defmodule Sipper.CallFlow do
 
     generation = OfferAnswer.target_generation(old, target, state.target_generation)
     next = %{state | dialog: dialog, committed: session, target_generation: generation}
-
-    publish_dialog(next)
 
     if generation == state.target_generation,
       do: next,

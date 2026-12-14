@@ -823,4 +823,52 @@ defmodule Sipper.Protocol.ManagedTransferTest do
     assert {:error, :timeout} = :gen_udp.recv(ctx.s, 0, 50)
     deliver(ctx, late, 481)
   end
+
+  for {name, value} <- [{"Contact", "; gr=peer"}, {"To", ";gr = local"}, {"Require", ""}] do
+    @tag receiver: true, name: name, value: value
+    test "deny malformed #{name} before authorizing a transfer", ctx do
+      base =
+        case ctx.name do
+          "Contact" -> hd(String.split(ctx.remote, ";"))
+          "To" -> hd(String.split(ctx.local, ";"))
+          _ -> ""
+        end
+
+      deliver(ctx, Message.put(incoming(ctx), ctx.name, base <> ctx.value), 400)
+      refute_received {:sipper_refer, _, _}
+    end
+  end
+
+  @tag :receiver
+  test "an ACKed re-INVITE updates both transfer identities before CallFlow resumes", ctx do
+    b = ctx.b
+    [f] = :sys.get_state(b.flow).flows
+    send(b.flow, {:timeout, f.renew_timer, {:lease, :renew, 1, f.generation}})
+    {src, reg} = packet(ctx.s)
+    fresh = %{ctx | local: ctx.local <> "s", remote: ctx.remote <> "s"}
+    grant(ctx, reg, src, fresh.local)
+    assert_receive {:sipper_registration, ^b, {:refreshed, _}}, 500
+    assert {:ok, x} = Sipper.reoffer(ctx.call, "second")
+    {^src, %{method: "INVITE"} = up} = packet(ctx.s)
+    assert Message.get(up, "Contact") == "<#{fresh.local}>"
+    :sys.suspend(ctx.call.flow)
+
+    try do
+      response =
+        Message.response(up, 200, "OK", [{"Contact", "<#{fresh.remote}>"}])
+        |> Message.set_body("second answer", "application/sdp")
+
+      wire(ctx.s, src, response)
+      {^src, %{method: "ACK"}} = packet(ctx.s)
+      wire(ctx.s, src, incoming(fresh))
+      assert_receive {:sipper_refer, t, _}, 500
+      assert :ok = Sipper.decline_refer(t)
+      {^src, %{status: 603}} = packet(ctx.s)
+    after
+      :sys.resume(ctx.call.flow)
+    end
+
+    assert_receive {:sipper_call, _, {:change, "leg", ^x, :committed}}, 500
+    refer(fresh)
+  end
 end

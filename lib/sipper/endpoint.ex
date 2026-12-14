@@ -12,6 +12,7 @@ defmodule Sipper.Endpoint do
            contact: binary() | nil,
            identity: Sipper.Gruu.source() | nil,
            gruu_seen: boolean(),
+           transfer_local: binary() | nil,
            update?: boolean(),
            timer: Sipper.SessionTimer.negotiation(),
            peer_grant: reference() | nil,
@@ -2102,22 +2103,26 @@ defmodule Sipper.Endpoint do
     end
   end
 
-  @spec report_local_contact(pid() | nil, dialog_id(), Message.t()) :: :ok
-  defp report_local_contact(flow, id, %{status: status} = response)
-       when is_pid(flow) and status in 200..299 do
-    send(flow, {:local_refresh, id, Dialog.remote_target(response)})
-    :ok
-  end
+  # Publish accepted Contacts from the endpoint in the same mailbox
+  # order as REFER delivery. CallFlow may still be waiting for its ACK.
+  @spec publish_contact(t(), dialog_id(), Message.t(), binary() | nil) :: t()
+  defp publish_contact(state, id, message, target) do
+    case {state.handler, state.managed_dialogs[id], Dialog.remote_target(message)} do
+      {{:managed, account}, %{flow: flow}, local} when is_binary(local) ->
+        send(flow, {:local_refresh, id, local})
+        send(account, {:committed_contact, state.routing.refer_channel, flow, id, local, target})
+        put_in(state.managed_dialogs[id].transfer_local, local)
 
-  defp report_local_contact(_, _, _), do: :ok
+      _ ->
+        state
+    end
+  end
 
   @spec commit_remote_target(t(), Message.t(), Message.t()) :: {t(), binary() | nil}
   defp commit_remote_target(state, request, response) do
     id = {Message.call_id(request), Message.to_tag(request), Message.from_tag(request)}
     {n, _} = Message.cseq(request)
     state = remember_contacts(state, id, request, response)
-
-    report_local_contact(state.managed_dialogs[id][:flow], id, response)
 
     previous = state.managed_dialogs[id][:refreshed_at]
     newer = is_nil(previous) or previous < n
@@ -2135,6 +2140,7 @@ defmodule Sipper.Endpoint do
           do: put_in(state.dialogs[id].remote_target, target),
           else: put_in(state.managed_dialogs[id].early_target, target)
 
+      next = publish_contact(next, id, response, target)
       {put_in(next.managed_dialogs[id].refreshed_at, n), target}
     else
       {state, target}
@@ -2721,6 +2727,7 @@ defmodule Sipper.Endpoint do
       contact: Message.get(record.request, "Contact"),
       identity: record.identity,
       gruu_seen: Sipper.Gruu.marked?(Dialog.remote_target(record.request)),
+      transfer_local: Dialog.remote_target(record.request),
       update?: Sipper.Update.supported?(record.request),
       timer: Sipper.SessionTimer.negotiation(record.session_timer),
       peer_grant: nil,
@@ -3879,6 +3886,7 @@ defmodule Sipper.Endpoint do
             SecureRoute.refresh_contact?(response)
           )
 
+        state = publish_contact(state, id, request, target)
         put_in(state.dialogs[id].remote_target, target)
 
       {%{flow: ^pid}, nil} ->
@@ -4487,24 +4495,6 @@ defmodule Sipper.Endpoint do
     end
   end
 
-  @spec report_refresh(t(), map(), [Transaction.effect()]) :: :ok
-  defp report_refresh(state, %{request: %{method: method} = req, pid: flow}, effects)
-       when method in ["UPDATE", "INVITE"] do
-    id = {Message.call_id(req), Message.from_tag(req), Message.to_tag(req)}
-
-    if state.managed_dialogs[id][:flow] == flow and Enum.any?(effects, &successful_refresh?/1) do
-      send(flow, {:local_refresh, id, Dialog.remote_target(req)})
-    end
-
-    :ok
-  end
-
-  defp report_refresh(_, _, _), do: :ok
-
-  @spec successful_refresh?(Transaction.effect()) :: boolean()
-  defp successful_refresh?({:deliver, %{status: status}}), do: status in 200..299
-  defp successful_refresh?(_), do: false
-
   @spec retire_update(t(), map(), [Transaction.effect()]) :: t()
   defp retire_update(
          state,
@@ -4555,7 +4545,6 @@ defmodule Sipper.Endpoint do
 
   @spec apply_client_effects(t(), term(), map(), [Sipper.Transaction.effect()]) :: t()
   defp apply_client_effects(state, key, record, effects) do
-    report_refresh(state, record, effects)
     state = retire_update(state, record, effects)
     state = retire_referral(state, record, effects)
     {state, record} = finish_offers(state, record)
@@ -5946,6 +5935,9 @@ defmodule Sipper.Endpoint do
       merged ->
         dialog_response(state, key, request, 482)
 
+      not Sipper.IncomingRefer.requirements?(request) ->
+        dialog_response(state, key, request, 400)
+
       unsupported != [] ->
         respond_unsupported(state, request, key, unsupported)
 
@@ -5964,8 +5956,20 @@ defmodule Sipper.Endpoint do
   defp offer_refer(state, key, request, account) do
     with {:ok, seq} <- remote_sequence(request),
          {:ok, inc} <- Sipper.IncomingRefer.parse(request, key, state.servers[key], state.t1, seq) do
-      send(account, {:incoming_refer, state.routing.refer_channel, inc})
-      state
+      case {state.dialogs[inc.relation], state.managed_dialogs[inc.relation]} do
+        {%Dialog{} = dialog, %{flow: flow, lost: false, transfer_local: local}} ->
+          send(
+            account,
+            {:committed_contact, state.routing.refer_channel, flow, inc.relation, local,
+             dialog.remote_target}
+          )
+
+          send(account, {:incoming_refer, state.routing.refer_channel, inc})
+          state
+
+        _ ->
+          dialog_response(state, key, request, 403)
+      end
     else
       403 -> dialog_response(state, key, request, 403)
       _ -> dialog_response(state, key, request, 400)

@@ -1355,6 +1355,13 @@ defmodule Sipper.Account do
     end
   end
 
+  def handle_info(
+        {:committed_contact, channel, flow, id, local, target},
+        %{bind: %{refer_channel: channel}} = state
+      ) do
+    {:noreply, IncomingRefer.commit(state, flow, id, local, target)}
+  end
+
   def handle_info({:refer_dialog, ref, stop, dialog, local, endpoint, physical}, state) do
     case state.calls[ref] do
       %{stop_ref: ^stop} = record ->
