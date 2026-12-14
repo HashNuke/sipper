@@ -1384,6 +1384,44 @@ defmodule Sipper.Protocol.ManagedByeTest do
     assert {"CANCEL", ""} = wire(c, 500)
   end
 
+  @tag timers: [session_timer: [mode: :required], update: true], timer_cleanup: true
+  test "BYE success cannot confirm a refused timer leg with an unanswered offer", %{peer: c} do
+    success(c, "a", "offer")
+    assert_receive {_, {:sipper_fallback, _, {:decline_needed, "a", x, _, _}}}, 500
+    send(c.call.flow, {:answer_timeout, x})
+    assert {"ACK", ""} = wire(c, 500)
+    respond(c, bye(c), 200)
+    refute_receive {:sipper_call, _, {:ended, _, _}}, 40
+    :ok = Sipper.TestInviteTimers.expire_accepted(c.ua)
+
+    assert_receive {:sipper_call, _,
+                    {:ended, {:failed, %{kind: :interval_refused}},
+                     {:unconfirmed, %{kind: :answer_unavailable}}}},
+                   500
+  end
+
+  @tag timers: [session_timer: [mode: :required], update: true],
+       pin_prack: :local,
+       timer_cleanup: true
+  test "a refused timer leg retains peer BYE before local cleanup", %{peer: c} do
+    :sys.suspend(c.call.flow)
+
+    try do
+      success(c, "a", "answer")
+      assert {"ACK", ""} = wire(c, 500)
+      request_status(c, remote_bye(c, "a", "refused"), 200)
+    after
+      :sys.resume(c.call.flow)
+    end
+
+    refute_receive {:sipper_call, _, {:ended, _, _}}, 40
+    :ok = Sipper.TestInviteTimers.expire_accepted(c.ua)
+
+    assert_receive {:sipper_call, _,
+                    {:ended, {:failed, %{kind: :interval_refused}}, :remote_bye}},
+                   500
+  end
+
   @tag timers: [session_timer: [mode: :required], update: true], timer_grant: true
   test "a missing required timer on an offerless INVITE uses a private ACK answer", %{peer: c} do
     success(c, "a", "offer")

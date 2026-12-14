@@ -74,6 +74,8 @@ defmodule Sipper.CallFlow do
   @typep early_leg :: %{
            required(:exchange) => reference(),
            optional(:cleanup) => cleanup(),
+           optional(:refused_timer) => true,
+           optional(:answer_failure) => {:unconfirmed, Error.t()},
            optional(:blocked_ack) => Error.t(),
            optional(:final_received) => integer(),
            optional(:prack_answer) => OfferAnswer.early_answer(),
@@ -3402,6 +3404,7 @@ defmodule Sipper.CallFlow do
       %{cleanup: _} ->
         outcome =
           case result do
+            :remote_bye -> :remote_bye
             {:response, response} -> bye_disposition(response.status, auth)
             {:auth_error, error} -> {:failed, error}
             _ -> {:unconfirmed, private_bye_error(result)}
@@ -3436,7 +3439,7 @@ defmodule Sipper.CallFlow do
   defp private_bye(state, dialog) do
     case Endpoint.managed_bye(state.endpoint, dialog, cleanup_options(state)) do
       {:error, :peer_ended} ->
-        state
+        note_disposition(state, dialog.remote_tag, :remote_bye, :unchallenged)
 
       {:ok, ref} ->
         put_in(state.pending[ref], %{kind: :fork_bye, leg: dialog.remote_tag, auth: :unchallenged})
@@ -4088,7 +4091,7 @@ defmodule Sipper.CallFlow do
         state =
           if answer[:retrying],
             do: state,
-            else: report_private_failure(state, Error.new(:answer_unavailable, :ack))
+            else: private_answer_failure(state, answer, Error.new(:answer_unavailable, :ack))
 
         automatic_decline(state, answer, nil)
 
@@ -4221,10 +4224,21 @@ defmodule Sipper.CallFlow do
     put_in(state.answers[answer.exchange], %{answer | mode: {:cancelled, cause}})
   end
 
+  @spec private_answer_failure(t(), answer_entry(), Error.t()) :: t()
+  defp private_answer_failure(state, answer, error) do
+    leg = Message.to_tag(answer.response)
+    state = report_private_failure(state, error)
+
+    case state.early[leg] do
+      %{cleanup: _} -> put_in(state.early[leg][:answer_failure], {:unconfirmed, error})
+      _ -> state
+    end
+  end
+
   @spec failed_decline(t(), answer_entry(), Error.t()) :: t()
-  defp failed_decline(state, %{mode: :loser, exchange: key}, error) do
+  defp failed_decline(state, %{mode: :loser, exchange: key} = answer, error) do
     state = %{state | answers: Map.delete(state.answers, key)}
-    state |> report_private_failure(error) |> arm_retirement()
+    state |> private_answer_failure(answer, error) |> arm_retirement()
   end
 
   defp failed_decline(state, answer, error) do
@@ -4590,8 +4604,14 @@ defmodule Sipper.CallFlow do
   @spec no_winner_cleanup(t()) :: cleanup()
   defp no_winner_cleanup(state) do
     Enum.reduce(state.early, nil, fn
-      {_, %{cleanup: outcome}}, acc -> OfferAnswer.combine_cleanup(acc, outcome)
-      _, acc -> acc
+      {_, %{cleanup: outcome} = leg}, acc ->
+        OfferAnswer.combine_cleanup(
+          acc,
+          OfferAnswer.combine_cleanup(leg[:answer_failure], outcome)
+        )
+
+      _, acc ->
+        acc
     end) || {:unconfirmed, Error.new(:drain_incomplete, :bye)}
   end
 

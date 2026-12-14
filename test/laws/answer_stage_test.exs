@@ -281,6 +281,14 @@ defmodule Sipper.Laws.AnswerStageTest do
       """
     )
 
+    law(unconfirmed_before_remote_bye(error),
+      ensures:
+        OfferAnswer.combine_cleanup({:unconfirmed, error}, :remote_bye) == {:unconfirmed, error},
+      proof: ~LEAN"""
+      simp [«unconfirmed_before_remote_bye:ensures/1», Elixir.Sipper.OfferAnswer.«combine_cleanup/2»]
+      """
+    )
+
     law(unconfirmed_before_success(error, auth),
       ensures:
         OfferAnswer.combine_cleanup({:unconfirmed, error}, {:bye, :confirmed, auth}) ==
