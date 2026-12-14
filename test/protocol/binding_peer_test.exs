@@ -71,10 +71,48 @@ defmodule Sipper.Protocol.BindingPeerTest do
     assert_receive {:sipper_registration, ^b, {:registered, first}}, 500
     refresh = read(socket, "")
     assert Message.cseq(refresh) == {2, "REGISTER"}
-    :gen_tcp.close(socket)
-    assert_receive {:sipper_registration, ^b, {:refresh_failed, %{kind: :transport}, ^first}}, 500
-    assert {:error, :timeout} = :gen_tcp.accept(listener, 750)
-    {:ok, next} = :gen_tcp.accept(listener, 700)
+    endpoint = :sys.get_state(ua).endpoint
+    flow = b.flow
+    trace = :trace.session_create(__MODULE__, self(), [])
+
+    next =
+      try do
+        assert 1 = :trace.function(trace, {:gen_tcp, :connect, 4}, true, [])
+
+        assert 1 =
+                 :trace.process(trace, endpoint, true, [
+                   :call,
+                   :set_on_spawn,
+                   :monotonic_timestamp
+                 ])
+
+        assert 1 = :trace.process(trace, flow, true, [:send, :monotonic_timestamp])
+        :gen_tcp.close(socket)
+
+        assert_receive {:sipper_registration, ^b, {:refresh_failed, %{kind: :transport}, ^first}},
+                       500
+
+        # Trace the worker and the actual dial. The observer may be scheduled
+        # after the listener already has the retry in its accept queue.
+        assert_receive {:trace_ts, ^flow, :send, {:binding_event, _, _, {:refresh_failed, _, _}},
+                        ^ua, failed},
+                       500
+
+        {:ok, next} = :gen_tcp.accept(listener, 1450)
+
+        assert_receive {:trace_ts, _, :call, {:gen_tcp, :connect, [@ip, ^port, _, _]}, dialed},
+                       500
+
+        elapsed =
+          System.convert_time_unit(dialed, :native, :millisecond) -
+            System.convert_time_unit(failed, :native, :millisecond)
+
+        assert elapsed in 1000..1450
+        next
+      after
+        :trace.session_destroy(trace)
+      end
+
     retry = read(next, "")
     assert Message.call_id(initial) == Message.call_id(retry)
     assert Message.cseq(retry) == {3, "REGISTER"}

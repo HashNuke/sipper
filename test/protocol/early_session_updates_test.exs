@@ -284,6 +284,10 @@ defmodule Sipper.Protocol.EarlySessionUpdatesTest do
     assert_receive {:sipper_call, _, {:session, :local, 120, _}}, 500
     Sipper.TestSessionClock.advance(ctx.call, 60_000)
     assert %{method: "UPDATE"} = packet(ctx)
+
+    assert Enum.any?(:sys.get_state(ctx.call.flow).pending, fn {_, op} ->
+             op.kind == :update and Map.has_key?(op, :refresh)
+           end)
   end
 
   for method <- ["PRACK", "CANCEL", "REFER", "BYE"] do
@@ -318,6 +322,9 @@ defmodule Sipper.Protocol.EarlySessionUpdatesTest do
       assert Sipper.SessionTimer.tagged?(req, "Supported")
       refute Message.get(req, "Session-Expires")
       refute Sipper.SessionTimer.tagged?(req, "Require")
+
+      if ctx.option_timer == "CANCEL",
+        do: assert(is_reference(:sys.get_state(ctx.call.flow).cancel_timer))
     end
   end
 
@@ -821,6 +828,7 @@ defmodule Sipper.Protocol.EarlySessionUpdatesTest do
     end
 
     assert %{method: "CANCEL"} = packet(ctx)
+    assert is_reference(:sys.get_state(ctx.call.flow).cancel_timer)
   end
 
   @tag early: true, early_hold: true, extra: [session_timer: [interval: 180]]

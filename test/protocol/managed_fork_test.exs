@@ -897,6 +897,7 @@ defmodule Sipper.Protocol.ManagedForkTest do
       assert_quiet(ctx.peer)
       send_packet(ctx.peer, Message.put_first(msg, "Require", "timer,\r\n \t100REL"))
       expect_packet(ctx.peer, "PRACK", "a")
+      assert Enum.any?(:sys.get_state(ctx.call.flow).pending, fn {_, op} -> op.kind == :prack end)
     end
   end
 
@@ -1032,6 +1033,7 @@ defmodule Sipper.Protocol.ManagedForkTest do
       refute_received {:sipper_call, _, _}
       send_packet(ctx.peer, reliable(ctx, "a", "1"))
       expect_packet(ctx.peer, "PRACK", "a")
+      assert Enum.any?(:sys.get_state(ctx.call.flow).pending, fn {_, op} -> op.kind == :prack end)
     end
   end
 
@@ -1080,6 +1082,7 @@ defmodule Sipper.Protocol.ManagedForkTest do
     send_packet(ctx.peer, reliable(ctx, "a", "00000000001"))
     {req, _} = expect_packet(ctx.peer, "PRACK", "a")
     assert Message.get(req, "RAck") == "1 1 INVITE"
+    assert Enum.any?(:sys.get_state(ctx.call.flow).pending, fn {_, op} -> op.kind == :prack end)
   end
 
   test "preserve valid MIME separator whitespace in delivered answers", ctx do
@@ -1353,6 +1356,7 @@ defmodule Sipper.Protocol.ManagedForkTest do
 
     assert_receive {:sipper_call, _, {:ending, {:failed, %{kind: :prack_failed, stage: :prack}}}}
     expect_packet(ctx.peer, "CANCEL", nil)
+    assert is_reference(:sys.get_state(ctx.call.flow).cancel_timer)
   end
 
   test "an unannounced valid fork can still win after an empty final", ctx do

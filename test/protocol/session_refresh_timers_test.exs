@@ -1062,6 +1062,10 @@ defmodule Sipper.Protocol.SessionRefreshTimersTest do
     assert {:error, :timeout} = :gen_udp.recv(ctx.s, 0, 120)
     wire(ctx, src, %{req | method: "ACK"} |> Message.put_first("CSeq", "1 ACK"))
     assert {%{method: "UPDATE"}, _} = packet(ctx)
+
+    assert Enum.any?(:sys.get_state(call.flow).pending, fn {_, op} ->
+             op.kind == :update and Map.has_key?(op, :refresh)
+           end)
   end
 
   for reason <- [
