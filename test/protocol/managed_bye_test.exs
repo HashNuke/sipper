@@ -1267,11 +1267,60 @@ defmodule Sipper.Protocol.ManagedByeTest do
     assert_receive {:sipper_call, _, {:ended, _, {:unconfirmed, %{stage: :prack}}}}, 500
   end
 
+  @tag timers: [reliable: :supported]
+  test "a premature final cannot hide total PRACK answer failure behind BYE 200", %{peer: c} do
+    x = early_offer(c, "a")
+    success(c, "a", "")
+    assert {"ACK", ""} = wire(c, 500)
+    send(c.call.flow, {:answer_timeout, x})
+    prack = receive_request(c, "PRACK")
+    assert prack.body == ""
+    respond(c, prack, 200)
+    respond(c, bye(c), 200)
+
+    assert_receive {:sipper_call, _,
+                    {:ended, {:failed, %{kind: :protocol}},
+                     {:unconfirmed, %{kind: :answer_unavailable, stage: :prack}}}},
+                   500
+  end
+
+  @tag timers: [reliable: :supported]
+  test "a stale PRACK acceptance leaves the confirmed fork available", %{peer: c} do
+    a = early_offer(c, "a")
+    assert {:ok, :reserved} = reply(c, c.f, a, {:decline, "no-a"})
+    b = second(c)
+    assert {:error, %{kind: :expired_exchange}} = reply(c, c.r, a, "yes-a")
+    prack = receive_request(c, "PRACK")
+    assert prack.body == "no-a"
+    respond(c, prack, 200)
+    assert {:ok, :connected} = reply(c, c.r, b, "yes-b")
+    assert {"ACK", "yes-b"} = wire(c, 500)
+    assert_receive {:sipper_call, _, {:connected, "b"}}
+    :ok = Sipper.hangup(c.call)
+    respond(c, bye(c), 200)
+    assert_receive {:sipper_call, _, {:ended, :local, {:bye, :confirmed, _}}}
+    :ok = Sipper.TestInviteTimers.expire_accepted(c.ua)
+    assert :ok = Sipper.close(c.ua, 500)
+  end
+
+  @tag timers: [reliable: :supported]
+  test "a failed reserved PRACK on premature success still sends BYE", %{peer: c} do
+    x = early_offer(c, "a", "sips")
+    assert {:ok, :reserved} = reply(c, c.f, x, {:decline, "no"})
+    success(c, "a", "")
+    assert {"ACK", ""} = wire(c, 500)
+    respond(c, bye(c), 200)
+    assert_receive {:sipper_call, _, {:ended, _, {:unconfirmed, %{kind: :prack_failed}}}}, 500
+  end
+
   @spec provisional(peer(), binary(), integer()) :: :ok
-  defp provisional(c, leg, n) do
+  defp provisional(c, leg, n), do: provisional(c, leg, n, "sip")
+
+  @spec provisional(peer(), binary(), integer(), binary()) :: :ok
+  defp provisional(c, leg, n, scheme) do
     m =
       Message.response(c.inv, 183, "Progress", [
-        {"Contact", "<sip:#{leg}@127.0.0.1:#{c.port}>"},
+        {"Contact", "<#{scheme}:#{leg}@127.0.0.1:#{c.port}>"},
         {"Require", "100rel"},
         {"RSeq", Integer.to_string(n)}
       ])
@@ -1282,8 +1331,11 @@ defmodule Sipper.Protocol.ManagedByeTest do
   end
 
   @spec early_offer(peer(), binary()) :: reference()
-  defp early_offer(%{r: r, f: f} = c, leg) do
-    provisional(c, leg, 15)
+  defp early_offer(c, leg), do: early_offer(c, leg, "sip")
+
+  @spec early_offer(peer(), binary(), binary()) :: reference()
+  defp early_offer(%{r: r, f: f} = c, leg, scheme) do
+    provisional(c, leg, 15, scheme)
     assert_receive {:sipper_call, _, {:progress, ^leg, 183}}
     assert_receive {:sipper_call, _, {:reliable, ^leg, 15}}
     assert_receive {^r, {:sipper_call, _, {:offer, ^leg, x, :prack, body, deadline}}}, 500

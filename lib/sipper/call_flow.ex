@@ -521,8 +521,15 @@ defmodule Sipper.CallFlow do
   # No other pending answer may win, even when both offers arrived before
   # either application decision. Existing reservations belong to one leg.
   @spec release_losers(t()) :: t()
-  defp release_losers(state) do
-    Enum.reduce(state.answers, state, fn {key, entry}, acc ->
+  defp release_losers(state), do: release_losers(state, :all)
+
+  @spec release_losers(t(), :all | :early_only) :: t()
+  defp release_losers(state, scope) do
+    state.answers
+    |> Enum.filter(fn {_, entry} ->
+      OfferAnswer.release_pending?(scope, Map.has_key?(entry, :prack))
+    end)
+    |> Enum.reduce(state, fn {key, entry}, acc ->
       loser = %{entry | mode: :loser}
       acc = put_in(acc.answers[key], loser)
 
@@ -1461,7 +1468,7 @@ defmodule Sipper.CallFlow do
             else: state
 
         state = %{state | answers: Map.delete(state.answers, answer.exchange)}
-        state = after_prack(state, answer.mode, decision, body) |> resume_bye(answer)
+        state = after_prack(state, answer, decision, body) |> resume_bye(answer)
         {:reply, {:ok, if(decline?, do: :declined, else: :answered)}, arm_retirement(state)}
 
       {:error, %{kind: :expired_exchange}} ->
@@ -1472,17 +1479,18 @@ defmodule Sipper.CallFlow do
     end
   end
 
-  @spec after_prack(t(), answer_mode(), OfferAnswer.early_answer(), {binary(), binary()} | nil) ::
+  @spec after_prack(t(), answer_entry(), OfferAnswer.early_answer(), {binary(), binary()} | nil) ::
           t()
-  defp after_prack(state, :candidate, :declined, nil) do
+  defp after_prack(state, %{mode: :candidate}, :declined, nil) do
     error = Error.new(:answer_unavailable, :prack)
     state |> emit_ending({:failed, error}, {:error, error}) |> begin_cancel({:failed, error})
   end
 
-  defp after_prack(state, :candidate, :declined, _), do: begin_cancel(state, :media_failed)
+  defp after_prack(state, %{mode: :candidate}, :declined, _),
+    do: begin_cancel(state, :media_failed)
 
-  defp after_prack(state, :loser, :declined, nil),
-    do: report_private_failure(state, Error.new(:answer_unavailable, :prack))
+  defp after_prack(state, %{mode: :loser} = answer, :declined, nil),
+    do: record_prack_failure(state, answer, Error.new(:answer_unavailable, :prack))
 
   defp after_prack(state, _, _, _), do: state
 
@@ -1572,6 +1580,7 @@ defmodule Sipper.CallFlow do
             | phase: :answering,
               answers: Map.put(state.answers, exchange, entry)
           }
+          |> release_losers(:early_only)
         end
     end
   end
@@ -1640,15 +1649,22 @@ defmodule Sipper.CallFlow do
             |> cancel_deadlines()
             |> emit_ending(cause)
 
-          release_losers(%{state | phase: :ending, cancel_cause: cause})
+          %{state | phase: :ending, cancel_cause: cause}
       end
 
     entry = state.early[dialog.remote_tag]
 
-    case OfferAnswer.bye_order(entry.prack_answer, mode) do
-      :wait -> put_in(state.answers[entry.exchange][:bye_after], {dialog, mode})
-      _ -> finish_early_bye(state, dialog, mode)
-    end
+    waiting =
+      OfferAnswer.bye_order(entry.prack_answer, mode) == :wait and
+        Map.has_key?(state.answers, entry.exchange)
+
+    state =
+      if waiting,
+        do: put_in(state.answers[entry.exchange][:bye_after], {dialog, mode}),
+        else: state
+
+    state = if OfferAnswer.visible_retirement?(mode), do: release_losers(state), else: state
+    if waiting, do: state, else: finish_early_bye(state, dialog, mode)
   end
 
   @spec resume_bye(t(), answer_entry()) :: t()
@@ -2149,17 +2165,17 @@ defmodule Sipper.CallFlow do
     end
   end
 
+  @spec record_prack_failure(t(), answer_entry(), Error.t()) :: t()
+  defp record_prack_failure(state, answer, error) do
+    case answer[:bye_after] do
+      {_, {:cancelled, cause}} -> emit_ending(state, cause, {:error, error})
+      _ -> report_private_failure(state, error)
+    end
+  end
+
   @spec fail_prack_write(t(), answer_entry(), Error.t()) :: t()
   defp fail_prack_write(state, %{mode: :loser} = answer, error) do
-    state = report_private_failure(state, error)
-
-    state =
-      case answer[:bye_after] do
-        {_, {:cancelled, cause}} -> emit_ending(state, cause, {:error, error})
-        _ -> state
-      end
-
-    state |> resume_bye(answer) |> arm_retirement()
+    state |> record_prack_failure(answer, error) |> resume_bye(answer) |> arm_retirement()
   end
 
   defp fail_prack_write(state, _, error) do

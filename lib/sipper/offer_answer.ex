@@ -63,6 +63,16 @@ defmodule Sipper.OfferAnswer do
   def visible_cleanup?(_, _), do: false
 
   @doc false
+  @spec release_pending?(:early_only | :all, boolean()) :: boolean()
+  def release_pending?(:early_only, prack), do: prack
+  def release_pending?(:all, _), do: true
+
+  @doc false
+  @spec visible_retirement?(:loser | {:cancelled, cause()}) :: boolean()
+  def visible_retirement?({:cancelled, _}), do: true
+  def visible_retirement?(:loser), do: false
+
+  @doc false
   @spec bye_order(early_answer(), :loser | {:cancelled, cause()}) :: :wait | :private | :visible
   def bye_order(:waiting, _), do: :wait
   def bye_order(_, :loser), do: :private

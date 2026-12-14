@@ -5,6 +5,20 @@ defmodule Sipper.Laws.AnswerStageTest do
 
   # RFC 6337 §3.1.1. Phase and opaque body presence per dialog.
   laws "initial answer delivery" do
+    law(confirmed_fork_preserved(prack),
+      ensures: OfferAnswer.release_pending?(:early_only, prack) == prack,
+      proof: ~LEAN"""
+      simp [«confirmed_fork_preserved:ensures/1», Elixir.Sipper.OfferAnswer.«release_pending?/2»]
+      """
+    )
+
+    law(visible_deferred_failure(cause),
+      ensures: OfferAnswer.visible_retirement?({:cancelled, cause}) == true,
+      proof: ~LEAN"""
+      simp [«visible_deferred_failure:ensures/1», Elixir.Sipper.OfferAnswer.«visible_retirement?/1»]
+      """
+    )
+
     law(active_gap(deadline),
       ensures: OfferAnswer.expiry(true, deadline) == :sequence_gap,
       proof: ~LEAN"""
