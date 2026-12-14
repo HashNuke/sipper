@@ -17,6 +17,12 @@ defmodule Sipper.Retry do
           optional(:transport) => :udp | :tcp | :tls
         }
 
+  @typep failure :: {:error, Sipper.Error.t()}
+  @doc false
+  @spec suppressed_result(failure() | nil, failure()) :: failure()
+  def suppressed_result(nil, fallback), do: fallback
+  def suppressed_result(previous, _fallback), do: previous
+
   @default_ttl 30_000
 
   @doc false

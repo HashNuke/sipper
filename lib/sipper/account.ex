@@ -1688,6 +1688,7 @@ defmodule Sipper.Account do
       next
       |> Map.put(:monitor, old.monitor)
       |> Map.put(:timer, old.timer)
+      |> Map.put(:last_failure, old[:last_failure])
 
     %{state | pending: state.pending |> Map.delete(key) |> Map.put(ref, next)}
   end
@@ -1716,40 +1717,26 @@ defmodule Sipper.Account do
   end
 
   defp handle_event(ref, pending, event, state) when event in [:stream_ready, :reselect] do
-    # Resume the same attempt, without a second route event or handshake.
-    # Account serialization fences an owner DOWN, close or expired deadline.
-    attempt = %{
-      probe: pending.probe,
-      ordinal: pending.ordinal,
-      deadline: pending.deadline,
-      stream_ready: event == :stream_ready
-    }
+    # RFC 3261 §21.5.4. A concurrent 503 can suppress even the
+    # unwritten head while a grant changes or a connection opens.
+    head = hd(pending.tried)
+    frozen = [head | pending.candidates]
+    now = System.monotonic_time(:millisecond)
 
-    candidates = [hd(pending.tried) | pending.candidates]
-    opts = Keyword.merge(pending.opts, pending.carry)
+    case Retry.filter(frozen, state.suppressed, now) do
+      [] ->
+        delay = Retry.wait_seconds(frozen, state.suppressed, now)
+        fallback = {:error, Error.new(:no_route, :route, retry_after: delay)}
+        emit(pending, Retry.suppressed_result(pending[:last_failure], fallback))
+        {:noreply, drop_pending(state, ref)}
 
-    if Process.alive?(pending.owner) do
-      case do_send_options(
-             pending.uri,
-             candidates,
-             pending.owner,
-             opts,
-             state,
-             pending.correlation,
-             attempt
-           ) do
-        {:ok, next_ref, next} ->
-          {:noreply, replace_pending(state, ref, next_ref, pending, next)}
+      [^head | _] = candidates ->
+        resume_options(ref, pending, event, state, candidates)
 
-        {:error, %Error{kind: :transport}} = result ->
-          retry_or_emit(ref, pending, :transport, result, state)
-
-        error ->
-          emit(pending, error)
-          {:noreply, drop_pending(state, ref)}
-      end
-    else
-      {:noreply, drop_pending(state, ref)}
+      alternatives ->
+        if Process.alive?(pending.owner),
+          do: retry_options(ref, %{pending | candidates: alternatives}, state),
+          else: {:noreply, drop_pending(state, ref)}
     end
   end
 
@@ -1839,6 +1826,45 @@ defmodule Sipper.Account do
     {:noreply, drop_pending(state, ref)}
   end
 
+  @spec resume_options(reference(), map(), :stream_ready | :reselect, t(), nonempty_list(map())) ::
+          {:noreply, t()}
+  defp resume_options(ref, pending, event, state, candidates) do
+    # Resume the same attempt, without a second route event or handshake.
+    # Account serialization fences an owner DOWN, close or expired deadline.
+    attempt = %{
+      probe: pending.probe,
+      ordinal: pending.ordinal,
+      deadline: pending.deadline,
+      stream_ready: event == :stream_ready
+    }
+
+    opts = Keyword.merge(pending.opts, pending.carry)
+
+    if Process.alive?(pending.owner) do
+      case do_send_options(
+             pending.uri,
+             candidates,
+             pending.owner,
+             opts,
+             state,
+             pending.correlation,
+             attempt
+           ) do
+        {:ok, next_ref, next} ->
+          {:noreply, replace_pending(state, ref, next_ref, pending, next)}
+
+        {:error, %Error{kind: :transport}} = result ->
+          retry_or_emit(ref, pending, :transport, result, state)
+
+        error ->
+          emit(pending, error)
+          {:noreply, drop_pending(state, ref)}
+      end
+    else
+      {:noreply, drop_pending(state, ref)}
+    end
+  end
+
   @spec retry_or_emit(reference(), map(), term(), {:ok, integer()} | {:error, Error.t()}, t()) ::
           {:noreply, t()}
   defp retry_or_emit(ref, pending, reason, result, state) do
@@ -1848,7 +1874,11 @@ defmodule Sipper.Account do
       Retry.filter(pending.candidates, state.suppressed, System.monotonic_time(:millisecond))
 
     if Discovery.retry_after_failure?(pending.seen_response?, reason) and candidates != [] do
-      retry_options(ref, %{pending | candidates: candidates}, state)
+      retry_options(
+        ref,
+        Map.put(%{pending | candidates: candidates}, :last_failure, result),
+        state
+      )
     else
       emit(pending, result)
       {:noreply, drop_pending(state, ref)}
