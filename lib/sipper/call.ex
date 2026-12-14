@@ -17,6 +17,43 @@ defmodule Sipper.Call do
             account_aor: binary() | nil
           }
 
+  @type cancellation ::
+          :setup_timeout
+          | :ring_timeout
+          | :local
+          | :media_failed
+          | :owner_down
+          | :closing
+          | {:failed, Sipper.Error.t()}
+  @type cleanup ::
+          :no_request
+          | :final_acked
+          | :remote_bye
+          | :cancelled
+          | {:bye, :confirmed | :gone, :unchallenged | :retried}
+          | {:failed | :unconfirmed, Sipper.Error.t()}
+  @type cause :: cancellation() | :remote | :session_expired
+  @type phase :: :preview | :reliable | :final
+  @type leg :: binary()
+  @type event ::
+          {:progress, leg() | nil, 100..199}
+          | {:reliable, leg(), pos_integer()}
+          | {:answer, leg(), Sipper.Exchange.t(), phase(), Sipper.Exchange.description()}
+          | {:answer_confirmed, leg(), Sipper.Exchange.t(), phase()}
+          | {:offer, leg(), Sipper.Exchange.t(),
+             :prack | :ack | :update_response | :invite_response, Sipper.Exchange.description(),
+             integer()}
+          | {:change, leg(), Sipper.Exchange.t(), :committed | {:failed, Sipper.Error.t()}}
+          | {:target_changed, leg(), non_neg_integer()}
+          | {:connected, leg()}
+          | {:session, :disabled}
+          | {:session, :local | :remote, pos_integer(), integer()}
+          | {:transfer, Sipper.Transfer.event()}
+          | {:ending, cause()}
+          | {:ended, cause(), cleanup()}
+  @type fallback_event ::
+          {:decline_needed, leg(), Sipper.Exchange.t(), Sipper.Exchange.description(), integer()}
+
   # The account or the withdrawing attempt sets this one-way flag. The worker and endpoint
   # read it before a signed retry or accepting delayed answer. Mandatory
   # declines, retransmitted ACKs and private BYEs still have to be sent.

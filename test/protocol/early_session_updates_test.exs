@@ -2061,4 +2061,27 @@ defmodule Sipper.Protocol.EarlySessionUpdatesTest do
       refute_received {:sipper_call, _, {:session, :disabled}}
     end
   end
+
+  @tag early: true
+  test "eligible UPDATE requires explicit intent before sending", ctx do
+    ready_leg(ctx)
+    assert {:error, %Error{kind: :invalid_option}} = Sipper.update(ctx.ua, ctx.call, "a")
+
+    for opts <- [[], [offer: nil], [offer: :none, other: true]] do
+      assert {:error, %Error{kind: :invalid_option}} = Sipper.update(ctx.call, "a", opts)
+      assert {:error, %Error{kind: :invalid_option}} = Sipper.update(ctx.ua, ctx.call, "a", opts)
+    end
+
+    assert {:error, :timeout} = :gen_udp.recv(ctx.s, 0, 40)
+    assert {:ok, x} = Sipper.update(ctx.ua, ctx.call, "a", offer: :none)
+    assert %{method: "UPDATE"} = req = packet(ctx)
+    assert Message.body(req) in [nil, ""]
+    wire(ctx, Message.response(req, 200, "OK"))
+    call = ctx.call
+    assert_receive {:sipper_call, ^call, {:change, "a", ^x, :committed}}, 500
+    assert {:ok, _} = Sipper.update(call, "a", offer: {@mime, @bytes})
+    assert %{method: "UPDATE"} = req = packet(ctx)
+    assert Message.body(req) == @bytes
+    assert Message.get(req, "Content-Type") == @mime
+  end
 end

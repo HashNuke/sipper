@@ -27,13 +27,7 @@ defmodule Sipper.CallFlow do
   @typep invite_ack :: {:ok, Dialog.t()} | :error | {:deferred, integer()}
   @typep ack_result :: :ok | {:error, Error.t()}
   @typep bye_cause :: CallCancellation.cause() | :session_expired
-  @type cleanup ::
-          :no_request
-          | :final_acked
-          | :remote_bye
-          | :cancelled
-          | {:bye, :confirmed | :gone, :unchallenged | :retried}
-          | {:failed | :unconfirmed, Error.t()}
+  @type cleanup :: Sipper.Call.cleanup()
   @typep invite_window :: :open | :closed
   @type reliable :: :disabled | :supported | :required
   @type session_role :: :local | :remote

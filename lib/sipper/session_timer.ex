@@ -3,15 +3,7 @@ defmodule Sipper.SessionTimer do
 
   alias Sipper.{Error, Message}
 
-  @type config ::
-          :disabled
-          | [
-              mode: :supported | :required,
-              interval: pos_integer(),
-              min_se: pos_integer(),
-              refresher: :local | :negotiate,
-              reuse_local_offer: boolean()
-            ]
+  @type config :: Sipper.session_timer()
   @defaults [
     mode: :supported,
     interval: 1800,

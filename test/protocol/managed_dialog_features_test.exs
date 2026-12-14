@@ -88,7 +88,8 @@ defmodule Sipper.Protocol.ManagedDialogFeaturesTest do
     assert {:ok, call} = Sipper.call(ua, "sip:600@127.0.0.1", offer: @offer)
     assert_receive {:sipper_call, ^call, {:connected, _leg}}, 2_000
 
-    assert {:ok, _exchange} = Sipper.refer(ua, call, "sip:601@127.0.0.1")
+    assert {:ok, legacy_ref} = Sipper.refer(ua, call, "sip:601@127.0.0.1")
+    assert is_reference(legacy_ref)
     assert_receive {:sipper_call, ^call, {:transfer, :accepted}}, 2_000
     assert_receive {:sipper_call, ^call, {:transfer, {:ended, :succeeded}}}, 2_000
 
@@ -145,7 +146,8 @@ defmodule Sipper.Protocol.ManagedDialogFeaturesTest do
     assert {:ok, call} = Sipper.call(ua, "sip:600@127.0.0.1", offer: @offer)
     assert_receive {:sipper_call, ^call, {:connected, _leg}}, 2_000
 
-    assert {:ok, _exchange} = Sipper.refer(ua, call, "sip:601@127.0.0.1")
+    assert {:ok, legacy_ref} = Sipper.refer(ua, call, "sip:601@127.0.0.1")
+    assert is_reference(legacy_ref)
     assert_receive {:sipper_call, ^call, {:transfer, :accepted}}, 2_000
 
     assert_receive {:sipper_call, ^call,

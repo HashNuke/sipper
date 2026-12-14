@@ -14,9 +14,55 @@ defmodule Sipper do
   @type ua :: GenServer.server()
   @type answer_result ::
           {:ok, :connected | :answered | :declined | :reserved} | {:error, Error.t()}
+  @type session_timer ::
+          :disabled
+          | [
+              mode: :supported | :required,
+              interval: pos_integer(),
+              min_se: pos_integer(),
+              refresher: :local | :negotiate,
+              reuse_local_offer: boolean()
+            ]
+
+  @type outbound :: [
+          instance: binary(),
+          flows: [{pos_integer(), binary()}],
+          mode: :preferred | :required
+        ]
+  @type account_option ::
+          {:aor | :registrar | :outbound_proxy, binary()}
+          | {:credentials, [Sipper.Credential.t()]}
+          | {:profile, :standard | :loopback_lab}
+          | {:outbound, outbound()}
+          | {:routing, :direct | :rfc3263}
+          | {:transport, :udp | :tcp | :tls}
+          | {:next_hop, {:inet.ip_address(), 1..65_535}}
+          | {:tls, keyword()}
+          | {:session_timer, session_timer()}
+  @type listen_option :: {:pending_limit, 1..128} | {:decision_timeout, 1..30_000}
+  @type auth_option :: {:auth, :account | :none}
+  @type probe_option :: auth_option() | {:timeout_ms, 1..120_000}
+  @type register_option ::
+          auth_option()
+          | {:expires, pos_integer()}
+          | {:refresh, :auto | :manual}
+          | {:registrar, binary()}
+          | {:outbound, outbound()}
+  @type call_option ::
+          auth_option()
+          | {:offer, Sipper.Exchange.body() | :delayed}
+          | {:content_type, binary()}
+          | {:setup_timeout | :answer_timeout, pos_integer()}
+          | {:ring_timeout, pos_integer() | :infinity}
+          | {:reliable, :disabled | :supported | :required}
+          | {:update | :transfer, boolean()}
+          | {:responder | :fallback, pid()}
+          | {:session_timer, session_timer()}
+  @type update_option :: {:offer, :none | Sipper.Exchange.body()}
   @type start_option ::
-          {:name, atom()}
-          | {:account, keyword()}
+          account_option()
+          | {:name, atom()}
+          | {:account, [account_option()]}
           | {:admin, pid()}
           | {:observer, pid()}
           | {:refer_owner, pid()}
@@ -33,7 +79,7 @@ defmodule Sipper do
   host and port. Supply an IPv6 host without brackets. Discovery uses
   the built-in resolver.
   """
-  @spec start_link(keyword()) :: GenServer.on_start()
+  @spec start_link([start_option()]) :: GenServer.on_start()
   def start_link(opts) do
     Account.start_link(opts)
   end
@@ -44,7 +90,7 @@ defmodule Sipper do
   A supervised account requires an explicit local `:admin` process so that
   shutdown authority never follows a supervisor or script caller implicitly.
   """
-  @spec child_spec(keyword()) :: Supervisor.child_spec()
+  @spec child_spec([start_option()]) :: Supervisor.child_spec()
   def child_spec(opts) do
     unless Keyword.keyword?(opts) and Keyword.has_key?(opts, :admin) do
       raise ArgumentError, "managed child_spec requires an explicit :admin PID"
@@ -71,7 +117,7 @@ defmodule Sipper do
   `:ended` event, cleanup is unconfirmed. An `:admission_unknown` error
   means installation may still succeed.
   """
-  @spec listen(pid(), pid(), Invitation.peer(), keyword()) ::
+  @spec listen(pid(), pid(), Invitation.peer(), [listen_option()]) ::
           {:ok, 1..65_535} | {:error, Error.t()}
   def listen(ua, dispatcher, peer, opts \\ []) when is_pid(ua) do
     cond do
@@ -88,7 +134,7 @@ defmodule Sipper do
   def prepare_call(ua) when is_pid(ua), do: Attempt.new(ua)
 
   @doc "Bound admission and first INVITE write authorization in milliseconds."
-  @spec submit_call(Attempt.t(), binary(), keyword(), 1..60_000) :: Attempt.result()
+  @spec submit_call(Attempt.t(), binary(), [call_option()], 1..60_000) :: Attempt.result()
   def submit_call(a, uri, opts, budget) when is_integer(budget),
     do: Attempt.submit(a, uri, opts, budget)
 
@@ -132,7 +178,7 @@ defmodule Sipper do
   arrives at the calling owner. Only 2xx is success. Local admission errors are
   returned synchronously; network and peer failures arrive on the operation.
   """
-  @spec options(ua(), binary(), keyword()) :: {:ok, Probe.t()} | {:error, Error.t()}
+  @spec options(ua(), binary(), [probe_option()]) :: {:ok, Probe.t()} | {:error, Error.t()}
   def options(ua, uri, opts \\ []) do
     Account.options(ua, uri, opts)
   end
@@ -142,11 +188,12 @@ defmodule Sipper do
 
   Pass a local account PID or registered atom. Events arrive as
   `{:sipper_call, call, event}` at the calling owner. Admission waits up to
-  one second. A `:withdrawn` error proves no INVITE was authorized.
+  one second. See `t:Sipper.Call.event/0` and `t:Sipper.Call.fallback_event/0`.
+  A `:withdrawn` error proves no INVITE was authorized.
   With `:admission_unknown` an INVITE may have been sent. Do not retry
   automatically. Use `prepare_call/1` for correlation before submission.
   """
-  @spec call(pid() | atom(), binary(), keyword()) :: {:ok, Call.t()} | {:error, Error.t()}
+  @spec call(pid() | atom(), binary(), [call_option()]) :: {:ok, Call.t()} | {:error, Error.t()}
   def call(ua, uri, opts) do
     Account.call(ua, uri, opts)
   end
@@ -157,7 +204,7 @@ defmodule Sipper do
   For a reliable provisional offer, `{:ok, :answered}` means the PRACK was
   sent. Wait for the connected event after the successful INVITE and ACK.
   """
-  @spec answer(Call.t(), reference(), term()) :: answer_result()
+  @spec answer(Call.t(), Sipper.Exchange.t(), Sipper.Exchange.answer()) :: answer_result()
   def answer(%Call{account: ua} = call, exchange, body), do: answer(ua, call, exchange, body)
 
   @doc "Requests rejection without replacing a mandatory answer."
@@ -175,7 +222,7 @@ defmodule Sipper do
   def hangup(%Call{account: ua} = call), do: hangup(ua, call)
 
   @doc "Supplies the application answer required in ACK or PRACK."
-  @spec answer(ua(), Call.t(), reference(), term()) ::
+  @spec answer(ua(), Call.t(), Sipper.Exchange.t(), Sipper.Exchange.answer()) ::
           answer_result()
   def answer(ua, call, exchange, body), do: Account.answer(ua, call, exchange, body)
 
@@ -197,24 +244,32 @@ defmodule Sipper do
           {:ok, Sipper.Exchange.t()} | {:error, Error.t()}
   def reoffer(ua, call, body), do: Account.reoffer(ua, call, body)
 
-  @doc "Sends an UPDATE on the named leg of a call started with update: true."
-  @spec update(Call.t(), binary(), keyword()) :: {:ok, Sipper.Exchange.t()} | {:error, Error.t()}
+  @doc """
+  Sends an UPDATE on a call started with `update: true`. Supply `offer: bytes`
+  or `offer: :none`. Omitting the offer on an eligible leg returns an error
+  without sending an UPDATE, including with `update(account, call, leg)`.
+  """
+  @spec update(Call.t(), binary(), [update_option()]) ::
+          {:ok, Sipper.Exchange.t()} | {:error, Error.t()}
   @spec update(ua(), Call.t(), term()) ::
           {:ok, Sipper.Exchange.t()} | {:error, Error.t()}
   def update(%Call{account: ua} = call, leg, opts), do: update(ua, call, leg, opts)
   def update(ua, %Call{} = call, leg), do: update(ua, call, leg, [])
 
   @doc "Sends an UPDATE with one offer option, using :none for a bodyless request."
-  @spec update(ua(), Call.t(), term(), keyword()) ::
+  @spec update(ua(), Call.t(), term(), [update_option()]) ::
           {:ok, Sipper.Exchange.t()} | {:error, Error.t()}
   def update(ua, call, leg, opts), do: Account.update(ua, call, leg, opts)
 
-  @doc "Requests a blind transfer on a participating call. Acceptance and action outcome arrive separately."
+  @doc """
+  Requests a blind transfer on a participating call. The owner receives
+  `{:sipper_transfer, transfer, event}`. See `t:Sipper.Transfer.event/0`.
+  """
   @spec refer(Call.t(), binary()) :: {:ok, Sipper.Transfer.t()} | {:error, Error.t()}
   def refer(%Call{} = call, target), do: refer(call, target, [])
 
   @doc "Requests blind transfer with an empty options list, or sends a legacy account-first REFER."
-  @spec refer(Call.t(), binary(), keyword()) :: {:ok, Sipper.Transfer.t()} | {:error, Error.t()}
+  @spec refer(Call.t(), binary(), []) :: {:ok, Sipper.Transfer.t()} | {:error, Error.t()}
   @spec refer(ua(), Call.t(), binary()) :: {:ok, reference()} | {:error, Error.t()}
   def refer(%Call{} = call, target, opts),
     do: Sipper.CallFlow.command(call.account, call, {:transfer, target, opts})
@@ -222,7 +277,8 @@ defmodule Sipper do
   def refer(ua, call, target), do: Account.refer(ua, call, target)
 
   @doc "Accepts a pending REFER and reserves a separate call with the owner's offer."
-  @spec accept_refer(Sipper.Transfer.t(), keyword()) :: {:ok, Call.t()} | {:error, Error.t()}
+  @spec accept_refer(Sipper.Transfer.t(), offer: Sipper.Exchange.body()) ::
+          {:ok, Call.t()} | {:error, Error.t()}
   def accept_refer(%Sipper.Transfer{} = handle, opts) do
     GenServer.call(handle.account, {:refer_decision, handle, {:accept, opts}})
   catch
@@ -237,8 +293,11 @@ defmodule Sipper do
     :exit, _ -> {:error, Error.new(:admission_unknown, :refer)}
   end
 
-  @doc "Starts a managed registration binding."
-  @spec register(ua(), keyword()) :: {:ok, Binding.t()} | {:error, Error.t()}
+  @doc """
+  Starts a managed registration binding. The owner receives
+  `{:sipper_registration, binding, event}`. See `t:Sipper.Binding.event/0`.
+  """
+  @spec register(ua(), [register_option()]) :: {:ok, Binding.t()} | {:error, Error.t()}
   def register(ua, opts \\ []), do: Account.register(ua, opts)
 
   @doc "Queues removal on the account that owns this binding."

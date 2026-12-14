@@ -13,6 +13,15 @@ defmodule Sipper.Binding do
             flow: pid() | nil
           }
 
+  @type event ::
+          {:registered | :refreshed, Sipper.Binding.Info.t()}
+          | {:refresh_failed, Sipper.Error.t(), Sipper.Binding.Info.t()}
+          | {:flow, pos_integer(), reference(), :up | :removed | {:down, Sipper.Error.t()}}
+          | {:lost, :expired | :binding_missing | Sipper.Error.t()}
+          | {:ending, :remove}
+          | {:ended,
+             :removed | :expired | :cancelled | {:failed | :removal_unconfirmed, Sipper.Error.t()}}
+
   @doc "Identifies this admission, including events after an uncertain submission."
   @spec correlation(t()) :: reference()
   def correlation(%__MODULE__{ref: ref}), do: ref

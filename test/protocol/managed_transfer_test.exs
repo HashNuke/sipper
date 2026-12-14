@@ -1723,4 +1723,15 @@ defmodule Sipper.Protocol.ManagedTransferTest do
       :sys.resume(ctx.call.flow)
     end
   end
+
+  test "empty handle-first options keep managed transfer signaling", ctx do
+    assert {:ok, %Sipper.Transfer{} = transfer} = Sipper.refer(ctx.call, @target, [])
+    {_, req} = packet(ctx.s)
+    assert req.method == "REFER"
+    assert Message.get(req, "Target-Dialog")
+    refute Message.call_id(req) == Message.call_id(ctx.inv)
+    final(ctx, req, 403)
+    assert_receive {:sipper_transfer, ^transfer, {:ended, {:failed, %{status: 403}}}}, 500
+    refute_received {:sipper_call, _, {:transfer, _}}
+  end
 end
