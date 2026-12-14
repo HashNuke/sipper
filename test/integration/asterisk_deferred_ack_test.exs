@@ -4,7 +4,7 @@ defmodule Sipper.Integration.AsteriskDeferredAckTest do
   @moduletag :asterisk
   @moduletag capture_log: true
 
-  setup do
+  setup ctx do
     host = System.fetch_env!("SIPPER_ASTERISK_HOST")
     port = System.fetch_env!("SIPPER_ASTERISK_PORT")
     user = System.fetch_env!("SIPPER_ASTERISK_USER")
@@ -30,22 +30,70 @@ defmodule Sipper.Integration.AsteriskDeferredAckTest do
     {:ok, ua} = Sipper.start_link(account: account)
     parent = self()
     responder = spawn_link(fn -> respond(parent, ua) end)
-    fallback = spawn_link(fn -> Process.sleep(:infinity) end)
+    fallback = spawn_link(fn -> respond(parent, ua) end)
 
     on_exit(fn ->
       Process.exit(responder, :kill)
       Process.exit(fallback, :kill)
     end)
 
-    assert {:ok, call} =
-             Sipper.call(ua, "sip:600@#{host}:#{port}",
-               offer: :delayed,
-               responder: responder,
-               fallback: fallback
-             )
+    start_call = fn ->
+      Sipper.call(ua, "sip:600@#{host}:#{port}",
+        offer: :delayed,
+        responder: responder,
+        fallback: fallback
+      )
+    end
 
+    owner =
+      if ctx[:separate_owner] do
+        spawn_link(fn ->
+          send(parent, start_call.())
+          Process.sleep(:infinity)
+        end)
+      else
+        send(parent, start_call.())
+        parent
+      end
+
+    assert_receive {:ok, call}, 5_000
     assert_receive {:answer_needed, exchange}, 5_000
-    %{ua: ua, call: call, responder: responder, exchange: exchange}
+
+    %{
+      ua: ua,
+      call: call,
+      responder: responder,
+      fallback: fallback,
+      owner: owner,
+      exchange: exchange
+    }
+  end
+
+  @tag separate_owner: true
+  test "600 owner death while answering consumes the reserved decline and confirms BYE", c do
+    send(c.fallback, {:reserve, c.call, c.exchange})
+    assert_receive {:reserved, {:ok, :reserved}}, 1_000
+    Process.unlink(c.owner)
+    Process.exit(c.owner, :kill)
+    assert {:owner_down, {:bye, :confirmed, _}} = cleanup(c.ua, c.call.ref, 100)
+    :ok = Sipper.TestInviteTimers.expire_accepted(c.ua)
+    assert :ok = Sipper.close(c.ua)
+  end
+
+  @spec cleanup(pid(), reference(), non_neg_integer()) :: {atom(), term()} | :missing
+  defp cleanup(ua, ref, attempts) do
+    case :sys.get_state(ua).calls[ref] do
+      %{ended_delivered?: true, first_cause: cause, cleanup: result} ->
+        {cause, result}
+
+      _other ->
+        if attempts == 0 do
+          :missing
+        else
+          Process.sleep(10)
+          cleanup(ua, ref, attempts - 1)
+        end
+    end
   end
 
   test "managed 600 without an answer remains unconfirmed after BYE", %{ua: ua, call: call} do
@@ -92,6 +140,12 @@ defmodule Sipper.Integration.AsteriskDeferredAckTest do
     Sipper.close(ua)
   end
 
+  @spec answer() :: binary()
+  defp answer do
+    "v=0\r\no=sipper 1 1 IN IP4 127.0.0.1\r\ns=Test\r\nc=IN IP4 127.0.0.1\r\n" <>
+      "t=0 0\r\nm=audio 40000 RTP/AVP 0\r\na=rtpmap:0 PCMU/8000\r\n"
+  end
+
   @spec respond(pid(), pid()) :: no_return()
   defp respond(parent, ua) do
     receive do
@@ -104,12 +158,12 @@ defmodule Sipper.Integration.AsteriskDeferredAckTest do
         send(parent, {:write_result, result})
         respond(parent, ua)
 
-      {:answer, call, exchange} ->
-        answer =
-          "v=0\r\no=sipper 1 1 IN IP4 127.0.0.1\r\ns=Test\r\nc=IN IP4 127.0.0.1\r\n" <>
-            "t=0 0\r\nm=audio 40000 RTP/AVP 0\r\na=rtpmap:0 PCMU/8000\r\n"
+      {:reserve, call, exchange} ->
+        send(parent, {:reserved, Sipper.answer(ua, call, exchange, {:decline, answer()})})
+        respond(parent, ua)
 
-        Sipper.answer(ua, call, exchange, answer)
+      {:answer, call, exchange} ->
+        Sipper.answer(ua, call, exchange, answer())
         respond(parent, ua)
     end
   end

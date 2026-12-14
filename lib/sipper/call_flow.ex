@@ -1315,7 +1315,8 @@ defmodule Sipper.CallFlow do
 
   # RFC 3261 §§13.2.2.4, 15.1.1. Seal every exchange before waiting on BYE.
   # A delayed primary reply or an already queued timer cannot reconnect it.
-  @spec end_answer(t(), :local | :setup_timeout | :ring_timeout | :answer_timeout) :: t()
+  @spec end_answer(t(), :local | :setup_timeout | :ring_timeout | :answer_timeout | :owner_down) ::
+          t()
   defp end_answer(state, cause) do
     answers = state.answers
     state = %{state | answers: %{}}
@@ -1539,11 +1540,33 @@ defmodule Sipper.CallFlow do
     Dialog.from_response(invite, response)
   end
 
+  # A 2xx is already in hand. Retain one visible BYE disposition and
+  # keep every other dialog private, including replies still in flight.
+  @spec abandon_answers(t(), bye_cause()) :: t()
+  defp abandon_answers(state, cause) do
+    [{key, answer} | _] = Map.to_list(state.answers)
+    state = state |> cancel_deadlines() |> emit_ending(cause) |> drop_pending(answer.ref)
+
+    state = %{
+      state
+      | phase: :ending,
+        cancel_cause: cause,
+        answers: Map.delete(state.answers, key)
+    }
+
+    state = release_losers(state)
+    answer = %{answer | mode: {:cancelled, cause}}
+    state = put_in(state.answers[key], answer)
+
+    if Map.has_key?(answer, :fallback), do: timeout_answer(state, answer), else: state
+  end
+
   @spec process_loss(:account | :owner, t()) :: {:noreply, t()} | {:stop, :normal, t()}
   defp process_loss(source, state) do
     case CallCancellation.loss(source, state.phase) do
       :stop -> stop_without_endpoint(state)
       :keep -> {:noreply, state}
+      :decline -> {:noreply, abandon_answers(state, :owner_down)}
       :bye -> send_bye(state, :owner_down)
       :cancel -> {:noreply, begin_cancel(state, :owner_down)}
     end
