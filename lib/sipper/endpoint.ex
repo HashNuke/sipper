@@ -6020,13 +6020,19 @@ defmodule Sipper.Endpoint do
 
   @spec unmatched_managed(t(), {:request, Message.t(), term()}) :: t()
   defp unmatched_managed(
-         %{handler: {:managed, _}, routing: %{trunk: trunk}} = state,
-         {:request, %{method: "BYE"} = request, key}
+         %{routing: %{trunk: trunk}} = state,
+         {:request, %{method: method} = request, key} = event
        )
-       when not is_nil(trunk) do
+       when not is_nil(trunk) and method in ["BYE", "OPTIONS"] do
     case Sipper.TrunkDialog.match_entry(state, request) do
-      nil -> dialog_response(state, key, request, 481)
-      e -> Sipper.TrunkDialog.remote(state, key, request, e)
+      nil ->
+        unmatched_request(state, event)
+
+      e ->
+        case dialog_requirements(request, :disabled) do
+          [] -> Sipper.TrunkDialog.remote(state, key, request, e)
+          tags -> respond_unsupported(state, request, key, tags)
+        end
     end
   end
 
@@ -6039,7 +6045,14 @@ defmodule Sipper.Endpoint do
   defp unmatched_managed(state, {:request, %{method: "UPDATE"} = request, key}),
     do: dialog_response(state, key, request, 481)
 
-  defp unmatched_managed(state, {:request, request, key} = event) do
+  defp unmatched_managed(state, event), do: unmatched_request(state, event)
+
+  @spec trunk_options(t(), term(), Message.t()) :: t()
+  def trunk_options(state, key, request),
+    do: allowed_response(state, key, request, 200, "OPTIONS, INVITE, BYE, PRACK, REFER, NOTIFY")
+
+  @spec unmatched_request(t(), {:request, Message.t(), term()}) :: t()
+  defp unmatched_request(state, {:request, request, key} = event) do
     case SecureRoute.unmatched(request.method, Message.to_tag(request) != nil) do
       :reject -> dialog_response(state, key, request, 481)
       :deliver -> dispatch_handler(state, event)
@@ -6619,7 +6632,7 @@ defmodule Sipper.Endpoint do
         receive_refer(state, key, request)
 
       "OPTIONS" ->
-        allowed_response(state, key, request, 200, "OPTIONS, INVITE, BYE, PRACK, REFER, NOTIFY")
+        trunk_options(state, key, request)
 
       "INVITE" ->
         allowed_response(state, key, request, 405, "OPTIONS")

@@ -9,6 +9,11 @@
 - Assign an incoming call to one owner and supply an opaque SDP answer.
   Receive ACK, hangup and cleanup outcomes through the account.
 
+### Fixed
+
+- Preserve INVITE replay and local hangup confirmation when a peer ends a
+  call early or both parties hang up together.
+
 ## 0.1.0 - 2026-12-14
 
 ### Added

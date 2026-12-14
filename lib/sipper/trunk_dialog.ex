@@ -43,7 +43,13 @@ defmodule Sipper.TrunkDialog do
           bye: nil
         }
 
-        e = %{e | phase: Trunk.transition(e.phase, :accept), life: life}
+        e = %{
+          e
+          | phase: Trunk.transition(e.phase, :accept),
+            life: life,
+            dialog_id: {dialog.call_id, dialog.local_tag, dialog.remote_tag}
+        }
+
         emit(state, e, :accepted)
         state = put_in(state.servers[e.key].phase, :accepted)
         {:ok, schedule(state, e)}
@@ -83,10 +89,11 @@ defmodule Sipper.TrunkDialog do
   def reserved?(_, %{method: "ACK"}), do: true
 
   def reserved?(state, %{method: "BYE"} = req) do
-    with %{life: life} <- match_entry(state, req),
+    with %{remote_seq: seq} <- match_entry(state, req),
+         [] <- Message.get_all(req, "Require"),
          true <- Endpoint.valid_request_identity?(req),
          {:ok, n} <- Endpoint.remote_sequence(req) do
-      n > life.dialog.invite_cseq
+      n > seq
     else
       _ -> false
     end
@@ -101,12 +108,15 @@ defmodule Sipper.TrunkDialog do
     id = {Message.call_id(req), Message.to_tag(req), Message.from_tag(req)}
 
     Enum.find_value(state.routing.trunk.entries, fn
-      {_, %{life: %{dialog: d}} = e} -> if id == {d.call_id, d.local_tag, d.remote_tag}, do: e
+      {_, %{dialog_id: ^id, phase: :ended} = e} -> if req.method == "ACK", do: e
+      {_, %{dialog_id: ^id} = e} -> e
       _ -> nil
     end)
   end
 
   @spec ack(Endpoint.t(), Message.t(), Trunk.entry()) :: Endpoint.t()
+  def ack(state, _, %{phase: :pending}), do: state
+
   def ack(state, req, e) do
     cond do
       e.life.acked or e.life.bye != nil ->
@@ -124,6 +134,12 @@ defmodule Sipper.TrunkDialog do
   end
 
   @spec settle_ack(Endpoint.t(), Trunk.entry(), boolean()) :: Endpoint.t()
+  defp settle_ack(state, %{phase: :ended} = e, _) do
+    Process.cancel_timer(e.timer)
+    send(e.handle.account, {:trunk_retired, state.routing.trunk.channel, e.handle.ref})
+    update_in(state.routing.trunk.entries, &Map.delete(&1, e.handle.ref))
+  end
+
   defp settle_ack(state, e, acked) do
     Process.cancel_timer(e.timer)
     e = put_in(e.life.acked, acked)
@@ -197,17 +213,51 @@ defmodule Sipper.TrunkDialog do
 
   @spec remote(Endpoint.t(), term(), Message.t(), Trunk.entry()) :: Endpoint.t()
   def remote(state, key, req, e) do
+    state = put_in(state.servers[key], Map.put(state.servers[key], :trunk_ref, e.handle.ref))
+
     case Endpoint.remote_sequence(req) do
-      {:ok, n} when n > e.life.dialog.invite_cseq ->
-        state = put_in(state.servers[key], Map.put(state.servers[key], :trunk_ref, e.handle.ref))
+      {:ok, n} when n > e.remote_seq and req.method == "OPTIONS" ->
+        Endpoint.trunk_options(store(state, %{e | remote_seq: n}), key, req)
+
+      {:ok, n} when n > e.remote_seq ->
         {result, state} = Endpoint.trunk_response(state, key, 200)
-        finish(state, e, :remote, if(result == :ok, do: :remote_bye, else: :unconfirmed))
+
+        remote_bye(
+          state,
+          %{e | remote_seq: n},
+          if(result == :ok, do: :remote_bye, else: :unconfirmed)
+        )
 
       {:ok, _} ->
         elem(Endpoint.trunk_response(state, key, 500), 1)
 
       _ ->
         elem(Endpoint.trunk_response(state, key, 400), 1)
+    end
+  end
+
+  @spec remote_bye(Endpoint.t(), Trunk.entry(), Invitation.outcome()) :: Endpoint.t()
+  defp remote_bye(state, e, outcome) do
+    case Trunk.remote_end(
+           e.phase,
+           match?(%{bye: ref} when is_reference(ref), e.life),
+           match?(%{acked: true}, e.life)
+         ) do
+      :refuse ->
+        Trunk.early_bye(state, e)
+
+      :wait_local ->
+        store(state, %{e | dialog_id: nil})
+
+      :finish ->
+        finish(state, e, :remote, outcome)
+
+      :replay ->
+        Process.demonitor(e.monitor, [:flush])
+        e = ending(state, e, :remote)
+        event = {:sipper_invitation, e.handle, {:ended, e.life.ending, outcome}}
+        send(e.handle.account, {:trunk_replay, state.routing.trunk.channel, e.owner, event})
+        store(state, %{e | phase: :ended, monitor: nil})
     end
   end
 

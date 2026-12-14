@@ -42,6 +42,22 @@ defmodule Sipper.Laws.TrunkTest do
       """
     )
 
+    law(crossed_byes(ack),
+      requires: ack in [true, false],
+      ensures: Trunk.remote_end(:accepted, true, ack) == :wait_local,
+      proof: ~LEAN"""
+      simp [«crossed_byes:ensures/1», Elixir.Sipper.Trunk.«remote_end/3»]
+      """
+    )
+
+    law(early_bye(ack),
+      requires: ack in [true, false],
+      ensures: Trunk.remote_end(:pending, false, ack) == :refuse,
+      proof: ~LEAN"""
+      simp [«early_bye:ensures/1», Elixir.Sipper.Trunk.«remote_end/3»]
+      """
+    )
+
     law(bound_source(same),
       requires: same in [true, false],
       ensures: Trunk.authorized?(true, same) == same,

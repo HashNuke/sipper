@@ -65,7 +65,9 @@ defmodule Sipper.Account do
             refer_channel: reference(),
             trunk_channel: reference() | nil,
             trunk_wait: boolean(),
-            invitations: %{reference() => {pid(), Invitation.t(), Invitation.reason() | nil}},
+            invitations: %{
+              reference() => :replay | {pid(), Invitation.t(), Invitation.reason() | nil}
+            },
             incoming: %{reference() => IncomingRefer.t()},
             retired_failures: [reference()],
             profile: :standard | :loopback_lab,
@@ -1457,6 +1459,21 @@ defmodule Sipper.Account do
   end
 
   def handle_info(
+        {:trunk_replay, channel, owner, {:sipper_invitation, i, _} = event},
+        %{bind: %{trunk_channel: channel}} = state
+      )
+      when is_reference(channel) do
+    send(owner, event)
+    {:noreply, put_in(state.bind.invitations[i.ref], :replay)}
+  end
+
+  def handle_info({:trunk_retired, channel, ref}, %{bind: %{trunk_channel: channel}} = state)
+      when is_reference(channel) do
+    if state.closing, do: send(self(), :check_drain)
+    {:noreply, update_in(state.bind.invitations, &Map.delete(&1, ref))}
+  end
+
+  def handle_info(
         {:trunk_drained, channel},
         %{bind: %{trunk_channel: channel, trunk_wait: true}} = state
       ) do
@@ -1824,7 +1841,9 @@ defmodule Sipper.Account do
   defp track_invitation(state, owner, {_, i, _}),
     do: put_in(state.bind.invitations[i.ref], {owner, i, nil})
 
-  @spec force_invitation({pid(), Invitation.t(), Invitation.reason() | nil}) :: :ok
+  @spec force_invitation(:replay | {pid(), Invitation.t(), Invitation.reason() | nil}) :: :ok
+  defp force_invitation(:replay), do: :ok
+
   defp force_invitation({owner, i, reason}) do
     if is_nil(reason), do: send(owner, {:sipper_invitation, i, {:ending, :closing}})
     send(owner, {:sipper_invitation, i, {:ended, reason || :closing, :unconfirmed}})

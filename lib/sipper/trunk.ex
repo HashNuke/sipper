@@ -15,6 +15,8 @@ defmodule Sipper.Trunk do
           expiry: 480 | 487,
           monitor: reference() | nil,
           life: TrunkDialog.t() | nil,
+          dialog_id: {binary(), binary(), binary()} | nil,
+          remote_seq: non_neg_integer(),
           phase: phase()
         }
   @type t :: %{
@@ -37,6 +39,16 @@ defmodule Sipper.Trunk do
   def transition(:pending, :decline), do: :ended
   def transition(:pending, :expire), do: :ended
   def transition(phase, _), do: phase
+
+  # RFC 3261 §§13.3.1.4 and 15.1.2, RFC 5407 §3.2.1.
+  @spec remote_end(phase(), boolean(), boolean()) :: :refuse | :wait_local | :replay | :finish
+  def remote_end(:pending, _, _), do: :refuse
+  def remote_end(:accepted, true, _), do: :wait_local
+  def remote_end(:accepted, false, false), do: :replay
+  def remote_end(_, _, _), do: :finish
+
+  @spec early_bye(Endpoint.t(), entry()) :: Endpoint.t()
+  def early_bye(state, e), do: elem(finish(state, e, :cancel, :remote, 487), 1)
 
   @spec after_ack(boolean(), boolean()) :: :bye | :connect
   def after_ack(false, true), do: :connect
@@ -360,6 +372,8 @@ defmodule Sipper.Trunk do
           expiry: status,
           monitor: nil,
           life: nil,
+          dialog_id: nil,
+          remote_seq: elem(Endpoint.remote_sequence(req), 1),
           phase: :pending
         }
 
@@ -384,6 +398,7 @@ defmodule Sipper.Trunk do
           {Invitation.result(), Endpoint.t()}
   def command(state, i, action, caller) do
     case get_in(state.routing.trunk, [:entries, i.ref]) do
+      %{phase: :ended} -> error(state, :stale_handle)
       %{handle: ^i, owner: ^caller} = e -> decide(state, e, action)
       %{handle: ^i} -> {{:error, Error.new(:not_owner, :invite)}, state}
       _ -> {{:error, Error.new(:stale_handle, :invite)}, state}
@@ -413,7 +428,12 @@ defmodule Sipper.Trunk do
   end
 
   @spec pending(Endpoint.t(), entry(), Invitation.action()) :: {Invitation.result(), Endpoint.t()}
-  defp pending(state, e, :ring), do: Endpoint.trunk_response(state, e.key, 180)
+  defp pending(state, e, :ring) do
+    {result, state} = Endpoint.trunk_response(state, e.key, 180)
+    record = state.servers[e.key]
+    id = {Message.call_id(record.request), record.to_tag, Message.from_tag(record.request)}
+    {result, put_in(state.routing.trunk.entries[e.handle.ref].dialog_id, id)}
+  end
 
   defp pending(state, e, action) when action in [:busy, :declined],
     do: finish(state, e, :decline, action, if(action == :busy, do: 486, else: 603))
@@ -453,9 +473,14 @@ defmodule Sipper.Trunk do
   @spec timeout(Endpoint.t(), reference(), reference()) :: Endpoint.t()
   def timeout(state, ref, timer) do
     case get_in(state.routing.trunk, [:entries, ref]) do
-      %{timer: ^timer, phase: :accepted} = e -> TrunkDialog.tick(state, e)
-      %{timer: ^timer} = e -> expire(state, e)
-      _ -> state
+      %{timer: ^timer, phase: phase} = e when phase in [:accepted, :ended] ->
+        TrunkDialog.tick(state, e)
+
+      %{timer: ^timer} = e ->
+        expire(state, e)
+
+      _ ->
+        state
     end
   end
 
@@ -483,7 +508,7 @@ defmodule Sipper.Trunk do
   defp retire(state, monitor, reason) do
     Enum.reduce(state.routing.trunk.entries, state, fn {_, e}, acc ->
       cond do
-        monitor != :all and monitor != e.monitor -> acc
+        e.phase == :ended or (monitor != :all and monitor != e.monitor) -> acc
         e.phase == :pending -> elem(finish(acc, e, :decline, reason, 480), 1)
         true -> TrunkDialog.stop(acc, e, reason)
       end

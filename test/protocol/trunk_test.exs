@@ -593,6 +593,129 @@ defmodule Sipper.Protocol.TrunkTest do
     end
   end
 
+  test "BYE at 180 retires the early dialog", c do
+    i = admission(c, invite(c))
+    :ok = Sipper.ring(i)
+    final = packet(c, 180)
+    :ok = Sipper.assign(i, self())
+    wire(c, dialog_request(c, final, "BYE"))
+    assert {:ok, {_, _, bytes}} = :gen_udp.recv(c.s, 0, 500)
+    status = Message.parse!(bytes).status
+    decision = Sipper.accept(i, "late answer")
+    assert status == 200
+    packet(c, 487)
+    assert_receive {:sipper_invitation, ^i, {:ended, :remote, :final_sent}}
+    assert {:error, %Error{kind: :stale_handle}} = decision
+  end
+
+  test "unsupported required BYE extensions are rejected, without ending", c do
+    {i, final} = accept(c)
+    wire(c, dialog_request(c, final, "ACK"))
+    assert_receive {:sipper_invitation, ^i, :connected}
+    wire(c, Message.put(dialog_request(c, final, "BYE"), "Require", "x-mandatory"))
+    assert {:ok, {_, _, bytes}} = :gen_udp.recv(c.s, 0, 500)
+    status = Message.parse!(bytes).status
+
+    ended =
+      receive do
+        {:sipper_invitation, ^i, {:ended, _, _} = result} -> result
+      after
+        100 -> nil
+      end
+
+    assert status == 420
+    assert Message.get(Message.parse!(bytes), "Unsupported") == "x-mandatory"
+    assert ended == nil
+  end
+
+  test "in-dialog OPTIONS updates remote sequence", c do
+    {i, final} = accept(c)
+    wire(c, dialog_request(c, final, "ACK"))
+    assert_receive {:sipper_invitation, ^i, :connected}
+    wire(c, Message.put(dialog_request(c, final, "OPTIONS"), "CSeq", "3 OPTIONS"))
+    assert {:ok, {_, _, bytes}} = :gen_udp.recv(c.s, 0, 500)
+    options_status = Message.parse!(bytes).status
+    wire(c, dialog_request(c, final, "BYE"))
+    assert {:ok, {_, _, bytes}} = :gen_udp.recv(c.s, 0, 500)
+    bye_status = Message.parse!(bytes).status
+    assert {options_status, bye_status} == {200, 500}
+  end
+
+  test "remote BYE crossing local BYE tracks outstanding response", c do
+    {i, final} = accept(c)
+    wire(c, dialog_request(c, final, "ACK"))
+    assert_receive {:sipper_invitation, ^i, :connected}
+    :ok = Sipper.hangup(i)
+    assert_receive {:sipper_invitation, ^i, {:ending, :local}}
+    assert {:ok, {_, _, bytes}} = :gen_udp.recv(c.s, 0, 500)
+    local_bye = Message.parse!(bytes)
+    wire(c, dialog_request(c, final, "BYE"))
+    packet(c, 200)
+
+    terminal =
+      receive do
+        {:sipper_invitation, ^i, {:ended, _, _} = result} -> result
+      after
+        100 -> nil
+      end
+
+    assert {:ok, {_, _, bytes}} = :gen_udp.recv(c.s, 0, 600)
+    assert terminal == nil
+    assert Message.parse!(bytes) == local_bye
+    wire(c, Message.response(local_bye, 200, "OK"))
+    assert_receive {:sipper_invitation, ^i, {:ended, :local, :bye_confirmed}}, 200
+  end
+
+  test "drain waits for local BYE even if a remote BYE crosses it", c do
+    {i, final} = accept(c)
+    wire(c, dialog_request(c, final, "ACK"))
+    assert_receive {:sipper_invitation, ^i, :connected}
+    req = :gen_server.send_request(c.ua, {:close, System.monotonic_time(:millisecond) + 360})
+    assert_receive {:sipper_invitation, ^i, {:ending, :closing}}, 500
+    assert {:ok, {_, _, bytes}} = :gen_udp.recv(c.s, 0, 500)
+    assert %{method: "BYE"} = Message.parse!(bytes)
+    wire(c, dialog_request(c, final, "BYE"))
+    packet(c, 200)
+    assert_receive {:sipper_invitation, ^i, {:ended, _, _} = terminal}, 600
+    close = :gen_server.receive_response(req, 750)
+    assert terminal == {:ended, :closing, :unconfirmed}
+    assert {:reply, {:error, %Error{kind: :drain_incomplete}}} = close
+  end
+
+  test "a successful BYE reply cannot lose to a later remote BYE", c do
+    {i, final} = accept(c)
+    wire(c, dialog_request(c, final, "ACK"))
+    assert_receive {:sipper_invitation, ^i, :connected}
+    :ok = Sipper.hangup(i)
+    assert_receive {:sipper_invitation, ^i, {:ending, :local}}
+    assert {:ok, {_, _, bytes}} = :gen_udp.recv(c.s, 0, 500)
+    bye = Message.parse!(bytes)
+    socket = :sys.get_state(c.ep).socket
+    :sys.suspend(c.ep)
+
+    for m <- [Message.response(bye, 200, "OK"), dialog_request(c, final, "BYE")] do
+      send(c.ep, {:udp, socket, @ip, c.p, IO.iodata_to_binary(Message.encode(m))})
+    end
+
+    :sys.resume(c.ep)
+    assert_receive {:sipper_invitation, ^i, {:ended, _, _} = terminal}
+    assert terminal == {:ended, :local, :bye_confirmed}
+  end
+
+  test "remote BYE before ACK does not terminate the 2xx retransmission obligation", c do
+    {i, final} = accept(c)
+    wire(c, dialog_request(c, final, "BYE"))
+    packet(c, 200)
+    assert_receive {:sipper_invitation, ^i, {:ending, :remote}}
+    assert_receive {:sipper_invitation, ^i, {:ended, :remote, :remote_bye}}
+    assert {:error, %Error{kind: :stale_handle}} = Sipper.hangup(i)
+    close = :gen_server.send_request(c.ua, {:close, System.monotonic_time(:millisecond) + 1500})
+    assert ^final = packet(c, 200)
+    wire(c, dialog_request(c, final, "ACK"))
+    assert {:reply, :ok} = :gen_server.receive_response(close, 1000)
+    refute_received {:sipper_invitation, ^i, _}
+  end
+
   @spec accept(map()) :: {Sipper.Invitation.t(), Message.t()}
   defp accept(c) do
     i = admission(c, invite(c))
