@@ -3458,6 +3458,7 @@ defmodule Sipper.CallFlow do
     retired =
       entry
       |> Map.delete(:description)
+      |> record_timer_failure({:failed, Error.new(:interval_refused, :session)})
       |> Map.merge(%{
         lost: true,
         refused_timer: true,
@@ -4852,6 +4853,10 @@ defmodule Sipper.CallFlow do
   defp timer_cause(%{session: %{role: :remote}}), do: :session_expired
   defp timer_cause(_), do: {:failed, Error.new(:refresh_failed, :session)}
 
+  @spec record_timer_failure(early_leg(), bye_cause()) :: early_leg()
+  defp record_timer_failure(entry, cause),
+    do: Map.put_new(entry, :timer_cause, {System.unique_integer([:monotonic]), cause})
+
   @spec mark_timer_lost(t(), binary(), bye_cause()) :: t()
   defp mark_timer_lost(state, leg, cause) do
     entry = state.early[leg]
@@ -4861,7 +4866,7 @@ defmodule Sipper.CallFlow do
       entry
       |> Map.delete(:session)
       |> Map.put(:lost, true)
-      |> Map.put_new(:timer_cause, {System.unique_integer([:monotonic]), cause})
+      |> record_timer_failure(cause)
 
     state = put_in(state.early[leg], entry)
 

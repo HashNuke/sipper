@@ -3,6 +3,19 @@ defmodule Sipper.Laws.SessionTimerTest do
   use Lynx.Case
 
   laws "RFC 4028 session interval" do
+    law(selected_progress(status),
+      requires: status === 100 or status === 199,
+      ensures: Sipper.SessionTimer.selected_result?(status) == true,
+      proof: ~LEAN"""
+      simp [«selected_progress:requires/1», Lynx.Term.true] at requires
+      by_cases h : status = Lynx.Term.integer 100
+      · subst status; rfl
+      · have h199 := requires h
+        subst status
+        rfl
+      """
+    )
+
     law(selected_refusal(status),
       requires: status === 405 or status === 501,
       ensures: Sipper.SessionTimer.selected_result?(status) == false,

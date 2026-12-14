@@ -608,6 +608,67 @@ defmodule Sipper.Protocol.EarlySessionUpdatesTest do
     Process.sleep(:infinity)
   end
 
+  for first <- [:initial, :expiry] do
+    @tag early: true, third_hold: true, first: first, extra: [session_timer: [interval: 180]]
+    test "first failure between initial refusal and expiry is #{first}", ctx do
+      activate_timer(ctx, "uas")
+
+      expire = fn ->
+        Sipper.TestSessionClock.advance_early(ctx.call, "a", 88_000)
+        wait_early(ctx, :lost, 100)
+      end
+
+      if ctx.first == :expiry, do: expire.()
+
+      wire(
+        ctx,
+        ctx.final
+        |> Message.put_first("To", Message.get(ctx.inv, "To") <> ";tag=b")
+        |> Message.add("Session-Expires", "240;refresher=uac")
+      )
+
+      assert %{method: "ACK"} = packet(ctx)
+      assert %{method: "BYE"} = bye = packet(ctx)
+      wire(ctx, Message.response(bye, 200, "OK"))
+      if ctx.first == :initial, do: expire.()
+      wire(ctx, ctx.final)
+      assert %{method: "ACK"} = packet(ctx)
+      assert %{method: "BYE"} = bye = packet(ctx)
+      wire(ctx, Message.response(bye, 200, "OK"))
+      :ok = Sipper.TestInviteTimers.expire_accepted(ctx.ua)
+      assert_receive {:sipper_call, _, {:ended, cause, _}}, 500
+
+      if ctx.first == :initial,
+        do: assert({:failed, %{kind: :interval_refused}} = cause),
+        else: assert(cause == :session_expired)
+    end
+  end
+
+  for status <- [200, 481] do
+    @tag early: true, third_hold: true, status: status, extra: [session_timer: [interval: 180]]
+    test "selection retains through 100 an automatic UPDATE through #{status}", ctx do
+      activate_timer(ctx, "uac")
+      Sipper.TestSessionClock.advance_early(ctx.call, "a", 60_000)
+      assert %{method: "UPDATE"} = req = packet(ctx)
+      wire(ctx, Message.add(ctx.final, "Session-Expires", "150;refresher=uas"))
+      assert %{method: "ACK"} = packet(ctx)
+      assert_receive {:sipper_call, _, {:session, :remote, 150, _}}, 500
+
+      wire(ctx, Message.response(req, 100, "Trying"))
+
+      wire(
+        ctx,
+        Message.response(req, ctx.status, "Final", [{"Session-Expires", "110;refresher=uac"}])
+      )
+
+      if ctx.status == 200 do
+        assert_receive {:sipper_call, _, {:session, :local, 110, _}}, 500
+      else
+        assert %{method: "BYE"} = packet(ctx)
+      end
+    end
+  end
+
   for status <- [200, 481] do
     @tag early: true, early_hold: true, status: status, extra: [session_timer: [interval: 180]]
     test "selection retains an automatic UPDATE through #{status}", ctx do
