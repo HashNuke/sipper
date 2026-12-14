@@ -1378,10 +1378,6 @@ defmodule Sipper.Account do
     end
   end
 
-  def handle_info({:sipper_server, {:request, request, key}}, state) do
-    {:noreply, handle_server_request(request, key, state)}
-  end
-
   def handle_info(_message, state), do: {:noreply, state}
 
   # RFC 6026 §8.4. The flow retires only after Timer M and every
@@ -2790,48 +2786,6 @@ defmodule Sipper.Account do
   @impl true
   @spec format_status(map()) :: map()
   def format_status(status), do: Sipper.Status.redact(status)
-
-  @spec handle_server_request(Message.t(), term(), t()) :: t()
-  defp handle_server_request(%Message{method: "ACK"}, _key, state), do: state
-
-  defp handle_server_request(%Message{method: "BYE"} = request, key, state) do
-    status = Endpoint.bye_status(false, Message.cseq(request))
-    respond(state, key, Message.response(request, status, "Call/Transaction Does Not Exist"))
-    state
-  end
-
-  defp handle_server_request(%Message{method: "OPTIONS"} = request, key, state) do
-    respond(
-      state,
-      key,
-      Message.response(request, 200, "OK", [
-        {"Allow", "OPTIONS, INVITE, BYE, PRACK, REFER, NOTIFY"}
-      ])
-    )
-
-    state
-  end
-
-  defp handle_server_request(%Message{method: "INVITE"} = request, key, state) do
-    respond(
-      state,
-      key,
-      Message.response(request, 405, "Method Not Allowed", [{"Allow", "OPTIONS"}])
-    )
-
-    state
-  end
-
-  defp handle_server_request(request, key, state) do
-    respond(state, key, Message.response(request, 501, "Not Implemented"))
-    state
-  end
-
-  @spec respond(t(), term(), Message.t()) :: :ok
-  defp respond(state, key, response) do
-    _ = Endpoint.respond(state.endpoint, key, response)
-    :ok
-  end
 
   @spec format_ip(:inet.ip_address()) :: binary()
   defp format_ip(ip), do: ip |> :inet.ntoa() |> to_string()

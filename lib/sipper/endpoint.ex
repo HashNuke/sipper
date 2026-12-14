@@ -5394,6 +5394,27 @@ defmodule Sipper.Endpoint do
   def bye_status(true, _), do: 400
 
   @spec dispatch_handler(t(), term()) :: t()
+  # RFC 3261 §18.2.2. Only the receiving endpoint owns this server
+  # transaction and its reply socket, including a dedicated Outbound edge.
+  defp dispatch_handler(%{handler: {:managed, _}} = state, {:request, request, key}) do
+    case request.method do
+      "ACK" ->
+        state
+
+      "BYE" ->
+        dialog_response(state, key, request, bye_status(false, Message.cseq(request)))
+
+      "OPTIONS" ->
+        allowed_response(state, key, request, 200, "OPTIONS, INVITE, BYE, PRACK, REFER, NOTIFY")
+
+      "INVITE" ->
+        allowed_response(state, key, request, 405, "OPTIONS")
+
+      _ ->
+        dialog_response(state, key, request, 501)
+    end
+  end
+
   defp dispatch_handler(state, event) do
     case state.handler do
       {:managed, account} ->
