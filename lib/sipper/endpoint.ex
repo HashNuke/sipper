@@ -796,22 +796,11 @@ defmodule Sipper.Endpoint do
     end
   end
 
-  def handle_info({:retry_ready, key, token, ready}, state) do
-    case state.transactions[key] do
-      %{retry_wait: {^token, timer, started}} = waiting ->
+  def handle_info({:retry_ready, ref, token, ready}, state) do
+    case state.by_ref[ref] do
+      %{retry_wait: {^token, timer}} = waiting ->
         Process.cancel_timer(timer)
-        elapsed = System.monotonic_time(:millisecond) - started
-        record = Map.delete(waiting, :retry_wait)
-        record = update_in(record.tx.timers.d, &max(0, &1 - elapsed))
-        response = record.tx.last_response
-        effects = [{:deliver, response}]
-
-        if ready and Process.alive?(record.pid) and
-             delivery_allowed?(state, record, record.connection) do
-          {:noreply, finish_response(state, key, record, response, effects)}
-        else
-          {:noreply, apply_client_effects(state, key, record, effects)}
-        end
+        {:noreply, resume_challenge(state, Map.delete(waiting, :retry_wait), ready)}
 
       _ ->
         {:noreply, state}
@@ -820,6 +809,9 @@ defmodule Sipper.Endpoint do
 
   def handle_info({:timer, key, name}, state) do
     case Map.fetch(state.transactions, key) do
+      {:ok, %{retry_wait: _} = record} when name == :d ->
+        {:noreply, retire_challenge(state, key, record)}
+
       {:ok, record} ->
         record = %{record | timer_refs: Map.delete(record.timer_refs, name)}
         {tx, effects} = Transaction.timer(record.tx, name)
@@ -2378,30 +2370,23 @@ defmodule Sipper.Endpoint do
     end
   end
 
-  # A prior 180 must pass CallFlow's RSeq check before it can shorten the
-  # deadline. ACK the old branch now. The ordered message carries no SIP
-  # bytes and the endpoint remains free to service PRACK or cancellation.
-  defp finish_response(state, _key, %{retry_wait: _} = record, _response, effects) do
-    _ = acknowledge_challenge(state, record, effects)
-    state
-  end
-
+  # RFC 3261 §17.1.1.2. Complete the old INVITE's ACK independently of
+  # whether policy or the holder will allow another transaction.
   defp finish_response(
          state,
          key,
-         %{managed_invite?: true, ring_seen: true, auth: %{retry_window: window}} = record,
-         %{status: status},
+         %{managed_invite?: true} = record,
+         %{status: status} = response,
          [{:deliver, _}, {:send_ack, _}] = effects
        )
-       when status in [401, 407] and is_reference(window) do
+       when status in [401, 407] do
     case acknowledge_challenge(state, record, effects) do
       :ok ->
-        token = make_ref()
-        now = System.monotonic_time(:millisecond)
-        deadline = retry_deadline(record.auth)
-        timer = Process.send_after(self(), {:retry_ready, key, token, false}, deadline, abs: true)
-        send(record.pid, {:retry_ready, self(), key, token})
-        store_invite(state, Map.put(record, :retry_wait, {token, timer, now}))
+        if record[:ring_seen] && record.auth && record.auth.retry_window do
+          wait_for_ring(state, key, record)
+        else
+          finish_response(state, key, record, response, [{:deliver, response}])
+        end
 
       {:error, _} ->
         apply_client_effects(state, key, record, [{:transport_error, :challenge_ack}])
@@ -2415,6 +2400,65 @@ defmodule Sipper.Endpoint do
 
       :no_retry ->
         apply_client_effects(state, key, record, effects)
+    end
+  end
+
+  # A prior 180 must pass CallFlow's RSeq check before it can shorten the
+  # deadline. Timer D retires the wire transaction independently. Only the
+  # operation reference can resume an outstanding retry decision.
+  @spec wait_for_ring(t(), term(), map()) :: t()
+  defp wait_for_ring(state, key, record) do
+    token = make_ref()
+
+    timer =
+      Process.send_after(
+        self(),
+        {:retry_ready, record.ref, token, false},
+        retry_deadline(record.auth),
+        abs: true
+      )
+
+    send(record.pid, {:retry_ready, self(), record.ref, token})
+    waiting = Map.put(record, :retry_wait, {token, timer})
+
+    if record.tx.timers.d == 0 do
+      retire_challenge(state, key, waiting)
+    else
+      store_invite(state, sync_timers(waiting))
+    end
+  end
+
+  @spec retire_challenge(t(), term(), map()) :: t()
+  defp retire_challenge(state, key, record) do
+    {tx, _} = Transaction.timer(record.tx, :d)
+    retired = sync_timers(%{record | tx: tx})
+
+    %{
+      state
+      | transactions: Map.delete(state.transactions, key),
+        by_ref: Map.put(state.by_ref, record.ref, retired)
+    }
+  end
+
+  @doc false
+  @spec retry_permission(boolean(), boolean()) :: :retry | :withdrawn | :transport
+  def retry_permission(_, false), do: :transport
+  def retry_permission(true, true), do: :retry
+  def retry_permission(false, true), do: :withdrawn
+
+  @spec resume_challenge(t(), map(), boolean()) :: t()
+  defp resume_challenge(state, record, ready) do
+    key = {record.tx.branch, "INVITE"}
+    response = record.tx.last_response
+
+    live =
+      state.transport == :udp or
+        (record.connection != nil and state.conns[record.conn_key] == record.connection)
+
+    case retry_permission(ready and Process.alive?(record.pid), live) do
+      :retry -> finish_response(state, key, record, response, [{:deliver, response}])
+      :withdrawn -> apply_client_effects(state, key, record, [{:deliver, response}])
+      :transport -> apply_client_effects(state, key, record, [{:transport_error, :retry_write}])
     end
   end
 
@@ -2666,15 +2710,13 @@ defmodule Sipper.Endpoint do
       }
 
       new_record = sync_timers(new_record)
-      old_record = sync_timers(record)
+
+      prior = retain_transaction(state.transactions, key, record)
       notify_signed(new_record)
 
       state = %{
         state
-        | transactions:
-            state.transactions
-            |> Map.put(key, old_record)
-            |> Map.put(new_key, new_record),
+        | transactions: Map.put(prior, new_key, new_record),
           by_ref: Map.put(state.by_ref, new_ref, new_record),
           nonce_counts: if(auth.holder, do: state.nonce_counts, else: counts)
       }
@@ -2709,6 +2751,10 @@ defmodule Sipper.Endpoint do
         :no_retry
     end
   end
+
+  @spec retain_transaction(map(), term(), map()) :: map()
+  defp retain_transaction(records, _, %{tx: %{state: :terminated}}), do: records
+  defp retain_transaction(records, key, record), do: Map.put(records, key, sync_timers(record))
 
   @doc false
   @spec retry_result(:ok | {:error, term()}) :: :committed | :failed

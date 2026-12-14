@@ -966,6 +966,8 @@ defmodule Sipper.CallFlow do
       %{mode: :candidate, fallback: _} = answer -> {:noreply, timeout_answer(state, answer)}
       _ -> {:noreply, state}
     end
+  catch
+    :exit, _ -> stop_without_endpoint(state)
   end
 
   def handle_info({:answer_timeout, exchange}, state) do
@@ -979,6 +981,8 @@ defmodule Sipper.CallFlow do
       :error ->
         {:noreply, state}
     end
+  catch
+    :exit, _ -> stop_without_endpoint(state)
   end
 
   def handle_info({:call_deadline, kind}, %{phase: :answering} = state)

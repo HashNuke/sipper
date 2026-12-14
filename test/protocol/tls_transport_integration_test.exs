@@ -1280,6 +1280,69 @@ defmodule Sipper.Protocol.TLSTransportIntegrationTest do
       %{ua: ua, origin: origin, early: early}
     end
 
+    for action <- [:retire, :disconnect] do
+      @tag :challenge_lifetime
+      @tag unsigned_cleanup: true, limit: :ring_timeout, action: action
+      test "a paused ringing decision permits TLS #{action} after challenge ACK", ctx do
+        {:ok, call} =
+          Sipper.call(ctx.ua, "sips:601@voice.example.test",
+            offer: "local",
+            reliable: :supported,
+            ring_timeout: 4000
+          )
+
+        assert_receive {:origin, %{method: "INVITE"} = inv}, 1000
+        assert_receive {:early, %{method: "PRACK"}}, 1000
+        endpoint = :sys.get_state(ctx.ua).endpoint
+        :sys.suspend(call.flow)
+
+        try do
+          challenge =
+            Message.response(inv, 401, "Unauthorized", [
+              {"WWW-Authenticate",
+               ~s(Digest realm="lab", nonce="abc", algorithm=SHA-256, qop="auth")}
+            ])
+            |> Message.put_first("To", Message.get(inv, "To") <> ";tag=early")
+
+          TLSPeer.respond(ctx.origin, challenge)
+          assert_receive {:origin, %{method: "ACK"}}, 1000
+
+          case ctx.action do
+            :retire ->
+              Process.sleep(60)
+
+              refute Map.has_key?(
+                       :sys.get_state(endpoint).transactions,
+                       {Message.top_via_branch(inv), "INVITE"}
+                     )
+
+              TLSPeer.respond(ctx.origin, challenge)
+              refute_receive {:origin, %{method: "ACK"}}, 100
+
+            :disconnect ->
+              {key, socket} =
+                Enum.find(:sys.get_state(endpoint).conns, fn {{_, {host, _}}, _} ->
+                  host == "voice.example.test"
+                end)
+
+              :ssl.close(socket)
+              send(endpoint, {:ssl_closed, socket})
+              wait_until(fn -> not Map.has_key?(:sys.get_state(endpoint).conns, key) end)
+          end
+        after
+          :sys.resume(call.flow)
+        end
+
+        expected = if ctx.action == :retire, do: :auth_unavailable, else: :transport
+
+        assert_receive {:sipper_call, ^call,
+                        {:ended, {:failed, %{kind: ^expected}}, :final_acked}},
+                       1000
+
+        :ok = Sipper.close(ctx.ua)
+      end
+    end
+
     @tag :unsigned_cleanup
     test "unsigned cleanup reaches both verified off-service dialogs", ctx do
       {:ok, call} =

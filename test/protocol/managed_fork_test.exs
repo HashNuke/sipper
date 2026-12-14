@@ -203,6 +203,38 @@ defmodule Sipper.Protocol.ManagedForkTest do
   end
 
   @tag :retry_commit
+  @tag authenticate: true, extra: [auth: :none]
+  test "a failed disabled-auth challenge ACK cannot arm Timer A", ctx do
+    endpoint = :sys.get_state(ctx.ua).endpoint
+    socket = :sys.get_state(endpoint).socket
+    {_, port, _} = ctx.peer
+
+    challenge =
+      Message.response(ctx.invite, 401, "Unauthorized", [
+        {"WWW-Authenticate", ~s(Digest realm="lab", nonce="abc", algorithm=SHA-256, qop="auth")}
+      ])
+      |> Message.put_first("To", Message.get(ctx.invite, "To") <> ";tag=auth")
+
+    :sys.suspend(endpoint)
+
+    try do
+      send(endpoint, {:udp, socket, @ip, port, IO.iodata_to_binary(Message.encode(challenge))})
+      :gen_udp.close(socket)
+    after
+      :sys.resume(endpoint)
+    end
+
+    refute Enum.any?(:sys.get_state(endpoint).transactions, fn {_, record} ->
+             Message.cseq(record.request) == {2, "INVITE"}
+           end)
+
+    assert_receive {:sipper_call, _,
+                    {:ended, {:failed, %{kind: :transport}},
+                     {:unconfirmed, %{kind: :ack_failed, stage: :ack}}}},
+                   500
+  end
+
+  @tag :retry_commit
   @tag authenticate: true, reliable: :supported, extra: [ring_timeout: 350]
   test "only admitted ringing shortens the challenge retry window", ctx do
     send_packet(ctx.peer, reliable(ctx, "a", "1"))

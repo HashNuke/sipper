@@ -1165,6 +1165,32 @@ defmodule Sipper.Protocol.ManagedByeTest do
     assert_receive {:DOWN, ^monitor, :process, _, :normal}, 1000
   end
 
+  @tag :shutdown_race
+  @tag timers: [reliable: :supported]
+  test "queuing the cutoff before responder death and endpoint loss retires normally", %{peer: c} do
+    exchange = early_offer(c, "a")
+    endpoint = :sys.get_state(c.ua).endpoint
+    monitor = Process.monitor(c.call.flow)
+    :sys.suspend(c.call.flow)
+
+    try do
+      send(c.call.flow, {:primary_cutoff, exchange})
+      Process.unlink(c.r)
+      Process.exit(c.r, :kill)
+
+      assert Enum.any?(1..50, fn _ ->
+               Process.sleep(5)
+               not Process.alive?(c.r)
+             end)
+
+      :ok = GenServer.stop(endpoint)
+    after
+      :sys.resume(c.call.flow)
+    end
+
+    assert_receive {:DOWN, ^monitor, :process, _, :normal}, 1000
+  end
+
   @tag timers: [reliable: :supported]
   test "oversized PRACK does not consume the exchange", %{peer: c} do
     x = early_offer(c, "a")
