@@ -9,6 +9,15 @@ defmodule Sipper.CallFlow do
 
   @type phase :: :calling | :answering | :confirmed | :ending | :ended
   @typep invite_ack :: {:ok, Dialog.t()} | :error | :deferred
+  @typep ack_result :: :ok | {:error, Error.t()}
+  @typep bye_cause :: CallCancellation.cause() | :media_failed | :closing | {:failed, Error.t()}
+  @typep cleanup ::
+           :no_request
+           | :final_acked
+           | :remote_bye
+           | :cancelled
+           | {:bye, :confirmed | :gone, :unchallenged | :retried}
+           | {:failed | :unconfirmed, Error.t()}
   @typep invite_window :: :open | :closed
   @type reliable :: :disabled | :supported | :required
   @type session_role :: :local | :remote
@@ -25,7 +34,7 @@ defmodule Sipper.CallFlow do
           call: Sipper.Call.t(),
           owner: pid(),
           uri: binary(),
-          offer: {binary(), binary()},
+          offer: :delayed | {binary(), binary()},
           opts: keyword(),
           dialog: Dialog.t() | nil,
           invite: Message.t() | nil,
@@ -45,12 +54,12 @@ defmodule Sipper.CallFlow do
           tls_reference: binary() | nil,
           account: pid() | nil,
           account_monitor: reference() | nil,
-          ending?: boolean(),
+          ending: %{ack_result: ack_result()} | nil,
           seen_provisional?: boolean(),
           answer: map() | nil,
           invite_window: invite_window(),
           cancel_timer: reference() | nil,
-          cancel_cause: CallCancellation.cause() | nil,
+          cancel_cause: bye_cause() | nil,
           deadlines: %{
             setup_timeout: pos_integer() | :infinity,
             ring_timeout: pos_integer() | :infinity,
@@ -84,7 +93,7 @@ defmodule Sipper.CallFlow do
             tls_reference: nil,
             account: nil,
             account_monitor: nil,
-            ending?: false,
+            ending: nil,
             seen_provisional?: false,
             answer: nil,
             invite_window: :closed,
@@ -248,7 +257,6 @@ defmodule Sipper.CallFlow do
       fallback = {prepared, decline?}
       {:reply, {:ok, :reserved}, %{state | answer: Map.put(answer, :fallback, fallback)}}
     else
-      if answer[:timer], do: Process.cancel_timer(answer.timer)
       prepared_answer(state, response, ref, prepared, decline?)
     end
   end
@@ -271,6 +279,9 @@ defmodule Sipper.CallFlow do
   @spec finish_answer(t(), Message.t(), reference(), {binary(), binary()}, boolean(), term()) ::
           {:reply, result(), t()}
   defp finish_answer(state, response, ref, {content_type, bytes}, decline?, dialog) do
+    # A rejected write leaves the original deadline and reserved answer live.
+    Process.cancel_timer(state.answer.timer)
+
     state = %{
       state
       | dialog: dialog,
@@ -306,10 +317,7 @@ defmodule Sipper.CallFlow do
     do: {:reply, {:error, Error.new(:unsupported, :negotiate)}, state}
 
   defp dispatch(:hangup, %{phase: :answering} = state) do
-    dialog = Dialog.from_response(state.invite, state.answer.response)
-    _ = Endpoint.ack(state.endpoint, state.invite_ref, state.answer.response, [])
-    {:noreply, state} = send_bye(%{state | dialog: dialog}, :local)
-    {:reply, :ok, state}
+    {:reply, :ok, end_answer(state, :local)}
   end
 
   defp dispatch(:hangup, %{phase: :confirmed} = state) do
@@ -487,22 +495,7 @@ defmodule Sipper.CallFlow do
   def handle_info(:owner_down, state), do: process_loss(:owner, state)
 
   def handle_info({:answer_timeout, exchange}, %{answer: %{exchange: exchange}} = state) do
-    answer = state.answer
-
-    case answer[:fallback] do
-      {prepared, decline?} ->
-        {:reply, _result, state} =
-          prepared_answer(state, answer.response, answer.ref, prepared, decline?)
-
-        {:noreply, state}
-
-      nil ->
-        dialog = Dialog.from_response(state.invite, answer.response)
-        _ = Endpoint.ack(state.endpoint, state.invite_ref, answer.response, [])
-        error = Error.new(:answer_unavailable, :ack)
-        {:noreply, state} = send_bye(%{state | dialog: dialog}, {:failed, error})
-        {:noreply, state}
-    end
+    {:noreply, end_answer(state, :answer_timeout)}
   end
 
   def handle_info({:answer_timeout, _exchange}, state), do: {:noreply, state}
@@ -510,7 +503,7 @@ defmodule Sipper.CallFlow do
   def handle_info({:call_deadline, kind}, %{phase: :answering} = state)
       when kind in [:setup, :ring] do
     cause = if kind == :ring, do: :ring_timeout, else: :setup_timeout
-    {:noreply, finish(state, cause, :unconfirmed)}
+    {:noreply, end_answer(state, cause)}
   end
 
   def handle_info(:retire, %{phase: :ended} = state), do: {:stop, :normal, state}
@@ -748,14 +741,11 @@ defmodule Sipper.CallFlow do
   end
 
   defp handle_transaction(ref, %{kind: :bye}, {:response, response}, state) do
-    cleanup =
-      cond do
-        response.status in 200..299 -> {:bye, :confirmed, :unchallenged}
-        response.status == 481 -> {:bye, :gone, :unchallenged}
-        true -> {:failed, Error.new(:sip_final, :bye, status: response.status)}
-      end
-
-    {:noreply, finish(state, :local, cleanup, ref)}
+    if bye_final?(response.status) do
+      {:noreply, finish(state, :local, bye_disposition(response.status), ref)}
+    else
+      {:noreply, state}
+    end
   end
 
   defp handle_transaction(ref, %{kind: :refresh} = pending, {:response, response}, state) do
@@ -890,10 +880,8 @@ defmodule Sipper.CallFlow do
   defp deferred_offer(ref, response, state) do
     case body(response) do
       nil ->
-        dialog = Dialog.from_response(state.invite, response)
-        _ = Endpoint.ack(state.endpoint, state.invite_ref, response, [])
-        _ = Endpoint.bye(state.endpoint, dialog, credentials: state.opts[:credentials] || [])
-        finish(state, {:failed, Error.new(:missing_offer, :invite)}, :final_acked, ref)
+        cause = {:failed, Error.new(:missing_offer, :invite)}
+        ack_then_bye(drop_pending(state, ref), response, cause, [])
 
       {_content_type, _bytes} = offer ->
         leg = Message.to_tag(response)
@@ -1149,7 +1137,54 @@ defmodule Sipper.CallFlow do
 
   defp sipfrag_status(_body), do: nil
 
-  @spec send_bye(t(), CallCancellation.cause()) :: {:noreply, t()}
+  # RFC 3261 §§13.2.2.4, 15.1.1. Seal the exchange before waiting on BYE.
+  # A delayed primary reply or an already queued timer cannot reconnect it.
+  @spec end_answer(t(), :local | :setup_timeout | :ring_timeout | :answer_timeout) :: t()
+  defp end_answer(%{answer: answer} = state, cause) do
+    Process.cancel_timer(answer.timer)
+    state = drop_pending(%{state | answer: nil}, answer.ref)
+
+    case decline_body(answer[:fallback]) do
+      {mime, bytes} ->
+        cause = if cause == :answer_timeout, do: :media_failed, else: cause
+        ack_then_bye(state, answer.response, cause, content_type: mime, body: bytes)
+
+      nil ->
+        error = Error.new(:answer_unavailable, :ack)
+        cause = if cause == :answer_timeout, do: {:failed, error}, else: cause
+        state = emit_ending(state, cause, {:error, error})
+        ack_then_bye(state, answer.response, cause, [])
+    end
+  end
+
+  @doc false
+  @spec decline_body({{binary(), binary()}, true} | nil) :: {binary(), binary()} | nil
+  def decline_body({body, true}), do: body
+  def decline_body(nil), do: nil
+
+  @spec ack_then_bye(t(), Message.t(), bye_cause(), keyword()) :: t()
+  defp ack_then_bye(state, response, cause, opts) do
+    case Endpoint.ack(state.endpoint, state.invite_ref, response, opts) do
+      {:ok, %{dialog: dialog}} ->
+        {:noreply, state} = send_bye(%{state | dialog: dialog}, cause)
+        state
+
+      {:error, _reason} ->
+        finish(state, cause, {:unconfirmed, Error.new(:ack_failed, :ack)})
+    end
+  end
+
+  # RFC 3261 §17.1.2.2 and RFC 4320 §4.1. Trying is never a final.
+  @doc false
+  @spec bye_final?(100..699) :: boolean()
+  def bye_final?(status), do: status >= 200
+
+  @spec bye_disposition(200..699) :: cleanup()
+  defp bye_disposition(status) when status < 300, do: {:bye, :confirmed, :unchallenged}
+  defp bye_disposition(481), do: {:bye, :gone, :unchallenged}
+  defp bye_disposition(status), do: {:failed, Error.new(:sip_final, :bye, status: status)}
+
+  @spec send_bye(t(), bye_cause()) :: {:noreply, t()}
   defp send_bye(state, cause) do
     state = emit_ending(state, cause)
 
@@ -1467,7 +1502,13 @@ defmodule Sipper.CallFlow do
 
   defp close_flow(state), do: begin_cancel(state, :closing)
 
-  @spec finish(t(), term(), term(), reference() | nil) :: t()
+  # A successful BYE or a crossed remote BYE cannot repair a missing answer.
+  @doc false
+  @spec cleanup_result(ack_result(), cleanup()) :: cleanup()
+  def cleanup_result({:error, error}, _disposition), do: {:unconfirmed, error}
+  def cleanup_result(:ok, disposition), do: disposition
+
+  @spec finish(t(), bye_cause() | :remote | :session_expired, cleanup(), reference() | nil) :: t()
   defp finish(state, cause, cleanup, ref \\ nil)
 
   defp finish(%{phase: :ended} = state, _cause, _cleanup, _ref), do: state
@@ -1479,15 +1520,20 @@ defmodule Sipper.CallFlow do
     if state.answer, do: Process.cancel_timer(state.answer.timer)
     cause = state.cancel_cause || cause
     state = emit_ending(state, cause)
-    state = emit(state, {:ended, cause, cleanup})
+    state = emit(state, {:ended, cause, cleanup_result(state.ending.ack_result, cleanup)})
     state = %{state | phase: :ended, answer: nil}
     state = arm_retirement(state)
     if ref, do: drop_pending(state, ref), else: state
   end
 
-  @spec emit_ending(t(), term()) :: t()
-  defp emit_ending(%{ending?: true} = state, _cause), do: state
-  defp emit_ending(state, cause), do: %{emit(state, {:ending, cause}) | ending?: true}
+  @spec emit_ending(t(), bye_cause() | :remote | :session_expired, ack_result()) :: t()
+  defp emit_ending(state, cause, ack_result \\ :ok)
+
+  defp emit_ending(%{ending: nil} = state, cause, ack_result) do
+    %{emit(state, {:ending, cause}) | ending: %{ack_result: ack_result}}
+  end
+
+  defp emit_ending(state, _cause, _ack_result), do: state
 
   @spec drop_pending(t(), reference()) :: t()
   defp drop_pending(state, ref), do: %{state | pending: Map.delete(state.pending, ref)}

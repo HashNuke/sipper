@@ -4,7 +4,7 @@ defmodule Sipper.Integration.AsteriskDeferredAckTest do
   @moduletag :asterisk
   @moduletag capture_log: true
 
-  test "managed 600 retransmits the delayed success without replacing the exchange" do
+  setup do
     host = System.fetch_env!("SIPPER_ASTERISK_HOST")
     port = System.fetch_env!("SIPPER_ASTERISK_PORT")
     user = System.fetch_env!("SIPPER_ASTERISK_USER")
@@ -45,6 +45,24 @@ defmodule Sipper.Integration.AsteriskDeferredAckTest do
              )
 
     assert_receive {:answer_needed, exchange}, 5_000
+    %{ua: ua, call: call, responder: responder, exchange: exchange}
+  end
+
+  test "managed 600 without an answer remains unconfirmed after BYE", %{ua: ua, call: call} do
+    assert_receive {:sipper_call, ^call, {:ending, {:failed, %{kind: :answer_unavailable}}}},
+                   8_000
+
+    assert_receive {:sipper_call, ^call,
+                    {:ended, {:failed, %{kind: :answer_unavailable}}, cleanup}},
+                   5_000
+
+    assert {:unconfirmed, %{kind: :answer_unavailable, stage: :ack}} = cleanup
+    refute_receive {:sipper_call, ^call, {:connected, _}}
+    Sipper.close(ua)
+  end
+
+  test "managed 600 retransmits the delayed success without replacing the exchange",
+       %{ua: ua, call: call, responder: responder, exchange: exchange} do
     # Leave the first 200 unacknowledged past the peer's T1. Only pass
     # exchange IDs to the test process, never packets or credentials.
     refute_receive {:answer_needed, _}, 1_100
@@ -55,11 +73,32 @@ defmodule Sipper.Integration.AsteriskDeferredAckTest do
     assert :ok = Sipper.close(ua)
   end
 
+  test "managed 600 failed answer write retains the deadline",
+       %{call: call, responder: responder, exchange: exchange, ua: ua} do
+    send(responder, {:oversized, call, exchange})
+    assert_receive {:write_result, {:error, %{kind: :ack_failed}}}, 1_000
+
+    assert_receive {:sipper_call, ^call, {:ending, {:failed, %{kind: :answer_unavailable}}}},
+                   7_000
+
+    assert_receive {:sipper_call, ^call,
+                    {:ended, _, {:unconfirmed, %{kind: :answer_unavailable}}}},
+                   5_000
+
+    refute_receive {:sipper_call, ^call, {:connected, _}}
+    Sipper.close(ua)
+  end
+
   @spec respond(pid(), pid()) :: no_return()
   defp respond(parent, ua) do
     receive do
       {:sipper_call, _, {:offer, _, exchange, :ack, _, _}} ->
         send(parent, {:answer_needed, exchange})
+        respond(parent, ua)
+
+      {:oversized, call, exchange} ->
+        result = Sipper.answer(ua, call, exchange, :binary.copy("x", 66_000))
+        send(parent, {:write_result, result})
         respond(parent, ua)
 
       {:answer, call, exchange} ->

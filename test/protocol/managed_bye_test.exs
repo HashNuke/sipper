@@ -1,0 +1,208 @@
+defmodule Sipper.Protocol.ManagedByeTest do
+  use ExUnit.Case, async: false
+
+  alias Sipper.Message
+
+  @ip {127, 0, 0, 1}
+  @moduletag capture_log: true
+
+  @typep peer :: %{
+           r: pid(),
+           f: pid(),
+           ua: pid(),
+           call: Sipper.Call.t(),
+           s: :gen_udp.socket(),
+           src: :inet.port_number(),
+           port: :inet.port_number(),
+           inv: Message.t()
+         }
+
+  setup do
+    parent = self()
+    r = spawn_link(fn -> relay(parent) end)
+    f = spawn_link(fn -> relay(parent) end)
+
+    on_exit(fn ->
+      Process.exit(r, :kill)
+      Process.exit(f, :kill)
+    end)
+
+    {:ok, s} = :gen_udp.open(0, [:binary, active: false, ip: @ip])
+    {:ok, port} = :inet.port(s)
+    account = [aor: "sip:600@127.0.0.1", next_hop: {@ip, port}, t1: 400, t2: 800]
+    {:ok, ua} = Sipper.Account.start_link([account: account], fn _, _ -> {:error, :nodata} end)
+
+    {:ok, call} =
+      Sipper.call(ua, "sip:600@127.0.0.1",
+        offer: :delayed,
+        responder: r,
+        fallback: f
+      )
+
+    {:ok, {@ip, src, raw}} = :gen_udp.recv(s, 0, 1000)
+    inv = Message.parse!(raw, framing: :datagram)
+    %{peer: %{r: r, f: f, ua: ua, call: call, s: s, src: src, port: port, inv: inv}}
+  end
+
+  @spec relay(pid()) :: no_return()
+  defp relay(parent) do
+    receive do
+      {:reply, ua, call, x, body} -> send(parent, {:out, Sipper.answer(ua, call, x, body)})
+      msg -> send(parent, {self(), msg})
+    end
+
+    relay(parent)
+  end
+
+  @spec success(peer(), binary(), binary()) :: :ok
+  defp success(c, tag, body) do
+    m =
+      Message.response(c.inv, 200, "OK", [{"Contact", "<sip:#{tag}@127.0.0.1:#{c.port}>"}])
+      |> Message.put_first("To", Message.get(c.inv, "To") <> ";tag=" <> tag)
+
+    m = if body == "", do: m, else: Message.set_body(m, body, "application/sdp")
+    :ok = :gen_udp.send(c.s, @ip, c.src, Message.encode(m))
+  end
+
+  @spec offer(peer()) :: reference()
+  defp offer(%{r: r} = c) do
+    success(c, "a", "offer")
+    assert_receive {^r, {:sipper_call, _, {:offer, "a", x, :ack, _, _}}}, 500
+    x
+  end
+
+  @spec wire(peer(), timeout()) :: {binary(), binary()} | :timeout
+  defp wire(c, ms) do
+    case :gen_udp.recv(c.s, 0, ms) do
+      {:ok, {_, _, raw}} ->
+        m = Message.parse!(raw, framing: :datagram)
+        {m.method, m.body}
+
+      _ ->
+        :timeout
+    end
+  end
+
+  @spec reply(peer(), pid(), reference(), binary() | {:decline, binary()}) ::
+          {:ok, :connected | :declined | :reserved} | {:error, Sipper.Error.t()}
+  defp reply(c, actor, x, body) do
+    send(actor, {:reply, c.ua, c.call, x, body})
+    assert_receive {:out, result}, 400
+    result
+  end
+
+  @spec bye(peer()) :: Message.t()
+  defp bye(c) do
+    assert {:ok, {_, _, raw}} = :gen_udp.recv(c.s, 0, 1_000)
+    msg = Message.parse!(raw, framing: :datagram)
+    assert msg.method == "BYE"
+    msg
+  end
+
+  @spec respond(peer(), Message.t(), 100 | 200 | 481) :: :ok
+  defp respond(c, req, code) do
+    reason = %{100 => "Trying", 200 => "OK", 481 => "Gone"}[code]
+    msg = Message.response(req, code, reason)
+    :ok = :gen_udp.send(c.s, @ip, c.src, Message.encode(msg))
+  end
+
+  test "missing offer tracks BYE to its final", %{peer: c} do
+    success(c, "a", "")
+    assert {"ACK", ""} = wire(c, 300)
+    req = bye(c)
+    refute_receive {:sipper_call, _, {:ended, _, _}}, 90
+    respond(c, req, 481)
+
+    assert_receive {:sipper_call, _,
+                    {:ended, {:failed, %{kind: :missing_offer}}, {:bye, :gone, _}}},
+                   400
+  end
+
+  test "an empty timeout ACK stays unconfirmed despite BYE 200", %{peer: c} do
+    x = offer(c)
+    send(c.call.flow, {:answer_timeout, x})
+    assert {"ACK", ""} = wire(c, 300)
+    req = bye(c)
+    respond(c, req, 200)
+
+    assert_receive {:sipper_call, _, {:ended, {:failed, %{kind: :answer_unavailable}}, outcome}},
+                   400
+
+    assert {:unconfirmed, %{kind: :answer_unavailable, stage: :ack}} = outcome
+  end
+
+  test "hangup seals exchange before the BYE final", %{peer: c} do
+    x = offer(c)
+    assert :ok = Sipper.hangup(c.ua, c.call)
+    assert {"ACK", ""} = wire(c, 300)
+    _req = bye(c)
+    late = reply(c, c.r, x, "late")
+    assert {{:error, _}, :timeout} = {late, wire(c, 80)}
+    refute_receive {:sipper_call, _, {:connected, _}}, 100
+  end
+
+  test "hangup sends the reserved decline and keeps the local cause", %{peer: c} do
+    x = offer(c)
+    assert {:ok, :reserved} = reply(c, c.f, x, {:decline, "reserve"})
+    assert :ok = Sipper.hangup(c.ua, c.call)
+    assert {"ACK", "reserve"} = wire(c, 300)
+    respond(c, bye(c), 200)
+    assert_receive {:sipper_call, _, {:ended, :local, {:bye, :confirmed, _}}}, 400
+  end
+
+  test "failed primary ACK leaves the original deadline and reserve live", %{peer: c} do
+    x = offer(c)
+    assert {:ok, :reserved} = reply(c, c.f, x, {:decline, "reserve"})
+    assert {:error, %{kind: :ack_failed}} = reply(c, c.r, x, :binary.copy("x", 66_000))
+    assert :timeout = wire(c, 80)
+    assert is_integer(Process.read_timer(:sys.get_state(c.call.flow).answer.timer))
+    send(c.call.flow, {:answer_timeout, x})
+    assert {"ACK", "reserve"} = wire(c, 300)
+    respond(c, bye(c), 200)
+    assert_receive {:sipper_call, _, {:ended, :media_failed, {:bye, :confirmed, _}}}, 400
+  end
+
+  test "setup expiry while answering satisfies the ACK obligation", %{peer: c} do
+    _exchange = offer(c)
+    send(c.call.flow, {:call_deadline, :setup})
+    assert {"ACK", ""} = wire(c, 300)
+    respond(c, bye(c), 200)
+
+    assert_receive {:sipper_call, _,
+                    {:ended, :setup_timeout, {:unconfirmed, %{kind: :answer_unavailable}}}},
+                   400
+  end
+
+  test "a stale timeout cannot start a second BYE after hangup", %{peer: c} do
+    x = offer(c)
+    assert :ok = Sipper.hangup(c.ua, c.call)
+    assert {"ACK", ""} = wire(c, 300)
+    _req = bye(c)
+    send(c.call.flow, {:answer_timeout, x})
+    assert :timeout = wire(c, 140)
+  end
+
+  test "BYE 100 cannot resolve a primary decline before its final", %{peer: c} do
+    x = offer(c)
+    assert {:ok, :declined} = reply(c, c.r, x, {:decline, "no"})
+    assert {"ACK", "no"} = wire(c, 300)
+    req = bye(c)
+    # RFC 4320 §4.1. Wait until Timer E reaches T2, at the first
+    # retransmission with these internal test timers.
+    assert Message.top_via_branch(bye(c)) == Message.top_via_branch(req)
+    respond(c, req, 100)
+    refute_receive {:sipper_call, _, {:ended, _, _}}, 90
+    respond(c, req, 200)
+    assert_receive {:sipper_call, _, {:ended, :media_failed, {:bye, :confirmed, _}}}, 400
+  end
+
+  test "valid primary decline commits a gone disposition at BYE 481", %{peer: c} do
+    x = offer(c)
+    assert {:ok, :declined} = reply(c, c.r, x, {:decline, "no"})
+    assert {"ACK", "no"} = wire(c, 300)
+    req = bye(c)
+    refute_receive {:sipper_call, _, {:ended, _, _}}, 80
+    respond(c, req, 481)
+    assert_receive {:sipper_call, _, {:ended, :media_failed, {:bye, :gone, _}}}, 400
+  end
+end
