@@ -40,7 +40,7 @@ defmodule Sipper.Integration.AsteriskDeferredAckTest do
 
     {extension, opts} =
       if ctx[:reliable_offer],
-        do: {"601", [reliable: :required]},
+        do: {"601", [reliable: :required] ++ (ctx[:timers] || [])},
         else: {"600", ctx[:timers] || []}
 
     start_call = fn ->
@@ -91,6 +91,27 @@ defmodule Sipper.Integration.AsteriskDeferredAckTest do
 
     assert_receive {:sipper_call, _, {:ended, {:failed, %{kind: :missing_offer}}, :cancelled}},
                    3000
+
+    assert :ok = Sipper.close(c.ua)
+  end
+
+  @tag reliable_offer: true, timers: [session_timer: []]
+  test "601 advertises timer on PRACK and CANCEL", c do
+    assert_receive {:sipper_call, _, {:ended, {:failed, %{kind: :missing_offer}}, :cancelled}},
+                   3000
+
+    endpoint = :sys.get_state(c.ua).endpoint
+
+    for method <- ["PRACK", "CANCEL"] do
+      assert [req] =
+               for(
+                 {_, %{request: %{method: ^method} = req}} <-
+                   :sys.get_state(endpoint).transactions,
+                 do: req
+               )
+
+      assert Sipper.SessionTimer.tagged?(req, "Supported")
+    end
 
     assert :ok = Sipper.close(c.ua)
   end

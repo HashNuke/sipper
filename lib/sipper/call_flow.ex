@@ -1883,6 +1883,7 @@ defmodule Sipper.CallFlow do
   @spec dialog_options(t(), map()) :: keyword()
   defp dialog_options(state, pending) do
     [
+      session_timer: state.session_timer,
       reinvite: pending[:reinvite],
       update_leg: if(pending.kind == :update, do: pending.leg),
       update_dialog: pending[:update_dialog],
@@ -3537,6 +3538,7 @@ defmodule Sipper.CallFlow do
     destination = state.discovery.candidates |> List.first() |> candidate_destination()
 
     [
+      session_timer: state.session_timer,
       authorized_hop: {state.opts[:route_service], destination},
       tls_route: state.opts[:tls_route],
       credential_holder: state.opts[:credential_holder],

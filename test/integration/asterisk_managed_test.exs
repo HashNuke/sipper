@@ -386,6 +386,15 @@ defmodule Sipper.Integration.AsteriskManagedTest do
 
     assert :ok = Sipper.hangup(call)
     assert_receive {:sipper_call, ^call, {:ended, :local, {:bye, :confirmed, _}}}, 3000
+    endpoint = :sys.get_state(ua).endpoint
+
+    assert [bye] =
+             for(
+               {_, %{request: %{method: "BYE"} = req}} <- :sys.get_state(endpoint).transactions,
+               do: req
+             )
+
+    assert Sipper.SessionTimer.tagged?(bye, "Supported")
     :ok = Sipper.TestInviteTimers.expire_accepted(ua)
     assert :ok = Sipper.close(ua)
   end

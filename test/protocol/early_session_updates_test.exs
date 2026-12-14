@@ -252,6 +252,41 @@ defmodule Sipper.Protocol.EarlySessionUpdatesTest do
     assert %{method: "UPDATE"} = packet(ctx)
   end
 
+  for method <- ["PRACK", "CANCEL", "REFER", "BYE"] do
+    @tag early: true, option_timer: method, extra: [session_timer: []]
+    test "enabled call advertises timer on #{method} without requesting an interval", ctx do
+      prack = progress(ctx, "a")
+      wire(ctx, Message.response(prack, 200, "OK"))
+      wait_pracks(ctx, 100)
+
+      if ctx.option_timer in ["BYE", "REFER"] do
+        wire(ctx, ctx.final)
+        assert %{method: "ACK"} = ack = packet(ctx)
+        refute Sipper.SessionTimer.tagged?(ack, "Supported")
+        assert_receive {:sipper_call, _, {:connected, "a"}}, 500
+      end
+
+      req =
+        case ctx.option_timer do
+          "PRACK" ->
+            prack
+
+          "REFER" ->
+            {:ok, _} = Sipper.refer(ctx.ua, ctx.call, "sip:elsewhere@127.0.0.1")
+            packet(ctx)
+
+          _ ->
+            :ok = Sipper.hangup(ctx.call)
+            packet(ctx)
+        end
+
+      assert req.method == ctx.option_timer
+      assert Sipper.SessionTimer.tagged?(req, "Supported")
+      refute Message.get(req, "Session-Expires")
+      refute Sipper.SessionTimer.tagged?(req, "Require")
+    end
+  end
+
   @spec ready_leg(map()) :: :ok
   defp ready_leg(ctx) do
     prack = progress(ctx, "a")

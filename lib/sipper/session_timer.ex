@@ -139,6 +139,19 @@ defmodule Sipper.SessionTimer do
       else: {:error, Error.new(:invalid_option, :admit)}
   end
 
+  # RFC 4028 §7.1 also applies to non-refresh requests.
+  @spec advertise?(boolean(), boolean()) :: boolean()
+  def advertise?(_, true), do: false
+  def advertise?(enabled, false), do: enabled
+
+  @spec advertise(Message.t(), config()) :: Message.t()
+  def advertise(message, config) do
+    if advertise?(config != :disabled, message.method == "ACK") and
+         not tagged?(message, "Supported"),
+       do: Message.add(message, "Supported", "timer"),
+       else: message
+  end
+
   @spec tagged?(Message.t(), binary()) :: boolean()
   def tagged?(message, field) do
     message

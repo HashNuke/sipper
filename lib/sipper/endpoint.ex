@@ -1600,7 +1600,10 @@ defmodule Sipper.Endpoint do
   defp cancel_record(state, record) do
     with :ok <- cancellable(record),
          {:ok, opts} <- cancel_options(state, record) do
-      cancel = Transaction.cancel_for(record.request)
+      cancel =
+        Transaction.cancel_for(record.request)
+        |> Sipper.SessionTimer.advertise(record.session_timer)
+
       {reply, state} = do_request_message(state, cancel, opts, record.pid, record.destination)
 
       case reply do
@@ -2102,6 +2105,7 @@ defmodule Sipper.Endpoint do
 
   defp do_request_message(state, message, opts, pid, destination) do
     message = if opts[:timer_receipt], do: add_session_headers(state, message, pid), else: message
+    message = Sipper.SessionTimer.advertise(message, opts[:session_timer] || :disabled)
     message = prepare_message(message, state)
     encoded = IO.iodata_to_binary(Message.encode(message))
 
