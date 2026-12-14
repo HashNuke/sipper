@@ -35,6 +35,12 @@ defmodule Sipper.SecureRoute do
   def incoming(true, false), do: :ignore
   def incoming(false, false), do: :reject
 
+  # RFC 3261 §12.2.2. A tagged request needs a live matching dialog.
+  @spec dialog_delivery(boolean(), boolean(), boolean()) :: :deliver | :reject
+  def dialog_delivery(_, true, same), do: incoming(false, same)
+  def dialog_delivery(true, false, _), do: :reject
+  def dialog_delivery(false, false, _), do: :deliver
+
   # RFC 5630 §5.1.2. An inconsistent Contact takes precedence over
   # local policy. 380 and 381 are Warning codes accompanying a 480.
   @type incoming_policy :: :sip | :sips | :both

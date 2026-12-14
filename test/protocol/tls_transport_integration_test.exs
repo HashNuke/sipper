@@ -1394,6 +1394,108 @@ defmodule Sipper.Protocol.TLSTransportIntegrationTest do
       end
     end
 
+    for scenario <- [:early_route, :scheme, :unknown, :replacement] do
+      @tag dialog_binding: scenario
+      test "managed dialog checks #{scenario} before delivery", ctx do
+        {:ok, call} =
+          Sipper.call(ctx.ua, "sips:601@voice.example.test", offer: "local", reliable: :supported)
+
+        assert_receive {:origin, %{method: "INVITE"} = inv}, 1500
+        assert_receive {:early, %{method: "PRACK"} = prack}, 1000
+
+        req =
+          Message.request("OPTIONS", "sips:600@ua.example.test:5091")
+          |> Message.add("Via", "SIP/2.0/TLS fast.example.test;branch=z9hG4bKcheck")
+          |> Message.add("From", Message.get(prack, "To"))
+          |> Message.add("To", Message.get(inv, "From"))
+          |> Message.add("Call-ID", Message.call_id(inv))
+          |> Message.add("CSeq", "200 OPTIONS")
+          |> Message.add("Max-Forwards", "70")
+
+        case ctx.dialog_binding do
+          :early_route ->
+            TLSPeer.respond(ctx.early, req)
+            assert_receive {:early, %{status: 200}}, 1000
+
+            TLSPeer.respond(
+              ctx.origin,
+              Message.put_first(req, "Via", "SIP/2.0/TLS voice.example.test;branch=z9hG4bKold")
+            )
+
+            assert_receive {:origin, %{status: 481}}, 1000
+
+          :scheme ->
+            # A second tagged provisional creates a separate early dialog on the INVITE connection.
+            provisional =
+              Message.response(inv, 183, "Progress", [
+                {"Contact", "<sips:callee@voice.example.test>"}
+              ])
+              |> Message.put_first("To", Message.get(inv, "To") <> ";tag=second")
+
+            TLSPeer.respond(ctx.origin, provisional)
+            second = Message.put_first(req, "From", Message.get(provisional, "To"))
+            TLSPeer.respond(ctx.origin, %{second | request_uri: "sip:600@ua.example.test:5091"})
+            assert_receive {:origin, %{status: 480} = blocked}, 1000
+            assert "381 " <> _ = Message.get(blocked, "Warning")
+
+            valid =
+              second
+              |> Message.put_first("CSeq", "1 OPTIONS")
+              |> Message.put_first("Via", "SIP/2.0/TLS voice.example.test;branch=z9hG4bKvalid")
+
+            TLSPeer.respond(ctx.origin, valid)
+            assert_receive {:origin, %{status: 200}}, 1000
+
+          :unknown ->
+            other = Message.put_first(req, "From", "<sips:callee@voice.example.test>;tag=unknown")
+            TLSPeer.respond(ctx.origin, other)
+            assert_receive {:origin, %{status: 481}}, 1000
+            notify = %{other | method: "NOTIFY"} |> Message.put_first("CSeq", "201 NOTIFY")
+            TLSPeer.respond(ctx.origin, notify)
+            assert_receive {:origin, %{status: 481}}, 1000
+
+          :replacement ->
+            final =
+              Message.response(inv, 200, "OK", [{"Contact", "<sips:callee@fast.example.test>"}])
+              |> Message.put_first("To", Message.get(prack, "To"))
+
+            TLSPeer.respond(ctx.origin, final)
+            assert_receive {:early, %{method: "ACK"} = ack}, 1000
+            assert_receive {:sipper_call, ^call, {:connected, "early"}}
+            endpoint = :sys.get_state(ctx.ua).endpoint
+
+            {key, socket} =
+              Enum.find(:sys.get_state(endpoint).conns, fn {{_, {host, _}}, _} ->
+                host == "fast.example.test"
+              end)
+
+            :ssl.close(socket)
+            send(endpoint, {:ssl_closed, socket})
+            wait_until(fn -> not Map.has_key?(:sys.get_state(endpoint).conns, key) end)
+            {:ok, probe} = Sipper.options(ctx.ua, "sips:callee@fast.example.test")
+            assert_receive {:sipper_options, ^probe, {:ok, 200}}, 1500
+            TLSPeer.respond(ctx.origin, final)
+            assert_receive {:early, ^ack}, 1000
+            TLSPeer.respond(ctx.early, req)
+            assert_receive {:early, %{status: 200}}, 1000
+            :ok = Sipper.hangup(call)
+            assert_receive {:early, %{method: "BYE"}}, 1000
+            assert_receive {:sipper_call, ^call, {:ended, :local, _}}, 1000
+            TLSPeer.respond(ctx.origin, final)
+            assert_receive {:early, ^ack}, 1000
+
+            retired =
+              Message.put_first(req, "Via", "SIP/2.0/TLS fast.example.test;branch=z9hG4bKretired")
+
+            TLSPeer.respond(ctx.early, retired)
+            assert_receive {:early, %{status: 481}}, 1000
+            :ok = Sipper.TestInviteTimers.expire_accepted(ctx.ua)
+        end
+
+        :ok = Sipper.close(ctx.ua)
+      end
+    end
+
     test "an initial SIPS INVITE with a SIP Contact is inconsistent on TLS", ctx do
       {:ok, _call} =
         Sipper.call(ctx.ua, "sips:601@voice.example.test", offer: "local", reliable: :supported)

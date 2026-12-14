@@ -33,6 +33,20 @@ defmodule Sipper.Laws.SecureSipRoutingTest do
   end
 
   laws "incoming verified dialog connection" do
+    law(unknown_tag_never_dispatches(socket),
+      ensures: SecureRoute.dialog_delivery(true, false, socket) == :reject,
+      proof: ~LEAN"""
+      simp [«unknown_tag_never_dispatches:ensures/1», Elixir.Sipper.SecureRoute.«dialog_delivery/3»]
+      """
+    )
+
+    law(known_dialog_checks_socket(tagged),
+      ensures: SecureRoute.dialog_delivery(tagged, true, false) == :reject,
+      proof: ~LEAN"""
+      simp [«known_dialog_checks_socket:ensures/1», Elixir.Sipper.SecureRoute.«dialog_delivery/3», Elixir.Sipper.SecureRoute.«incoming/2»]
+      """
+    )
+
     law(other_socket_cannot_deliver(matched),
       requires: is_boolean(matched),
       ensures: SecureRoute.incoming(matched, false) == if(matched, do: :ignore, else: :reject),

@@ -1387,7 +1387,7 @@ defmodule Sipper.Endpoint do
             Map.get(
               state.managed_dialogs,
               id,
-              {record.pid, nil, Message.top_via_branch(record.request), nil}
+              {record.pid, nil, Message.top_via_branch(record.request), nil, dialog.secure}
             )
 
           {_ack, destination} = Map.fetch!(state.acks, key)
@@ -1592,6 +1592,7 @@ defmodule Sipper.Endpoint do
       :ok ->
         record = sync_timers(record)
 
+        state = bind_early_request(state, record)
         notify_initial_invite(record, ref, message)
         notify_probe_identity(record, message)
 
@@ -1611,6 +1612,32 @@ defmodule Sipper.Endpoint do
         {{:ok, ref}, apply_client_effects(state, key, %{record | tx: tx}, effects)}
     end
   end
+
+  # RFC 3262 §4. A successful PRACK uses the early route. A late
+  # PRACK must never replace the confirmed dialog's selected connection.
+  @spec bind_early_request(t(), map()) :: t()
+  defp bind_early_request(
+         %{transport: :tls} = state,
+         %{request: %{method: "PRACK"} = request, notify_request?: true} = record
+       ) do
+    id = {Message.call_id(request), Message.from_tag(request), Message.to_tag(request)}
+
+    if Map.has_key?(state.dialogs, id),
+      do: state,
+      else: bind_existing(state, id, record.connection)
+  end
+
+  defp bind_early_request(state, _), do: state
+
+  @spec bind_existing(t(), dialog_id(), :ssl.sslsocket() | nil) :: t()
+  defp bind_existing(%{transport: :tls} = state, id, socket) when not is_nil(socket) do
+    case Map.fetch(state.managed_dialogs, id) do
+      {:ok, binding} -> put_in(state.managed_dialogs[id], put_elem(binding, 3, socket))
+      :error -> state
+    end
+  end
+
+  defp bind_existing(state, _, _), do: state
 
   @spec current_acceptance?(t(), nil | {reference(), pos_integer()}) :: boolean()
   defp current_acceptance?(_, nil), do: true
@@ -2062,7 +2089,8 @@ defmodule Sipper.Endpoint do
             Map.put_new(
               state.managed_dialogs,
               id,
-              {record.pid, nil, Message.top_via_branch(record.request), record.connection}
+              {record.pid, nil, Message.top_via_branch(record.request), record.connection,
+               match?(%URI{scheme: "sips"}, URI.parse(record.request.request_uri))}
             )
       }
     else
@@ -2106,7 +2134,7 @@ defmodule Sipper.Endpoint do
        )
        when status in 200..299 do
     if record.defer_ack do
-      record = deferred_success(state, record, response)
+      {state, record} = deferred_success(state, record, response)
       apply_client_effects(state, key, record, [])
     else
       state = apply_client_effects(state, key, record, [])
@@ -2129,7 +2157,7 @@ defmodule Sipper.Endpoint do
         {:replay, ack, destination} ->
           ack_key = Sipper.Ack.key(response)
           count = Sipper.Ack.with_duplicate(record.deferred_acks[ack_key])
-          updated = replay_pending(state, record, ack_key, {ack, destination}, count)
+          {state, updated} = replay_pending(state, record, ack_key, {ack, destination}, count)
           apply_client_effects(state, key, updated, [])
       end
     end
@@ -2147,7 +2175,7 @@ defmodule Sipper.Endpoint do
 
   # The transaction accepts new receipts only until Timer M.
   # Keep the application exchange private to the first receipt for each leg.
-  @spec deferred_success(t(), map(), Message.t()) :: map()
+  @spec deferred_success(t(), map(), Message.t()) :: {t(), map()}
   defp deferred_success(state, record, response) do
     key = Sipper.Ack.key(response)
     pending = Map.get(record.deferred_acks, key)
@@ -2160,10 +2188,10 @@ defmodule Sipper.Endpoint do
             else: :deferred
 
         send(record.pid, {:sipper, record.ref, {:invite_ack, offer, receipt}})
-        put_in(record.deferred_acks[key], {:pending, count})
+        {state, put_in(record.deferred_acks[key], {:pending, count})}
 
       {:queue, count} ->
-        put_in(record.deferred_acks[key], {:pending, count})
+        {state, put_in(record.deferred_acks[key], {:pending, count})}
 
       {:replay, ack, destination} ->
         replay_pending(state, record, key, {ack, destination}, Sipper.Ack.with_duplicate(pending))
@@ -2175,12 +2203,12 @@ defmodule Sipper.Endpoint do
   @spec flush_deferred(t(), map(), Sipper.Ack.key(), {:ok, map()} | {:error, term()}) :: t()
   defp flush_deferred(state, %{defer_ack: true} = record, key, {:ok, _}) do
     {:pending, count} = Map.fetch!(record.deferred_acks, key)
-    record = replay_pending(state, record, key, Map.fetch!(state.acks, key), count - 1)
+    {state, record} = replay_pending(state, record, key, Map.fetch!(state.acks, key), count - 1)
 
     if Map.has_key?(record, :tx) do
       apply_client_effects(state, {record.tx.branch, "INVITE"}, record, [])
     else
-      record = finish_replay(state, record, key)
+      {state, record} = finish_replay(state, record, key)
       state = %{state | acks: Map.delete(state.acks, key)}
 
       if map_size(record.deferred_acks) == 0 do
@@ -2199,47 +2227,53 @@ defmodule Sipper.Endpoint do
           Sipper.Ack.key(),
           {Message.t(), Sipper.AckFields.destination()},
           non_neg_integer()
-        ) :: map()
-  defp replay_pending(_state, record, key, _cached, 0),
-    do: %{record | deferred_acks: Map.delete(record.deferred_acks, key)}
+        ) :: {t(), map()}
+  defp replay_pending(state, record, key, _cached, 0),
+    do: {state, %{record | deferred_acks: Map.delete(record.deferred_acks, key)}}
 
   defp replay_pending(state, record, key, {ack, destination} = cached, count) do
     case send_datagram(state, destination, ack) do
-      :ok -> replay_pending(state, record, key, cached, count - 1)
-      {:error, _} -> put_in(record.deferred_acks[key], {:pending, count})
+      :ok ->
+        state = bind_existing(state, Tuple.delete_at(key, 3), state.conns[destination])
+        replay_pending(state, record, key, cached, count - 1)
+
+      {:error, _} ->
+        {state, put_in(record.deferred_acks[key], {:pending, count})}
     end
   end
 
   # RFC 3261 §13.2.2.4. Retry any failed cached writes once before
   # discarding the exact ACK. Report failure before notifying retirement.
-  @spec finish_replay(t(), map(), Sipper.Ack.key()) :: map()
+  @spec finish_replay(t(), map(), Sipper.Ack.key()) :: {t(), map()}
   defp finish_replay(state, record, key) do
     cached = state.acks[key]
 
     case Sipper.Ack.replay_count(cached, record.deferred_acks[key]) do
       0 ->
-        record
+        {state, record}
 
       count ->
-        record = replay_pending(state, record, key, cached, count)
+        {state, record} = replay_pending(state, record, key, cached, count)
 
         if Map.has_key?(record.deferred_acks, key) do
           send(record.pid, {:sipper, record.ref, :ack_replay_failed})
         end
 
-        %{record | deferred_acks: Map.delete(record.deferred_acks, key)}
+        {state, %{record | deferred_acks: Map.delete(record.deferred_acks, key)}}
     end
   end
 
-  @spec finish_replays(t(), map()) :: map()
+  @spec finish_replays(t(), map()) :: {t(), map()}
   defp finish_replays(
          state,
          %{managed_dialog?: true, tx: %{state: :terminated}} = record
        ) do
-    Enum.reduce(Map.keys(record.deferred_acks), record, &finish_replay(state, &2, &1))
+    Enum.reduce(Map.keys(record.deferred_acks), {state, record}, fn key, {state, record} ->
+      finish_replay(state, record, key)
+    end)
   end
 
-  defp finish_replays(_, record), do: record
+  defp finish_replays(state, record), do: {state, record}
 
   @spec offer_ack(t(), map(), Message.t()) :: {{:ok, map()} | {:error, term()} | :invalid, t()}
   defp offer_ack(state, record, response) do
@@ -2273,7 +2307,10 @@ defmodule Sipper.Endpoint do
 
       {:ok, %{dialog: dialog}} ->
         record = %{record | failed_offers: Map.delete(record.failed_offers, key)}
-        record = replay_pending(state, record, key, Map.fetch!(state.acks, key), count - 1)
+
+        {state, record} =
+          replay_pending(state, record, key, Map.fetch!(state.acks, key), count - 1)
+
         send(record.pid, {:sipper, record.ref, {:invite_ack, response, {:ok, dialog}}})
         {state, record}
 
@@ -2501,7 +2538,7 @@ defmodule Sipper.Endpoint do
   @spec apply_client_effects(t(), term(), map(), [Sipper.Transaction.effect()]) :: t()
   defp apply_client_effects(state, key, record, effects) do
     {state, record} = finish_offers(state, record)
-    record = finish_replays(state, record)
+    {state, record} = finish_replays(state, record)
     Enum.each(effects, fn effect -> run_client_effect(state, record, effect) end)
 
     case record.tx.state do
@@ -2716,7 +2753,7 @@ defmodule Sipper.Endpoint do
     protected = MapSet.new(Map.keys(pending), &Tuple.delete_at(&1, 3))
 
     managed =
-      Map.reject(state.managed_dialogs, fn {key, {_, _, owner, _}} ->
+      Map.reject(state.managed_dialogs, fn {key, {_, _, owner, _, _}} ->
         live = Map.has_key?(state.dialogs, key) or MapSet.member?(protected, key)
         retire_early?(branch, owner, live)
       end)
@@ -2770,7 +2807,7 @@ defmodule Sipper.Endpoint do
     id = {Message.call_id(request), Message.to_tag(request), Message.from_tag(request)}
 
     case state.managed_dialogs[id] do
-      {_, _, _, bound} -> SecureRoute.incoming(false, bound == socket)
+      {_, _, _, bound, _} -> SecureRoute.dialog_delivery(true, true, bound == socket)
       nil -> :deliver
     end
   end
@@ -2891,8 +2928,8 @@ defmodule Sipper.Endpoint do
     id = {Message.call_id(request), Message.to_tag(request), Message.from_tag(request)}
 
     policy =
-      case {state.transport, state.dialogs[id]} do
-        {:tls, %{secure: true}} -> :sips
+      case {state.transport, state.managed_dialogs[id]} do
+        {:tls, {_, _, _, _, true}} -> :sips
         {:tls, _} -> :both
         _ -> :sip
       end
@@ -3171,7 +3208,7 @@ defmodule Sipper.Endpoint do
     id = {Message.call_id(request), Message.to_tag(request), Message.from_tag(request)}
 
     case Map.fetch(state.managed_dialogs, id) do
-      {:ok, {flow, previous, _, _}} ->
+      {:ok, {flow, previous, _, _, _}} ->
         with {:check, seq} <- sequence_state(request.method, previous),
              [] <- unsupported_requirements(request) do
           managed_request(state, event, id, flow, seq)
@@ -3181,7 +3218,12 @@ defmodule Sipper.Endpoint do
         end
 
       :error ->
-        dispatch_handler(state, event)
+        tagged = match?({:managed, _}, state.handler) and Message.to_tag(request) != nil
+
+        case SecureRoute.dialog_delivery(tagged, false, false) do
+          :reject -> dialog_response(state, key, request, 481)
+          :deliver -> dispatch_handler(state, event)
+        end
     end
   end
 
