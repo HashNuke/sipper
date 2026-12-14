@@ -29,6 +29,19 @@ defmodule Sipper.BindingGrant do
     end
   end
 
+  # RFC 3261 §8.2.6.2. A response may add a To tag, but neither URI changes.
+  @spec same_address?(binary(), binary()) :: boolean()
+  def same_address?(expected, actual) do
+    with {ours, _} <- parts(Message.trim_ows(expected)),
+         {raw, suffix} <- parts(Message.trim_ows(actual)),
+         true <- valid_to?(suffix),
+         %URI{} = uri <- URI.parse(raw) do
+      valid_uri?(raw, uri) and matches?(raw, ours)
+    else
+      _ -> false
+    end
+  end
+
   @tag_value ~r/\A[ \t]*tag[ \t]*=[ \t]*[a-zA-Z0-9.!%*_+`'~-]+[ \t]*\z/i
   @spec valid_to?(binary()) :: boolean()
   defp valid_to?(suffix) do

@@ -31,6 +31,12 @@ defmodule Sipper.Outbound do
   def same_port?(_, _), do: false
 
   @doc false
+  @spec failure_reason(true, Sipper.Error.t(), Sipper.Error.t()) :: Sipper.Error.t()
+  @spec failure_reason(false, nil, Sipper.Error.t()) :: Sipper.Error.t()
+  def failure_reason(true, reason, _), do: reason
+  def failure_reason(false, _, unsupported), do: unsupported
+
+  @doc false
   @spec cleanup_confirmed?(Sipper.BindingGrant.decision(), Sipper.BindingGrant.decision()) ::
           boolean()
   def cleanup_confirmed?(:removed, :removed), do: true

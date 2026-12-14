@@ -2989,8 +2989,15 @@ defmodule Sipper.Endpoint do
   defp track_timer(state, _, _, _), do: state
 
   @spec correlated?(map(), Message.t()) :: boolean()
-  defp correlated?(%{outbound_binding?: true, request: request}, response),
-    do: same_request?(request, response)
+  defp correlated?(%{outbound_binding?: true, request: request}, response) do
+    same_request?(request, response) and
+      Enum.all?(["From", "To"], fn field ->
+        Sipper.BindingGrant.same_address?(
+          Message.get(request, field),
+          Message.get(response, field)
+        )
+      end)
+  end
 
   defp correlated?(%{reinvite: %Dialog{} = dialog, request: request}, response) do
     Sipper.OfferAnswer.same_prack?(

@@ -514,4 +514,63 @@ defmodule Sipper.Protocol.SipOutboundFlowsTest do
     assert_receive {:sipper_registration, ^b, {:ended, {:removal_unconfirmed, _}}}, 500
     assert {:error, %Error{kind: :drain_incomplete}} = Sipper.close(ua)
   end
+
+  for field <- ["From", "To"], outcome <- [:activate, :unsupported, :reject] do
+    @tag address_hold: true, field: field, outcome: outcome
+    test "wrong #{field} address cannot #{outcome} with the original tag", ctx do
+      a = edge()
+      registrar = edge()
+      {_, b} = register_edges([a], registrar, :preferred)
+      {s, src, req} = original = request(a)
+      changed = String.replace(Message.get(req, ctx.field), "user@", "other@")
+      refute changed == Message.get(req, ctx.field)
+      wrong = {s, src, Message.put_first(req, ctx.field, changed)}
+
+      case ctx.outcome do
+        :activate -> grant(wrong, 60)
+        :unsupported -> grant(wrong, 60, [])
+        :reject -> reply(wrong, 439, [])
+      end
+
+      refute_receive {:sipper_registration, ^b, _}, 80
+      assert {:error, :timeout} = :gen_udp.recv(s, 0, 50)
+      grant(original, 120)
+      assert_receive {:sipper_registration, ^b, {:registered, %{expires: 120}}}, 500
+      assert {:error, :timeout} = :gen_udp.recv(elem(registrar, 0), 0, 50)
+    end
+  end
+
+  for order <- [:first, :last] do
+    @tag address_hold: true, order: order
+    test "permanent refusal wins over failed cleanup with unsupported edge #{order}", ctx do
+      a = edge()
+      b = edge()
+
+      {ua, binding} =
+        register_edges(if(ctx.order == :first, do: [a, b], else: [b, a]), a, :required)
+
+      grant(request(a), 60, [])
+      removal = request(a)
+      reply(request(b), 430, [])
+      reply(removal, 500, [])
+
+      assert_receive {:sipper_registration, ^binding, {:ended, {:failed, %Error{status: 430}}}},
+                     500
+
+      assert {:error, %Error{kind: :drain_incomplete}} = Sipper.close(ua)
+    end
+  end
+
+  @tag :address_hold
+  test "ambiguous Contact evidence requires cleanup and cannot authorize downgrade" do
+    a = edge()
+    registrar = edge()
+    {ua, b} = register_edges([a], registrar, :preferred)
+    {_, _, req} = p = request(a)
+    grant(p, 60, [{"Contact", Message.get(req, "Contact")}])
+    reply(request(a), 200, [])
+    assert_receive {:sipper_registration, ^b, {:ended, {:failed, %Error{kind: :protocol}}}}, 500
+    assert {:error, :timeout} = :gen_udp.recv(elem(registrar, 0), 0, 100)
+    assert :ok = Sipper.close(ua)
+  end
 end

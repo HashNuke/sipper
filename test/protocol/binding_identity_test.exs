@@ -6,7 +6,7 @@ defmodule Sipper.Protocol.BindingIdentityTest do
 
   for {mode, change, expected} <- [
         {:ordinary, :wrong_aor, :protocol},
-        {:outbound, :wrong_aor, :protocol},
+        {:outbound, :wrong_aor, :active},
         {:ordinary, :other_flow, :binding_missing},
         {:outbound, :uppercase, :active},
         {:outbound, :relocated, :active},
@@ -32,10 +32,15 @@ defmodule Sipper.Protocol.BindingIdentityTest do
     test "#{mode} #{operation} with #{inspect(change)}", ctx do
       peer =
         Peer.start(fn req ->
-          if ctx.operation == :grant or Message.get(req, "Expires") == "0" do
-            response(req, ctx.change)
-          else
-            response(req, :same)
+          cond do
+            ctx.operation == :remove and Message.get(req, "Expires") != "0" ->
+              response(req, :same)
+
+            ctx.mode == :outbound and ctx.change == :wrong_aor ->
+              {:replies, [response(req, :wrong_aor), response(req, :same)]}
+
+            true ->
+              response(req, ctx.change)
           end
         end)
 

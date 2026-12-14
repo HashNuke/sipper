@@ -603,7 +603,11 @@ defmodule Sipper.BindingFlow do
       )
 
     if possible_ordinary?(state, pending, response, decision) do
-      unsupported_edge(state, flow, response.status, true)
+      if decision == :protocol do
+        cleanup_edge(state, flow, :failed, Error.new(:protocol, :register))
+      else
+        unsupported_edge(state, flow, response.status, true)
+      end
     else
       apply_grant(state, flow, response, pending, decision)
     end
@@ -665,12 +669,18 @@ defmodule Sipper.BindingFlow do
 
   @spec unsupported_edge(t(), flow(), integer(), boolean()) :: t()
   defp unsupported_edge(state, flow, status, cleanup) do
+    error = Error.new(:outbound_required, :register, status: status)
+    cleanup_edge(state, flow, :unsupported, error, cleanup)
+  end
+
+  @spec cleanup_edge(t(), flow(), :unsupported | :failed, Error.t(), boolean()) :: t()
+  defp cleanup_edge(state, flow, phase, error, cleanup \\ true) do
     if flow.expiry_timer, do: Process.cancel_timer(flow.expiry_timer)
     if flow.renew_timer, do: Process.cancel_timer(flow.renew_timer)
 
     flow = %{
       flow
-      | state: :unsupported,
+      | state: phase,
         grant: nil,
         expires_at: nil,
         path: [],
@@ -678,7 +688,6 @@ defmodule Sipper.BindingFlow do
         generation: make_ref()
     }
 
-    error = Error.new(:outbound_required, :register, status: status)
     state = %{state | flows: replace_flow(state.flows, %{flow | failure: error})}
     state = flow_event(state, flow, {:down, error})
 
@@ -722,7 +731,14 @@ defmodule Sipper.BindingFlow do
         state
 
       :fail when state.removal_error != nil ->
-        emit(state, {:failed_cleanup, hd(state.flows).failure})
+        reason =
+          Outbound.failure_reason(
+            failed != nil,
+            failed && failed.failure,
+            hd(state.flows).failure
+          )
+
+        emit(state, {:failed_cleanup, reason})
 
       _ when state.removal_error != nil ->
         finish_removal(state, nil)
