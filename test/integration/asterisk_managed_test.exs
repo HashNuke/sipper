@@ -343,6 +343,27 @@ defmodule Sipper.Integration.AsteriskManagedTest do
                    2000
   end
 
+  test "600 answers an enabled UPDATE and confirms a bodyless refresh" do
+    env = env()
+    {:ok, ua} = Sipper.start_link(account: account(env))
+    {:ok, call} = Sipper.call(ua, target(env, "600"), offer: pcmu_offer(1, 40_000), update: true)
+    assert_receive {:sipper_call, ^call, {:connected, leg}}, 3000
+    assert {:ok, x} = Sipper.update(ua, call, leg, offer: pcmu_offer(2, 40_002))
+
+    assert_receive {:sipper_call, ^call, {:answer, ^leg, ^x, :final, {"application/sdp", bytes}}},
+                   2000
+
+    assert byte_size(bytes) > 0
+    assert_receive {:sipper_call, ^call, {:change, ^leg, ^x, :committed}}, 1000
+    assert {:ok, y} = Sipper.update(ua, call, leg, offer: :none)
+    assert_receive {:sipper_call, ^call, {:change, ^leg, ^y, :committed}}, 2000
+    refute_received {:sipper_call, ^call, {:answer, _, ^y, _, _}}
+    assert :ok = Sipper.hangup(call)
+    assert_receive {:sipper_call, ^call, {:ended, :local, {:bye, :confirmed, _}}}, 3000
+    :ok = Sipper.TestInviteTimers.expire_accepted(ua)
+    assert :ok = Sipper.close(ua)
+  end
+
   test "a managed re-INVITE hands the Asterisk answer to its own exchange" do
     env = env()
     {:ok, ua} = Sipper.start_link(account: account(env))

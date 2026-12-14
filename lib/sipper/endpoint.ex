@@ -2603,7 +2603,7 @@ defmodule Sipper.Endpoint do
     do: same_request?(invite, response)
 
   defp correlated?(%{notify_request?: true, request: %{method: method} = request}, response)
-       when method in ["PRACK", "BYE"] do
+       when method in ["PRACK", "BYE", "UPDATE"] do
     Sipper.OfferAnswer.same_prack?(
       same_request?(request, response),
       Message.to_tag(request),

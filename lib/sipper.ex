@@ -124,10 +124,17 @@ defmodule Sipper do
           {:ok, Sipper.Exchange.t()} | {:error, Error.t()}
   def reoffer(ua, call, body), do: Account.reoffer(ua, call, body)
 
-  @doc "Sends an in-dialog UPDATE with an offer or no body."
+  @doc "Sends an UPDATE on the named leg of a call started with update: true."
+  @spec update(Call.t(), binary(), keyword()) :: {:ok, Sipper.Exchange.t()} | {:error, Error.t()}
+  @spec update(ua(), Call.t(), term()) ::
+          {:ok, Sipper.Exchange.t()} | {:error, Error.t()}
+  def update(%Call{account: ua} = call, leg, opts), do: update(ua, call, leg, opts)
+  def update(ua, %Call{} = call, leg), do: update(ua, call, leg, [])
+
+  @doc "Sends an UPDATE with one offer option, using :none for a bodyless request."
   @spec update(ua(), Call.t(), term(), keyword()) ::
-          {:ok, reference()} | {:error, Error.t()}
-  def update(ua, call, leg, opts \\ []), do: Account.update(ua, call, leg, opts)
+          {:ok, Sipper.Exchange.t()} | {:error, Error.t()}
+  def update(ua, call, leg, opts), do: Account.update(ua, call, leg, opts)
 
   @doc "Sends an in-dialog REFER with an implicit refer subscription."
   @spec refer(ua(), Call.t(), binary()) :: {:ok, reference()} | {:error, Error.t()}

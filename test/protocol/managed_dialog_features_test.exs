@@ -30,7 +30,7 @@ defmodule Sipper.Protocol.ManagedDialogFeaturesTest do
     assert_receive {:sipper_call, ^call, {:ended, _cause, _cleanup}}, 2_000
   end
 
-  test "UPDATE commits a change and a bodyless refresh does not emit one" do
+  test "UPDATE reports each committed change and delivers only the offered exchange answer" do
     peer =
       Peer.start(
         {Sipper.Protocol.ManagedDialogFeaturesTest.PeerHandler, %{mode: :update, offer: @offer}}
@@ -39,14 +39,15 @@ defmodule Sipper.Protocol.ManagedDialogFeaturesTest do
     remember_contact(peer)
     {:ok, ua} = Sipper.start_link(account: account(peer))
 
-    assert {:ok, call} = Sipper.call(ua, "sip:600@127.0.0.1", offer: @offer)
-    assert_receive {:sipper_call, ^call, {:connected, _leg}}, 2_000
+    assert {:ok, call} = Sipper.call(ua, "sip:600@127.0.0.1", offer: @offer, update: true)
+    assert_receive {:sipper_call, ^call, {:connected, leg}}, 2_000
 
-    assert {:ok, exchange} = Sipper.update(ua, call, nil, offer: @changed)
+    assert {:ok, exchange} = Sipper.update(ua, call, leg, offer: @changed)
     assert_receive {:sipper_call, ^call, {:change, _leg, ^exchange, :committed}}, 2_000
 
-    assert {:ok, refresh} = Sipper.update(ua, call, nil, offer: :none)
-    refute_receive {:sipper_call, ^call, {:change, _leg, ^refresh, :committed}}, 300
+    assert {:ok, refresh} = Sipper.update(ua, call, leg, offer: :none)
+    assert_receive {:sipper_call, ^call, {:change, ^leg, ^refresh, :committed}}, 1000
+    refute_received {:sipper_call, ^call, {:answer, _, ^refresh, _, _}}
 
     assert :ok = Sipper.hangup(ua, call)
     assert_receive {:sipper_call, ^call, {:ended, _cause, _cleanup}}, 2_000
@@ -119,10 +120,10 @@ defmodule Sipper.Protocol.ManagedDialogFeaturesTest do
 
     remember_contact(peer)
     {:ok, ua} = Sipper.start_link(account: account(peer))
-    assert {:ok, call} = Sipper.call(ua, "sip:600@127.0.0.1", offer: @offer)
-    assert_receive {:sipper_call, ^call, {:connected, _leg}}, 2_000
+    assert {:ok, call} = Sipper.call(ua, "sip:600@127.0.0.1", offer: @offer, update: true)
+    assert_receive {:sipper_call, ^call, {:connected, leg}}, 2_000
 
-    assert {:ok, exchange} = Sipper.update(ua, call, nil, offer: @changed)
+    assert {:ok, exchange} = Sipper.update(ua, call, leg, offer: @changed)
 
     assert_receive {:sipper_call, ^call, {:change, _leg, ^exchange, {:failed, %{kind: :glare}}}},
                    2_000
