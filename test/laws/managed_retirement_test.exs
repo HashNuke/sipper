@@ -21,6 +21,13 @@ defmodule Sipper.Laws.ManagedRetirementTest do
       """
     )
 
+    law(recovered_without_selection(done),
+      ensures: CallFlow.private_recovery?(nil, done) == done,
+      proof: ~LEAN"""
+      simp [«recovered_without_selection:ensures/1», Elixir.Sipper.CallFlow.«private_recovery?/2», Elixir.Sipper.SecureRoute.«recovered?/2»]
+      """
+    )
+
     law(prack_is_not_ack(pending),
       requires: is_boolean(pending),
       ensures: CallFlow.answer_method(pending) == if(pending, do: :prack, else: :ack),

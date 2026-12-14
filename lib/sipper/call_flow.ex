@@ -2773,10 +2773,15 @@ defmodule Sipper.CallFlow do
 
   @spec close_window(t()) :: t()
   defp close_window(state) do
-    Enum.reduce(state.early, %{state | invite_window: :closed}, fn
-      {leg, %{private_ack: {_, response}}}, acc -> recover_final(acc, leg, response, :expiry)
-      _, acc -> acc
-    end)
+    # All newly recovered BYEs must be registered before any branch
+    # can observe the last INVITE window as closed.
+    state =
+      Enum.reduce(state.early, state, fn
+        {leg, %{private_ack: {_, response}}}, acc -> recover_final(acc, leg, response, :expiry)
+        _, acc -> acc
+      end)
+
+    %{state | invite_window: :closed}
   end
 
   @spec release_private_exchange(t(), binary()) :: t()
@@ -3008,11 +3013,10 @@ defmodule Sipper.CallFlow do
     state
   end
 
-  defp recovered_leg(%{phase: :ended, dialog: nil} = state, _leg) do
-    blocked = blocked_error(state) != nil
+  defp recovered_leg(%{phase: :ended} = state, _leg) do
     done = match?({:bye, _, _}, no_winner_cleanup(state))
 
-    if SecureRoute.recovered?(blocked, done) do
+    if private_recovery?(state.dialog, done) do
       send(state.account, {:ack_recovered, state.call.ref, self()})
     end
 
@@ -3020,6 +3024,10 @@ defmodule Sipper.CallFlow do
   end
 
   defp recovered_leg(state, _), do: state
+
+  @doc false
+  @spec private_recovery?(Dialog.t() | nil, boolean()) :: boolean()
+  def private_recovery?(dialog, done), do: SecureRoute.recovered?(is_nil(dialog), done)
 
   @spec late_success(t(), reference(), Message.t(), invite_ack()) :: t()
   defp late_success(state, _ref, _response, :error), do: state

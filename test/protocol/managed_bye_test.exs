@@ -1386,6 +1386,117 @@ defmodule Sipper.Protocol.ManagedByeTest do
 
   for outcome <- [200, 481, 403] do
     @outcome outcome
+    @tag timers: [reliable: :supported], batch: true
+    test "hangup before selection waits for recovered private BYE #{@outcome}",
+         %{peer: c} do
+      a = early_offer(c, "a")
+      b = early_offer(c, "b")
+      ep = :sys.get_state(c.ua).endpoint
+      :sys.suspend(c.call.flow)
+      success(c, "a", "")
+      assert_receipt(ep, {Message.top_via_branch(c.inv), "INVITE"}, 100)
+
+      interrupt_write(c, fn ->
+        :sys.resume(c.call.flow)
+        assert_receive {:sipper_account, _, {:cleanup_failed, _, %{kind: :ack_failed}}}, 500
+      end)
+
+      assert {:ok, :answered} = reply(c, c.r, b, "yes-b")
+      b_req = receive_request(c, "PRACK")
+      assert b_req.body == "yes-b"
+      respond(c, b_req, 200)
+      assert {:error, %{kind: :expired_exchange}} = reply(c, c.r, a, "stale")
+      assert {"ACK", ""} = wire(c, 500)
+      assert {:ok, :declined} = reply(c, c.f, a, {:decline, "no-a"})
+      a_req = receive_request(c, "PRACK")
+      assert a_req.body == "no-a"
+      respond(c, a_req, 200)
+      req = bye(c)
+      :ok = Sipper.hangup(c.call)
+      assert_receive {:sipper_call, _, {:ended, :local, {:unconfirmed, _}}}, 500
+
+      task =
+        Task.async(fn ->
+          Process.sleep(60)
+          respond(c, req, @outcome)
+          :ok = Sipper.TestInviteTimers.expire_accepted(c.ua)
+        end)
+
+      result = Sipper.close(c.ua, 1500)
+      Task.await(task)
+
+      if @outcome == 403 do
+        ref = c.call.ref
+        assert {:error, %{kind: :drain_incomplete, incomplete: [^ref]}} = result
+      else
+        assert :ok = result
+      end
+    end
+  end
+
+  for failed <- ["a", "b"] do
+    @failed failed
+    @tag timers: [reliable: :supported], batch: true
+    test "Timer M retains a recovered BYE when #{@failed} cannot ACK", %{peer: c} do
+      for leg <- ["a", "b", "c"] do
+        x = early_offer(c, leg)
+        assert {:ok, :answered} = reply(c, c.r, x, "yes")
+        respond(c, receive_request(c, "PRACK"), 200)
+      end
+
+      success(c, "c", "")
+      assert {"ACK", ""} = wire(c, 500)
+      assert_receive {:sipper_call, _, {:connected, "c"}}, 500
+      :ok = Sipper.hangup(c.call)
+      respond(c, bye(c), 200)
+      assert_receive {:sipper_call, _, {:ended, :local, {:bye, :confirmed, _}}}, 500
+
+      ep = :sys.get_state(c.ua).endpoint
+      :sys.suspend(c.call.flow)
+      success(c, "a", "")
+      success(c, "b", "")
+      key = {Message.top_via_branch(c.inv), "INVITE"}
+      assert_receipt(ep, key, 100)
+      Process.sleep(25)
+
+      interrupt_write(c, fn ->
+        :sys.resume(c.call.flow)
+
+        for _ <- 1..2,
+            do:
+              assert_receive(
+                {:sipper_account, _, {:cleanup_failed, _, %{kind: :ack_failed}}},
+                500
+              )
+
+        :sys.suspend(c.call.flow)
+      end)
+
+      # Remove one retained receipt before retry to force a permanent
+      # failure on just that leg, independently of map iteration order.
+      :ok = Sipper.TestInviteTimers.expire_accepted(c.ua)
+
+      :sys.replace_state(ep, fn endpoint ->
+        {ref, record} = Enum.at(endpoint.owed_answers, 0)
+        pending = Map.reject(record.deferred_acks, fn {{_, _, tag, _}, _} -> tag == @failed end)
+        put_in(endpoint.owed_answers[ref].deferred_acks, pending)
+      end)
+
+      monitor = Process.monitor(c.call.flow)
+      :sys.resume(c.call.flow)
+      assert {"ACK", ""} = wire(c, 500)
+      req = bye(c)
+      refute Message.to_tag(req) == @failed
+      refute_receive {:DOWN, ^monitor, _, _, _}, 100
+      respond(c, req, 200)
+      assert_receive {:DOWN, ^monitor, _, _, :normal}, 500
+      ref = c.call.ref
+      assert {:error, %{kind: :drain_incomplete, incomplete: [^ref]}} = Sipper.close(c.ua, 1000)
+    end
+  end
+
+  for outcome <- [200, 481, 403] do
+    @outcome outcome
     @tag timers: [reliable: :supported], private_hold: true, recovered: true
     test "a failed private ACK cannot block another leg's mandatory PRACK with BYE #{@outcome}",
          %{peer: c} do
