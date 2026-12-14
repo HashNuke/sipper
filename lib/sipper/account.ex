@@ -53,6 +53,7 @@ defmodule Sipper.Account do
           calls: %{reference() => map()},
           session_timer: keyword() | atom(),
           bind: %{
+            local_contact: binary(),
             ip: :inet.ip_address(),
             port: :inet.port_number(),
             advertised: {binary(), :inet.port_number()} | nil,
@@ -188,7 +189,20 @@ defmodule Sipper.Account do
   end
 
   @spec hangup(GenServer.server(), Call.t()) :: :ok | {:error, Error.t()}
-  def hangup(account, call), do: CallFlow.command(account, call, :hangup)
+  def hangup(account, call), do: stop_call(account, call, :local)
+
+  @doc false
+  @spec stop_call(GenServer.server(), Call.t(), Sipper.CallCancellation.intent()) ::
+          :ok | {:error, Error.t()}
+  def stop_call(account, %Call{account: pinned} = call, cause) when is_pid(pinned) do
+    if GenServer.whereis(account) == pinned and Process.alive?(pinned) do
+      GenServer.call(pinned, {:stop_call, call, cause})
+    else
+      {:error, Error.new(:stale_handle, :bye)}
+    end
+  catch
+    :exit, _ -> {:error, Error.new(:admission_unknown, :bye)}
+  end
 
   @spec reoffer(GenServer.server(), Call.t(), binary()) ::
           {:ok, reference()} | {:error, Error.t()}
@@ -262,8 +276,9 @@ defmodule Sipper.Account do
             endpoint: endpoint,
             endpoints: endpoints,
             bind:
-              Map.put(
-                config.bind,
+              config.bind
+              |> Map.put(:local_contact, local_contact(endpoint, config.user))
+              |> Map.put(
                 :observer_monitor,
                 config.bind.observer && Process.monitor(config.bind.observer)
               ),
@@ -639,6 +654,20 @@ defmodule Sipper.Account do
     case admit_options(uri, opts, owner, state, correlation, deadline) do
       {:ok, probe, state} -> {:reply, {:ok, probe}, state}
       {:error, %Error{} = error, state} -> {:reply, {:error, error}, state}
+    end
+  end
+
+  def handle_call({:stop_call, %Call{} = call, cause}, {caller, _}, state)
+      when cause in [:local, :media_failed] do
+    case state.calls[call.ref] do
+      %{ended_delivered?: false} = record ->
+        case Call.authorize(record.call, call, caller, record.owner) do
+          :ok -> admit_stop(state, record, cause)
+          reason -> {:reply, {:error, Error.new(reason, :bye)}, state}
+        end
+
+      _ ->
+        {:reply, {:error, Error.new(:stale_handle, :bye)}, state}
     end
   end
 
@@ -1177,6 +1206,20 @@ defmodule Sipper.Account do
     %{state | calls: Map.delete(state.calls, ref)}
   end
 
+  # Account admission stays responsive while the worker is in an endpoint
+  # call. Owner events and the first cause are ordered by this same process.
+  @spec admit_stop(t(), map(), Sipper.CallCancellation.intent()) :: {:reply, :ok, t()}
+  defp admit_stop(state, record, cause) do
+    case Call.intent(record.first_cause, cause) do
+      :keep ->
+        {:reply, :ok, state}
+
+      {:send, reason} ->
+        send(record.flow, {:stop_call, record.stop_ref, reason})
+        {:reply, :ok, relay_call_event(state, record.call.ref, {:ending, reason})}
+    end
+  end
+
   @spec relay_call_event(t(), reference(), term()) :: t()
   defp relay_call_event(state, ref, event) do
     case Map.fetch(state.calls, ref) do
@@ -1223,6 +1266,7 @@ defmodule Sipper.Account do
     end
   end
 
+  defp call_events(%{ending_delivered?: true} = record, _event), do: {record, []}
   defp call_events(record, event), do: {record, [event]}
 
   @spec retire_monitored_call(t(), reference(), pid(), term()) :: t()
@@ -2242,9 +2286,10 @@ defmodule Sipper.Account do
         |> Keyword.put_new(:credentials, credentials_for(uri, opts, state))
         |> Keyword.put_new(:from_uri, state.aor)
         |> Keyword.put_new(:user, state.user)
-        |> Keyword.put_new(:contact, local_contact(state))
+        |> Keyword.put_new(:contact, state.bind.local_contact)
 
       config = %{
+        stop_ref: make_ref(),
         endpoint: state.endpoint,
         call: call,
         owner: owner,
@@ -2278,6 +2323,7 @@ defmodule Sipper.Account do
           owner_monitor = Process.monitor(owner)
 
           record = %{
+            stop_ref: config.stop_ref,
             flow: flow,
             owner: owner,
             call: call,
@@ -2414,11 +2460,12 @@ defmodule Sipper.Account do
     end
   end
 
-  @spec local_contact(t()) :: binary()
-  defp local_contact(state) do
-    ip = state.endpoint |> Endpoint.local_ip() |> :inet.ntoa() |> to_string()
-    port = Endpoint.local_port(state.endpoint)
-    "sip:#{state.user}@#{ip}:#{port}"
+  # The endpoint and its bound socket live for the account incarnation.
+  @spec local_contact(pid(), binary()) :: binary()
+  defp local_contact(endpoint, user) do
+    ip = endpoint |> Endpoint.local_ip() |> :inet.ntoa() |> to_string()
+    port = Endpoint.local_port(endpoint)
+    "sip:#{user}@#{ip}:#{port}"
   end
 
   @spec default_registrar(t()) :: binary()

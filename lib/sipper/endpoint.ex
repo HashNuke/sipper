@@ -1231,6 +1231,8 @@ defmodule Sipper.Endpoint do
       :ok ->
         record = sync_timers(record)
 
+        notify_initial_invite(record, ref, message)
+
         state = %{
           state
           | transactions: Map.put(state.transactions, key, record),
@@ -1247,6 +1249,20 @@ defmodule Sipper.Endpoint do
         {{:ok, ref}, apply_client_effects(state, key, %{record | tx: tx}, effects)}
     end
   end
+
+  # Send the initial managed INVITE before any response or Digest
+  # retry, without requiring the worker to query the endpoint again.
+  @spec notify_initial_invite(map(), reference(), Message.t()) :: :ok
+  defp notify_initial_invite(
+         %{notify_request?: true, managed_dialog?: true, pid: pid},
+         ref,
+         %{method: "INVITE"} = message
+       ) do
+    send(pid, {:sipper_request, ref, message})
+    :ok
+  end
+
+  defp notify_initial_invite(_, _, _), do: :ok
 
   @spec switch_to_tcp(
           t(),

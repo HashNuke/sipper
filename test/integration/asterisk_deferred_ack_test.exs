@@ -74,6 +74,30 @@ defmodule Sipper.Integration.AsteriskDeferredAckTest do
     }
   end
 
+  test "600 admits repeated stops while a fallback reservation waits on the endpoint", c do
+    ep = :sys.get_state(c.ua).endpoint
+    :ok = :sys.suspend(ep)
+    send(c.fallback, {:reserve, c.call, c.exchange})
+
+    task =
+      Task.async(fn ->
+        Process.sleep(500)
+        :sys.resume(ep)
+      end)
+
+    Process.sleep(60)
+    start = System.monotonic_time(:millisecond)
+    assert :ok = Sipper.media_failed(c.call)
+    assert :ok = Sipper.hangup(c.call)
+    assert System.monotonic_time(:millisecond) - start < 200
+    assert_receive {:sipper_call, _, {:ending, :media_failed}}
+    :ok = Task.await(task)
+    assert_receive {:reserved, {:ok, :reserved}}, 500
+    assert_receive {:sipper_call, _, {:ended, :media_failed, {:bye, :confirmed, _}}}, 2000
+    :ok = Sipper.TestInviteTimers.expire_accepted(c.ua)
+    assert :ok = Sipper.close(c.ua)
+  end
+
   for intent <- [:media_failed, :hangup] do
     @intent intent
     @cause if(intent == :hangup, do: :local, else: :media_failed)

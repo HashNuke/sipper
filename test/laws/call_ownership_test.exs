@@ -8,6 +8,22 @@ defmodule Sipper.Laws.CallOwnershipTest do
   # The equality decisions hold over arbitrary terms. Process lookup,
   # OTP caller identity and wire effects are exercised separately.
   laws "managed call command ownership" do
+    law(first_stop(cause),
+      ensures: Call.intent(nil, cause) == {:send, cause},
+      proof: ~LEAN"""
+      simp [«first_stop:ensures/1», Elixir.Sipper.Call.«intent/2»]
+      """
+    )
+
+    law(stop_once(first, cause),
+      requires: first != nil,
+      ensures: Call.intent(first, cause) == :keep,
+      proof: ~LEAN"""
+      simp [«stop_once:requires/2», «stop_once:ensures/2», Elixir.Sipper.Call.«intent/2», Erlang.erlang.«/=/2», Lynx.Term.true, Lynx.Term.false] at *
+      split <;> simp_all
+      """
+    )
+
     law(owner_on_current_call(handle, owner),
       ensures: Call.authorize(handle, handle, owner, owner) == :ok,
       proof: ~LEAN"""

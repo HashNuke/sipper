@@ -67,6 +67,7 @@ defmodule Sipper.CallFlow do
 
   @type t :: %__MODULE__{
           endpoint: pid(),
+          stop_ref: reference(),
           call: Sipper.Call.t(),
           owner: pid(),
           uri: binary(),
@@ -108,6 +109,7 @@ defmodule Sipper.CallFlow do
         }
 
   defstruct endpoint: nil,
+            stop_ref: nil,
             call: nil,
             owner: nil,
             uri: nil,
@@ -151,9 +153,7 @@ defmodule Sipper.CallFlow do
   end
 
   @type command ::
-          :hangup
-          | :media_failed
-          | {:reoffer, binary()}
+          {:reoffer, binary()}
           | {:update, term(), keyword()}
           | {:refer, binary()}
           | {:answer, reference(), term()}
@@ -166,7 +166,7 @@ defmodule Sipper.CallFlow do
       when (is_pid(account) or is_atom(account)) and is_pid(pinned) and is_pid(flow) do
     if GenServer.whereis(account) == pinned and Process.alive?(pinned) and Process.alive?(flow) do
       timeout =
-        if action in [:hangup, :media_failed] or match?({:answer, _, _}, action),
+        if match?({:answer, _, _}, action),
           do: 65_000,
           else: 5_000
 
@@ -182,9 +182,7 @@ defmodule Sipper.CallFlow do
   def command(_account, _call, action),
     do: {:error, Error.new(:stale_handle, command_stage(action))}
 
-  @spec command_stage(command()) :: :bye | :negotiate | :update | :refer
-  defp command_stage(:media_failed), do: :bye
-  defp command_stage(:hangup), do: :bye
+  @spec command_stage(command()) :: :negotiate | :update | :refer
   defp command_stage({:reoffer, _}), do: :negotiate
   defp command_stage({:update, _, _}), do: :update
   defp command_stage({:refer, _}), do: :refer
@@ -221,11 +219,8 @@ defmodule Sipper.CallFlow do
     }
   end
 
-  @typep termination :: {:cancel | :bye | :decline, CallCancellation.intent()}
-  @typep command_reply :: {:reply, result(), t()} | {:reply, :ok, t(), {:continue, termination()}}
-
   @impl true
-  @spec handle_continue(:start | termination(), t()) :: {:noreply, t()} | {:stop, :normal, t()}
+  @spec handle_continue(:start, t()) :: {:noreply, t()} | {:stop, :normal, t()}
   def handle_continue(:start, state) do
     case send_invite(state) do
       {:ok, state} -> {:noreply, state}
@@ -236,14 +231,9 @@ defmodule Sipper.CallFlow do
       {:stop, :normal, finish(state, {:failed, Error.new(:ua_down, :invite)}, :no_request)}
   end
 
-  # GenServer sends the command reply before this work and processes
-  # no later command or response until the continuation returns.
-  def handle_continue({:decline, cause}, state), do: {:noreply, abandon_answers(state, cause)}
-  def handle_continue({:bye, cause}, state), do: send_bye(state, cause)
-  def handle_continue({:cancel, cause}, state), do: {:noreply, begin_cancel(state, cause)}
-
   @impl true
-  @spec handle_call({:command, Call.t(), command()}, GenServer.from(), t()) :: command_reply()
+  @spec handle_call({:command, Call.t(), command()}, GenServer.from(), t()) ::
+          {:reply, result(), t()}
   def handle_call({:command, %Call{} = call, action}, {caller, _tag}, state) do
     # The visible end retires owner commands, but not an outstanding
     # fallback decision on a later dialog of the same INVITE.
@@ -509,7 +499,7 @@ defmodule Sipper.CallFlow do
     end)
   end
 
-  @spec dispatch(command(), t()) :: command_reply()
+  @spec dispatch(command(), t()) :: {:reply, result(), t()}
   defp dispatch({:answer, exchange, body}, state) do
     caller = Process.get(:sipper_command_caller)
     decline? = match?({:decline, _}, body)
@@ -523,15 +513,6 @@ defmodule Sipper.CallFlow do
 
   defp dispatch({:reject, _exchange, _reason}, state),
     do: {:reply, {:error, Error.new(:unsupported, :negotiate)}, state}
-
-  defp dispatch(action, state) when action in [:hangup, :media_failed] do
-    cause = if action == :hangup, do: :local, else: :media_failed
-
-    case CallCancellation.termination(state.phase, cause) do
-      :keep -> {:reply, :ok, state}
-      instruction -> {:reply, :ok, state, {:continue, instruction}}
-    end
-  end
 
   defp dispatch({:reoffer, body}, %{phase: :confirmed} = state)
        when is_binary(body) and body != "" do
@@ -612,6 +593,15 @@ defmodule Sipper.CallFlow do
 
   @impl true
   @spec handle_info(term(), t()) :: {:noreply, t()} | {:stop, :normal, t()}
+  def handle_info({:stop_call, ref, cause}, %{stop_ref: ref} = state) when is_reference(ref) do
+    case CallCancellation.termination(state.phase, cause) do
+      :keep -> {:noreply, state}
+      {:decline, cause} -> {:noreply, abandon_answers(state, cause)}
+      {:bye, cause} -> send_bye(state, cause)
+      {:cancel, cause} -> {:noreply, begin_cancel(state, cause)}
+    end
+  end
+
   def handle_info({:sipper_request, ref, request}, state) do
     if ref == state.invite_ref do
       {cseq, _method} = Message.cseq(request)
@@ -821,16 +811,6 @@ defmodule Sipper.CallFlow do
 
     case Endpoint.request(state.endpoint, "INVITE", state.uri, request_opts) do
       {:ok, ref} ->
-        {invite, invite_cseq} =
-          case Endpoint.request_info(state.endpoint, ref) do
-            {:ok, %{request: request}} ->
-              {cseq, _method} = Message.cseq(request)
-              {request, cseq}
-
-            _other ->
-              {nil, nil}
-          end
-
         pending = %{
           kind: :invite,
           seen_response?: false,
@@ -841,9 +821,7 @@ defmodule Sipper.CallFlow do
         {:ok,
          %{
            state
-           | invite: invite,
-             invite_ref: ref,
-             invite_cseq: invite_cseq,
+           | invite_ref: ref,
              pending: Map.put(state.pending, ref, pending)
          }}
 

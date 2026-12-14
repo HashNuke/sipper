@@ -4,6 +4,69 @@ defmodule Sipper.Protocol.CallCancellationTest do
   alias Sipper.Message
   alias Sipper.TestLoopbackPeer, as: Peer
 
+  test "managed INVITE setup does not reenter the endpoint after the write" do
+    peer = Peer.start(fn _ -> nil end)
+
+    {:ok, ua} =
+      Sipper.start_link(account: [aor: "sip:600@127.0.0.1", next_hop: {peer.ip, peer.port}])
+
+    endpoint = :sys.get_state(ua).endpoint
+
+    :ok =
+      :sys.install(
+        endpoint,
+        {fn
+           test, {:in, {:"$gen_call", _, {:request_info, _}}}, _ ->
+             send(test, :second_lookup)
+             test
+
+           test, _, _ ->
+             test
+         end, self()}
+      )
+
+    {:ok, call} = Sipper.call(ua, "sip:600@127.0.0.1", offer: "offer")
+    # The notification is already queued before the endpoint replies.
+    _ = :sys.get_state(call.flow)
+    assert %Message{method: "INVITE"} = :sys.get_state(call.flow).invite
+    refute_received :second_lookup
+  end
+
+  test "call admission and repeated termination do not wait for the endpoint" do
+    owner = self()
+
+    peer =
+      Peer.start(fn packet ->
+        send(owner, {:request, packet})
+        nil
+      end)
+
+    {:ok, ua} =
+      Sipper.start_link(account: [aor: "sip:600@127.0.0.1", next_hop: {peer.ip, peer.port}])
+
+    endpoint = :sys.get_state(ua).endpoint
+    :ok = :sys.suspend(endpoint)
+
+    task =
+      Task.async(fn ->
+        Process.sleep(450)
+        :sys.resume(endpoint)
+      end)
+
+    start = System.monotonic_time(:millisecond)
+    assert {:ok, call} = Sipper.call(ua, "sip:600@127.0.0.1", offer: "offer")
+    assert System.monotonic_time(:millisecond) - start < 200
+    assert :ok = Sipper.media_failed(call)
+    assert :ok = Sipper.hangup(call)
+    assert System.monotonic_time(:millisecond) - start < 200
+    assert_receive {:sipper_call, ^call, {:ending, :media_failed}}
+    :ok = Task.await(task)
+    assert_receive {:request, %{method: "INVITE"} = invite}
+    :ok = Peer.send_message(peer, response(invite, 486, "Busy Here"))
+    assert_receive {:sipper_call, ^call, {:ended, :media_failed, :final_acked}}, 1000
+    assert :ok = Sipper.close(ua)
+  end
+
   test "termination intent returns before endpoint preparation" do
     {ua, call, peer, invite} = dial([])
     endpoint = :sys.get_state(ua).endpoint
@@ -17,6 +80,7 @@ defmodule Sipper.Protocol.CallCancellationTest do
 
     start = System.monotonic_time(:millisecond)
     assert :ok = Sipper.media_failed(call)
+    assert :ok = Sipper.hangup(call)
     assert System.monotonic_time(:millisecond) - start < 200
     assert_receive {:sipper_call, ^call, {:ending, :media_failed}}
     :ok = Task.await(task)

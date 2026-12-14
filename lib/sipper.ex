@@ -90,7 +90,7 @@ defmodule Sipper do
   @doc "Requests termination when the application cannot use its media."
   @spec media_failed(Call.t()) :: :ok | {:error, Error.t()}
   def media_failed(%Call{account: ua} = call),
-    do: Sipper.CallFlow.command(ua, call, :media_failed)
+    do: Account.stop_call(ua, call, :media_failed)
 
   @doc "Requests termination on the account pinned by the call."
   @spec hangup(Call.t()) :: :ok | {:error, Error.t()}

@@ -18,6 +18,12 @@ defmodule Sipper.Call do
           }
 
   @doc false
+  @spec intent(term(), Sipper.CallCancellation.intent()) ::
+          :keep | {:send, Sipper.CallCancellation.intent()}
+  def intent(nil, cause), do: {:send, cause}
+  def intent(_, _), do: :keep
+
+  @doc false
   @spec authorize(t() | nil, t(), pid(), pid()) :: :ok | :stale_handle | :not_owner
   def authorize(current, submitted, caller, owner) do
     cond do
