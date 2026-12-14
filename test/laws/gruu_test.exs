@@ -4,6 +4,24 @@ defmodule Sipper.Laws.GruuTest do
   alias Sipper.Gruu
   # The parser provides validated URI bytes or nil for each usable slot.
   laws "GRUU selection" do
+    law(history_persists(marked),
+      ensures: Gruu.remember(true, marked) == true,
+      proof: ~LEAN"""
+      simp [«history_persists:ensures/1», Elixir.Sipper.Gruu.«remember/2»]
+      """
+    )
+
+    law(scheme_match(secure, sips),
+      requires: is_boolean(secure) and is_boolean(sips),
+      ensures: Gruu.eligible_scheme?(secure, sips) == (secure === sips),
+      proof: ~LEAN"""
+      simp only [«scheme_match:requires/2», Erlang.erlang.«is_boolean/1»] at requires
+      repeat' first | split at requires | contradiction
+      all_goals simp_all [«scheme_match:ensures/2», Elixir.Sipper.Gruu.«eligible_scheme?/2»,
+        Erlang.erlang.«==/2», Erlang.erlang.«=:=/2»]
+      """
+    )
+
     law(no_dialog_reuse(local, remote),
       requires: is_boolean(local) and is_boolean(remote),
       ensures: Gruu.legacy_allowed?(local, remote) == (not local and not remote),

@@ -1985,6 +1985,9 @@ defmodule Sipper.CallFlow do
 
         {:ok, %{state | pending: Map.put(state.pending, ref, pending)}}
 
+      {:error, :refer_denied} ->
+        {:error, Error.new(:refer_denied, :refer)}
+
       {:error, :busy} ->
         {:error, Error.new(:busy, stage(pending.kind))}
 

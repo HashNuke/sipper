@@ -48,12 +48,15 @@ defmodule Sipper.RegistrationRoute do
   # preloaded Route as well as the Request-URI.
   @spec secure_contact?(t() | nil, boolean()) :: boolean()
   def secure_contact?(route, secure),
-    do: SecureRoute.secure_contact?(secure, secure_top?(route[:headers] || []))
+    do: requires_sips?(Enum.map(route[:headers] || [], &elem(&1, 1)), secure)
 
-  @spec secure_top?([{binary(), binary()}]) :: boolean()
+  @spec requires_sips?([binary()], boolean()) :: boolean()
+  def requires_sips?(rows, secure), do: SecureRoute.secure_contact?(secure, secure_top?(rows))
+
+  @spec secure_top?([binary()]) :: boolean()
   defp secure_top?([]), do: false
 
-  defp secure_top?([{_, row} | _]) do
+  defp secure_top?([row | _]) do
     first = row |> Address.split_list() |> hd() |> Address.parse()
     first.uri.scheme == "sips"
   end

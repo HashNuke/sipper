@@ -74,6 +74,10 @@ defmodule Sipper.Gruu do
     end
   end
 
+  @spec remember(boolean(), boolean()) :: boolean()
+  def remember(true, _), do: true
+  def remember(false, marker), do: marker
+
   @spec legacy_allowed?(boolean(), boolean()) :: boolean()
   def legacy_allowed?(false, false), do: true
   def legacy_allowed?(_, _), do: false
@@ -106,9 +110,23 @@ defmodule Sipper.Gruu do
   def refresh(message, nil), do: message
 
   def refresh(message, {route, secure, fallback}) do
-    uri = contact(route, secure) || fallback
+    # RFC 5630 §5.1.1.2. A refresh can add a secure hop.
+    required = secure or secure_request?(message)
+    uri = contact(route, required) || fallback_scheme(fallback, required)
     Message.put_first(message, "Contact", "<#{uri}>")
   end
+
+  @spec secure_request?(Message.t()) :: boolean()
+  defp secure_request?(%{request_uri: nil}), do: false
+
+  defp secure_request?(message) do
+    target = match?(%URI{scheme: "sips"}, URI.parse(message.request_uri))
+    Sipper.RegistrationRoute.requires_sips?(Message.get_all(message, "Route"), target)
+  end
+
+  @spec fallback_scheme(binary(), boolean()) :: binary()
+  defp fallback_scheme("sip:" <> rest, true), do: "sips:" <> rest
+  defp fallback_scheme(uri, _), do: uri
 
   @spec select(t() | nil, boolean()) :: binary() | nil
   def select(nil, _), do: nil
@@ -118,8 +136,12 @@ defmodule Sipper.Gruu do
 
   @spec eligible(binary() | nil, boolean()) :: binary() | nil
   defp eligible(nil, _), do: nil
-  defp eligible(raw, false), do: raw
-  defp eligible(raw, true), do: if(URI.parse(raw).scheme == "sips", do: raw)
+
+  defp eligible(raw, secure),
+    do: if(eligible_scheme?(secure, URI.parse(raw).scheme == "sips"), do: raw)
+
+  @spec eligible_scheme?(boolean(), boolean()) :: boolean()
+  def eligible_scheme?(secure, sips), do: secure === sips
 
   @spec prefer(binary() | nil, binary() | nil) :: binary() | nil
   def prefer(nil, temporary), do: temporary

@@ -268,6 +268,65 @@ defmodule Sipper.Protocol.GloballyRoutableContactUrisTest do
     end
   end
 
+  for origin <- [:local, :peer, :pending] do
+    @tag history: origin
+    test "legacy REFER remembers #{origin} GRUU through UPDATE", ctx do
+      grant(ctx, "")
+      {:ok, call} = Sipper.call(ctx.ua, ctx.target, offer: "local", transfer: true, update: true)
+      {port, invite} = request(ctx)
+      target = if ctx.history == :peer, do: ctx.target <> ";gr", else: ctx.target
+      answer(ctx, port, invite, target)
+      {^port, %{method: "ACK"}} = request(ctx)
+      assert_receive {:sipper_call, ^call, {:connected, "leg"}}, 500
+
+      if ctx.history != :peer do
+        renew(ctx)
+        grant(ctx, ~s(;pub-gruu="#{@public}"))
+      end
+
+      assert {:ok, x} = Sipper.update(call, "leg", offer: :none)
+      {^port, %{method: "UPDATE"} = update} = request(ctx)
+      if ctx.history != :peer, do: assert(Message.get(update, "Contact") == "<#{@public}>")
+
+      unless ctx.history == :pending do
+        ok = Message.response(update, 200, "OK", [{"Contact", "<#{ctx.target}>"}])
+        :ok = :gen_udp.send(ctx.s, @ip, port, Message.encode(ok))
+        assert_receive {:sipper_call, ^call, {:change, "leg", ^x, :committed}}, 500
+      end
+
+      assert {:error, %{kind: :refer_denied}} = Sipper.refer(ctx.ua, call, ctx.target)
+      assert {:error, :timeout} = :gen_udp.recv(ctx.s, 0, 50)
+    end
+  end
+
+  for temporary <- [nil, @public] do
+    @tag ordinary: temporary
+    test "SIP-only formation skips SIPS public with alternative #{inspect(temporary)}", ctx do
+      params = if ctx.ordinary, do: ~s(;temp-gruu="#{@public}"), else: ""
+      grant(ctx, ~s(;pub-gruu="#{@temporary}") <> params)
+      {_, uri} = advertised(ctx)
+      assert String.starts_with?(uri, "sip:")
+      if ctx.ordinary, do: assert(uri == @public), else: assert(String.ends_with?(uri, ";ob"))
+    end
+  end
+
+  for route <- [:target, :route] do
+    @tag secure_refresh: route
+    test "secure #{route} upgrades the GRUU on a routed refresh", ctx do
+      route = grant(ctx, ~s(;pub-gruu="#{@public}";temp-gruu="#{@temporary}"))
+      source = Gruu.source(route, false, "sip:600@localhost;ob")
+
+      req =
+        if ctx.secure_refresh == :target,
+          do: Message.request("INVITE", "sips:a@example.test"),
+          else:
+            Message.request("UPDATE", "sip:a@example.test")
+            |> Message.add("Route", "<sips:first.example.test;lr>")
+
+      assert Message.get(Gruu.refresh(req, source), "Contact") == "<#{@temporary}>"
+    end
+  end
+
   @spec advertised(map()) :: {:inet.port_number(), binary()}
   defp advertised(ctx) do
     {:ok, call} = Sipper.call(ctx.ua, ctx.target, offer: "local", transfer: true)

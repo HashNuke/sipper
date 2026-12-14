@@ -11,6 +11,7 @@ defmodule Sipper.Endpoint do
            allow: binary(),
            contact: binary() | nil,
            identity: Sipper.Gruu.source() | nil,
+           gruu_seen: boolean(),
            update?: boolean(),
            timer: Sipper.SessionTimer.negotiation(),
            peer_grant: reference() | nil,
@@ -289,6 +290,25 @@ defmodule Sipper.Endpoint do
   catch
     :exit, _ -> false
   end
+
+  # RFC 7647 §4. Remember either direction for the lifetime of this
+  # dialog. Formation Contact remains available separately on the binding.
+  @spec remember_gruu(managed_dialog(), binary() | nil) :: managed_dialog()
+  defp remember_gruu(binding, uri) do
+    %{binding | gruu_seen: Sipper.Gruu.remember(binding.gruu_seen, Sipper.Gruu.marked?(uri))}
+  end
+
+  @spec legacy_access(t(), Message.t(), pid()) :: :ok | {:error, :refer_denied}
+  defp legacy_access(state, %{method: "REFER"} = request, pid) do
+    id = {Message.call_id(request), Message.from_tag(request), Message.to_tag(request)}
+
+    case state.managed_dialogs[id] do
+      %{flow: ^pid, gruu_seen: true} -> {:error, :refer_denied}
+      _ -> :ok
+    end
+  end
+
+  defp legacy_access(_, _, _), do: :ok
 
   @spec request_message(GenServer.server(), Sipper.Message.t(), keyword()) ::
           {:ok, reference()} | {:error, term()}
@@ -777,7 +797,7 @@ defmodule Sipper.Endpoint do
         send_response(state, record.source, prepared) == :ok ->
           state = commit_timer(state, record)
           record = completed_change(%{record | tx: tx}, key, state.t1)
-          {state, target} = commit_remote_target(state, record.request)
+          {state, target} = commit_remote_target(state, record.request, prepared)
           {:reply, {:ok, target}, apply_server_effects(state, key, record, [])}
 
         true ->
@@ -1841,7 +1861,8 @@ defmodule Sipper.Endpoint do
   @spec request_message(t(), Sipper.Message.t(), keyword(), pid()) ::
           {{:ok, reference()} | {:error, term()}, t()}
   defp request_message(state, message, opts, pid) do
-    with :ok <- admit_change(state, opts[:reinvite] || opts[:update_leg], pid),
+    with :ok <- legacy_access(state, message, pid),
+         :ok <- admit_change(state, opts[:reinvite] || opts[:update_leg], pid),
          {:ok, message, opts} <- route_change(state, message, opts, pid),
          {:ok, destination} <- message_destination(state, message, opts),
          {:ok, state} <- ensure_transport(state, destination, opts) do
@@ -1922,10 +1943,11 @@ defmodule Sipper.Endpoint do
     end
   end
 
-  @spec commit_remote_target(t(), Message.t()) :: {t(), binary() | nil}
-  defp commit_remote_target(state, request) do
+  @spec commit_remote_target(t(), Message.t(), Message.t()) :: {t(), binary() | nil}
+  defp commit_remote_target(state, request, response) do
     id = {Message.call_id(request), Message.to_tag(request), Message.from_tag(request)}
     {n, _} = Message.cseq(request)
+    state = remember_contacts(state, id, request, response)
     previous = state.managed_dialogs[id][:refreshed_at]
     newer = is_nil(previous) or previous < n
 
@@ -2173,6 +2195,7 @@ defmodule Sipper.Endpoint do
 
       if record.managed_dialog? do
         owner = state.managed_dialogs[id] || new_binding(record, dialog.secure)
+        owner = remember_gruu(owner, dialog.remote_target)
 
         {_, destination} = Map.fetch!(state.acks, key)
 
@@ -2456,6 +2479,7 @@ defmodule Sipper.Endpoint do
 
         notify_prack_write(record, opts[:invite_generation])
         state = bind_early_request(state, record, opts[:invite_generation])
+        state = remember_local_contact(state, record)
         state = remember_referral(state, record)
         state = pin_udp(state, record)
         notify_initial_invite(record, ref, message)
@@ -2520,6 +2544,7 @@ defmodule Sipper.Endpoint do
       allow: Message.get(record.request, "Allow") || "OPTIONS",
       contact: Message.get(record.request, "Contact"),
       identity: record.identity,
+      gruu_seen: Sipper.Gruu.marked?(Dialog.remote_target(record.request)),
       update?: Sipper.Update.supported?(record.request),
       timer: Sipper.SessionTimer.negotiation(record.session_timer),
       peer_grant: nil,
@@ -3393,6 +3418,7 @@ defmodule Sipper.Endpoint do
         state.managed_dialogs[id] ||
           new_binding(record, match?(%URI{scheme: "sips"}, URI.parse(record.request.request_uri)))
 
+      binding = remember_gruu(binding, Dialog.remote_target(response))
       next = track_offer(binding, record.request, response)
       note_ringing(record, response, binding.rseq != next.rseq)
       put_in(state.managed_dialogs[id], next)
@@ -3622,9 +3648,39 @@ defmodule Sipper.Endpoint do
     state.managed_dialogs[id][:generation] == record[:early_generation]
   end
 
+  @spec remember_local_contact(t(), map()) :: t()
+  defp remember_local_contact(state, %{request: %{method: method} = request, pid: pid})
+       when method in ["INVITE", "UPDATE"] do
+    id = {Message.call_id(request), Message.from_tag(request), Message.to_tag(request)}
+
+    case state.managed_dialogs[id] do
+      %{flow: ^pid} = binding ->
+        put_in(state.managed_dialogs[id], remember_gruu(binding, Dialog.remote_target(request)))
+
+      _ ->
+        state
+    end
+  end
+
+  defp remember_local_contact(state, _), do: state
+
+  @spec remember_contacts(t(), dialog_id(), Message.t(), Message.t()) :: t()
+  defp remember_contacts(state, id, request, response) do
+    update_in(state.managed_dialogs[id], fn binding ->
+      binding
+      |> remember_gruu(Dialog.remote_target(request))
+      |> remember_gruu(Dialog.remote_target(response))
+    end)
+  end
+
   @spec accept_response_target(t(), Message.t(), Message.t(), pid()) :: t()
   defp accept_response_target(state, request, response, pid) do
     id = {Message.call_id(request), Message.from_tag(request), Message.to_tag(request)}
+
+    state =
+      if state.managed_dialogs[id][:flow] == pid,
+        do: remember_contacts(state, id, request, response),
+        else: state
 
     case {state.managed_dialogs[id], state.dialogs[id]} do
       {%{flow: ^pid}, %Dialog{} = dialog} ->
@@ -4017,6 +4073,7 @@ defmodule Sipper.Endpoint do
       }
 
       new_record = sync_timers(new_record)
+      state = remember_local_contact(state, new_record)
 
       prior = retain_transaction(state.transactions, key, record)
       notify_timer_bounds(new_record)
@@ -5364,7 +5421,7 @@ defmodule Sipper.Endpoint do
     case send_response(state, record.source, final) do
       :ok ->
         state = commit_timer(state, record)
-        {state, target} = commit_remote_target(state, record.request)
+        {state, target} = commit_remote_target(state, record.request, final)
         send(record.change_flow, {:refresh_target, record.request, target})
         apply_server_effects(state, key, cancel_trying(%{record | tx: tx}), [])
 
