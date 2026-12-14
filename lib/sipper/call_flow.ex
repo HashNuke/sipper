@@ -345,7 +345,7 @@ defmodule Sipper.CallFlow do
 
   @impl true
   @spec handle_call({:command, Call.t(), command()}, GenServer.from(), t()) ::
-          {:reply, result(), t()}
+          {:reply, result(), t()} | {:stop, :normal, result(), t()}
   def handle_call({:command, %Call{} = call, action}, {caller, _tag}, state) do
     # The visible end retires owner commands, but not an outstanding
     # fallback decision on a later dialog of the same INVITE.
@@ -365,9 +365,17 @@ defmodule Sipper.CallFlow do
 
     if authorized? do
       Process.put(:sipper_command_caller, caller)
-      result = dispatch(action, state)
-      Process.delete(:sipper_command_caller)
-      result
+
+      try do
+        dispatch(action, state)
+      catch
+        :exit, reason ->
+          if Process.alive?(state.endpoint), do: exit(reason)
+          {:stop, :normal, stopped} = stop_without_endpoint(state)
+          {:stop, :normal, {:error, Error.new(:ua_down, command_stage(action))}, stopped}
+      after
+        Process.delete(:sipper_command_caller)
+      end
     else
       {:reply, {:error, Error.new(reason, command_stage(action))}, state}
     end

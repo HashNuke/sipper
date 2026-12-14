@@ -1280,6 +1280,39 @@ defmodule Sipper.Protocol.TLSTransportIntegrationTest do
       %{ua: ua, origin: origin, early: early}
     end
 
+    @tag :command_shutdown
+    @tag unsigned_cleanup: true
+    test "a TLS challenge following 183 retires before the next buffered frame", ctx do
+      {:ok, call} =
+        Sipper.call(ctx.ua, "sips:601@voice.example.test", offer: "local", reliable: :supported)
+
+      assert_receive {:origin, %{method: "INVITE"} = inv}, 1000
+      assert_receive {:early, %{method: "PRACK"}}, 1000
+      endpoint = :sys.get_state(ctx.ua).endpoint
+
+      {_, socket} =
+        Enum.find(:sys.get_state(endpoint).conns, fn {{_, {host, _}}, _} ->
+          host == "voice.example.test"
+        end)
+
+      challenge =
+        Message.response(inv, 401, "Unauthorized", [
+          {"WWW-Authenticate", ~s(Digest realm="lab", nonce="abc", algorithm=SHA-256, qop="auth")}
+        ])
+        |> Message.put_first("To", Message.get(inv, "To") <> ";tag=early")
+        |> Message.encode()
+
+      send(endpoint, {:ssl, socket, [challenge, challenge] |> IO.iodata_to_binary()})
+      assert_receive {:origin, %{method: "ACK"}}, 1000
+      refute_receive {:origin, %{method: "ACK"}}, 150
+
+      assert_receive {:sipper_call, ^call,
+                      {:ended, {:failed, %{kind: :auth_unavailable}}, :final_acked}},
+                     1000
+
+      :ok = Sipper.close(ctx.ua)
+    end
+
     for action <- [:retire, :disconnect] do
       @tag :challenge_lifetime
       @tag unsigned_cleanup: true, limit: :ring_timeout, action: action

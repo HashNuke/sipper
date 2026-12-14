@@ -2382,8 +2382,11 @@ defmodule Sipper.Endpoint do
        when status in [401, 407] do
     case acknowledge_challenge(state, record, effects) do
       :ok ->
+        state = start_challenge_timer(state, key, record)
+        record = Map.fetch!(state.by_ref, record.ref)
+
         if record[:ring_seen] && record.auth && record.auth.retry_window do
-          wait_for_ring(state, key, record)
+          wait_for_ring(state, record)
         else
           finish_response(state, key, record, response, [{:deliver, response}])
         end
@@ -2406,8 +2409,8 @@ defmodule Sipper.Endpoint do
   # A prior 180 must pass CallFlow's RSeq check before it can shorten the
   # deadline. Timer D retires the wire transaction independently. Only the
   # operation reference can resume an outstanding retry decision.
-  @spec wait_for_ring(t(), term(), map()) :: t()
-  defp wait_for_ring(state, key, record) do
+  @spec wait_for_ring(t(), map()) :: t()
+  defp wait_for_ring(state, record) do
     token = make_ref()
 
     timer =
@@ -2421,12 +2424,18 @@ defmodule Sipper.Endpoint do
     send(record.pid, {:retry_ready, self(), record.ref, token})
     waiting = Map.put(record, :retry_wait, {token, timer})
 
-    if record.tx.timers.d == 0 do
-      retire_challenge(state, key, waiting)
+    if record.tx.state == :terminated do
+      %{state | by_ref: Map.put(state.by_ref, record.ref, waiting)}
     else
-      store_invite(state, sync_timers(waiting))
+      store_invite(state, waiting)
     end
   end
+
+  @spec start_challenge_timer(t(), term(), map()) :: t()
+  defp start_challenge_timer(state, key, %{tx: %{timers: %{d: 0}}} = record),
+    do: retire_challenge(state, key, record)
+
+  defp start_challenge_timer(state, _, record), do: store_invite(state, sync_timers(record))
 
   @spec retire_challenge(t(), term(), map()) :: t()
   defp retire_challenge(state, key, record) do
