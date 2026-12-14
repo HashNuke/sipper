@@ -55,6 +55,14 @@ defmodule Sipper.Laws.RegistrationPolicyTest do
       """
     )
 
+    law(no_new_signature_after_retirement(live),
+      requires: is_boolean(live),
+      ensures: RegistrationPolicy.sign?(true, false, live) == false,
+      proof: ~LEAN"""
+      simp [«no_new_signature_after_retirement:ensures/1», Elixir.Sipper.RegistrationPolicy.«sign?/3»]
+      """
+    )
+
     law(first_failure(pending),
       requires: is_integer(pending),
       ensures:

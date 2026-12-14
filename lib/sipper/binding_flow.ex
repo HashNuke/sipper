@@ -36,7 +36,10 @@ defmodule Sipper.BindingFlow do
           destinations: %{pos_integer() => {:inet.ip_address(), :inet.port_number()}},
           local_contact: binary(),
           user: binary(),
-          credentials: list(),
+          credentials: [Sipper.Credential.t()] | nil,
+          credential_holder: pid() | nil,
+          auth: :none | :account,
+          proxy_configured: boolean(),
           auth_profile: :standard | :loopback_lab,
           outbound: keyword() | nil,
           expires: pos_integer(),
@@ -61,7 +64,10 @@ defmodule Sipper.BindingFlow do
             destinations: %{},
             local_contact: nil,
             user: nil,
-            credentials: [],
+            credentials: nil,
+            credential_holder: nil,
+            auth: :account,
+            proxy_configured: false,
             auth_profile: :standard,
             outbound: nil,
             expires: 60,
@@ -347,6 +353,7 @@ defmodule Sipper.BindingFlow do
         accept_ref: stop,
         user: state.user,
         credentials: state.credentials,
+        credential_holder: state.credential_holder,
         auth_profile: state.auth_profile,
         expires: expires,
         contact: contact,
@@ -397,6 +404,23 @@ defmodule Sipper.BindingFlow do
     end
   end
 
+  defp handle_event(ref, pending, {kind, status}, state)
+       when kind in [:auth_rejected, :auth_exhausted] do
+    challenge_failed(
+      drop_pending(state, ref),
+      pending,
+      Error.new(kind, :authenticate, status: status)
+    )
+  end
+
+  defp handle_event(ref, pending, :auth_unavailable, state),
+    do:
+      challenge_failed(
+        drop_pending(state, ref),
+        pending,
+        Error.new(:auth_unavailable, :authenticate)
+      )
+
   defp handle_event(ref, pending, {:timeout, _}, state),
     do: failed_request(drop_pending(state, ref), pending, :timer_f)
 
@@ -435,7 +459,25 @@ defmodule Sipper.BindingFlow do
     end
   end
 
+  @spec challenge_failed(t(), map(), Error.t()) :: t()
+  defp challenge_failed(state, %{expires: 0}, error), do: finish_removal(state, error)
+
+  defp challenge_failed(state, pending, error) do
+    if stopped?(state) do
+      consume_pending(state, pending, false)
+    else
+      flow = Enum.find(state.flows, &(&1.id == pending.flow_id))
+      mark_failed(state, flow, error)
+    end
+  end
+
   @spec apply_final(t(), map(), Message.t()) :: t()
+  defp apply_final(state, pending, %{status: status}) when status in [401, 407] do
+    had = is_pid(state.credential_holder)
+    kind = Sipper.Account.auth_outcome(status, state.auth, state.proxy_configured, had, had)
+    challenge_failed(state, pending, Error.new(kind, :authenticate, status: status))
+  end
+
   defp apply_final(state, pending, response) do
     flow = Enum.find(state.flows, &(&1.id == pending.flow_id))
 

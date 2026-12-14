@@ -1822,14 +1822,8 @@ defmodule Sipper.Account do
   @spec send_options(binary(), [map()], pid(), keyword(), t(), reference(), map()) ::
           {:ok, reference(), map()} | {:error, Error.t()}
 
-  @spec holder_credentials(pid() | nil) :: {:ok, [map()]} | {:error, :auth_unavailable} | []
-  defp holder_credentials(nil), do: []
-  defp holder_credentials(holder), do: CredentialHolder.credentials(holder)
-
-  @spec filter_credentials(term(), binary(), t()) :: term()
-  defp filter_credentials({:error, :auth_unavailable} = error, _uri, _state), do: error
-
-  defp filter_credentials({:ok, credentials}, uri, state) do
+  @spec filter_credentials([Credential.t()], binary(), t()) :: [Credential.t()]
+  defp filter_credentials(credentials, uri, state) do
     origin = service_key(uri)
     proxy = state.outbound_proxy && service_key(URI.to_string(state.outbound_proxy))
 
@@ -1842,8 +1836,6 @@ defmodule Sipper.Account do
       end
     end)
   end
-
-  defp filter_credentials(credentials, _uri, _state) when is_list(credentials), do: credentials
 
   @doc false
   @spec service_key(binary()) :: Credential.service_key() | nil
@@ -1973,18 +1965,7 @@ defmodule Sipper.Account do
     cond do
       opts[:auth] == :none or is_nil(state.holder) -> nil
       not Process.alive?(state.holder) -> {:error, :auth_unavailable}
-      true -> filter_credentials({:ok, state.credentials}, uri, state)
-    end
-  end
-
-  @spec credentials_for(binary(), keyword(), t()) :: term()
-  defp credentials_for(uri, opts, state) do
-    if opts[:auth] == :none do
-      nil
-    else
-      state.holder
-      |> holder_credentials()
-      |> filter_credentials(uri, state)
+      true -> filter_credentials(state.credentials, uri, state)
     end
   end
 
@@ -2592,10 +2573,10 @@ defmodule Sipper.Account do
 
   # Freeze account descriptors at admission. Only the holder resolves
   # their environment locators when a matching challenge arrives.
-  @spec call_credentials(binary(), keyword(), t()) :: [Credential.t()] | nil
-  defp call_credentials(uri, opts, state) do
+  @spec managed_credentials(binary(), keyword(), t()) :: [Credential.t()] | nil
+  defp managed_credentials(uri, opts, state) do
     unless opts[:auth] == :none or is_nil(state.holder),
-      do: filter_credentials({:ok, state.credentials}, uri, state)
+      do: filter_credentials(state.credentials, uri, state)
   end
 
   @spec start_call(binary(), keyword(), pid(), t()) ::
@@ -2620,7 +2601,7 @@ defmodule Sipper.Account do
             if(state.outbound_proxy, do: URI.to_string(state.outbound_proxy), else: uri)
           )
         )
-        |> Keyword.put(:credentials, call_credentials(uri, opts, state))
+        |> Keyword.put(:credentials, managed_credentials(uri, opts, state))
         |> Keyword.put(:credential_holder, unless(opts[:auth] == :none, do: state.holder))
         |> Keyword.put_new(:from_uri, state.aor)
         |> Keyword.put_new(:user, state.user)
@@ -2929,7 +2910,10 @@ defmodule Sipper.Account do
       registrar: registrar,
       destinations: destinations,
       user: state.user,
-      credentials: credentials_for(registrar, opts, state),
+      credentials: managed_credentials(registrar, opts, state),
+      credential_holder: unless(opts[:auth] == :none, do: state.holder),
+      auth: opts[:auth] || :account,
+      proxy_configured: state.outbound_proxy != nil,
       auth_profile: state.bind.profile,
       outbound: outbound,
       expires: opts[:expires] || 60,

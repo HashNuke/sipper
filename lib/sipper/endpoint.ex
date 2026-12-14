@@ -2851,6 +2851,8 @@ defmodule Sipper.Endpoint do
         %{
           credentials: credentials,
           holder: opts[:credential_holder],
+          registration_guard: opts[:registration_guard],
+          removal: opts[:expires] == 0,
           profile: opts[:auth_profile] || :raw,
           deadline: opts[:options_deadline] || opts[:commit_before],
           retry_window: opts[:retry_window],

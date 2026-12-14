@@ -70,17 +70,12 @@ defmodule Sipper.CredentialHolder do
 
   @impl true
   @spec handle_call(term(), GenServer.from(), map()) :: {:reply, term(), map()}
-  # Only the owning account uses the legacy binding path.
-  def handle_call(:credentials, {owner, _}, %{owner: owner} = state) do
-    {:reply, resolve(state.credentials), state}
-  end
-
   def handle_call(
         {:sign, %Message{method: method} = request, response, progress, branch, deadline},
         {pid, _},
         state
       ) do
-    if method in ["OPTIONS", "INVITE", "BYE"] and pid in state.endpoints and
+    if pid in state.endpoints and signing_open?(method, progress) and
          Process.alive?(state.owner) and
          Sipper.Endpoint.write_open?(System.monotonic_time(:millisecond), deadline) do
       sign(request, response, progress, branch, state)
@@ -90,6 +85,17 @@ defmodule Sipper.CredentialHolder do
   end
 
   def handle_call(_request, _from, state), do: {:reply, {:error, :auth_unavailable}, state}
+
+  @spec signing_open?(binary(), map()) :: boolean()
+  defp signing_open?("REGISTER", %{registration_guard: guard, removal: removal})
+       when is_reference(guard) do
+    live =
+      Sipper.RegistrationPolicy.live?(System.monotonic_time(:millisecond), :atomics.get(guard, 2))
+
+    Sipper.RegistrationPolicy.sign?(:atomics.get(guard, 1) == 1, removal, live)
+  end
+
+  defp signing_open?(method, _), do: method in ["OPTIONS", "INVITE", "BYE"]
 
   @doc false
   @spec eligible?(boolean(), Credential.service_key(), Credential.service_key() | nil) ::

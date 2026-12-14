@@ -577,6 +577,26 @@ defmodule Sipper.Integration.AsteriskManagedTest do
     refute_received {:sipper_registration, ^b, _}
   end
 
+  test "REGISTER reports the Asterisk challenge when authentication is disabled" do
+    {:ok, ua} = Sipper.start_link(account: account(env()))
+    {:ok, b} = Sipper.register(ua, auth: :none)
+    assert_receive {:sipper_registration, ^b, {:ended, {:failed, error}}}, 3000
+    assert %{kind: :auth_required, stage: :authenticate, status: 401} = error
+    assert :ok = Sipper.close(ua)
+  end
+
+  test "REGISTER and removal resolve only the challenged Asterisk realm" do
+    config = account(env())
+    [origin] = config[:credentials]
+    other = %{origin | realm: "unrelated", source: {:env, "SIPPER_TEST_ABSENT_OTHER_REALM"}}
+    {:ok, ua} = Sipper.start_link(account: Keyword.put(config, :credentials, [other, origin]))
+    {:ok, b} = Sipper.register(ua)
+    assert_receive {:sipper_registration, ^b, {:registered, _}}, 3000
+    :ok = Sipper.unregister(b)
+    assert_receive {:sipper_registration, ^b, {:ended, :removed}}, 3000
+    assert :ok = Sipper.close(ua)
+  end
+
   test "managed registration grants and removes a contact" do
     env = env()
     {:ok, ua} = Sipper.start_link(account: account(env))

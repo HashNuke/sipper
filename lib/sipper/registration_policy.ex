@@ -4,6 +4,11 @@ defmodule Sipper.RegistrationPolicy do
   """
 
   @doc false
+  @spec sign?(boolean(), boolean(), boolean()) :: boolean()
+  def sign?(true, false, _), do: false
+  def sign?(_, _, live), do: live
+
+  @doc false
   @spec cleanup?(boolean(), boolean()) :: boolean()
   def cleanup?(_, true), do: true
   def cleanup?(pending, false), do: pending
