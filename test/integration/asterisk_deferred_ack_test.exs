@@ -205,6 +205,12 @@ defmodule Sipper.Integration.AsteriskDeferredAckTest do
     Sipper.close(ua)
   end
 
+  @spec answer() :: binary()
+  defp answer do
+    "v=0\r\no=sipper 1 1 IN IP4 127.0.0.1\r\ns=Test\r\nc=IN IP4 127.0.0.1\r\n" <>
+      "t=0 0\r\nm=audio 40000 RTP/AVP 0\r\na=rtpmap:0 PCMU/8000\r\n"
+  end
+
   @spec respond(pid(), pid()) :: no_return()
   defp respond(parent, ua) do
     receive do
@@ -231,11 +237,7 @@ defmodule Sipper.Integration.AsteriskDeferredAckTest do
         respond(parent, ua)
 
       {:answer, call, exchange} ->
-        answer =
-          "v=0\r\no=sipper 1 1 IN IP4 127.0.0.1\r\ns=Test\r\nc=IN IP4 127.0.0.1\r\n" <>
-            "t=0 0\r\nm=audio 40000 RTP/AVP 0\r\na=rtpmap:0 PCMU/8000\r\n"
-
-        send(parent, {:answer_result, Sipper.answer(ua, call, exchange, answer)})
+        send(parent, {:answer_result, Sipper.answer(ua, call, exchange, answer())})
         respond(parent, ua)
     end
   end
