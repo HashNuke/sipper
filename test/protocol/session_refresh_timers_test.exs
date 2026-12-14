@@ -1064,6 +1064,175 @@ defmodule Sipper.Protocol.SessionRefreshTimersTest do
     assert {%{method: "UPDATE"}, _} = packet(ctx)
   end
 
+  for reason <- [:unavailable, 405, 501, :rejected, :missing, :retry] do
+    @tag fallback: reason
+    test "automatic re-INVITE uses only the approved pair for #{reason}", ctx do
+      body = {"application/sdp;profile=opaque", <<0, 255, 1, 13, 10>>}
+
+      {:ok, call} =
+        Sipper.call(ctx.ua, ctx.uri,
+          offer: body,
+          update: ctx.fallback != :unavailable,
+          session_timer: [interval: 120, reuse_local_offer: true]
+        )
+
+      {inv, src} = packet(ctx)
+
+      wire(
+        ctx,
+        src,
+        success(ctx, inv, [{"Allow", "INVITE, UPDATE"}, {"Session-Expires", "120;refresher=uac"}])
+      )
+
+      assert {%{method: "ACK"}, _} = packet(ctx)
+      assert_receive {:sipper_call, ^call, {:session, :local, 120, _}}, 500
+      Sipper.TestSessionClock.advance(call, 60_000)
+
+      if ctx.fallback != :unavailable do
+        assert {%{method: "UPDATE"} = update, _} = packet(ctx)
+        status = if is_integer(ctx.fallback), do: ctx.fallback, else: 405
+        wire(ctx, src, Message.response(update, status, "Unavailable"))
+      end
+
+      assert {%{method: "INVITE"} = req, _} = packet(ctx)
+      assert {Message.get(req, "Content-Type"), req.body} == body
+      assert Message.get(req, "Session-Expires") == "120;refresher=uac"
+
+      req =
+        if ctx.fallback == :retry do
+          reject_interval(ctx, src, req, 150)
+          assert {%{method: "INVITE"} = retry, _} = packet(ctx)
+          assert {Message.get(retry, "Content-Type"), retry.body} == body
+          assert Message.get(retry, "Min-SE") == "150"
+          retry
+        else
+          req
+        end
+
+      interval = if ctx.fallback == :retry, do: 150, else: 120
+
+      final =
+        Message.response(req, 200, "OK", [
+          {"Contact", "<#{ctx.uri}>"},
+          {"Session-Expires", "#{interval};refresher=uas"}
+        ])
+
+      case ctx.fallback do
+        :rejected -> wire(ctx, src, Message.response(req, 405, "Unavailable"))
+        :missing -> wire(ctx, src, final)
+        _ -> wire(ctx, src, Message.set_body(final, "new", "application/sdp"))
+      end
+
+      assert {%{method: "ACK"}, _} = packet(ctx)
+
+      if ctx.fallback in [:missing, :rejected] do
+        assert {%{method: "BYE"} = bye, _} = packet(ctx)
+        wire(ctx, src, Message.response(bye, 200, "OK"))
+
+        assert_receive {:sipper_call, ^call,
+                        {:ended, {:failed, %Error{kind: :refresh_failed}}, {:bye, :confirmed, _}}},
+                       500
+      else
+        assert_receive {:sipper_call, ^call, {:session, :remote, ^interval, _}}, 500
+
+        assert_receive {:sipper_call, ^call,
+                        {:answer, "a", x, :final, {"application/sdp", "new"}}},
+                       500
+
+        assert_receive {:sipper_call, ^call, {:change, "a", ^x, :committed}}, 500
+      end
+
+      assert {:error, :timeout} = :gen_udp.recv(ctx.s, 0, 100)
+    end
+  end
+
+  @tag :defer_budget
+  test "a 422 retry waiting for a peer ACK retains its budget", ctx do
+    {call, inv, src} = established(ctx, [{"Session-Expires", "120;refresher=uac"}])
+    Sipper.TestSessionClock.advance(call, 60_000)
+    assert {%{method: "UPDATE"} = first, _} = packet(ctx)
+    req = incoming(ctx, inv, src, 1, [])
+    :sys.suspend(call.flow)
+
+    try do
+      reject_interval(ctx, src, first, 150)
+
+      wire(
+        ctx,
+        src,
+        %{req | method: "INVITE"}
+        |> Message.put_first("CSeq", "1 INVITE")
+        |> Message.set_body("offer", "application/sdp")
+      )
+
+      assert {%{status: 100}, _} = packet(ctx)
+    after
+      :sys.resume(call.flow)
+    end
+
+    assert_receive {:sipper_call, ^call, {:offer, "a", x, _, _, _}}, 500
+    :ok = Sipper.reject(call, x, :unacceptable)
+    assert {%{status: 488}, _} = packet(ctx)
+    wire(ctx, src, %{req | method: "ACK"} |> Message.put_first("CSeq", "1 ACK"))
+
+    for minimum <- [180, 210] do
+      assert {%{method: "UPDATE"} = retry, _} = packet(ctx)
+      reject_interval(ctx, src, retry, minimum)
+    end
+
+    assert {%{method: "BYE"}, _} = packet(ctx)
+  end
+
+  for origin <- [:incoming, :reinvite, :update] do
+    @tag defer_budget: true, origin: origin
+    test "#{origin} cannot renew an expired local grant", ctx do
+      {call, inv, src} = established(ctx, [{"Session-Expires", "120;refresher=uac"}])
+      assert_receive {:sipper_call, ^call, {:session, :local, 120, _}}, 500
+
+      req =
+        case ctx.origin do
+          :incoming ->
+            incoming(ctx, inv, src, 1, [
+              {"Supported", "timer"},
+              {"Session-Expires", "120;refresher=uac"}
+            ])
+
+          :reinvite ->
+            {:ok, _} = Sipper.reoffer(call, "more")
+            elem(packet(ctx), 0)
+
+          :update ->
+            {:ok, _} = Sipper.update(call, "a", offer: :none)
+            elem(packet(ctx), 0)
+        end
+
+      :sys.replace_state(call.flow, fn state ->
+        put_in(state.session.expires_at, System.monotonic_time(:millisecond) - 1)
+      end)
+
+      if ctx.origin == :incoming do
+        wire(ctx, src, req)
+        assert {%{status: 200}, _} = packet(ctx)
+      else
+        response =
+          Message.response(req, 200, "OK", [
+            {"Contact", "<#{ctx.uri}>"},
+            {"Session-Expires", "120;refresher=uas"}
+          ])
+
+        if ctx.origin == :reinvite do
+          wire(ctx, src, Message.set_body(response, "answer", "application/sdp"))
+          assert {%{method: "ACK"}, _} = packet(ctx)
+        else
+          wire(ctx, src, response)
+        end
+      end
+
+      refute_receive {:sipper_call, ^call, {:session, :remote, _, _}}, 100
+      assert {%{method: "BYE"}, _} = packet(ctx)
+    end
+  end
+
   @spec established(map(), [{binary(), binary()}]) ::
           {Sipper.Call.t(), Message.t(), :inet.port_number()}
   defp established(ctx, fields) do

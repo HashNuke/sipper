@@ -70,6 +70,8 @@ defmodule Sipper.CallFlow do
           expires_at: integer(),
           generation: reference(),
           clock: (-> integer()),
+          retry_count: 0..2,
+          fallback: boolean(),
           timers: %{optional(Sipper.SessionTimer.tick()) => reference()}
         }
 
@@ -77,6 +79,7 @@ defmodule Sipper.CallFlow do
            required(:exchange) => reference(),
            optional(:cleanup) => cleanup(),
            optional(:refused_timer) => true,
+           optional(:peer_grant) => reference(),
            optional(:session_floor) => non_neg_integer(),
            optional(:answer_failure) => {:unconfirmed, Error.t()},
            optional(:blocked_ack) => Error.t(),
@@ -1211,8 +1214,22 @@ defmodule Sipper.CallFlow do
   def handle_info({:timer_final, ref, grant, received}, %{phase: :confirmed} = state)
       when grant != :invalid do
     case state.pending[ref] do
-      %{kind: :reinvite} -> {:noreply, install_session(state, grant, received)}
-      _ -> {:noreply, state}
+      %{kind: :reinvite, refresh: token} when state.session.generation == token ->
+        if Sipper.SessionTimer.timely?(received, state.session.expires_at) do
+          next = put_in(state.pending[ref][:accepted_refresh], true)
+          {:noreply, install_session(next, grant, received)}
+        else
+          {:noreply, refresh_failed(drop_pending(state, ref))}
+        end
+
+      %{kind: :reinvite, refresh: _} ->
+        {:noreply, state}
+
+      %{kind: :reinvite} ->
+        {:noreply, install_session(state, grant, received)}
+
+      _ ->
+        {:noreply, state}
     end
   end
 
@@ -1279,6 +1296,12 @@ defmodule Sipper.CallFlow do
     state = put_in(state.early[leg][:session_floor], max(floor, current))
     state = put_in(state.early[leg][:peer_grant], token)
     {:noreply, install_session(state, grant, sent)}
+  end
+
+  def handle_info({:timer_granted, leg, _, _, _, token}, %{phase: phase} = state)
+      when phase in [:calling, :answering] do
+    entry = state.early[leg] || %{exchange: make_ref()}
+    {:noreply, put_in(state.early[leg], Map.put(entry, :peer_grant, token))}
   end
 
   def handle_info({:timer_granted, _, _, _, _, _}, state), do: {:noreply, state}
@@ -1799,6 +1822,7 @@ defmodule Sipper.CallFlow do
 
     pending = %{
       kind: :reinvite,
+      leg: dialog.remote_tag,
       exchange: exchange,
       body: body,
       stage: :none,
@@ -3963,6 +3987,7 @@ defmodule Sipper.CallFlow do
       |> Map.put(:timer_retries, count)
 
     current = drop_pending(state, ref)
+    current = if pending[:refresh], do: put_in(current.session.retry_count, count), else: current
 
     result =
       case pending.kind do
@@ -4174,6 +4199,35 @@ defmodule Sipper.CallFlow do
   end
 
   @spec refresh_event(t(), reference(), map(), term(), boolean()) :: t()
+  defp refresh_event(
+         %{phase: :confirmed} = state,
+         ref,
+         %{accepted_refresh: true} = pending,
+         {:invite_ack, response, {:ok, dialog}},
+         _
+       ) do
+    if pending.stage == :preview or OfferAnswer.description(response) != nil do
+      acknowledged_change(state, ref, pending, response, dialog)
+    else
+      state
+      |> apply_change(pending, :missing, dialog.remote_target)
+      |> drop_pending(ref)
+      |> refresh_failed()
+    end
+  end
+
+  defp refresh_event(%{phase: :confirmed} = state, ref, %{accepted_refresh: true}, _, _),
+    do: refresh_failed(drop_pending(state, ref))
+
+  defp refresh_event(state, ref, pending, {:provisional, response, _}, true),
+    do: handle_change_response(ref, pending, response, state)
+
+  defp refresh_event(state, ref, %{kind: :update} = pending, {:response, %{status: status}}, true)
+       when status in [405, 501] do
+    operation = Map.take(pending, [:refresh, :write_deadline, :timer_retries])
+    fallback_refresh(drop_pending(state, ref), status, operation)
+  end
+
   defp refresh_event(state, ref, pending, {:response, response}, current) do
     case Sipper.SessionTimer.refresh_result(current, response.status) do
       :ignore ->
@@ -4528,6 +4582,10 @@ defmodule Sipper.CallFlow do
   end
 
   @spec install_session(t(), :off | {pos_integer(), session_role()}, integer() | nil) :: t()
+  defp install_session(%{session: %{expires_at: deadline, role: role}} = state, _, received)
+       when is_integer(received) and received >= deadline,
+       do: expire_session(state, role)
+
   defp install_session(%{session: nil} = state, :off, _), do: state
 
   defp install_session(state, :off, _) do
@@ -4544,6 +4602,8 @@ defmodule Sipper.CallFlow do
       expires_at: received + interval * 1000,
       generation: make_ref(),
       clock: &session_now/0,
+      retry_count: 0,
+      fallback: false,
       timers: %{}
     }
 
@@ -4608,16 +4668,38 @@ defmodule Sipper.CallFlow do
 
   @spec start_refresh(t()) :: t()
   defp start_refresh(state) do
-    if state.allow_update and state.opts[:update] == true do
-      operation = %{refresh: state.session.generation, write_deadline: state.session.expires_at}
+    operation = %{
+      refresh: state.session.generation,
+      write_deadline: state.session.expires_at,
+      timer_retries: state.session.retry_count
+    }
 
-      case send_update(state, :none, state.dialog, operation) do
-        {:reply, {:ok, _}, next} -> next
-        {:reply, {:error, error}, next} -> refresh_submission_error(next, error)
-      end
+    if state.allow_update and state.opts[:update] == true and not state.session.fallback do
+      send_update(state, :none, state.dialog, operation) |> refresh_submission()
     else
-      refresh_failed(state)
+      fallback_refresh(state, :unavailable, operation)
     end
+  end
+
+  @spec fallback_refresh(t(), :unavailable | integer(), map()) :: t()
+  defp fallback_refresh(state, reason, operation) do
+    reuse = state.session_timer[:reuse_local_offer] == true and is_tuple(state.committed)
+
+    case Sipper.SessionTimer.method(reason, reuse) do
+      :reinvite ->
+        state = put_in(state.session.fallback, true)
+        submit_change(state, state.committed, operation) |> refresh_submission()
+
+      :fail ->
+        refresh_failed(state)
+    end
+  end
+
+  @spec refresh_submission({:reply, result(), t()}) :: t()
+  defp refresh_submission({:reply, {:ok, _}, next}), do: next
+
+  defp refresh_submission({:reply, {:error, error}, next}) do
+    refresh_submission_error(next, error)
   end
 
   @spec body(Message.t()) :: {binary(), binary()} | nil

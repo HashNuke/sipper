@@ -264,6 +264,12 @@ defmodule Sipper.SessionTimer do
   end
 
   @type tick :: :refresh | :session_expiry
+  # RFC 4028 §7.4. Reusing the application's offer requires explicit consent.
+  @spec method(:unavailable | integer(), boolean()) :: :reinvite | :fail
+  def method(_, false), do: :fail
+  def method(reason, true) when reason in [:unavailable, 405, 501], do: :reinvite
+  def method(_, true), do: :fail
+
   @spec timely?(integer(), integer()) :: boolean()
   def timely?(receipt, deadline), do: receipt < deadline
 

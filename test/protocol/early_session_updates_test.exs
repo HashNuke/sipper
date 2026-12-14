@@ -240,6 +240,18 @@ defmodule Sipper.Protocol.EarlySessionUpdatesTest do
     assert System.monotonic_time(:millisecond) >= deadline
   end
 
+  @tag early: true, defer_budget: true, extra: [session_timer: [interval: 120]]
+  test "untimed incoming early UPDATE permits confirmed midpoint refresh", ctx do
+    ready_leg(ctx)
+    wire(ctx, incoming(ctx, 1, :none))
+    assert %{status: 200} = packet(ctx)
+    wire(ctx, Message.add(ctx.final, "Session-Expires", "120;refresher=uac"))
+    assert %{method: "ACK"} = packet(ctx)
+    assert_receive {:sipper_call, _, {:session, :local, 120, _}}, 500
+    Sipper.TestSessionClock.advance(ctx.call, 60_000)
+    assert %{method: "UPDATE"} = packet(ctx)
+  end
+
   @spec ready_leg(map()) :: :ok
   defp ready_leg(ctx) do
     prack = progress(ctx, "a")

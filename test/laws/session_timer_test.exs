@@ -3,6 +3,13 @@ defmodule Sipper.Laws.SessionTimerTest do
   use Lynx.Case
 
   laws "RFC 4028 session interval" do
+    law(no_reuse(status),
+      ensures: Sipper.SessionTimer.method(status, false) == :fail,
+      proof: ~LEAN"""
+      simp [«no_reuse:ensures/1», Elixir.Sipper.SessionTimer.«method/2»]
+      """
+    )
+
     law(expired_receipt(deadline),
       requires: is_integer(deadline),
       ensures: Sipper.SessionTimer.timely?(deadline, deadline) == false,

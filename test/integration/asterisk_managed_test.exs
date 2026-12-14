@@ -423,6 +423,41 @@ defmodule Sipper.Integration.AsteriskManagedTest do
     :ok = Sipper.close(ua)
   end
 
+  test "600 refreshes with the approved local offer when UPDATE is disabled" do
+    env = env()
+    {:ok, ua} = Sipper.start_link(account: account(env))
+    offer = pcmu_offer(1, 40_000)
+
+    {:ok, call} =
+      Sipper.call(ua, target(env, "600"),
+        offer: offer,
+        session_timer: [
+          mode: :required,
+          interval: 1800,
+          refresher: :local,
+          reuse_local_offer: true
+        ]
+      )
+
+    assert_receive {:sipper_call, ^call, {:session, :local, 1800, _}}, 3000
+    :ok = Sipper.TestSessionClock.advance(call, 900_000)
+    assert_receive {:sipper_call, ^call, {:session, :local, 1800, _}}, 3000
+    assert_receive {:sipper_call, ^call, {:change, _, _, :committed}}, 3000
+    endpoint = :sys.get_state(ua).endpoint
+
+    assert [^offer] =
+             for(
+               {_, %{reinvite: %Sipper.Dialog{}, request: request}} <-
+                 :sys.get_state(endpoint).transactions,
+               do: request.body
+             )
+
+    :ok = Sipper.hangup(call)
+    assert_receive {:sipper_call, ^call, {:ended, :local, {:bye, :confirmed, _}}}, 3000
+    :ok = Sipper.TestInviteTimers.expire_accepted(ua)
+    :ok = Sipper.close(ua)
+  end
+
   test "600 answers an enabled UPDATE and confirms a bodyless refresh" do
     env = env()
     {:ok, ua} = Sipper.start_link(account: account(env))
