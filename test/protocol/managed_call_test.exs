@@ -371,6 +371,7 @@ defmodule Sipper.Protocol.ManagedCallTest do
     assert {:ok, call} =
              Sipper.call(ua, "sip:600@127.0.0.1",
                offer: :delayed,
+               answer_timeout: 1000,
                responder: responder,
                fallback: fallback
              )

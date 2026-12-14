@@ -221,8 +221,11 @@ defmodule Sipper.CallFlow do
     }
   end
 
+  @typep termination :: {:cancel | :bye | :decline, CallCancellation.intent()}
+  @typep command_reply :: {:reply, result(), t()} | {:reply, :ok, t(), {:continue, termination()}}
+
   @impl true
-  @spec handle_continue(:start, t()) :: {:noreply, t()} | {:stop, :normal, t()}
+  @spec handle_continue(:start | termination(), t()) :: {:noreply, t()} | {:stop, :normal, t()}
   def handle_continue(:start, state) do
     case send_invite(state) do
       {:ok, state} -> {:noreply, state}
@@ -233,9 +236,14 @@ defmodule Sipper.CallFlow do
       {:stop, :normal, finish(state, {:failed, Error.new(:ua_down, :invite)}, :no_request)}
   end
 
+  # GenServer sends the command reply before this work and processes
+  # no later command or response until the continuation returns.
+  def handle_continue({:decline, cause}, state), do: {:noreply, abandon_answers(state, cause)}
+  def handle_continue({:bye, cause}, state), do: send_bye(state, cause)
+  def handle_continue({:cancel, cause}, state), do: {:noreply, begin_cancel(state, cause)}
+
   @impl true
-  @spec handle_call({:command, Call.t(), command()}, GenServer.from(), t()) ::
-          {:reply, result(), t()}
+  @spec handle_call({:command, Call.t(), command()}, GenServer.from(), t()) :: command_reply()
   def handle_call({:command, %Call{} = call, action}, {caller, _tag}, state) do
     # The visible end retires owner commands, but not an outstanding
     # fallback decision on a later dialog of the same INVITE.
@@ -501,7 +509,7 @@ defmodule Sipper.CallFlow do
     end)
   end
 
-  @spec dispatch(command(), t()) :: {:reply, result(), t()}
+  @spec dispatch(command(), t()) :: command_reply()
   defp dispatch({:answer, exchange, body}, state) do
     caller = Process.get(:sipper_command_caller)
     decline? = match?({:decline, _}, body)
@@ -520,18 +528,8 @@ defmodule Sipper.CallFlow do
     cause = if action == :hangup, do: :local, else: :media_failed
 
     case CallCancellation.termination(state.phase, cause) do
-      {:decline, cause} ->
-        {:reply, :ok, end_answer(state, cause)}
-
-      {:bye, cause} ->
-        {:noreply, state} = send_bye(state, cause)
-        {:reply, :ok, state}
-
-      {:cancel, cause} ->
-        {:reply, :ok, begin_cancel(state, cause)}
-
-      :keep ->
-        {:reply, :ok, state}
+      :keep -> {:reply, :ok, state}
+      instruction -> {:reply, :ok, state, {:continue, instruction}}
     end
   end
 
@@ -1585,7 +1583,7 @@ defmodule Sipper.CallFlow do
 
   # RFC 3261 §§13.2.2.4, 15.1.1. Seal every exchange before waiting on BYE.
   # A delayed primary reply or an already queued timer cannot reconnect it.
-  @spec end_answer(t(), CallCancellation.intent() | :setup_timeout | :ring_timeout) :: t()
+  @spec end_answer(t(), :setup_timeout | :ring_timeout) :: t()
   defp end_answer(state, cause) do
     state = abandon_answers(state, cause)
 

@@ -46,6 +46,20 @@ defmodule Sipper.Laws.CallCancellationTest do
       """
     )
 
+    law(seal_primary(cause),
+      ensures: CallCancellation.termination(:answering, cause) == {:decline, cause},
+      proof: ~LEAN"""
+      simp [«seal_primary:ensures/1», Elixir.Sipper.CallCancellation.«termination/2»]
+      """
+    )
+
+    law(keep_terminal(cause),
+      ensures: CallCancellation.termination(:ended, cause) == :keep,
+      proof: ~LEAN"""
+      simp [«keep_terminal:ensures/1», Elixir.Sipper.CallCancellation.«termination/2»]
+      """
+    )
+
     law(keep_first_cause(cause),
       ensures: CallCancellation.termination(:ending, cause) == :keep,
       proof: ~LEAN"""

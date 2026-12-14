@@ -4,6 +4,27 @@ defmodule Sipper.Protocol.CallCancellationTest do
   alias Sipper.Message
   alias Sipper.TestLoopbackPeer, as: Peer
 
+  test "termination intent returns before endpoint preparation" do
+    {ua, call, peer, invite} = dial([])
+    endpoint = :sys.get_state(ua).endpoint
+    :ok = :sys.suspend(endpoint)
+
+    task =
+      Task.async(fn ->
+        Process.sleep(450)
+        :sys.resume(endpoint)
+      end)
+
+    start = System.monotonic_time(:millisecond)
+    assert :ok = Sipper.media_failed(call)
+    assert System.monotonic_time(:millisecond) - start < 200
+    assert_receive {:sipper_call, ^call, {:ending, :media_failed}}
+    :ok = Task.await(task)
+    :ok = Peer.send_message(peer, response(invite, 486, "Busy Here"))
+    assert_receive {:sipper_call, ^call, {:ended, :media_failed, :final_acked}}, 1000
+    assert :ok = Sipper.close(ua)
+  end
+
   test "monitor pins the call account even after close" do
     {ua, call, peer, invite} = dial([])
     monitor = Sipper.monitor(call)

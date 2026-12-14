@@ -1120,7 +1120,9 @@ defmodule Sipper.Protocol.ManagedByeTest do
   test "hangup seals exchange before the BYE final", %{peer: c} do
     x = offer(c)
     assert :ok = Sipper.hangup(c.ua, c.call)
-    assert {"ACK", ""} = wire(c, 300)
+    assert {:error, %{kind: :expired_exchange}} = reply(c, c.r, x, "late")
+    assert {:ok, :declined} = reply(c, c.f, x, {:decline, "fresh"})
+    assert {"ACK", "fresh"} = wire(c, 300)
     _req = bye(c)
     late = reply(c, c.r, x, "late")
     assert {{:error, _}, :timeout} = {late, wire(c, 80)}
@@ -1162,6 +1164,8 @@ defmodule Sipper.Protocol.ManagedByeTest do
   test "a stale timeout cannot start a second BYE after hangup", %{peer: c} do
     x = offer(c)
     assert :ok = Sipper.hangup(c.ua, c.call)
+    assert :timeout = wire(c, 80)
+    send(c.call.flow, {:answer_timeout, x})
     assert {"ACK", ""} = wire(c, 300)
     _req = bye(c)
     send(c.call.flow, {:answer_timeout, x})

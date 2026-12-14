@@ -74,6 +74,22 @@ defmodule Sipper.Integration.AsteriskDeferredAckTest do
     }
   end
 
+  for intent <- [:media_failed, :hangup] do
+    @intent intent
+    @cause if(intent == :hangup, do: :local, else: :media_failed)
+    test "600 #{@intent} leaves time for a fresh fallback decline", c do
+      assert :ok = apply(Sipper, @intent, [c.call])
+      assert_receive {:sipper_call, _, {:ending, @cause}}
+      send(c.responder, {:answer, c.call, c.exchange})
+      assert_receive {:answer_result, {:error, %{kind: :expired_exchange}}}
+      send(c.fallback, {:reserve, c.call, c.exchange})
+      assert_receive {:reserved, {:ok, :declined}}, 500
+      assert_receive {:sipper_call, _, {:ended, @cause, {:bye, :confirmed, _}}}, 2000
+      :ok = Sipper.TestInviteTimers.expire_accepted(c.ua)
+      assert :ok = Sipper.close(c.ua)
+    end
+  end
+
   @tag timers: [setup_timeout: 2200]
   test "600 advertises the remaining setup window for the ACK", c do
     assert_receive {:deadline, deadline}
