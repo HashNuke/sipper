@@ -6,7 +6,7 @@ defmodule Sipper.Test.TLSPeer do
 
   alias Sipper.Message
 
-  @type handler :: (Message.t() -> Message.t() | nil)
+  @type handler :: (Message.t() -> Message.t() | [Message.t()] | nil)
   @type t :: %{pid: pid(), port: :inet.port_number(), certfile: binary(), keyfile: binary()}
 
   @spec generate_cert(binary(), binary(), binary() | [binary()], keyword()) ::
@@ -290,7 +290,7 @@ defmodule Sipper.Test.TLSPeer do
       {:ok, message, rest} ->
         state = %{state | requests: [message | state.requests]}
         reply = handler.(message)
-        if reply, do: :ssl.send(socket, Message.encode(reply))
+        if reply, do: :ssl.send(socket, Enum.map(List.wrap(reply), &Message.encode/1))
 
         if state.close_after and not state.closed_once do
           :ssl.close(socket)

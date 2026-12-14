@@ -22,18 +22,45 @@ defmodule Sipper.Protocol.SecureSipRoutingTest do
 
       case req.method do
         "INVITE" ->
+          if ctx[:crossed], do: Process.put(:original_invite, req)
           response = invite_response(req, ctx[:contact])
-          if ctx[:route], do: Message.add(response, "Record-Route", ctx.route), else: response
+
+          cond do
+            ctx[:fork] ->
+              rejected =
+                invite_response(req, "sip:bad@voice.example.test")
+                |> Message.put_first("To", Message.get(req, "To") <> ";tag=rejected")
+
+              [rejected, response]
+
+            ctx[:route] ->
+              Message.add(response, "Record-Route", ctx.route)
+
+            true ->
+              response
+          end
 
         "BYE" ->
-          Message.response(req, 200, "OK")
+          ok = Message.response(req, 200, "OK")
+
+          if ctx[:crossed] do
+            inv = Process.get(:original_invite)
+
+            rejected =
+              invite_response(inv, "sip:bad@voice.example.test")
+              |> Message.put_first("To", Message.get(inv, "To") <> ";tag=late")
+
+            [rejected, ok]
+          else
+            ok
+          end
 
         "ACK" ->
           nil
       end
     end
 
-    peer = TLSPeer.start(handler, ctx.cert, ctx.key)
+    peer = TLSPeer.start(handler, ctx.cert, ctx.key, close_after: ctx[:disconnect] || false)
     on_exit(fn -> TLSPeer.stop(peer) end)
 
     account = [
@@ -58,6 +85,106 @@ defmodule Sipper.Protocol.SecureSipRoutingTest do
     Message.response(req, 200, "OK", headers)
     |> Message.put_first("To", Message.get(req, "To") <> ";tag=answered")
     |> Message.set_body("answer", "application/sdp")
+  end
+
+  @tag contact: "sips:callee@voice.example.test", crossed: true
+  test "a blocked late sibling cannot finish the winner's pending BYE", ctx do
+    {:ok, ua} = Sipper.start_link(account: ctx.account, advertised: @advertised)
+    {:ok, call} = Sipper.call(ua, "sips:601@voice.example.test", offer: "local")
+    assert_receive {:sipper_call, ^call, {:connected, _}}, 1500
+    assert :ok = Sipper.hangup(call)
+    assert_receive {:sipper_call, ^call, {:ended, :local, {:bye, :confirmed, _}}}, 1000
+    :ok = Sipper.TestInviteTimers.expire_accepted(ua)
+  end
+
+  @tag contact: "sips:callee@voice.example.test", fork: true
+  test "a rejected Contact retires only that fork", ctx do
+    {:ok, ua} = Sipper.start_link(account: ctx.account, advertised: @advertised, observer: self())
+    {:ok, call} = Sipper.call(ua, "sips:601@voice.example.test", offer: "local")
+    assert_receive {:wire, %{method: "INVITE"}}, 1500
+    assert_receive {:wire, %{method: "ACK"} = ack}, 1500
+    assert Message.to_tag(ack) == "answered"
+    assert_receive {:sipper_call, ^call, {:connected, "answered"}}, 500
+    refute_received {:sipper_call, ^call, {:ending, _}}
+    assert :ok = Sipper.TestInviteTimers.expire_accepted(ua)
+
+    assert_receive {:sipper_account, ^ua,
+                    {:cleanup_failed, _, %Error{kind: :secure_route_required, stage: :ack}}},
+                   1000
+
+    assert :ok = Sipper.hangup(call)
+    assert_receive {:wire, %{method: "BYE"} = bye}
+    assert Message.to_tag(bye) == "answered"
+    assert_receive {:sipper_call, ^call, {:ended, :local, {:bye, :confirmed, _}}}
+    refute_receive {:wire, _}
+  end
+
+  @tag contact: "sips:callee@other.example.test", disconnect: true
+  test "ACK service verification reports the identity failure", ctx do
+    {:ok, ua} = Sipper.start_link(account: ctx.account, advertised: @advertised)
+    {:ok, call} = Sipper.call(ua, "sips:601@voice.example.test", offer: "local")
+    assert_receive {:wire, %{method: "INVITE"}}, 1500
+    await_accepted(ua)
+    :ok = Sipper.TestInviteTimers.expire_accepted(ua)
+
+    assert_receive {:sipper_call, ^call,
+                    {:ended, {:failed, %Error{kind: :tls_identity}},
+                     {:unconfirmed, %Error{kind: :tls_identity}}}},
+                   2000
+
+    refute_receive {:wire, _}
+  end
+
+  @tag contact: "sips:callee@voice.example.test"
+  test "BYE preserves a TLS handshake failure on reconnect", ctx do
+    {:ok, ua} = Sipper.start_link(account: ctx.account, advertised: @advertised)
+    {:ok, call} = Sipper.call(ua, "sips:601@voice.example.test", offer: "local")
+    assert_receive {:sipper_call, ^call, {:connected, _}}, 1500
+    assert_receive {:wire, %{method: "ACK"}}, 1500
+    monitor = Process.monitor(ctx.peer.pid)
+    TLSPeer.stop(ctx.peer)
+    assert_receive {:DOWN, ^monitor, :process, _, _}, 1000
+    dir = Path.join(Path.dirname(ctx.ca), "replacement")
+    {cert, key, _} = TLSPeer.generate_cert(dir, @service, @service)
+    peer = TLSPeer.start(fn _ -> nil end, cert, key, port: ctx.peer.port)
+    on_exit(fn -> TLSPeer.stop(peer) end)
+    assert :ok = Sipper.hangup(call)
+
+    assert_receive {:sipper_call, ^call,
+                    {:ended, :local, {:unconfirmed, %Error{kind: :tls_handshake, stage: :bye}}}},
+                   1500
+
+    assert :ok = Sipper.TestInviteTimers.expire_accepted(ua)
+  end
+
+  @tag contact: "sip:bad@voice.example.test"
+  test "draining a blocked ACK keeps the closing cause and reports incomplete cleanup", ctx do
+    {:ok, ua} = Sipper.start_link(account: ctx.account, advertised: @advertised)
+    {:ok, call} = Sipper.call(ua, "sips:601@voice.example.test", offer: "local")
+    assert_receive {:wire, %{method: "INVITE"}}, 1500
+    await_accepted(ua)
+    assert {:error, %Error{kind: :drain_incomplete}} = Sipper.close(ua, 350)
+
+    assert_receive {:sipper_call, ^call,
+                    {:ended, :closing, {:unconfirmed, %Error{kind: :secure_route_required}}}},
+                   500
+  end
+
+  @spec await_accepted(pid(), non_neg_integer()) :: :ok
+  defp await_accepted(ua, tries \\ 100)
+  defp await_accepted(_, 0), do: flunk("INVITE did not enter Accepted")
+
+  defp await_accepted(ua, tries) do
+    endpoint = :sys.get_state(ua).endpoint
+
+    if Enum.any?(:sys.get_state(endpoint).transactions, fn {_, record} ->
+         record.tx.state == :accepted
+       end) do
+      :ok
+    else
+      Process.sleep(10)
+      await_accepted(ua, tries - 1)
+    end
   end
 
   @tag contact: "sips:callee@voice.example.test"
@@ -121,6 +248,10 @@ defmodule Sipper.Protocol.SecureSipRoutingTest do
       assert {:ok, call} = Sipper.call(ua, "SIPS:601@voice.example.test", offer: "local")
       assert_receive {:wire, %{method: "INVITE"}}, 1500
 
+      await_accepted(ua)
+      refute_receive {:sipper_call, ^call, {:ended, _, _}}, 50
+      assert :ok = Sipper.TestInviteTimers.expire_accepted(ua)
+
       assert_receive {:sipper_call, ^call,
                       {:ended, {:failed, %Error{kind: :secure_route_required}},
                        {:unconfirmed, %Error{kind: :secure_route_required}}}},
@@ -128,8 +259,7 @@ defmodule Sipper.Protocol.SecureSipRoutingTest do
 
       refute_received {:sipper_call, ^call, {:connected, _}}
       refute_receive {:wire, _}, 100
-      assert :ok = Sipper.TestInviteTimers.expire_accepted(ua)
-      assert {:error, %Error{kind: :drain_incomplete}} = Sipper.close(ua, 500)
+      assert :ok = Sipper.close(ua, 500)
     end
   end
 

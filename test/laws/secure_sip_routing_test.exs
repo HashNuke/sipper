@@ -4,6 +4,57 @@ defmodule Sipper.Laws.SecureSipRoutingTest do
 
   alias Sipper.SecureRoute
 
+  laws "secure dialog failure classification" do
+    law(completed_setup_protects_bye(ending),
+      ensures: SecureRoute.finish_setup?(false, ending) == false,
+      proof: ~LEAN"""
+      simp [«completed_setup_protects_bye:ensures/1», Elixir.Sipper.SecureRoute.«finish_setup?/2»]
+      """
+    )
+
+    law(pending_setup_respects_termination(ending),
+      ensures: SecureRoute.finish_setup?(true, ending) == ending,
+      proof: ~LEAN"""
+      simp [«pending_setup_respects_termination:ensures/1», Elixir.Sipper.SecureRoute.«finish_setup?/2»]
+      """
+    )
+
+    law(rejected_fork_stays_private(eligible),
+      ensures: SecureRoute.candidate?(true, eligible) == false,
+      proof: ~LEAN"""
+      simp [«rejected_fork_stays_private:ensures/1», Elixir.Sipper.SecureRoute.«candidate?/2»]
+      """
+    )
+
+    law(unaffected_sibling_keeps_eligibility(eligible),
+      ensures: SecureRoute.candidate?(false, eligible) == eligible,
+      proof: ~LEAN"""
+      simp [«unaffected_sibling_keeps_eligibility:ensures/1», Elixir.Sipper.SecureRoute.«candidate?/2»]
+      """
+    )
+
+    law(identity_failure_is_preserved(reason, fallback),
+      ensures: SecureRoute.failure({:tls_identity, reason}, fallback) == :tls_identity,
+      proof: ~LEAN"""
+      simp [«identity_failure_is_preserved:ensures/2», Elixir.Sipper.SecureRoute.«failure/2»]
+      """
+    )
+
+    law(handshake_failure_is_preserved(reason, fallback),
+      ensures: SecureRoute.failure({:tls_handshake, reason}, fallback) == :tls_handshake,
+      proof: ~LEAN"""
+      simp [«handshake_failure_is_preserved:ensures/2», Elixir.Sipper.SecureRoute.«failure/2»]
+      """
+    )
+
+    law(blocked_route_is_preserved(fallback),
+      ensures: SecureRoute.failure(:secure_route_required, fallback) == :secure_route_required,
+      proof: ~LEAN"""
+      simp [«blocked_route_is_preserved:ensures/1», Elixir.Sipper.SecureRoute.«failure/2»]
+      """
+    )
+  end
+
   laws "TLS transaction delivery" do
     law(other_socket_rejected(live),
       ensures: SecureRoute.matching_connection?(false, live) == false,

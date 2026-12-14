@@ -2041,7 +2041,11 @@ defmodule Sipper.Endpoint do
         {state, record}
 
       {:error, reason} ->
-        failure = if reason == :secure_route_required, do: {:blocked, reason}, else: :error
+        failure =
+          case SecureRoute.failure(reason, :ack_failed) do
+            :ack_failed -> :error
+            kind -> {:blocked, kind}
+          end
 
         if not Map.has_key?(record.failed_offers, key) do
           send(record.pid, {:sipper, record.ref, {:invite_ack, response, failure}})
@@ -2064,7 +2068,7 @@ defmodule Sipper.Endpoint do
         end
 
       if Map.has_key?(entry.failed_offers, key),
-        do: send(entry.pid, {:sipper, entry.ref, :ack_replay_failed})
+        do: send(entry.pid, {:sipper, entry.ref, {:offer_ack_failed, key}})
 
       {acc, entry}
     end)

@@ -8,6 +8,20 @@ defmodule Sipper.SecureRoute do
           socket: {:inet.ip_address(), :inet.port_number()} | nil
         }
 
+  @spec failure(term(), Sipper.Error.kind()) :: Sipper.Error.kind()
+  def failure({:tls_identity, _}, _), do: :tls_identity
+  def failure({:tls_handshake, _}, _), do: :tls_handshake
+  def failure(:secure_route_required, _), do: :secure_route_required
+  def failure(_, fallback), do: fallback
+
+  @spec finish_setup?(boolean(), boolean()) :: boolean()
+  def finish_setup?(false, _), do: false
+  def finish_setup?(true, ending), do: ending
+
+  @spec candidate?(boolean(), boolean()) :: boolean()
+  def candidate?(true, _), do: false
+  def candidate?(false, eligible), do: eligible
+
   @spec matching_connection?(boolean(), boolean()) :: boolean()
   def matching_connection?(false, _live), do: false
   def matching_connection?(true, live), do: live

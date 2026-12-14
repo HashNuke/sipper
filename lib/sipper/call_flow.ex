@@ -14,7 +14,8 @@ defmodule Sipper.CallFlow do
     Endpoint,
     Error,
     Message,
-    OfferAnswer
+    OfferAnswer,
+    SecureRoute
   }
 
   @answer_timeout 5_000
@@ -61,6 +62,7 @@ defmodule Sipper.CallFlow do
   @typep early_leg :: %{
            required(:exchange) => reference(),
            optional(:cleanup) => cleanup(),
+           optional(:blocked_ack) => Error.t(),
            optional(:prack_answer) => OfferAnswer.early_answer(),
            optional(:route) => {:known, Dialog.t()},
            optional(:progress) => integer(),
@@ -696,16 +698,38 @@ defmodule Sipper.CallFlow do
     end
   end
 
-  def handle_info({:sipper, ref, {:invite_ack, _, {:blocked, kind}}}, %{invite_ref: ref} = state)
+  def handle_info(
+        {:sipper, ref, {:invite_ack, response, {:blocked, kind}}},
+        %{invite_ref: ref} = state
+      )
       when is_reference(ref) do
-    error = Error.new(kind, :route)
-    state = %{state | invite_window: :open}
+    error = Error.new(kind, :ack)
+    leg = Message.to_tag(response)
+    entry = state.early[leg] || %{exchange: make_ref()}
 
-    if Map.has_key?(state.pending, ref) and state.phase != :answering do
-      {:noreply, finish(release_losers(state), {:failed, error}, {:unconfirmed, error}, ref)}
+    entry =
+      entry
+      |> Map.delete(:description)
+      |> Map.put(:blocked_ack, error)
+      |> Map.put(:cleanup, {:unconfirmed, error})
+
+    state = %{state | invite_window: :open, early: Map.put(state.early, leg, entry)}
+
+    if SecureRoute.finish_setup?(
+         Map.has_key?(state.pending, ref),
+         state.phase == :ending and state.cancel_cause != nil
+       ) do
+      {:noreply,
+       finish(retire_cancel_timer(state), state.cancel_cause, {:unconfirmed, error}, ref)}
     else
-      {:noreply, report_private_failure(state, error)}
+      {:noreply, state}
     end
+  end
+
+  def handle_info({:sipper, ref, {:offer_ack_failed, key}}, %{invite_ref: ref} = state)
+      when is_reference(ref) do
+    error = get_in(state.early, [elem(key, 2), :blocked_ack]) || Error.new(:ack_failed, :ack)
+    {:noreply, report_private_failure(state, error)}
   end
 
   # A fresh managed success has already been ACKed or failed at receipt.
@@ -724,7 +748,10 @@ defmodule Sipper.CallFlow do
       early != nil and match?({:deferred, _}, ack) ->
         {:noreply, early_final(state, ref, response, early)}
 
-      not Map.has_key?(state.pending, ref) ->
+      not SecureRoute.candidate?(
+        get_in(state.early, [Message.to_tag(response), :blocked_ack]) != nil,
+        Map.has_key?(state.pending, ref)
+      ) ->
         {:noreply, late_success(state, ref, response, ack)}
 
       state.cancel_cause != nil ->
@@ -750,7 +777,7 @@ defmodule Sipper.CallFlow do
     {:noreply,
      finish(
        %{state | invite_window: :closed},
-       {:failed, Error.new(:missing_answer, :invite)},
+       {:failed, blocked_error(state) || Error.new(:missing_answer, :invite)},
        no_winner_cleanup(state),
        ref
      )}
@@ -1941,6 +1968,9 @@ defmodule Sipper.CallFlow do
     if private_bye_failure?(status), do: Error.new(:sip_final, :bye, status: status)
   end
 
+  defp private_bye_error({:error, reason}),
+    do: Error.new(SecureRoute.failure(reason, :transport), :bye)
+
   defp private_bye_error({:timeout, _}), do: Error.new(:timer_f, :bye)
   defp private_bye_error(_), do: Error.new(:transport, :bye)
 
@@ -1975,10 +2005,10 @@ defmodule Sipper.CallFlow do
       {:ok, ref} ->
         put_in(state.pending[ref], %{kind: :fork_bye, leg: dialog.remote_tag, auth: :unchallenged})
 
-      {:error, _reason} ->
+      {:error, _reason} = failure ->
         state
-        |> note_disposition(dialog.remote_tag, :transport, :unchallenged)
-        |> report_private_failure(Error.new(:transport, :bye))
+        |> note_disposition(dialog.remote_tag, failure, :unchallenged)
+        |> report_private_failure(private_bye_error(failure))
         |> arm_retirement()
     end
   end
@@ -2423,8 +2453,8 @@ defmodule Sipper.CallFlow do
 
         {:noreply, state}
 
-      {:error, _reason} ->
-        {:noreply, finish(state, cause, transport_cleanup(:bye, Error.new(:transport, :bye)))}
+      {:error, _reason} = failure ->
+        {:noreply, finish(state, cause, transport_cleanup(:bye, private_bye_error(failure)))}
     end
   catch
     :exit, _ -> {:noreply, finish(state, cause, {:unconfirmed, Error.new(:ua_down, :bye)})}
@@ -2682,6 +2712,10 @@ defmodule Sipper.CallFlow do
 
   @spec emit_transfer(t(), term()) :: t()
   defp emit_transfer(state, event), do: emit(state, {:transfer, event})
+
+  @spec blocked_error(t()) :: Error.t() | nil
+  defp blocked_error(state),
+    do: Enum.find_value(state.early, fn {_, entry} -> entry[:blocked_ack] end)
 
   @spec no_winner_cleanup(t()) :: cleanup()
   defp no_winner_cleanup(state) do

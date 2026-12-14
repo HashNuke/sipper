@@ -1114,6 +1114,9 @@ defmodule Sipper.Account do
       when stage in [:ack, :bye, :prack] and
              kind in [
                :ack_failed,
+               :tls_handshake,
+               :tls_identity,
+               :secure_route_required,
                :prack_failed,
                :answer_unavailable,
                :sip_final,
