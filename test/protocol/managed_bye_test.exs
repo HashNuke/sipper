@@ -155,7 +155,7 @@ defmodule Sipper.Protocol.ManagedByeTest do
     assert {:ok, :reserved} = reply(c, c.f, x, {:decline, "reserve"})
     assert {:error, %{kind: :ack_failed}} = reply(c, c.r, x, :binary.copy("x", 66_000))
     assert :timeout = wire(c, 80)
-    assert is_integer(Process.read_timer(:sys.get_state(c.call.flow).answer.timer))
+    assert is_integer(Process.read_timer(:sys.get_state(c.call.flow).answers[x].timer))
     send(c.call.flow, {:answer_timeout, x})
     assert {"ACK", "reserve"} = wire(c, 300)
     respond(c, bye(c), 200)

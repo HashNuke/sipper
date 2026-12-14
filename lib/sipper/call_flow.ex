@@ -5,7 +5,10 @@ defmodule Sipper.CallFlow do
 
   use GenServer
 
-  alias Sipper.{Ack, Call, CallCancellation, Dialog, Endpoint, Error, Message}
+  alias Sipper.{Ack, Call, CallCancellation, CallContentType, Dialog, Endpoint, Error, Message}
+
+  @answer_timeout 5_000
+  @answer_guard 500
 
   @type phase :: :calling | :answering | :confirmed | :ending | :ended
   @typep invite_ack :: {:ok, Dialog.t()} | :error | :deferred
@@ -21,6 +24,16 @@ defmodule Sipper.CallFlow do
   @typep invite_window :: :open | :closed
   @type reliable :: :disabled | :supported | :required
   @type session_role :: :local | :remote
+
+  @typep answer_entry :: %{
+           required(:exchange) => reference(),
+           required(:response) => Message.t(),
+           required(:ref) => reference(),
+           required(:offer) => {binary(), binary()},
+           required(:timer) => reference(),
+           required(:deadline) => integer(),
+           optional(:fallback) => {{binary(), binary()}, boolean()}
+         }
 
   @type session :: %{
           interval: pos_integer(),
@@ -56,7 +69,7 @@ defmodule Sipper.CallFlow do
           account_monitor: reference() | nil,
           ending: %{ack_result: ack_result()} | nil,
           seen_provisional?: boolean(),
-          answer: map() | nil,
+          answers: %{reference() => answer_entry()},
           invite_window: invite_window(),
           cancel_timer: reference() | nil,
           cancel_cause: bye_cause() | nil,
@@ -95,7 +108,7 @@ defmodule Sipper.CallFlow do
             account_monitor: nil,
             ending: nil,
             seen_provisional?: false,
-            answer: nil,
+            answers: %{},
             invite_window: :closed,
             cancel_timer: nil,
             cancel_cause: nil,
@@ -204,24 +217,30 @@ defmodule Sipper.CallFlow do
   @spec authorize_command(command(), pid(), Call.t() | nil, Call.t(), t()) ::
           {boolean(), atom()}
   defp authorize_command({:answer, _exchange, body}, caller, current, call, state) do
-    responder = state.opts[:responder]
-    fallback = state.opts[:fallback]
     decline? = match?({:decline, _}, body)
 
-    allowed? =
-      case caller do
-        ^fallback -> decline?
-        ^responder -> true
-        _other -> responder == nil and caller == state.owner
+    if current == nil or call != current do
+      {false, :stale_handle}
+    else
+      case answer_role(
+             caller,
+             state.opts[:responder],
+             state.opts[:fallback],
+             state.owner,
+             decline?
+           ) do
+        :reject -> {false, :not_owner}
+        _role -> {true, :not_owner}
       end
-
-    {allowed? and current != nil and call.ref == current.ref, :not_owner}
+    end
   end
 
   defp authorize_command({:reject, _exchange, _reason}, caller, current, call, state) do
-    responder = state.opts[:responder]
-
-    {caller == responder and current != nil and call.ref == current.ref, :not_owner}
+    cond do
+      current == nil or call != current -> {false, :stale_handle}
+      caller == state.opts[:responder] -> {true, :not_owner}
+      true -> {false, :not_owner}
+    end
   end
 
   defp authorize_command(_action, caller, current, call, state) do
@@ -233,14 +252,14 @@ defmodule Sipper.CallFlow do
 
   @spec answer_exchange(reference(), term(), boolean(), t()) :: {:reply, result(), t()}
   defp answer_exchange(exchange, body, decline?, state) do
-    case state.answer do
-      %{exchange: ^exchange, response: response, ref: ref} = answer ->
+    case Map.get(state.answers, exchange) do
+      %{exchange: ^exchange} = answer ->
         case normalize_answer(body) do
           :error ->
             {:reply, {:error, Error.new(:invalid_option, :negotiate)}, state}
 
           {:ok, prepared} ->
-            route_answer(state, answer, response, ref, prepared, decline?)
+            route_answer(state, answer, prepared, decline?)
         end
 
       _other ->
@@ -248,56 +267,105 @@ defmodule Sipper.CallFlow do
     end
   end
 
-  @spec route_answer(t(), map(), Message.t(), reference(), {binary(), binary()}, boolean()) ::
+  @spec route_answer(t(), answer_entry(), {binary(), binary()}, boolean()) ::
           {:reply, result(), t()}
-  defp route_answer(state, answer, response, ref, prepared, decline?) do
+  defp route_answer(state, answer, prepared, decline?) do
     caller = Process.get(:sipper_command_caller)
+    selected = state.dialog && state.dialog.remote_tag
 
-    if caller == state.opts[:fallback] do
-      fallback = {prepared, decline?}
-      {:reply, {:ok, :reserved}, %{state | answer: Map.put(answer, :fallback, fallback)}}
-    else
-      prepared_answer(state, response, ref, prepared, decline?)
+    losing? =
+      selected != nil and
+        Ack.late_action(:fresh, selected, Message.to_tag(answer.response)) == :bye
+
+    role =
+      answer_role(caller, state.opts[:responder], state.opts[:fallback], state.owner, decline?)
+
+    cond do
+      role == :reject ->
+        {:reply, {:error, Error.new(:not_owner, :negotiate)}, state}
+
+      role == :fallback ->
+        reserve_answer(state, answer, prepared, decline?, losing?)
+
+      not answer_eligible?(System.monotonic_time(:millisecond), answer.deadline) and
+          Map.has_key?(answer, :fallback) ->
+        expired_primary(state, answer)
+
+      true ->
+        prepared_answer(state, answer, prepared, decline?)
     end
   end
 
-  @spec prepared_answer(t(), Message.t(), reference(), {binary(), binary()}, boolean()) ::
+  @spec reserve_answer(t(), answer_entry(), {binary(), binary()}, boolean(), boolean()) ::
           {:reply, result(), t()}
-  defp prepared_answer(state, response, ref, {content_type, bytes}, decline?) do
-    case Endpoint.ack(state.endpoint, state.invite_ref, response,
+  defp reserve_answer(state, answer, prepared, decline?, true),
+    do: prepared_answer(state, answer, prepared, decline?)
+
+  defp reserve_answer(state, answer, prepared, decline?, false) do
+    case reserve_action(Map.has_key?(answer, :fallback)) do
+      :reserve ->
+        reserved = Map.put(answer, :fallback, {prepared, decline?})
+        answers = Map.put(state.answers, answer.exchange, reserved)
+        {:reply, {:ok, :reserved}, %{state | answers: answers}}
+
+      :reject ->
+        {:reply, {:error, Error.new(:expired_exchange, :negotiate)}, state}
+    end
+  end
+
+  # The final T1 belongs to the reserve. A late primary reply cannot displace
+  # it and leaves the exchange closed for answers.
+  @spec expired_primary(t(), answer_entry()) :: {:reply, result(), t()}
+  defp expired_primary(state, answer) do
+    {:reply, {:error, Error.new(:expired_exchange, :negotiate)}, timeout_answer(state, answer)}
+  end
+
+  @spec prepared_answer(t(), answer_entry(), {binary(), binary()}, boolean()) ::
+          {:reply, result(), t()}
+  defp prepared_answer(state, answer, {content_type, bytes}, decline?) do
+    case Endpoint.ack(state.endpoint, state.invite_ref, answer.response,
            body: bytes,
            content_type: content_type
          ) do
       {:ok, %{dialog: dialog}} ->
-        finish_answer(state, response, ref, {content_type, bytes}, decline?, dialog)
+        finish_answer(state, answer, {content_type, bytes}, decline?, dialog)
 
       {:error, _reason} ->
         {:reply, {:error, Error.new(:ack_failed, :ack)}, state}
     end
   end
 
-  @spec finish_answer(t(), Message.t(), reference(), {binary(), binary()}, boolean(), term()) ::
+  @spec finish_answer(t(), answer_entry(), {binary(), binary()}, boolean(), Dialog.t()) ::
           {:reply, result(), t()}
-  defp finish_answer(state, response, ref, {content_type, bytes}, decline?, dialog) do
-    # A rejected write leaves the original deadline and reserved answer live.
-    Process.cancel_timer(state.answer.timer)
+  defp finish_answer(state, answer, {content_type, bytes}, decline?, dialog) do
+    Process.cancel_timer(answer.timer)
+    selected = state.dialog && state.dialog.remote_tag
+    tag = Message.to_tag(answer.response)
 
-    state = %{
-      state
-      | dialog: dialog,
-        committed: {content_type, bytes},
-        answer: nil
-    }
+    state = %{state | answers: Map.delete(state.answers, answer.exchange)}
+    state = drop_pending(state, answer.ref)
 
-    state = drop_pending(state, ref)
+    cond do
+      selected != nil and tag != selected ->
+        # RFC 3261 §13.2.2.4 and §15.1.1: answer the losing leg, then end only it.
+        _ = Endpoint.bye(state.endpoint, dialog, credentials: state.opts[:credentials] || [])
+        {:reply, {:ok, :declined}, state}
 
-    if decline? do
-      {:noreply, state} = send_bye(%{state | dialog: dialog}, :media_failed)
-      {:reply, {:ok, :declined}, state}
-    else
-      state = %{state | phase: :confirmed}
-      state = emit(state, {:connected, Message.to_tag(response)})
-      {:reply, {:ok, :connected}, state}
+      decline? ->
+        {:noreply, state} = send_bye(%{state | dialog: dialog}, :media_failed)
+        {:reply, {:ok, :declined}, state}
+
+      true ->
+        state = %{
+          state
+          | dialog: dialog,
+            committed: {content_type, bytes},
+            phase: :confirmed,
+            invite_window: :open
+        }
+
+        state = emit(state, {:connected, tag})
+        {:reply, {:ok, :connected}, state}
     end
   end
 
@@ -431,7 +499,7 @@ defmodule Sipper.CallFlow do
     notify_window(state, :open, nil)
 
     cond do
-      not Map.has_key?(state.pending, ref) -> {:noreply, late_success(state, ack)}
+      not Map.has_key?(state.pending, ref) -> {:noreply, late_success(state, ref, response, ack)}
       state.cancel_cause != nil -> {:noreply, cancelled_response(state, ref, response, ack)}
       true -> {:noreply, handle_invite_success(ref, response, ack, state)}
     end
@@ -495,11 +563,16 @@ defmodule Sipper.CallFlow do
 
   def handle_info(:owner_down, state), do: process_loss(:owner, state)
 
-  def handle_info({:answer_timeout, exchange}, %{answer: %{exchange: exchange}} = state) do
-    {:noreply, end_answer(state, :answer_timeout)}
-  end
+  def handle_info({:answer_timeout, exchange}, state) do
+    case Map.fetch(state.answers, exchange) do
+      {:ok, answer} ->
+        state = %{state | answers: Map.delete(state.answers, exchange)}
+        {:noreply, timeout_answer(state, answer)}
 
-  def handle_info({:answer_timeout, _exchange}, state), do: {:noreply, state}
+      :error ->
+        {:noreply, state}
+    end
+  end
 
   def handle_info({:call_deadline, kind}, %{phase: :answering} = state)
       when kind in [:setup, :ring] do
@@ -887,31 +960,43 @@ defmodule Sipper.CallFlow do
       {_content_type, _bytes} = offer ->
         leg = Message.to_tag(response)
         exchange = exchange(state, leg)
-        deadline = System.monotonic_time(:millisecond) + 5_000
-        event = {:offer, leg, exchange, :ack, offer, deadline}
 
-        notify_answerer(state.opts[:responder], state.call, event)
-
-        send(
-          state.opts[:fallback],
-          {:sipper_fallback, state.call, {:decline_needed, leg, exchange, offer, deadline}}
-        )
-
-        timer = Process.send_after(self(), {:answer_timeout, exchange}, 5_000)
-
-        %{
+        if Map.has_key?(state.answers, exchange) do
           state
-          | phase: :answering,
-            answer: %{
-              exchange: exchange,
-              response: response,
-              ref: ref,
-              offer: offer,
-              timer: timer,
-              deadline: deadline
-            },
-            seen_provisional?: true
-        }
+        else
+          deadline = System.monotonic_time(:millisecond) + @answer_timeout
+          event = {:offer, leg, exchange, :ack, offer, deadline}
+
+          notify_answerer(state.opts[:responder], state.call, event)
+
+          send(
+            state.opts[:fallback],
+            {:sipper_fallback, state.call, {:decline_needed, leg, exchange, offer, deadline}}
+          )
+
+          timer =
+            Process.send_after(
+              self(),
+              {:answer_timeout, exchange},
+              @answer_timeout - @answer_guard
+            )
+
+          entry = %{
+            exchange: exchange,
+            response: response,
+            ref: ref,
+            offer: offer,
+            timer: timer,
+            deadline: deadline
+          }
+
+          %{
+            state
+            | phase: :answering,
+              answers: Map.put(state.answers, exchange, entry),
+              seen_provisional?: true
+          }
+        end
     end
   end
 
@@ -958,10 +1043,20 @@ defmodule Sipper.CallFlow do
     end
   end
 
-  @spec late_success(t(), invite_ack()) :: t()
-  defp late_success(state, :error), do: state
+  @spec late_success(t(), reference(), Message.t(), invite_ack()) :: t()
+  defp late_success(state, _ref, _response, :error), do: state
 
-  defp late_success(state, {:ok, dialog}) do
+  defp late_success(state, ref, response, :deferred) do
+    case body(response) do
+      nil ->
+        empty_ack_and_bye_losing(state, response)
+
+      {_content_type, _bytes} = offer ->
+        register_late_answer(state, ref, response, offer)
+    end
+  end
+
+  defp late_success(state, _ref, _response, {:ok, dialog}) do
     selected = state.dialog && state.dialog.remote_tag
 
     if Ack.late_action(:fresh, selected, dialog.remote_tag) == :bye do
@@ -971,6 +1066,46 @@ defmodule Sipper.CallFlow do
       end
     else
       state
+    end
+  end
+
+  # RFC 3261 §13.2.2.4: a 2xx on an unwanted fork still owes an ACK and a
+  # BYE for that leg. Reuse the private answer exchange so the fallback can
+  # supply the declining answer without disturbing the selected dialog.
+  @spec register_late_answer(t(), reference(), Message.t(), {binary(), binary()}) :: t()
+  defp register_late_answer(state, ref, response, offer) do
+    leg = Message.to_tag(response)
+    exchange = exchange(state, leg)
+
+    if Map.has_key?(state.answers, exchange) do
+      state
+    else
+      deadline = System.monotonic_time(:millisecond) + @answer_timeout
+
+      notify_answerer(
+        state.opts[:responder],
+        state.call,
+        {:offer, leg, exchange, :ack, offer, deadline}
+      )
+
+      send(
+        state.opts[:fallback],
+        {:sipper_fallback, state.call, {:decline_needed, leg, exchange, offer, deadline}}
+      )
+
+      timer =
+        Process.send_after(self(), {:answer_timeout, exchange}, @answer_timeout - @answer_guard)
+
+      entry = %{
+        exchange: exchange,
+        response: response,
+        ref: ref,
+        offer: offer,
+        timer: timer,
+        deadline: deadline
+      }
+
+      %{state | answers: Map.put(state.answers, exchange, entry)}
     end
   end
 
@@ -1138,12 +1273,20 @@ defmodule Sipper.CallFlow do
 
   defp sipfrag_status(_body), do: nil
 
-  # RFC 3261 §§13.2.2.4, 15.1.1. Seal the exchange before waiting on BYE.
+  # RFC 3261 §§13.2.2.4, 15.1.1. Seal every exchange before waiting on BYE.
   # A delayed primary reply or an already queued timer cannot reconnect it.
   @spec end_answer(t(), :local | :setup_timeout | :ring_timeout | :answer_timeout) :: t()
-  defp end_answer(%{answer: answer} = state, cause) do
+  defp end_answer(state, cause) do
+    answers = state.answers
+    state = %{state | answers: %{}}
+
+    Enum.reduce(answers, state, fn entry, acc -> end_answer_entry(acc, entry, cause) end)
+  end
+
+  @spec end_answer_entry(t(), {reference(), answer_entry()}, atom()) :: t()
+  defp end_answer_entry(state, {_exchange, answer}, cause) do
     Process.cancel_timer(answer.timer)
-    state = drop_pending(%{state | answer: nil}, answer.ref)
+    state = drop_pending(state, answer.ref)
 
     case decline_body(answer[:fallback]) do
       {mime, bytes} ->
@@ -1155,6 +1298,37 @@ defmodule Sipper.CallFlow do
         cause = if cause == :answer_timeout, do: {:failed, error}, else: cause
         state = emit_ending(state, cause, {:error, error})
         ack_then_bye(state, answer.response, cause, [])
+    end
+  end
+
+  @spec timeout_answer(t(), answer_entry()) :: t()
+  defp timeout_answer(state, answer) do
+    case decline_body(answer[:fallback]) do
+      {mime, bytes} ->
+        {:reply, _result, state} = prepared_answer(state, answer, {mime, bytes}, true)
+        state
+
+      nil when state.phase == :confirmed ->
+        empty_ack_and_bye_losing(state, answer.response)
+
+      nil ->
+        error = Error.new(:answer_unavailable, :ack)
+        cause = {:failed, error}
+        state = emit_ending(state, cause, {:error, error})
+        ack_then_bye(state, answer.response, cause, [])
+    end
+  end
+
+  # A losing leg ends only itself; the selected dialog keeps running.
+  @spec empty_ack_and_bye_losing(t(), Message.t()) :: t()
+  defp empty_ack_and_bye_losing(state, response) do
+    case Endpoint.ack(state.endpoint, state.invite_ref, response, []) do
+      {:ok, %{dialog: dialog}} ->
+        _ = Endpoint.bye(state.endpoint, dialog, credentials: state.opts[:credentials] || [])
+        state
+
+      {:error, _reason} ->
+        state
     end
   end
 
@@ -1360,14 +1534,16 @@ defmodule Sipper.CallFlow do
 
   defp maybe_emit_target(state, false, _leg), do: state
 
-  @spec normalize_answer(term()) :: {binary(), binary()}
+  @spec normalize_answer(term()) :: {:ok, {binary(), binary()}} | :error
   defp normalize_answer({content_type, bytes})
-       when is_binary(content_type) and is_binary(bytes) and bytes != "",
-       do: {:ok, {content_type, bytes}}
+       when is_binary(content_type) and is_binary(bytes) and bytes != "" do
+    if CallContentType.valid?(content_type), do: {:ok, {content_type, bytes}}, else: :error
+  end
 
   defp normalize_answer({:decline, {content_type, bytes}})
-       when is_binary(content_type) and is_binary(bytes) and bytes != "",
-       do: {:ok, {content_type, bytes}}
+       when is_binary(content_type) and is_binary(bytes) and bytes != "" do
+    if CallContentType.valid?(content_type), do: {:ok, {content_type, bytes}}, else: :error
+  end
 
   defp normalize_answer({:decline, bytes}) when is_binary(bytes) and bytes != "",
     do: {:ok, {"application/sdp", bytes}}
@@ -1476,6 +1652,34 @@ defmodule Sipper.CallFlow do
   # RFC 3261 §13.2.2.4. New forks remain possible through the initial
   # INVITE's Timer M. Each losing leg has an independent BYE transaction.
   @doc false
+  @spec answer_role(pid(), pid() | nil, pid() | nil, pid(), boolean()) ::
+          :primary | :fallback | :reject
+  def answer_role(caller, responder, fallback, owner, decline?) do
+    cond do
+      caller == fallback ->
+        if decline?, do: :fallback, else: :reject
+
+      caller == responder ->
+        :primary
+
+      responder == nil ->
+        if caller == owner, do: :primary, else: :reject
+
+      true ->
+        :reject
+    end
+  end
+
+  @doc false
+  @spec reserve_action(boolean()) :: :reserve | :reject
+  def reserve_action(true), do: :reject
+  def reserve_action(false), do: :reserve
+
+  @doc false
+  @spec answer_eligible?(integer(), integer()) :: boolean()
+  def answer_eligible?(now, deadline), do: now < deadline - @answer_guard
+
+  @doc false
   @spec retirement_action(phase(), invite_window(), boolean()) :: :keep | :retire
   def retirement_action(:ended, :closed, false), do: :retire
   def retirement_action(_, _, _), do: :keep
@@ -1526,11 +1730,11 @@ defmodule Sipper.CallFlow do
     state = state |> cancel_deadlines() |> retire_cancel_timer()
     # An already delivered timeout must not replay the ACK merely because
     # the worker is still alive for a different fork.
-    if state.answer, do: Process.cancel_timer(state.answer.timer)
+    Enum.each(state.answers, fn {_exchange, answer} -> Process.cancel_timer(answer.timer) end)
     cause = state.cancel_cause || cause
     state = emit_ending(state, cause)
     state = emit(state, {:ended, cause, cleanup_result(state.ending.ack_result, cleanup)})
-    state = %{state | phase: :ended, answer: nil}
+    state = %{state | phase: :ended, answers: %{}}
     state = arm_retirement(state)
     if ref, do: drop_pending(state, ref), else: state
   end
