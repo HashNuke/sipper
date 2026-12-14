@@ -237,7 +237,7 @@ defmodule Sipper.CallFlow do
   def handle_continue(:start, state) do
     case send_invite(state) do
       {:ok, state} -> {:noreply, state}
-      {:error, :setup_timeout} -> {:stop, :normal, finish(state, :setup_timeout, :no_request)}
+      {:stopped, cause} -> {:stop, :normal, finish(state, cause, :no_request)}
       {:error, error} -> {:stop, :normal, finish(state, {:failed, error}, :no_request)}
     end
   catch
@@ -896,7 +896,8 @@ defmodule Sipper.CallFlow do
 
   def handle_info(_message, state), do: {:noreply, state}
 
-  @spec send_invite(t()) :: {:ok, t()} | {:error, Error.t() | :setup_timeout}
+  @spec send_invite(t()) ::
+          {:ok, t()} | {:error, Error.t()} | {:stopped, CallCancellation.cause()}
   defp send_invite(%{offer: :delayed} = state) do
     send_invite_request(state, nil, "application/sdp", defer_ack: true)
   end
@@ -913,7 +914,7 @@ defmodule Sipper.CallFlow do
   defp invite_write_deadline(_), do: nil
 
   @spec send_invite_request(t(), binary() | nil, binary(), keyword()) ::
-          {:ok, t()} | {:error, Error.t() | :setup_timeout}
+          {:ok, t()} | {:error, Error.t()} | {:stopped, CallCancellation.cause()}
   defp send_invite_request(state, body, content_type, extra) do
     destination = state.candidates |> List.first() |> candidate_destination()
     deadline = invite_write_deadline(state)
@@ -938,12 +939,24 @@ defmodule Sipper.CallFlow do
         headers: reliable_headers(state) ++ timer_headers(state)
       ] ++ extra
 
-    result = Endpoint.request(state.endpoint, "INVITE", state.uri, request_opts)
+    invite_result(state, submit_invite(state, request_opts), deadline)
+  end
+
+  @spec invite_result(
+          t(),
+          {:ok, reference()} | {:error, term()} | {:stopped, CallCancellation.cause()},
+          integer() | nil
+        ) ::
+          {:ok, t()} | {:error, Error.t()} | {:stopped, CallCancellation.cause()}
+  defp invite_result(state, result, deadline) do
     now = System.monotonic_time(:millisecond)
 
     case result do
       {:error, _} when is_integer(deadline) and now >= deadline ->
-        {:error, :setup_timeout}
+        {:stopped, :setup_timeout}
+
+      {:stopped, cause} ->
+        {:stopped, cause}
 
       {:ok, ref} ->
         pending = %{
@@ -968,6 +981,59 @@ defmodule Sipper.CallFlow do
 
       {:error, _reason} ->
         {:error, Error.new(:transport, :invite, summary: "INVITE rejected")}
+    end
+  end
+
+  @spec submit_invite(t(), keyword()) ::
+          {:ok, reference()} | {:error, term()} | {:stopped, CallCancellation.cause()}
+  defp submit_invite(%{tls_reference: nil} = state, opts),
+    do: Endpoint.request(state.endpoint, "INVITE", state.uri, opts)
+
+  defp submit_invite(state, opts) do
+    ref = Endpoint.prepare_invite(state.endpoint, state.uri, opts)
+
+    case await_connection(state, ref) do
+      :ready ->
+        ready = Keyword.merge(opts, tls_ready: true, accept_ref: state.stop_ref)
+        Endpoint.request(state.endpoint, "INVITE", state.uri, ready)
+
+      result ->
+        Endpoint.abort_async(state.endpoint, ref)
+        result
+    end
+  end
+
+  @spec await_connection(t(), reference()) ::
+          :ready | {:error, term()} | {:stopped, CallCancellation.cause()}
+  defp await_connection(state, ref) do
+    stop = state.stop_ref
+    endpoint = state.monitors.endpoint
+    account = state.monitors.account
+
+    receive do
+      {:sipper, ^ref, :tls_ready} ->
+        :ready
+
+      {:sipper, ^ref, {:tls_error, kind}} ->
+        {:error, {kind, :dial}}
+
+      {:sipper, ^ref, {:transport_error, reason}} ->
+        {:error, reason}
+
+      {:stop_call, ^stop, cause} ->
+        {:stopped, cause}
+
+      :account_close ->
+        {:stopped, :closing}
+
+      :owner_down ->
+        {:stopped, :owner_down}
+
+      {:call_deadline, :setup} ->
+        {:stopped, :setup_timeout}
+
+      {:DOWN, monitor, :process, _, _} when monitor in [endpoint, account] ->
+        {:stopped, {:failed, Error.new(:ua_down, :invite)}}
     end
   end
 

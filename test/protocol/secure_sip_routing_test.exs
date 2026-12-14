@@ -153,6 +153,48 @@ defmodule Sipper.Protocol.SecureSipRoutingTest do
     end
   end
 
+  test "hangup during the initial dial stops setup before INVITE", ctx do
+    {:ok, ua} = Sipper.start_link(account: ctx.account, advertised: @advertised)
+    true = :erlang.suspend_process(ctx.peer.pid)
+
+    try do
+      {:ok, call} =
+        Sipper.call(ua, "sips:601@voice.example.test", offer: "local", setup_timeout: 1500)
+
+      Process.sleep(100)
+      assert :ok = Sipper.hangup(call)
+      assert_receive {:sipper_call, ^call, {:ended, :local, :no_request}}, 350
+    after
+      :erlang.resume_process(ctx.peer.pid)
+    end
+
+    refute_receive {:wire, _}, 200
+    assert :ok = Sipper.close(ua)
+  end
+
+  test "a second setup timeout is independent of a stalled TLS dial", ctx do
+    {:ok, ua} = Sipper.start_link(account: ctx.account, advertised: @advertised)
+    true = :erlang.suspend_process(ctx.peer.pid)
+
+    try do
+      {:ok, first} =
+        Sipper.call(ua, "sips:601@voice.example.test", offer: "local", setup_timeout: 1200)
+
+      Process.sleep(100)
+
+      {:ok, second} =
+        Sipper.call(ua, "sips:602@voice.example.test", offer: "local", setup_timeout: 70)
+
+      assert_receive {:sipper_call, ^second, {:ended, :setup_timeout, :no_request}}, 350
+      assert_receive {:sipper_call, ^first, {:ended, :setup_timeout, :no_request}}, 1500
+    after
+      :erlang.resume_process(ctx.peer.pid)
+    end
+
+    refute_receive {:wire, _}, 200
+    assert :ok = Sipper.close(ua)
+  end
+
   test "the setup deadline bounds the TLS handshake before INVITE", ctx do
     {:ok, ua} = Sipper.start_link(account: ctx.account, advertised: @advertised)
     true = :erlang.suspend_process(ctx.peer.pid)

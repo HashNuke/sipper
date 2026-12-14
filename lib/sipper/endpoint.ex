@@ -67,6 +67,15 @@ defmodule Sipper.Endpoint do
     {:ok, ref}
   end
 
+  @doc false
+  @spec prepare_invite(GenServer.server(), binary(), keyword()) :: reference()
+  def prepare_invite(endpoint, target, opts) do
+    ref = make_ref()
+    route = Keyword.take(opts, [:destination, :tls_reference, :commit_before])
+    GenServer.cast(endpoint, {:prepare_invite, ref, target, route, self()})
+    ref
+  end
+
   @spec request(GenServer.server(), binary(), binary(), keyword()) ::
           {:ok, reference()} | {:error, term()}
   def request(endpoint, method, target, opts) do
@@ -560,9 +569,30 @@ defmodule Sipper.Endpoint do
 
   @impl true
   @spec handle_cast(
-          {:abort, reference()} | {:submit_options, reference(), binary(), keyword(), pid()},
+          {:prepare_invite, reference(), binary(), keyword(), pid()}
+          | {:abort, reference()}
+          | {:submit_options, reference(), binary(), keyword(), pid()},
           t()
         ) :: {:noreply, t()}
+  def handle_cast({:prepare_invite, ref, target, opts, flow}, state) do
+    with :ok <- check_write(opts[:commit_before]),
+         {:ok, destination} <- destination(state, target, opts) do
+      if Map.has_key?(state.conns, conn_key(state, destination, opts)) do
+        send(flow, {:sipper, ref, :tls_ready})
+        {:noreply, state}
+      else
+        {:reply, {:ok, ^ref}, next} =
+          begin_tls_dial(state, destination, Keyword.put(opts, :probe_ref, ref), flow)
+
+        {:noreply, next}
+      end
+    else
+      {:error, reason} ->
+        send(flow, {:sipper, ref, {:transport_error, reason}})
+        {:noreply, state}
+    end
+  end
+
   def handle_cast({:submit_options, ref, target, opts, account}, state) do
     if Process.alive?(account) and probe_active?(ref) do
       opts = Keyword.put(opts, :probe_ref, ref)
@@ -836,7 +866,7 @@ defmodule Sipper.Endpoint do
     endpoint = self()
     ref = opts[:probe_ref] || make_ref()
     key = conn_key(state, destination, opts)
-    config = {state.ip, state.tls, opts[:options_deadline]}
+    config = {state.ip, state.tls, opts[:options_deadline] || opts[:commit_before]}
 
     {worker, monitor} =
       spawn_monitor(fn ->
