@@ -71,7 +71,17 @@ defmodule Sipper.Protocol.BindingAdmissionTest do
     assert_receive {:DOWN, ^ref, :process, ^ua, :normal}
   end
 
-  for registrar <- [false, nil, "sip:127.1", "sip:invalid..test"] do
+  for registrar <- [
+        false,
+        nil,
+        "sip:127.1",
+        "sip:invalid..test",
+        "sip:127.0.0.1:+5060",
+        "sip:127.0.0.1;",
+        "sip:127.0.0.1;=x",
+        "sip:127.0.0.1;foo=%xz",
+        "sip:127.0.0.1;foo=a;FOO=b"
+      ] do
     @tag admission_review: true, registrar: registrar
     test "refuse configured registrar #{inspect(registrar)} even with pinned peer", ctx do
       {:ok, ua} =

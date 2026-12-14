@@ -2865,6 +2865,7 @@ defmodule Sipper.Account do
           {:ok, registration_routes()} | {:error, Error.t()}
   defp registration_hops(state, registrar, outbound) do
     with true <- is_binary(registrar),
+         true <- Address.raw_route?(registrar),
          %URI{user: nil, password: nil, headers: []} = uri <- URI.parse(registrar),
          true <- Credential.strict_host?(uri.host),
          :ok <- registration_transport(uri, state, outbound) do

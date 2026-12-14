@@ -86,8 +86,9 @@ defmodule Sipper.Address do
   @param ~r/\A(?:[a-zA-Z0-9_.!~*'()\[\]\/:&+$-]|%[\da-fA-F]{2})+\z/
   @authority ~r/\A(?:[a-zA-Z0-9.-]+|\[[a-fA-F0-9:.]+\])(?::[0-9]+)?\z/
 
+  @doc false
   @spec raw_route?(binary()) :: boolean()
-  defp raw_route?(inside) do
+  def raw_route?(inside) do
     with [_, rest] <- :binary.split(inside, ":"),
          [user, target] <- split_route_user(rest),
          true <- user == nil or Regex.match?(@user, user) do
