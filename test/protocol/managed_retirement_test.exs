@@ -295,6 +295,91 @@ defmodule Sipper.Protocol.ManagedRetirementTest do
     end
   end
 
+  test "a blocked endpoint callback cannot delay forced release", ctx do
+    ep = :sys.get_state(ctx.ua).endpoint
+    {:ok, _} = Sipper.options(ctx.ua, "sip:600@127.0.0.1")
+    expect_packet(ctx.peer, "OPTIONS", nil)
+    parent = self()
+    watch = Process.monitor(ep)
+
+    spawn(fn ->
+      :sys.replace_state(ep, fn state ->
+        send(parent, :blocked)
+        Process.sleep(1600)
+        state
+      end)
+    end)
+
+    assert_receive :blocked, 500
+    ref = ctx.call.ref
+    start = System.monotonic_time(:millisecond)
+    result = Sipper.close(ctx.ua, 120)
+    assert System.monotonic_time(:millisecond) - start < 600
+    assert {:error, %{kind: :drain_incomplete, incomplete: [^ref]}} = result
+    assert_receive {:DOWN, ^watch, _, _, _}, 300
+  end
+
+  test "a missing Contact cannot poison a valid private retransmission", ctx do
+    {_, ep, key} = end_call(ctx, :connected)
+
+    bad =
+      Message.response(ctx.invite, 200, "OK")
+      |> Message.put_first("To", Message.get(ctx.invite, "To") <> ";tag=b")
+
+    send_packet(ctx.peer, bad)
+    assert_quiet(ctx.peer)
+    send_packet(ctx.peer, success(ctx.peer, ctx.invite, "b"))
+    expect_packet(ctx.peer, "ACK", "b")
+    accept_bye(ctx.peer, "b")
+    expire(ep, key)
+    refute_receive {:sipper_account, _, {:cleanup_failed, _, _}}
+  end
+
+  for status <- [200, 403, 481] do
+    @status status
+    test "first ACK recovered at M with BYE #{@status} determines drain without a new owner event",
+         ctx do
+      ep = :sys.get_state(ctx.ua).endpoint
+      key = {Message.top_via_branch(ctx.invite), "INVITE"}
+      original = :sys.get_state(ep).socket
+      {:ok, closed} = :gen_udp.open(0, ip: @ip)
+      :gen_udp.close(closed)
+      :sys.replace_state(ep, &%{&1 | socket: closed})
+
+      try do
+        packet = success(ctx.peer, ctx.invite, "a") |> Message.encode() |> IO.iodata_to_binary()
+        send(ep, {:udp, closed, @ip, elem(ctx.peer, 1), packet})
+
+        assert_receive {:sipper_call, _,
+                        {:ended, {:failed, %{kind: :ack_failed}}, {:unconfirmed, _}}},
+                       500
+      after
+        :sys.replace_state(ep, &%{&1 | socket: original})
+      end
+
+      peer =
+        Task.async(fn ->
+          Process.sleep(100)
+          expire(ep, key)
+          expect_packet(ctx.peer, "ACK", "a")
+          {bye, _} = expect_packet(ctx.peer, "BYE", "a")
+          send_packet(ctx.peer, Message.response(bye, @status, "Final"))
+        end)
+
+      result = Sipper.close(ctx.ua, 1200)
+      Task.await(peer)
+      ref = ctx.call.ref
+
+      if @status == 403 do
+        assert {:error, %{kind: :drain_incomplete, incomplete: [^ref]}} = result
+      else
+        assert :ok = result
+      end
+
+      refute_received {:sipper_call, _, {:ended, _, _}}
+    end
+  end
+
   test "drain latches cancellation until the first provisional", ctx do
     peer =
       Task.async(fn ->

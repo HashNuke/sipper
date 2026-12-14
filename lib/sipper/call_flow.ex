@@ -70,7 +70,9 @@ defmodule Sipper.CallFlow do
           tls_reference: binary() | nil,
           account: pid() | nil,
           monitors: %{account: reference() | nil, responder: reference() | nil},
-          ending: %{ack_result: ack_result()} | nil,
+          ending:
+            %{required(:ack_result) => ack_result(), optional(:failed_leg) => binary() | nil}
+            | nil,
           answers: %{reference() => answer_entry()},
           invite_window: invite_window(),
           cancel_timer: reference() | nil,
@@ -898,10 +900,10 @@ defmodule Sipper.CallFlow do
        when status < 200,
        do: {:noreply, state}
 
-  defp handle_transaction(ref, %{kind: :fork_bye}, result, state) do
+  defp handle_transaction(ref, %{kind: :fork_bye, leg: leg}, result, state) do
     state =
       case private_bye_error(result) do
-        nil -> state
+        nil -> recovered_leg(state, leg)
         error -> report_private_failure(state, error)
       end
 
@@ -1212,9 +1214,18 @@ defmodule Sipper.CallFlow do
 
       :error ->
         error = Error.new(:ack_failed, :ack)
-        finish(state, {:failed, error}, {:unconfirmed, error}, ref)
+        state = finish(state, {:failed, error}, {:unconfirmed, error}, ref)
+        put_in(state.ending[:failed_leg], Message.to_tag(response))
     end
   end
+
+  @spec recovered_leg(t(), binary() | nil) :: t()
+  defp recovered_leg(%{ending: %{failed_leg: leg}} = state, leg) when is_binary(leg) do
+    send(state.account, {:ack_recovered, state.call.ref, self()})
+    state
+  end
+
+  defp recovered_leg(state, _), do: state
 
   @spec late_success(t(), reference(), Message.t(), invite_ack()) :: t()
   defp late_success(state, _ref, _response, :error), do: state
@@ -1256,7 +1267,7 @@ defmodule Sipper.CallFlow do
   defp private_bye(state, dialog) do
     case Endpoint.managed_bye(state.endpoint, dialog, credentials: state.opts[:credentials] || []) do
       {:ok, ref} ->
-        put_in(state.pending[ref], %{kind: :fork_bye})
+        put_in(state.pending[ref], %{kind: :fork_bye, leg: dialog.remote_tag})
 
       {:error, _reason} ->
         state |> report_private_failure(Error.new(:transport, :bye)) |> arm_retirement()
@@ -1977,8 +1988,10 @@ defmodule Sipper.CallFlow do
     state
   end
 
-  defp cancelled_success(state, _response, _failure, cause),
-    do: finish(state, cause, {:unconfirmed, Error.new(:ack_failed, :ack)})
+  defp cancelled_success(state, response, _failure, cause) do
+    state = finish(state, cause, {:unconfirmed, Error.new(:ack_failed, :ack)})
+    put_in(state.ending[:failed_leg], Message.to_tag(response))
+  end
 
   @spec retire_cancel_timer(t()) :: t()
   defp retire_cancel_timer(state) do

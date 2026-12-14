@@ -28,6 +28,20 @@ defmodule Sipper.Laws.ManagedRetirementTest do
       """
     )
 
+    law(recovered_cleanup(error),
+      ensures: Account.drain_cleanup({:unconfirmed, error}, true) == :recovered,
+      proof: ~LEAN"""
+      simp [«recovered_cleanup:ensures/1», Elixir.Sipper.Account.«drain_cleanup/2»]
+      """
+    )
+
+    law(unrecovered_cleanup(cleanup),
+      ensures: Account.drain_cleanup(cleanup, false) == cleanup,
+      proof: ~LEAN"""
+      simp [«unrecovered_cleanup:ensures/1», Elixir.Sipper.Account.«drain_cleanup/2»]
+      """
+    )
+
     law(failed_cleanup(error),
       ensures: Account.cleanup_complete?({:failed, error}, nil) == false,
       proof: ~LEAN"""

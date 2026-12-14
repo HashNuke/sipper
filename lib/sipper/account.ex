@@ -1049,6 +1049,17 @@ defmodule Sipper.Account do
     end
   end
 
+  # Recovery is private. Never reissue or overwrite the owner's terminal event.
+  def handle_info({:ack_recovered, ref, flow}, state) do
+    case state.calls[ref] do
+      %{flow: ^flow, cleanup: {:unconfirmed, %Error{kind: :ack_failed}}} ->
+        {:noreply, put_in(state.calls[ref].ack_recovered?, true)}
+
+      _ ->
+        {:noreply, state}
+    end
+  end
+
   def handle_info({:private_failure, ref, flow, stage, kind, status}, state)
       when stage in [:ack, :bye] and
              kind in [:ack_failed, :answer_unavailable, :sip_final, :transport, :timer_f] and
@@ -1101,20 +1112,34 @@ defmodule Sipper.Account do
   @spec finish_drain(t(), [reference()]) :: {:stop, :normal, t()}
   defp finish_drain(state, refs) do
     Enum.each(state.calls, fn {_, record} -> Process.exit(record.flow, :kill) end)
-    Enum.each(state.endpoints, fn {_, endpoint} -> stop_endpoint(endpoint) end)
+
+    shutdown =
+      Enum.map(state.endpoints, fn {_, endpoint} ->
+        stop_endpoint(endpoint, state.closing.deadline)
+      end)
 
     result =
       case refs ++ state.closing.failed do
-        [] -> :ok
-        outstanding -> {:error, Error.new(:drain_incomplete, :drain, incomplete: outstanding)}
+        [] ->
+          if :forced in shutdown, do: {:error, Error.new(:drain_incomplete, :drain)}, else: :ok
+
+        outstanding ->
+          {:error, Error.new(:drain_incomplete, :drain, incomplete: outstanding)}
       end
 
     GenServer.reply(state.closing.from, result)
     {:stop, :normal, %{state | calls: %{}}}
   end
 
+  @typep disposition :: Sipper.CallFlow.cleanup() | :recovered | nil
+
   @doc false
-  @spec cleanup_complete?(Sipper.CallFlow.cleanup() | nil, nil | {:error, atom()}) :: boolean()
+  @spec drain_cleanup(Sipper.CallFlow.cleanup() | nil, boolean()) :: disposition()
+  def drain_cleanup({:unconfirmed, _}, true), do: :recovered
+  def drain_cleanup(cleanup, _), do: cleanup
+
+  @doc false
+  @spec cleanup_complete?(disposition(), nil | {:error, atom()}) :: boolean()
   def cleanup_complete?(_, {:error, _}), do: false
   def cleanup_complete?({:failed, _}, _), do: false
   def cleanup_complete?({:unconfirmed, _}, _), do: false
@@ -1122,7 +1147,7 @@ defmodule Sipper.Account do
   def cleanup_complete?(_, nil), do: true
 
   @doc false
-  @spec retired_cleanly?(boolean(), Sipper.CallFlow.cleanup() | nil, nil | {:error, atom()}) ::
+  @spec retired_cleanly?(boolean(), disposition(), nil | {:error, atom()}) ::
           boolean()
   def retired_cleanly?(false, _, _), do: false
   def retired_cleanly?(true, cleanup, private), do: cleanup_complete?(cleanup, private)
@@ -1140,7 +1165,8 @@ defmodule Sipper.Account do
         relay_call_event(state, ref, {:ended, {:failed, error}, {:unconfirmed, error}})
       end
 
-    complete = retired_cleanly?(reason == :normal, record.cleanup, record.private_failure)
+    cleanup = drain_cleanup(record.cleanup, record.ack_recovered?)
+    complete = retired_cleanly?(reason == :normal, cleanup, record.private_failure)
 
     state =
       if state.closing && not complete,
@@ -2106,14 +2132,18 @@ defmodule Sipper.Account do
     :exit, _reason -> :ok
   end
 
-  @spec stop_endpoint(pid() | nil) :: :ok
-  defp stop_endpoint(nil), do: :ok
+  @spec stop_endpoint(pid() | nil, integer()) :: :ok | :forced
+  defp stop_endpoint(nil, _), do: :ok
 
-  defp stop_endpoint(endpoint) do
-    if Process.alive?(endpoint), do: GenServer.stop(endpoint)
+  defp stop_endpoint(endpoint, deadline) do
+    remaining = max(0, deadline - System.monotonic_time(:millisecond))
+    if Process.alive?(endpoint), do: GenServer.stop(endpoint, :normal, remaining)
     :ok
   catch
-    :exit, _reason -> :ok
+    :exit, _ ->
+      Process.unlink(endpoint)
+      Process.exit(endpoint, :kill)
+      :forced
   end
 
   @spec admit_call(binary(), keyword(), pid(), t()) :: {:ok, Call.t(), t()} | {:error, Error.t()}
@@ -2258,6 +2288,7 @@ defmodule Sipper.Account do
             ending_delivered?: false,
             ended_delivered?: false,
             private_failure: nil,
+            ack_recovered?: false,
             cleanup: nil
           }
 

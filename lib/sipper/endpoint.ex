@@ -1605,7 +1605,7 @@ defmodule Sipper.Endpoint do
           record = state.transactions[key]
           ack_key = Sipper.Ack.key(success)
           count = Sipper.Ack.with_duplicate(record.deferred_acks[ack_key])
-          original = Map.get(record.failed_offers, ack_key, success)
+          original = record.failed_offers[ack_key] || success
           {state, record} = acknowledge_offer(state, record, original, count)
           store_invite(state, record)
 
@@ -1734,13 +1734,19 @@ defmodule Sipper.Endpoint do
           dialog = Dialog.from_response(record.request, response)
           build_and_send_ack(state, record, dialog, response, [], Sipper.Ack.key(response))
 
-        {:error, _reason} = error ->
-          {error, state}
+        {:error, _reason} ->
+          {:invalid, state}
       end
 
     # Do not let a retransmission change the route of an unacknowledged
     # dialog. Only a successful write creates an ACK cache entry.
     case result do
+      :invalid ->
+        if not Map.has_key?(record.failed_offers, key),
+          do: send(record.pid, {:sipper, record.ref, {:invite_ack, response, :error}})
+
+        {state, put_in(record.failed_offers[key], nil)}
+
       {:ok, %{dialog: dialog}} ->
         record = %{record | failed_offers: Map.delete(record.failed_offers, key)}
         record = replay_pending(state, record, key, Map.fetch!(state.acks, key), count - 1)
@@ -1760,8 +1766,13 @@ defmodule Sipper.Endpoint do
   @spec finish_offers(t(), map()) :: {t(), map()}
   defp finish_offers(state, %{tx: %{state: :terminated}, failed_offers: failures} = record) do
     Enum.reduce(failures, {state, record}, fn {key, response}, {acc, entry} ->
-      {:pending, count} = entry.deferred_acks[key]
-      {acc, entry} = acknowledge_offer(acc, entry, response, count)
+      {acc, entry} =
+        if response do
+          {:pending, count} = entry.deferred_acks[key]
+          acknowledge_offer(acc, entry, response, count)
+        else
+          {acc, entry}
+        end
 
       if Map.has_key?(entry.failed_offers, key),
         do: send(entry.pid, {:sipper, entry.ref, :ack_replay_failed})
