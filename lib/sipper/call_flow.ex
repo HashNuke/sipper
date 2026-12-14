@@ -20,6 +20,7 @@ defmodule Sipper.CallFlow do
 
   @answer_timeout 5_000
 
+  @type lookup :: (integer() -> {:ok, pid(), nonempty_list(map())} | {:error, Error.t()})
   @type phase :: :calling | :answering | :confirmed | :ending | :ended
   @typep invite_ack :: {:ok, Dialog.t()} | :error | {:deferred, integer()}
   @typep ack_result :: :ok | {:error, Error.t()}
@@ -204,14 +205,15 @@ defmodule Sipper.CallFlow do
   defp command_stage({:reject, _, _}), do: :negotiate
 
   @impl true
-  @spec init(map()) :: {:ok, t(), {:continue, :start}}
+  @spec init(map()) :: {:ok, t(), {:continue, {:start, lookup() | nil}}}
   def init(config) do
+    {lookup, config} = Map.pop(config, :lookup)
     state = struct(__MODULE__, config)
     state = %{state | call: %{state.call | flow: self()}}
     state = monitor_account(state)
     state = put_in(state.monitors.endpoint, Process.monitor(state.endpoint))
     state = schedule_setup(state)
-    {:ok, state, {:continue, :start}}
+    {:ok, state, {:continue, {:start, lookup}}}
   end
 
   @spec monitor_account(t()) :: t()
@@ -235,9 +237,9 @@ defmodule Sipper.CallFlow do
   end
 
   @impl true
-  @spec handle_continue(:start, t()) :: {:noreply, t()} | {:stop, :normal, t()}
-  def handle_continue(:start, state) do
-    case send_invite(state) do
+  @spec handle_continue({:start, lookup() | nil}, t()) :: {:noreply, t()} | {:stop, :normal, t()}
+  def handle_continue({:start, lookup}, state) do
+    case resolve_and_send(state, lookup) do
       {:ok, state} ->
         {:noreply, state}
 
@@ -253,6 +255,89 @@ defmodule Sipper.CallFlow do
   catch
     :exit, _reason ->
       {:stop, :normal, finish(state, {:failed, Error.new(:ua_down, :invite)}, :no_request)}
+  end
+
+  @spec resolve_and_send(t(), lookup() | nil) ::
+          {:ok, t()} | {:error, Error.t()} | {:stopped | :uncertain, CallCancellation.cause()}
+  defp resolve_and_send(state, nil), do: send_invite(state)
+
+  defp resolve_and_send(state, lookup) do
+    {deadline, _} = state.deadlines.limit
+    flow = self()
+    account = state.account
+
+    {worker, monitor} =
+      spawn_monitor(fn ->
+        pid = self()
+        guardian = spawn(fn -> Endpoint.guard_worker(pid, flow, account) end)
+
+        receive do
+          {:protected, ^guardian} -> send(flow, {:resolved_call, pid, lookup.(deadline)})
+        end
+      end)
+
+    result = await_route(state, worker, monitor)
+    Process.demonitor(monitor, [:flush])
+    Process.exit(worker, :kill)
+    dispatch_route(state, result, deadline)
+  end
+
+  @typep route_result ::
+           {:ok, pid(), nonempty_list(map())}
+           | {:error, Error.t()}
+           | {:stopped, CallCancellation.cause()}
+  @spec await_route(t(), pid(), reference()) :: route_result()
+  defp await_route(state, worker, monitor) do
+    stop = state.stop_ref
+    endpoint = state.monitors.endpoint
+    account = state.monitors.account
+
+    receive do
+      {:resolved_call, ^worker, result} ->
+        result
+
+      {:stop_call, ^stop, cause} ->
+        {:stopped, cause}
+
+      :account_close ->
+        {:stopped, :closing}
+
+      :owner_down ->
+        {:stopped, :owner_down}
+
+      {:call_deadline, :setup} ->
+        {:stopped, :setup_timeout}
+
+      {:DOWN, ^monitor, :process, _, _} ->
+        {:error, Error.new(:dns_unavailable, :route)}
+
+      {:DOWN, ref, :process, _, _} when ref in [endpoint, account] ->
+        {:stopped, {:failed, Error.new(:ua_down, :invite)}}
+    end
+  end
+
+  @spec dispatch_route(t(), route_result(), integer()) ::
+          {:ok, t()} | {:error, Error.t()} | {:stopped | :uncertain, CallCancellation.cause()}
+  defp dispatch_route(_, {:stopped, _} = stopped, _), do: stopped
+
+  defp dispatch_route(state, result, deadline) do
+    cond do
+      not Endpoint.commit_allowed?(System.monotonic_time(:millisecond), deadline) ->
+        {:stopped, :setup_timeout}
+
+      not Process.alive?(state.owner) ->
+        {:stopped, :owner_down}
+
+      not Call.may_send?(state.stop_ref, :accept) ->
+        {:stopped, :local}
+
+      true ->
+        with {:ok, endpoint, routes} <- result do
+          Process.demonitor(state.monitors.endpoint, [:flush])
+          state = put_in(state.monitors.endpoint, Process.monitor(endpoint))
+          send_invite(%{state | endpoint: endpoint, candidates: routes})
+        end
+    end
   end
 
   @impl true
@@ -943,8 +1028,7 @@ defmodule Sipper.CallFlow do
   end
 
   @spec invite_write_deadline(t()) :: integer() | nil
-  defp invite_write_deadline(%{tls_reference: name, deadlines: %{limit: {deadline, _}}})
-       when is_binary(name), do: deadline
+  defp invite_write_deadline(%{deadlines: %{limit: {deadline, _}}}), do: deadline
 
   defp invite_write_deadline(_), do: nil
 
@@ -1034,8 +1118,11 @@ defmodule Sipper.CallFlow do
 
   @spec submit_invite(t(), keyword()) ::
           submission()
-  defp submit_invite(%{tls_reference: nil} = state, opts),
-    do: Endpoint.request(state.endpoint, "INVITE", state.uri, opts)
+  defp submit_invite(%{tls_reference: nil} = state, opts) do
+    ready = Keyword.put(opts, :accept_ref, state.stop_ref)
+    gate = Endpoint.queue_invite(state.endpoint, state.uri, ready)
+    await_submission(state, gate)
+  end
 
   defp submit_invite(state, opts) do
     ref = Endpoint.prepare_invite(state.endpoint, state.uri, opts)

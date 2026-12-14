@@ -864,6 +864,8 @@ defmodule Sipper.Protocol.ManagedCallTest do
 
     peer =
       Peer.start(fn request ->
+        if request.method == "CANCEL", do: send(parent, :cancel_received)
+
         if request.method == "INVITE" do
           to = Message.get(request, "To")
           to = if String.contains?(to, "tag="), do: to, else: to <> ";tag=peer"
@@ -875,22 +877,36 @@ defmodule Sipper.Protocol.ManagedCallTest do
 
     owner =
       spawn(fn ->
-        result = Sipper.call(ua, "sip:600@127.0.0.1", offer: @offer)
-        send(parent, {:owner_started, result})
+        {:ok, call} = Sipper.call(ua, "sip:600@127.0.0.1", offer: @offer)
+
+        receive do
+          {:sipper_call, ^call, {:progress, _, 180}} -> send(parent, {:ringing, call})
+        end
+
+        Process.sleep(:infinity)
       end)
 
-    assert_receive {:owner_started, {:ok, call}}, 1_000
+    on_exit(fn -> Process.exit(owner, :kill) end)
+    assert_receive {:ringing, call}, 1_000
     Process.exit(owner, :kill)
-    Process.sleep(200)
+    assert_receive :cancel_received, 1000
     assert Enum.any?(Peer.requests(peer), &(&1.method == "CANCEL"))
     ref = call.ref
     assert {:error, %{kind: :drain_incomplete, incomplete: [^ref]}} = Sipper.close(ua, 150)
   end
 
   test "close before any response reports the outstanding INVITE at the bound" do
-    peer = Peer.start(fn _request -> nil end)
+    parent = self()
+
+    peer =
+      Peer.start(fn request ->
+        send(parent, {:wire, request.method})
+        nil
+      end)
+
     {:ok, ua} = Sipper.start_link(account: account(peer))
     assert {:ok, call} = Sipper.call(ua, "sip:600@127.0.0.1", offer: @offer)
+    assert_receive {:wire, "INVITE"}, 1000
     ref = call.ref
     assert {:error, %{kind: :drain_incomplete, incomplete: [^ref]}} = Sipper.close(ua, 100)
     assert_receive {:sipper_call, ^call, {:ending, :closing}}, 500

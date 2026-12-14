@@ -6,6 +6,161 @@ defmodule Sipper.Protocol.ManagedAccountTest do
   alias Sipper.Test.DNS, as: Zone
   alias Sipper.TestLoopbackPeer, as: Peer
 
+  for stop <- [:local, :owner_down, :closing, :setup_timeout] do
+    @tag stop: stop
+    test "call admission precedes blocked DNS and #{stop} stops resolution", %{stop: stop} do
+      parent = self()
+
+      resolver = fn name, _ ->
+        send(parent, {:resolving, self(), name})
+        Process.sleep(:infinity)
+      end
+
+      {:ok, ua} = start_discovery(resolver, transport: :udp)
+
+      owner =
+        spawn(fn ->
+          timeout = if stop == :setup_timeout, do: 400, else: 5000
+
+          result =
+            Sipper.call(ua, "sip:600@voice.example.test", offer: "local", setup_timeout: timeout)
+
+          send(parent, {:admitted, result})
+
+          receive do
+            {:stop, call} -> send(parent, {:stop_result, Sipper.hangup(call)})
+            :watch -> :ok
+          end
+
+          for _ <- 1..2 do
+            receive do
+              {:sipper_call, _, event} -> send(parent, {:event, event})
+            end
+          end
+        end)
+
+      on_exit(fn -> Process.exit(owner, :kill) end)
+      assert_receive {:resolving, worker, "voice.example.test"}, 1000
+      monitor = Process.monitor(worker)
+      assert_receive {:admitted, {:ok, call}}, 200
+      flow_monitor = Process.monitor(call.flow)
+
+      case stop do
+        :owner_down ->
+          Process.exit(owner, :kill)
+
+        :local ->
+          send(owner, {:stop, call})
+          assert_receive {:stop_result, :ok}
+
+        :closing ->
+          send(owner, :watch)
+          assert :ok = Sipper.close(ua, 500)
+
+        :setup_timeout ->
+          send(owner, :watch)
+      end
+
+      assert_receive {:DOWN, ^monitor, :process, ^worker, _}, 800
+      assert_receive {:DOWN, ^flow_monitor, :process, _, :normal}, 500
+
+      unless stop == :owner_down do
+        assert_receive {:event, {:ending, ^stop}}
+        assert_receive {:event, {:ended, ^stop, :no_request}}
+      end
+
+      unless stop == :closing, do: assert(:ok == Sipper.close(ua))
+    end
+  end
+
+  test "a managed INVITE resolves its proxy and preserves the logical request URI" do
+    parent = self()
+
+    peer =
+      Peer.start(fn
+        %{method: "INVITE"} = inv ->
+          Message.response(inv, 486, "Busy")
+
+        %{method: "ACK"} ->
+          send(parent, :proxy_ack)
+          nil
+      end)
+
+    target = "sip:600@origin.example.test"
+    host = "proxy.example.test"
+    {:ok, zone} = Zone.start_link(%{{host, :a} => [{:a, peer.ip}]})
+    resolver = DNS.resolver(nameservers: [Zone.address(zone)], timeout: 500)
+
+    {:ok, ua} =
+      start_discovery(resolver, transport: :udp, outbound_proxy: "sip:#{host}:#{peer.port}")
+
+    assert {:ok, call} = Sipper.call(ua, target, offer: "local")
+    assert_receive {:sipper_call, ^call, {:ended, _, :final_acked}}, 1500
+    assert Zone.queries(zone) == [{host, :a}, {host, :aaaa}]
+    assert_receive :proxy_ack, 1000
+    assert [%{method: "INVITE", request_uri: ^target}, %{method: "ACK"}] = Peer.requests(peer)
+    assert :ok = Sipper.close(ua)
+  end
+
+  test "call resolution refuses an incompatible address family after admission" do
+    resolver = fn
+      _, :aaaa -> {:ok, [%{type: :aaaa, address: {0, 0, 0, 0, 0, 0, 0, 1}, ttl: 30}]}
+      _, _ -> {:error, :nodata}
+    end
+
+    {:ok, ua} = start_discovery(resolver, transport: :udp)
+    {:ok, call} = Sipper.call(ua, "sip:600@voice.example.test:5060", offer: "local")
+
+    assert_receive {:sipper_call, ^call,
+                    {:ended, {:failed, %Error{kind: :unreachable_bind, stage: :route}},
+                     :no_request}},
+                   1000
+
+    assert :ok = Sipper.close(ua)
+  end
+
+  for intent <- [:local, :setup_timeout] do
+    @tag intent: intent
+    test "a discovered UDP INVITE queued at the endpoint cannot escape #{intent}", %{
+      intent: intent
+    } do
+      parent = self()
+
+      peer =
+        Peer.start(fn req ->
+          send(parent, {:late_wire, req.method})
+          nil
+        end)
+
+      resolver = fn
+        _, :a -> {:ok, [%{type: :a, address: peer.ip, ttl: 30}]}
+        _, _ -> {:error, :nodata}
+      end
+
+      {:ok, ua} = start_discovery(resolver, transport: :udp)
+      endpoint = :sys.get_state(ua).endpoint
+      :ok = :sys.suspend(endpoint)
+      target = "sip:600@voice.example.test:#{peer.port}"
+      {:ok, call} = Sipper.call(ua, target, offer: "local", setup_timeout: 450)
+
+      try do
+        assert Enum.any?(1..50, fn _ ->
+                 Process.sleep(5)
+                 {:message_queue_len, count} = Process.info(endpoint, :message_queue_len)
+                 count > 0
+               end)
+
+        if intent == :local, do: assert(:ok == Sipper.hangup(call))
+        assert_receive {:sipper_call, ^call, {:ended, ^intent, :no_request}}, 850
+      after
+        :ok = :sys.resume(endpoint)
+      end
+
+      refute_receive {:late_wire, _}, 200
+      :ok = Sipper.close(ua)
+    end
+  end
+
   test "discovery supplies the resolver and sends numeric OPTIONS via the logical proxy" do
     origin = Peer.start(fn request -> Message.response(request, 404, "Unexpected") end)
     proxy = Peer.start(fn request -> Message.response(request, 200, "OK") end)

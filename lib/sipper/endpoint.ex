@@ -133,6 +133,10 @@ defmodule Sipper.Endpoint do
   @spec claim_write(reference() | nil, map(), t()) :: boolean()
   defp claim_write(nil, _, _), do: true
 
+  defp claim_write(gate, %{pid: flow}, %{transport: transport}) when transport != :tls do
+    Process.alive?(flow) and :atomics.compare_exchange(gate, 1, 0, 1) == :ok
+  end
+
   defp claim_write(gate, %{pid: flow, connection: connection}, state) do
     tcp = :ets.lookup_element(state.tls_registry, connection, 2)
     send(flow, {:writing_invite, gate, connection, tcp})
@@ -968,7 +972,7 @@ defmodule Sipper.Endpoint do
     {worker, monitor} =
       spawn_monitor(fn ->
         worker = self()
-        guardian = spawn(fn -> guard_dial(worker, account, endpoint) end)
+        guardian = spawn(fn -> guard_worker(worker, account, endpoint) end)
 
         receive do
           {:protected, ^guardian} ->
@@ -1005,8 +1009,9 @@ defmodule Sipper.Endpoint do
   end
 
   # The endpoint can itself be stalled or killed during shutdown.
-  @spec guard_dial(pid(), pid(), pid()) :: :ok
-  defp guard_dial(worker, requester, endpoint) do
+  @doc false
+  @spec guard_worker(pid(), pid(), pid()) :: :ok
+  def guard_worker(worker, requester, endpoint) do
     worker_ref = Process.monitor(worker)
     Process.monitor(requester)
     Process.monitor(endpoint)
@@ -1572,7 +1577,7 @@ defmodule Sipper.Endpoint do
   # must fence its own pending INVITE without closing unrelated services.
   @spec tracked_write(t(), map(), Message.t(), term(), keyword()) :: :ok | {:error, term()}
   defp tracked_write(state, record, message, socket, opts) do
-    if opts[:write_gate] do
+    if state.transport == :tls && opts[:write_gate] do
       table = state.tls_registry
       true = :ets.update_element(table, record.connection, {3, record.pid})
 

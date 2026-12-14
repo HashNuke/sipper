@@ -1880,11 +1880,38 @@ defmodule Sipper.Account do
     Keyword.take(opts, [:call_id, :cseq, :from_tag, :from_uri, :to_uri, :credentials])
   end
 
-  @spec candidates(binary(), keyword(), t()) :: {:ok, [map()]} | {:error, Error.t()}
-  defp candidates(uri, opts, state) do
-    case state.routing do
-      :direct -> direct_candidates(uri, opts, state)
-      :rfc3263 -> discovery_candidates(uri, state)
+  @spec call_route(binary(), keyword(), t()) ::
+          {:ok, [map()], CallFlow.lookup() | nil} | {:error, Error.t()}
+  defp call_route(uri, opts, %{routing: :direct} = state) do
+    with {:ok, routes} <- direct_candidates(uri, opts, state), do: {:ok, routes, nil}
+  end
+
+  defp call_route(uri, opts, state) do
+    with {:ok, :resolve} <- prepare_options(uri, opts, state, make_ref()) do
+      proxy = state.outbound_proxy && URI.to_string(state.outbound_proxy)
+      service = discovery_service(uri, proxy)
+      config = Map.take(state, [:resolver, :supported])
+      ip = state.bind.ip
+      endpoints = state.endpoints
+
+      lookup = fn deadline ->
+        reachable_routes(discovery_candidates(service, config, deadline), ip, endpoints)
+      end
+
+      {:ok, [], lookup}
+    end
+  end
+
+  @spec reachable_routes({:ok, [map()]} | {:error, Error.t()}, :inet.ip_address(), %{
+          transport() => pid()
+        }) ::
+          {:ok, pid(), nonempty_list(map())} | {:error, Error.t()}
+  defp reachable_routes({:error, _} = error, _, _), do: error
+
+  defp reachable_routes({:ok, routes}, ip, endpoints) do
+    case Enum.filter(routes, &bind_allows?(ip, &1.address)) do
+      [] -> {:error, Error.new(:unreachable_bind, :route)}
+      [first | _] = reachable -> {:ok, Map.fetch!(endpoints, first.transport), reachable}
     end
   end
 
@@ -2027,10 +2054,11 @@ defmodule Sipper.Account do
      ]}
   end
 
-  @spec discovery_candidates(binary(), t()) :: {:ok, [map()]} | {:error, Error.t()}
-  defp discovery_candidates(uri, state), do: discovery_candidates(uri, state, nil)
-
-  @spec discovery_candidates(binary(), t(), integer() | nil) ::
+  @spec discovery_candidates(
+          binary(),
+          %{resolver: Discovery.resolver(), supported: [transport()]},
+          integer() | nil
+        ) ::
           {:ok, [map()]} | {:error, Error.t()}
   defp discovery_candidates(uri, state, deadline) do
     opts = [resolver: state.resolver, supported: state.supported]
@@ -2348,7 +2376,7 @@ defmodule Sipper.Account do
   @spec start_call(binary(), keyword(), pid(), t()) ::
           {:ok, Call.t(), t()} | {:error, Error.t()}
   defp start_call(uri, opts, owner, state) do
-    with {:ok, candidates} <- candidates(uri, opts, state) do
+    with {:ok, candidates, lookup} <- call_route(uri, opts, state) do
       call = %Call{
         account: self(),
         incarnation: state.incarnation,
@@ -2377,6 +2405,7 @@ defmodule Sipper.Account do
           ),
         opts: call_opts,
         candidates: candidates,
+        lookup: lookup,
         reliable: opts[:reliable] || :disabled,
         session_timer: opts[:session_timer] || state.session_timer,
         deadlines: %{
