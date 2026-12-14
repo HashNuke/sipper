@@ -162,6 +162,27 @@ defmodule Sipper.Protocol.SIPServerDiscoveryTest do
              Discovery.resolve("sip:600@voice.example.test", resolver: resolver)
   end
 
+  for flag <- ["", "a", "u", "ss"] do
+    @tag flag: flag
+    test "NAPTR skips #{inspect(flag)} before a terminal uppercase S", %{flag: flag} do
+      ignored = naptr(10, 10, "SIP+D2T", "_sip._tcp.voice.example.test")
+      accepted = naptr(20, 10, "SIP+D2U", "_sip._udp.selected.example.test")
+
+      lookup =
+        resolver(%{
+          {"voice.example.test", :naptr} => [%{ignored | flags: flag}, %{accepted | flags: "S"}],
+          {"_sip._udp.selected.example.test", :srv} => [srv(0, 1, 5081, "udp.example.test")],
+          {"udp.example.test", :a} => [a({192, 0, 2, 35})],
+          {"udp.example.test", :aaaa} => {:error, :nodata}
+        })
+
+      assert {:ok, [%{transport: :udp, port: 5081}]} =
+               Discovery.resolve("sip:600@voice.example.test", resolver: lookup)
+
+      refute_received {:query, "_sip._tcp.voice.example.test", :srv}
+    end
+  end
+
   test "NAPTR unsupported lower order is skipped" do
     resolver =
       resolver(%{

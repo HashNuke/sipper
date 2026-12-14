@@ -1517,6 +1517,112 @@ defmodule Sipper.Protocol.ManagedAccountTest do
     assert :ok = Sipper.close(ua)
   end
 
+  @tag :resolver_contract
+  test "managed NXDOMAIN stops at the original name while NODATA follows SRV" do
+    peer = Peer.start(fn req -> Message.response(req, 200, "OK") end)
+    service = "_sip._udp.voice.example.test"
+
+    zone =
+      start_supervised!(
+        {Zone,
+         %{
+           {service, :srv} => [{:srv, 0, 1, peer.port, "edge.example.test"}],
+           {"edge.example.test", :a} => [{:a, peer.ip}]
+         }}
+      )
+
+    resolver = DNS.resolver(nameservers: [Zone.address(zone)], timeout: 500)
+    {:ok, ua} = start_discovery(resolver, [])
+    assert {:ok, absent} = Sipper.options(ua, "sip:600@absent.example.test")
+
+    assert_receive {:sipper_options, ^absent, {:error, %Error{kind: :no_route, stage: :route}}},
+                   1500
+
+    assert Zone.queries(zone) == [{"absent.example.test", :naptr}]
+    assert Peer.requests(peer) == []
+    assert {:ok, present} = Sipper.options(ua, "sip:600@voice.example.test")
+    assert_receive {:sipper_options, ^present, {:ok, 200}}, 1500
+    queries = Zone.queries(zone)
+    assert [{"absent.example.test", :naptr}, {"voice.example.test", :naptr} | _] = queries
+    assert {service, :srv} in queries
+    assert {"edge.example.test", :a} in queries
+    assert [%{method: "OPTIONS"}] = Peer.requests(peer)
+    :ok = Sipper.close(ua)
+  end
+
+  for mode <- [:temporary, :crash, :owner_down, :close] do
+    @tag :resolver_contract
+    @tag mode: mode
+    test "managed DNS handles #{mode} and retires the question", %{mode: mode} do
+      parent = self()
+
+      resolver = fn name, type ->
+        send(parent, {:query, self(), name, type})
+
+        receive do
+          :temporary -> {:error, :temporary}
+          :crash -> Process.exit(self(), :kill)
+        end
+      end
+
+      {:ok, ua} = start_discovery(resolver, [])
+      submit = fn -> Sipper.options(ua, "sip:600@voice.example.test") end
+
+      {probe, owner} =
+        if mode == :owner_down do
+          owner =
+            spawn(fn ->
+              send(parent, {:submitted, submit.()})
+
+              receive do
+                :stop -> :ok
+              end
+            end)
+
+          assert_receive {:submitted, {:ok, probe}}, 1000
+          {probe, owner}
+        else
+          {:ok, probe} = submit.()
+          {probe, nil}
+        end
+
+      assert_receive {:query, pid, "voice.example.test", :naptr}, 1000
+      monitor = Process.monitor(pid)
+
+      case mode do
+        :close ->
+          assert :ok = Sipper.close(ua)
+          assert_receive {:sipper_options, ^probe, {:error, %Error{kind: :closing}}}
+
+        :owner_down ->
+          send(owner, :stop)
+
+        _ ->
+          send(pid, mode)
+
+          assert_receive {:sipper_options, ^probe,
+                          {:error, %Error{kind: :dns_unavailable, stage: :route}}},
+                         1000
+      end
+
+      assert_receive {:DOWN, ^monitor, :process, ^pid, _}, 1000
+
+      unless mode == :close do
+        send(
+          ua,
+          {:probe_resolved, Sipper.Probe.correlation(probe),
+           {:error, Error.new(:no_route, :route)}}
+        )
+
+        assert :sys.get_state(ua).pending == %{}
+        refute_received {:sipper_options, ^probe, _}
+        :ok = Sipper.close(ua)
+      end
+
+      refute_received {:query, _, _, _}
+    end
+  end
+
   test "an options deadline kills the resolver worker" do
     parent = self()
 
