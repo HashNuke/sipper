@@ -391,7 +391,7 @@ defmodule Sipper.Protocol.ManagedCallTest do
   test "a second delayed fork cannot displace the first pending answer" do
     parent = self()
     responder = spawn(fn -> answer_responder(parent) end)
-    fallback = spawn(fn -> Process.sleep(:infinity) end)
+    fallback = spawn(fn -> answer_responder(parent) end)
 
     peer =
       Peer.start(fn request ->
@@ -433,12 +433,17 @@ defmodule Sipper.Protocol.ManagedCallTest do
     assert_receive {:sipper_call, ^call, {:connected, _}}, 2_000
 
     send(responder, {:answer, ua, call, exchange_b, "answer-b"})
+    assert_receive {:answer_result, {:error, %Sipper.Error{kind: :expired_exchange}}}, 2_000
+    send(fallback, {:answer, ua, call, exchange_b, {:decline, "decline-b"}})
     assert_receive {:answer_result, {:ok, :declined}}, 2_000
     refute_receive {:sipper_call, ^call, {:connected, _}}, 100
 
     Process.sleep(200)
     requests = Peer.requests(peer)
-    assert Enum.any?(requests, &(&1.method == "ACK" and Message.to_tag(&1) == "b"))
+
+    assert [%{body: "decline-b"}] =
+             Enum.filter(requests, &(&1.method == "ACK" and Message.to_tag(&1) == "b"))
+
     assert Enum.any?(requests, &(&1.method == "BYE" and Message.to_tag(&1) == "b"))
     :ok = Sipper.TestInviteTimers.expire_accepted(ua)
     assert :ok = Sipper.close(ua)
@@ -501,7 +506,13 @@ defmodule Sipper.Protocol.ManagedCallTest do
     replays =
       Enum.filter(Peer.requests(peer), &(&1.method == "ACK" and Message.to_tag(&1) == "b"))
 
-    assert Enum.any?(replays, &(&1.body == "decline-b"))
+    assert [first, replayed] = replays
+    assert Message.encode(first) == Message.encode(replayed)
+    assert first.body == "decline-b"
+
+    assert Enum.count(Peer.requests(peer), &(&1.method == "BYE" and Message.to_tag(&1) == "b")) ==
+             1
+
     refute_receive {:sipper_call, ^call, {:connected, _}}, 100
     :ok = Sipper.TestInviteTimers.expire_accepted(ua)
     assert :ok = Sipper.close(ua)
