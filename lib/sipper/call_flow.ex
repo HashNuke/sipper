@@ -186,7 +186,10 @@ defmodule Sipper.CallFlow do
     {authorized?, reason} = authorize_command(action, caller, current, call, state)
 
     if authorized? do
-      dispatch(action, state)
+      Process.put(:sipper_command_caller, caller)
+      result = dispatch(action, state)
+      Process.delete(:sipper_command_caller)
+      result
     else
       {:reply, {:error, Error.new(reason, command_stage(action))}, state}
     end
@@ -211,10 +214,11 @@ defmodule Sipper.CallFlow do
     end
   end
 
-  @spec dispatch(command(), t()) :: {:reply, result(), t()}
-  defp dispatch({:answer, exchange, body}, state) do
+  @spec answer_exchange(reference(), term(), boolean(), t()) :: {:reply, result(), t()}
+  defp answer_exchange(exchange, body, decline?, state) do
     case state.answer do
-      %{exchange: ^exchange, response: response, ref: ref} ->
+      %{exchange: ^exchange, response: response, ref: ref} = answer ->
+        if answer[:timer], do: Process.cancel_timer(answer.timer)
         {content_type, bytes} = normalize_answer(body)
 
         case Endpoint.ack(state.endpoint, state.invite_ref, response,
@@ -222,18 +226,7 @@ defmodule Sipper.CallFlow do
                content_type: content_type
              ) do
           {:ok, %{dialog: dialog}} ->
-            state = %{
-              state
-              | dialog: dialog,
-                phase: :confirmed,
-                committed: {content_type, bytes},
-                answer: nil,
-                retirement: %{state.retirement | accepted?: true}
-            }
-
-            state = emit(state, {:connected, Message.to_tag(response)})
-            state = drop_pending(state, ref)
-            {:reply, {:ok, :connected}, state}
+            finish_answer(state, response, ref, {content_type, bytes}, decline?, dialog)
 
           {:error, _reason} ->
             {:reply, {:error, Error.new(:ack_failed, :ack)}, state}
@@ -241,6 +234,41 @@ defmodule Sipper.CallFlow do
 
       _other ->
         {:reply, {:error, Error.new(:expired_exchange, :negotiate)}, state}
+    end
+  end
+
+  @spec finish_answer(t(), Message.t(), reference(), {binary(), binary()}, boolean(), term()) ::
+          {:reply, result(), t()}
+  defp finish_answer(state, response, ref, {content_type, bytes}, decline?, dialog) do
+    state = %{
+      state
+      | dialog: dialog,
+        committed: {content_type, bytes},
+        answer: nil,
+        retirement: %{state.retirement | accepted?: true}
+    }
+
+    state = drop_pending(state, ref)
+
+    if decline? do
+      _ = Endpoint.bye(state.endpoint, dialog, credentials: state.opts[:credentials] || [])
+      {:reply, {:ok, :declined}, finish(state, :media_failed, :no_request)}
+    else
+      state = %{state | phase: :confirmed}
+      state = emit(state, {:connected, Message.to_tag(response)})
+      {:reply, {:ok, :connected}, state}
+    end
+  end
+
+  @spec dispatch(command(), t()) :: {:reply, result(), t()}
+  defp dispatch({:answer, exchange, body}, state) do
+    caller = Process.get(:sipper_command_caller)
+    decline? = match?({:decline, _}, body)
+
+    if caller == state.opts[:fallback] and not decline? do
+      {:reply, {:error, Error.new(:not_owner, :negotiate)}, state}
+    else
+      answer_exchange(exchange, body, decline?, state)
     end
   end
 
@@ -1229,6 +1257,9 @@ defmodule Sipper.CallFlow do
   defp normalize_answer({:decline, {content_type, bytes}})
        when is_binary(content_type) and is_binary(bytes),
        do: {content_type, bytes}
+
+  defp normalize_answer({:decline, bytes}) when is_binary(bytes),
+    do: {"application/sdp", bytes}
 
   defp normalize_answer(bytes) when is_binary(bytes), do: {"application/sdp", bytes}
 
