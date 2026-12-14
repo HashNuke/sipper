@@ -1314,7 +1314,10 @@ defmodule Sipper.Endpoint do
         destination_or_error(opts[:destination] || resolve_message_destination(state, message))
 
       target ->
-        resolve_uri(state, target)
+        # RFC 3262 §4. Keep the early dialog target and validate its
+        # transport even when the admitted socket supplies the address.
+        pinned = pin_dialog([], target, opts[:prack_hop], nil)
+        destination(state, target, pinned)
     end
   end
 

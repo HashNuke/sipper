@@ -30,6 +30,16 @@ defmodule Sipper.Protocol.ManagedByeTest do
     {:ok, s} = :gen_udp.open(0, [:binary, active: false, ip: @ip])
     {:ok, port} = :inet.port(s)
     service = if ctx[:auth] && !ctx[:implicit_port], do: "127.0.0.1:#{port}", else: "127.0.0.1"
+
+    {service, other} =
+      if ctx[:pin_prack] do
+        {:ok, other} = :gen_udp.open(0, [:binary, active: false, ip: @ip])
+        {:ok, logical} = :inet.port(other)
+        {"127.0.0.1:#{logical}", other}
+      else
+        {service, nil}
+      end
+
     account = [aor: "sip:600@127.0.0.1", next_hop: {@ip, port}, t1: ctx[:t1] || 400, t2: 800]
 
     account =
@@ -61,7 +71,11 @@ defmodule Sipper.Protocol.ManagedByeTest do
       Sipper.call(
         ua,
         "sip:600@#{service}",
-        (ctx[:timers] || []) ++ [offer: :delayed, responder: r, fallback: f]
+        (ctx[:timers] || []) ++
+          if(ctx[:pin_prack] == :local,
+            do: [offer: "local"],
+            else: [offer: :delayed, responder: r, fallback: f]
+          )
       )
     end
 
@@ -79,7 +93,46 @@ defmodule Sipper.Protocol.ManagedByeTest do
     assert_receive {:ok, call}, 1000
     {:ok, {@ip, src, raw}} = :gen_udp.recv(s, 0, 1000)
     inv = Message.parse!(raw, framing: :datagram)
-    %{owner: owner, peer: %{r: r, f: f, ua: ua, call: call, s: s, src: src, port: port, inv: inv}}
+
+    %{
+      other: other,
+      owner: owner,
+      peer: %{r: r, f: f, ua: ua, call: call, s: s, src: src, port: port, inv: inv}
+    }
+  end
+
+  for decision <- [:local, :answer, :decline] do
+    @tag timers: [reliable: :supported], pin_prack: decision
+    test "PRACK uses the admitted socket for unchanged service with #{decision}", %{
+      peer: c,
+      other: other,
+      pin_prack: choice
+    } do
+      {:ok, logical} = :inet.port(other)
+      source = %{c | port: logical}
+
+      body =
+        case choice do
+          :local ->
+            provisional(source, "a", 15)
+            ""
+
+          :answer ->
+            x = early_offer(source, "a")
+            assert {:ok, :answered} = reply(c, c.r, x, "yes")
+            "yes"
+
+          :decline ->
+            x = early_offer(source, "a")
+            assert {:ok, :declined} = reply(c, c.r, x, {:decline, "no"})
+            "no"
+        end
+
+      assert {:error, :timeout} = :gen_udp.recv(other, 0, 100)
+      prack = receive_request(c, "PRACK")
+      assert prack.body == body
+      assert prack.request_uri == "sip:a@127.0.0.1:#{logical}"
+    end
   end
 
   @tag separate_owner: true

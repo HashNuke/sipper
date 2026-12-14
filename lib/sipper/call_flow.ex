@@ -37,6 +37,9 @@ defmodule Sipper.CallFlow do
   @type session_role :: :local | :remote
 
   @typep answer_mode :: :candidate | :loser | {:cancelled, bye_cause()}
+  @typep hop ::
+           {Sipper.Credential.service_key() | nil,
+            {:inet.ip_address(), :inet.port_number()} | nil}
   @typep answer_entry :: %{
            required(:mode) => answer_mode(),
            required(:arrival) => integer(),
@@ -49,6 +52,7 @@ defmodule Sipper.CallFlow do
            optional(:prack) => pos_integer(),
            optional(:prack_dialog) => Dialog.t(),
            optional(:prack_endpoint) => pid(),
+           optional(:prack_hop) => hop(),
            optional(:bye_after) => {Dialog.t(), :loser | {:cancelled, bye_cause()}},
            optional(:retrying) => true,
            optional(:fallback) => {{binary(), binary()}, boolean()}
@@ -1396,6 +1400,7 @@ defmodule Sipper.CallFlow do
            pending[:endpoint] || state.endpoint,
            request,
            dialog_target: pending[:dialog_target],
+           prack_hop: pending[:prack_hop],
            destination: pending[:destination],
            commit_before: pending[:write_deadline] || pending[:cutoff],
            accept_ref: pending[:cutoff] && state.stop_ref,
@@ -2006,6 +2011,7 @@ defmodule Sipper.CallFlow do
       deadline: deadline,
       prack: rseq,
       prack_dialog: dialog,
+      prack_hop: cleanup_options(state)[:authorized_hop],
       prack_endpoint: state.endpoint,
       timer: Process.send_after(self(), {:answer_timeout, exchange}, deadline, abs: true)
     }
@@ -2057,6 +2063,7 @@ defmodule Sipper.CallFlow do
           prack_dialog: dialog,
           prack: rseq,
           ref: state.invite_ref,
+          prack_hop: cleanup_options(state)[:authorized_hop],
           prack_endpoint: state.endpoint
         },
         nil,
@@ -2088,6 +2095,7 @@ defmodule Sipper.CallFlow do
            required(:prack) => pos_integer(),
            required(:ref) => reference(),
            required(:prack_endpoint) => pid(),
+           required(:prack_hop) => hop(),
            optional(atom()) => term()
          }
   @spec write_prack(t(), prack_source(), {binary(), binary()} | nil, integer() | nil) ::
@@ -2121,6 +2129,7 @@ defmodule Sipper.CallFlow do
       leg: leg,
       rseq: source.prack,
       endpoint: source.prack_endpoint,
+      prack_hop: source.prack_hop,
       destination: route[:destination],
       tls_reference: route[:tls_reference],
       dialog_target: unless(route[:destination], do: Dialog.routing(dialog).destination),
