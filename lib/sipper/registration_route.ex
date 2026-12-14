@@ -3,6 +3,7 @@ defmodule Sipper.RegistrationRoute do
   alias Sipper.{Address, Credential, Message, Outbound, SecureRoute, URI}
 
   @type t :: %{
+          optional(:retry) => boolean(),
           endpoint: pid(),
           owner: pid(),
           stop: reference(),
@@ -64,11 +65,20 @@ defmodule Sipper.RegistrationRoute do
     display <> "<" <> Outbound.route_scheme(secure, scheme) <> ":" <> rest <> ">" <> suffix
   end
 
+  @spec retry(t() | nil) :: t() | nil
+  def retry(nil), do: nil
+  def retry(route), do: Map.put(route, :retry, true)
+
   @spec live?(t()) :: boolean()
   def live?(route) do
+    retry = route[:retry] == true
+
+    deadline =
+      Outbound.lease_deadline(retry, route.deadline, :atomics.get(route.physical_guard, 2))
+
     :atomics.get(route.physical_guard, 1) == 0 and :atomics.get(route.stop, 1) == 0 and
-      :atomics.get(route.guard, 1) == 0 and
-      System.monotonic_time(:millisecond) < route.deadline and Process.alive?(route.owner)
+      (retry or :atomics.get(route.guard, 1) == 0) and
+      System.monotonic_time(:millisecond) < deadline and Process.alive?(route.owner)
   end
 
   @spec select([t()], map(), binary() | nil) :: t() | nil

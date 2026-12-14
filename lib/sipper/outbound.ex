@@ -36,6 +36,11 @@ defmodule Sipper.Outbound do
   def route_scheme(true, _), do: "sips"
   def route_scheme(false, scheme), do: scheme
 
+  # Only an authorized retry of a committed request can span grant renewal.
+  @spec lease_deadline(boolean(), integer(), integer()) :: integer()
+  def lease_deadline(true, _, current), do: current
+  def lease_deadline(false, original, _), do: original
+
   @max_reg_id 2_147_483_647
   @default_max_time 1_800
   @default_all_failed_base 30

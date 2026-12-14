@@ -4,12 +4,33 @@ defmodule Sipper.Protocol.RegistrationServiceRoutesTest do
   @ip {127, 0, 0, 1}
   @instance "urn:uuid:0b7c9f5e-1a2b-4c3d-8e9f-0123456789ab"
 
-  setup do
+  setup context do
     {:ok, s} = :gen_udp.open(0, [:binary, active: false, ip: @ip])
     {:ok, port} = :inet.port(s)
     service = "sip:127.0.0.1:#{port}"
     policy = [instance: @instance, flows: [{1, service}], mode: :required]
     config = [aor: "sip:600@127.0.0.1", registrar: service, outbound: policy]
+
+    config =
+      if context[:retry_status] == 401 do
+        key = "SIPPER_SERVICE_TEST_#{System.unique_integer([:positive])}"
+        System.put_env(key, "fixture")
+        on_exit(fn -> System.delete_env(key) end)
+
+        credential =
+          Sipper.Credential.new!(
+            scope: :origin,
+            realm: "lab",
+            username: "600",
+            service: service,
+            source: {:env, key}
+          )
+
+        Keyword.merge(config, profile: :loopback_lab, credentials: [credential])
+      else
+        config
+      end
+
     {:ok, ua} = Sipper.start_link(account: config)
     {:ok, b} = Sipper.register(ua)
     %{ua: ua, b: b, s: s, target: "sip:peer@127.0.0.1:#{port}"}
@@ -202,5 +223,53 @@ defmodule Sipper.Protocol.RegistrationServiceRoutesTest do
     renew(ctx)
     assert ^port = grant(ctx, [])
     assert {^port, ^req} = receive_request(ctx, "OPTIONS")
+  end
+
+  for status <- [401, 422] do
+    @tag registered_retry: true, retry_status: status
+    test "renewal preserves #{status} retry on the same association", ctx do
+      routes = ["<sip:initial.example.test;lr>"]
+      port = grant(ctx, routes)
+      {:ok, _} = Sipper.call(ctx.ua, ctx.target, offer: "local", session_timer: [interval: 90])
+      {^port, invite} = receive_request(ctx, "INVITE")
+      renew(ctx)
+      assert ^port = grant(ctx, ["<sip:renewed.example.test;lr>"])
+
+      fields =
+        case ctx.retry_status do
+          401 -> [{"WWW-Authenticate", ~s(Digest realm="lab", nonce="abc", qop="auth")}]
+          422 -> [{"Min-SE", "120"}]
+        end
+
+      response =
+        Message.response(invite, ctx.retry_status, "Retry", fields)
+        |> Message.put_first("To", Message.get(invite, "To") <> ";tag=leg")
+
+      :ok = :gen_udp.send(ctx.s, @ip, port, Message.encode(response))
+      {^port, _} = receive_request(ctx, "ACK")
+      {^port, retry} = receive_request(ctx, "INVITE")
+      assert Message.cseq(retry) == {2, "INVITE"}
+      assert Message.get_all(retry, "Route") == routes
+      if ctx.retry_status == 401, do: assert(Message.get(retry, "Authorization"))
+    end
+  end
+
+  @tag retry_status: 401
+  test "OPTIONS authenticates after a same-socket renewal", ctx do
+    port = grant(ctx, [])
+    assert {:ok, _} = Sipper.options(ctx.ua, ctx.target)
+    {^port, req} = receive_request(ctx, "OPTIONS")
+    renew(ctx)
+    assert ^port = grant(ctx, [])
+
+    response =
+      Message.response(req, 401, "Unauthorized", [
+        {"WWW-Authenticate", ~s(Digest realm="lab", nonce="abc", qop="auth")}
+      ])
+      |> Message.put_first("To", Message.get(req, "To") <> ";tag=edge")
+
+    :ok = :gen_udp.send(ctx.s, @ip, port, Message.encode(response))
+    {^port, retry} = receive_request(ctx, "OPTIONS")
+    assert Message.get(retry, "Authorization")
   end
 end

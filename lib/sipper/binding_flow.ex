@@ -275,7 +275,7 @@ defmodule Sipper.BindingFlow do
             %{
               flow
               | physical: make_ref(),
-                physical_guard: :atomics.new(1, []),
+                physical_guard: :atomics.new(2, []),
                 recovery: nil,
                 retry_due?: false,
                 recovered?: true,
@@ -293,6 +293,7 @@ defmodule Sipper.BindingFlow do
 
   @spec outage(t(), flow(), Error.t()) :: t()
   defp outage(state, flow, error) do
+    :atomics.put(flow.physical_guard, 1, 1)
     if flow.route_guard, do: :atomics.put(flow.route_guard, 1, 1)
     if flow.expiry_timer, do: Process.cancel_timer(flow.expiry_timer)
     if flow.renew_timer, do: Process.cancel_timer(flow.renew_timer)
@@ -508,7 +509,7 @@ defmodule Sipper.BindingFlow do
         cseq: 0,
         state: :new,
         physical: make_ref(),
-        physical_guard: :atomics.new(1, []),
+        physical_guard: :atomics.new(2, []),
         failure: nil,
         path: [],
         service_routes: [],
@@ -543,7 +544,7 @@ defmodule Sipper.BindingFlow do
             cseq: 0,
             state: :new,
             physical: make_ref(),
-            physical_guard: :atomics.new(1, []),
+            physical_guard: :atomics.new(2, []),
             failure: nil,
             path: [],
             service_routes: [],
@@ -1241,6 +1242,7 @@ defmodule Sipper.BindingFlow do
 
   @spec retire_edge(t(), flow(), :failed | :unsupported, Error.t()) :: t()
   defp retire_edge(state, flow, phase, error) do
+    :atomics.put(flow.physical_guard, 1, 1)
     if flow.route_guard, do: :atomics.put(flow.route_guard, 1, 1)
     Endpoint.stop_probe(flow.endpoint, flow.physical)
     if flow.recovery, do: Process.cancel_timer(flow.recovery)
@@ -1385,6 +1387,7 @@ defmodule Sipper.BindingFlow do
 
   @spec activate(t(), flow(), integer(), pos_integer()) :: t()
   defp activate(state, flow, deadline, expires) do
+    :atomics.put(flow.physical_guard, 2, deadline)
     if flow.route_guard, do: :atomics.put(flow.route_guard, 1, 1)
     if flow.expiry_timer, do: Process.cancel_timer(flow.expiry_timer)
     if flow.renew_timer, do: Process.cancel_timer(flow.renew_timer)

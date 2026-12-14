@@ -1554,6 +1554,7 @@ defmodule Sipper.CallFlow do
     candidate = List.first(state.discovery.candidates)
     destination = candidate_destination(candidate)
     route = candidate[:registered_route]
+
     enabled = state.opts[:outbound_enabled] == true
     deadline = invite_write_deadline(state)
 
@@ -2271,7 +2272,16 @@ defmodule Sipper.CallFlow do
             invite_cseq: old.invite_cseq + 1,
             discovery: %{
               old.discovery
-              | min_retry: minimum,
+              | candidates:
+                  List.update_at(old.discovery.candidates, 0, fn candidate ->
+                    Map.update(
+                      candidate,
+                      :registered_route,
+                      nil,
+                      &Sipper.RegistrationRoute.retry/1
+                    )
+                  end),
+                min_retry: minimum,
                 timer_retries: old.discovery.timer_retries + 1
             }
         }

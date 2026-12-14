@@ -7,6 +7,20 @@ defmodule Sipper.Laws.OutboundTest do
   # Input domain: integer reg-ids and flow generations. Expected result: only
   # 1..2^31-1 are valid, and only the matching generation applies a disconnect.
   laws "outbound flow decisions" do
+    law(retry_uses_current_lease(original, renewed),
+      ensures: Outbound.lease_deadline(true, original, renewed) === renewed,
+      proof: ~LEAN"""
+      simp [«retry_uses_current_lease:ensures/2», Elixir.Sipper.Outbound.«lease_deadline/3», Erlang.erlang.«=:=/2»]
+      """
+    )
+
+    law(initial_uses_snapshot(original, renewed),
+      ensures: Outbound.lease_deadline(false, original, renewed) === original,
+      proof: ~LEAN"""
+      simp [«initial_uses_snapshot:ensures/2», Elixir.Sipper.Outbound.«lease_deadline/3», Erlang.erlang.«=:=/2»]
+      """
+    )
+
     law(secure_preload(scheme),
       ensures: Outbound.route_scheme(true, scheme) == "sips",
       proof: ~LEAN"""

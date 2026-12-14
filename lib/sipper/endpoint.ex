@@ -3948,7 +3948,12 @@ defmodule Sipper.Endpoint do
     with :ok <- acknowledge_challenge(state, record, effects),
          true <- Sipper.Call.may_send?(record[:stop_ref], :retry),
          deadline = retry_deadline(record.auth),
-         result = write_new_request(state, %{record | options_deadline: deadline}, request, nil),
+         retry = %{
+           record
+           | options_deadline: deadline,
+             registered_route: Sipper.RegistrationRoute.retry(record.registered_route)
+         },
+         result = write_new_request(state, retry, request, nil),
          false <- result == {:error, :options_deadline} do
       retry_result(result)
     else
