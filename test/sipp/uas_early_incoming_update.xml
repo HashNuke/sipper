@@ -1,0 +1,122 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<!DOCTYPE scenario SYSTEM "sipp.dtd">
+<scenario name="UPDATE target then reject a second change">
+  <recv request="INVITE">
+    <action>
+      <ereg regexp=".+" search_in="hdr" header="Via:" check_it="true" assign_to="8"/>
+      <ereg regexp=".+" search_in="hdr" header="To:" check_it="true" assign_to="1"/>
+      <ereg regexp=".+" search_in="hdr" header="From:" check_it="true" assign_to="2"/>
+    </action>
+  </recv>
+  <send>
+    <![CDATA[
+SIP/2.0 183 Session Progress
+Require: 100rel
+RSeq: 37
+[last_Via:]
+[last_From:]
+[last_To:];tag=peer
+[last_Call-ID:]
+[last_CSeq:]
+Contact: <sip:initial@[local_ip]:[local_port]>
+Content-Type: application/sdp
+Content-Length: [len]
+
+v=0
+o=peer 1 1 IN IP4 127.0.0.1
+s=-
+c=IN IP4 127.0.0.1
+t=0 0
+m=audio 40000 RTP/AVP 0
+]]>
+  </send>
+  <recv request="PRACK" timeout="1500"/>
+  <send>
+    <![CDATA[
+SIP/2.0 200 OK
+[last_Via:]
+[last_From:]
+[last_To:]
+[last_Call-ID:]
+[last_CSeq:]
+Content-Length: 0
+
+]]>
+  </send>
+  <send>
+    <![CDATA[
+UPDATE sip:601@[remote_ip]:[remote_port] SIP/2.0
+Via: SIP/2.0/UDP [local_ip]:[local_port];branch=z9hG4bKchange2;rport
+From: [$1];tag=peer
+To: [$2]
+Call-ID: [call_id]
+CSeq: 2 UPDATE
+Max-Forwards: 70
+Contact: <sip:changed@[local_ip]:[local_port]>
+Content-Type: application/sdp
+Content-Length: [len]
+
+v=0
+o=peer 1 2 IN IP4 127.0.0.1
+s=-
+c=IN IP4 127.0.0.1
+t=0 0
+m=audio 40002 RTP/AVP 0
+]]>
+  </send>
+  <recv response="200" timeout="1500"/>
+  <send>
+    <![CDATA[
+UPDATE sip:601@[remote_ip]:[remote_port] SIP/2.0
+Via: SIP/2.0/UDP [local_ip]:[local_port];branch=z9hG4bKchange3;rport
+From: [$1];tag=peer
+To: [$2]
+Call-ID: [call_id]
+CSeq: 3 UPDATE
+Max-Forwards: 70
+Contact: <sip:refused@[local_ip]:[local_port]>
+Content-Type: application/sdp
+Content-Length: [len]
+
+v=0
+o=peer 1 3 IN IP4 127.0.0.1
+s=-
+c=IN IP4 127.0.0.1
+t=0 0
+m=audio 40004 RTP/AVP 0
+]]>
+  </send>
+  <recv response="488" timeout="1500"/>
+  <send>
+    <![CDATA[
+SIP/2.0 200 OK
+Via: [$8]
+From: [$2]
+To: [$1];tag=peer
+Call-ID: [call_id]
+CSeq: 1 INVITE
+Contact: <sip:changed@[local_ip]:[local_port]>
+Content-Length: 0
+
+]]>
+  </send>
+  <recv request="ACK" timeout="1500"/>
+  <recv request="BYE" timeout="2000">
+    <action>
+      <ereg regexp="BYE sip:changed@127[.]0[.]0[.]1:" search_in="msg" check_it="true" assign_to="3"/>
+    </action>
+  </recv>
+  <send>
+    <![CDATA[
+SIP/2.0 200 OK
+[last_Via:]
+[last_From:]
+[last_To:]
+[last_Call-ID:]
+[last_CSeq:]
+Content-Length: 0
+
+]]>
+  </send>
+  <Reference variables="3"/>
+</scenario>

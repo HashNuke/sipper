@@ -2656,7 +2656,7 @@ defmodule Sipper.Account do
           setup_timer: nil,
           ring_timer: nil,
           limit: nil,
-          inbound: nil,
+          inbound: %{},
           server_windows: %{},
           client_windows: MapSet.new(),
           latest_invite: nil,

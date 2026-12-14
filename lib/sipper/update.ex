@@ -28,6 +28,14 @@ defmodule Sipper.Update do
   def early(true, true), do: :busy
   def early(true, false), do: :ok
 
+  # RFC 6337 §4.3. An unanswered peer offer takes precedence over
+  # outstanding client transactions on that early dialog.
+  @spec early_offer(boolean(), boolean(), boolean()) :: :offer | 488 | 491 | 500
+  def early_offer(true, _, _), do: 500
+  def early_offer(false, false, _), do: 488
+  def early_offer(false, true, true), do: 491
+  def early_offer(false, true, false), do: :offer
+
   @spec disqualify?(Sipper.Error.kind(), integer() | nil) :: boolean()
   def disqualify?(:change_rejected, status), do: status == 408 or status == 481
   def disqualify?(:glare, _), do: false

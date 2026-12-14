@@ -3,6 +3,13 @@ defmodule Sipper.Laws.UpdateTest do
   use Lynx.Case
 
   laws "UPDATE admission and exclusion" do
+    law(prack_answer_due(complete, locked),
+      ensures: Sipper.Update.early_offer(true, complete, locked) == 500,
+      proof: ~LEAN"""
+      simp [«prack_answer_due:ensures/2», Elixir.Sipper.Update.«early_offer/3»]
+      """
+    )
+
     law(replaced_hop_discards_answer(answer),
       ensures: Sipper.Endpoint.resolved_hop(false, answer) == nil,
       proof: ~LEAN"""

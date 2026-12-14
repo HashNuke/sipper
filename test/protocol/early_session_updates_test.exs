@@ -67,6 +67,73 @@ defmodule Sipper.Protocol.EarlySessionUpdatesTest do
     Map.put(ctx, :final, final)
   end
 
+  @tag early: true, early_in: true
+  test "an early offer waits for the PRACK final but a bodyless request refreshes immediately",
+       ctx do
+    prack = progress(ctx, "a")
+    wire(ctx, incoming(ctx, 1, "conflict"))
+    assert %{status: 491} = packet(ctx)
+    refresh(ctx, 2)
+    assert_receive {:sipper_call, _, {:target_changed, "a", 1}}, 500
+    wire(ctx, Message.response(prack, 200, "OK"))
+    wait_pracks(ctx, 100)
+    {:ok, x} = Sipper.update(ctx.call, "a", offer: :none)
+    req = packet(ctx)
+    assert req.request_uri == String.replace(ctx.target, "callee", "changed2")
+    wire(ctx, Message.response(req, 200, "OK"))
+    assert_receive {:sipper_call, _, {:change, "a", ^x, :committed}}, 500
+    wire(ctx, incoming(ctx, 3, "peer"))
+    assert_receive {:sipper_call, _, {:offer, "a", y, :update_response, {@mime, "peer"}, _}}, 500
+    assert {:error, %Error{kind: :busy}} = Sipper.update(ctx.call, "a", offer: :none)
+    assert {:ok, :answered} = Sipper.answer(ctx.call, y, {@mime, @bytes})
+    assert %{status: 200, body: @bytes} = packet(ctx)
+    assert_receive {:sipper_call, _, {:change, "a", ^y, :committed}}, 500
+    wire(ctx, ctx.final)
+    assert %{method: "ACK"} = packet(ctx)
+    assert_receive {:sipper_call, _, {:connected, "a"}}, 500
+    assert :sys.get_state(ctx.call.flow).committed == {@mime, @bytes}
+  end
+
+  @tag early: true, early_in: true
+  test "forked inbound UPDATE decisions stay independent until selection", ctx do
+    for leg <- ["a", "b"] do
+      prack = progress(ctx, leg, false)
+      wire(ctx, Message.response(prack, 200, "OK"))
+    end
+
+    wait_pracks(ctx, 100)
+    wire(ctx, incoming(ctx, 1, "peer"))
+    assert_receive {:sipper_call, _, {:offer, "a", x, :update_response, _, _}}, 500
+
+    b =
+      Message.put_first(incoming(ctx, 2, "other"), "From", Message.get(ctx.inv, "To") <> ";tag=b")
+
+    wire(ctx, b)
+    assert_receive {:sipper_call, _, {:offer, "b", y, :update_response, _, _}}, 500
+    :ok = Sipper.reject(ctx.call, y, :unacceptable)
+    assert %{status: 488} = packet(ctx)
+    assert_receive {:sipper_call, _, {:change, "b", ^y, {:failed, %{status: 488}}}}, 500
+    wire(ctx, ctx.final)
+    assert %{method: "ACK"} = packet(ctx)
+    assert_receive {:sipper_call, _, {:connected, "a"}}, 500
+    assert {:ok, :answered} = Sipper.answer(ctx.call, x, "answer")
+    assert %{status: 200, body: "answer"} = packet(ctx)
+    assert_receive {:sipper_call, _, {:change, "a", ^x, :committed}}, 500
+    assert :sys.get_state(ctx.call.flow).committed == {"application/sdp", "answer"}
+  end
+
+  @tag early: true, early_in: true
+  test "a lost early leg cannot accept a refresh while a sibling is pending", ctx do
+    prack = progress(ctx, "a")
+    wire(ctx, Message.response(prack, 200, "OK"))
+    wait_pracks(ctx, 100)
+    {:ok, x} = Sipper.update(ctx.call, "a", offer: :none)
+    fail_update(ctx, packet(ctx), 481)
+    assert_receive {:sipper_call, _, {:change, "a", ^x, {:failed, _}}}, 500
+    wire(ctx, incoming(ctx, 1, :none))
+    assert %{status: 481} = packet(ctx)
+  end
+
   @tag :early
   test "only a completed reliable exchange with UPDATE permission opens the early leg", ctx do
     assert {:error, %Error{kind: :update_disallowed}} = Sipper.update(ctx.call, "a", offer: :none)

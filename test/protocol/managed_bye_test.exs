@@ -1384,6 +1384,45 @@ defmodule Sipper.Protocol.ManagedByeTest do
     assert {"CANCEL", ""} = wire(c, 500)
   end
 
+  @tag timers: [reliable: :supported, update: true], early_in: true
+  test "an early incoming UPDATE observes each stage of the delayed PRACK answer", %{peer: c} do
+    progress =
+      Message.response(c.inv, 180, "Ringing", [{"Contact", "<sip:a@127.0.0.1:#{c.port}>"}])
+      |> Message.put_first("To", Message.get(c.inv, "To") <> ";tag=a")
+
+    :ok = :gen_udp.send(c.s, @ip, c.src, Message.encode(progress))
+    assert_receive {:sipper_call, _, {:progress, "a", 180}}, 500
+    request_status(c, peer_update(c, 1), 488)
+    a = early_offer(c, "a")
+    conflict = request_status(c, peer_update(c, 2), 500)
+    assert Message.get(Message.parse!(conflict, framing: :datagram), "Retry-After")
+    assert {:ok, :answered} = reply(c, c.r, a, "yes")
+    req = receive_request(c, "PRACK")
+    request_status(c, peer_update(c, 3), 491)
+    respond(c, req, 200)
+    :ok = :gen_udp.send(c.s, @ip, c.src, Message.encode(peer_update(c, 4)))
+    r = c.r
+    assert_receive {^r, {:sipper_call, _, {:offer, "a", x, :update_response, _, _}}}, 500
+    assert {:ok, :answered} = reply(c, c.r, x, "second")
+    assert {:ok, {_, _, raw}} = :gen_udp.recv(c.s, 0, 500)
+    assert %{status: 200, body: "second"} = Message.parse!(raw, framing: :datagram)
+    success(c, "a", "")
+    assert {"ACK", ""} = wire(c, 500)
+    assert_receive {:sipper_call, _, {:connected, "a"}}, 500
+    assert :sys.get_state(c.call.flow).committed == {"application/sdp", "second"}
+    end_a(c)
+  end
+
+  @spec peer_update(peer(), pos_integer()) :: Message.t()
+  defp peer_update(c, n) do
+    req = remote_bye(c, "a", "update#{n}")
+
+    %{req | method: "UPDATE"}
+    |> Message.put_first("CSeq", "#{n} UPDATE")
+    |> Message.add("Contact", "<sip:a@127.0.0.1:#{c.port}>")
+    |> Message.set_body("offer", "application/sdp")
+  end
+
   @tag timers: [reliable: :supported], first_ack: true
   test "a failed candidate ACK cannot be recovered by a different leg's BYE", %{peer: c} do
     for leg <- ["a", "b"] do
