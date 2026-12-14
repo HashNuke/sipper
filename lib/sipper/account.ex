@@ -2719,7 +2719,7 @@ defmodule Sipper.Account do
       state,
       key,
       Message.response(request, 200, "OK", [
-        {"Allow", "OPTIONS, INVITE, BYE, UPDATE, PRACK, REFER, NOTIFY"}
+        {"Allow", "OPTIONS, INVITE, BYE, PRACK, REFER, NOTIFY"}
       ])
     )
 

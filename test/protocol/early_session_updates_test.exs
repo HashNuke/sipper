@@ -10,7 +10,12 @@ defmodule Sipper.Protocol.EarlySessionUpdatesTest do
     {:ok, port} = :inet.port(s)
     {:ok, ua} = Sipper.start_link(account: [aor: "sip:caller@127.0.0.1", next_hop: {@ip, port}])
     target = "sip:callee@127.0.0.1:#{port}"
-    opts = if context[:disabled], do: [], else: [update: true]
+
+    opts =
+      if context[:disabled],
+        do: [],
+        else: [update: true, answer_timeout: context[:timeout_ms] || 5000]
+
     assert {:ok, call} = Sipper.call(ua, target, [offer: "initial"] ++ opts)
     {:ok, {@ip, src, raw}} = :gen_udp.recv(s, 0, 1000)
     inv = Message.parse!(raw)
@@ -131,6 +136,237 @@ defmodule Sipper.Protocol.EarlySessionUpdatesTest do
     wire(ctx, Message.response(req, 481, "Gone"))
     assert_receive {:sipper_call, ^call, {:change, "a", ^x, {:failed, %Error{status: 481}}}}, 500
     assert_receive {:sipper_call, ^call, {:ended, {:failed, %Error{status: 481}}, _}}, 500
+  end
+
+  @tag disabled: true, inbound: true
+  test "OPTIONS advertises only the enabled methods and untagged UPDATE lacks a dialog", ctx do
+    req = incoming(ctx, 1, :none) |> Message.put_first("CSeq", "1 OPTIONS")
+    wire(ctx, %{req | method: "OPTIONS"})
+    assert %{status: 200} = allowed = packet(ctx)
+    refute Message.get(allowed, "Allow") =~ "UPDATE"
+    untagged = incoming(ctx, 2, :none) |> Message.put_first("To", "<sip:caller@127.0.0.1>")
+    wire(ctx, untagged)
+    assert %{status: 481} = packet(ctx)
+  end
+
+  @tag disabled: true, inbound: true
+  test "disabled dialog replies 405 and excludes UPDATE from Allow", ctx do
+    wire(ctx, incoming(ctx, 1, :none))
+    assert %{status: 405} = response = packet(ctx)
+    assert Message.get(response, "Allow") == Message.get(ctx.inv, "Allow")
+  end
+
+  @tag :inbound
+  test "bodyless UPDATE refreshes target without changing media and replays success", ctx do
+    req = incoming(ctx, 1, :none)
+    wire(ctx, req)
+    assert %{status: 200, body: ""} = accepted = packet(ctx)
+    assert Message.get(accepted, "Contact") == Message.get(ctx.inv, "Contact")
+    wire(ctx, req)
+    assert ^accepted = packet(ctx)
+    assert_receive {:sipper_call, _, {:target_changed, "a", 1}}, 500
+    refute_received {:sipper_call, _, {:offer, _, _, _, _, _}}
+    :ok = Sipper.hangup(ctx.call)
+    bye = packet(ctx)
+    assert bye.request_uri == String.replace(ctx.target, "callee", "changed1")
+    wire(ctx, Message.response(bye, 200, "OK"))
+  end
+
+  @tag :inbound
+  test "incoming offers serialize, preserve bytes and release the lock on the final",
+       %{call: call} = ctx do
+    wire(ctx, incoming(ctx, 1, @bytes))
+
+    assert_receive {:sipper_call, ^call,
+                    {:offer, "a", x, :update_response, {@mime, @bytes}, deadline}},
+                   500
+
+    assert deadline > System.monotonic_time(:millisecond)
+    assert {:error, %Error{kind: :busy}} = Sipper.update(call, "a", offer: :none)
+    wire(ctx, incoming(ctx, 2, :none))
+    assert %{status: 500} = conflict = packet(ctx)
+    assert [retry] = Message.get_all(conflict, "Retry-After")
+    assert String.to_integer(retry) in 0..10
+    assert {:ok, :answered} = Sipper.answer(call, x, {@mime, @bytes})
+    assert %{status: 200, body: @bytes} = answer = packet(ctx)
+    assert Message.get(answer, "Content-Type") == @mime
+    assert Message.get(answer, "Contact") == Message.get(ctx.inv, "Contact")
+    assert_receive {:sipper_call, ^call, {:change, "a", ^x, :committed}}, 500
+    wire(ctx, incoming(ctx, 3, "second"))
+    assert_receive {:sipper_call, ^call, {:offer, "a", y, :update_response, _, _}}, 500
+    :ok = Sipper.reject(call, y, :unacceptable)
+    assert %{status: 488} = packet(ctx)
+
+    assert_receive {:sipper_call, ^call,
+                    {:change, "a", ^y, {:failed, %Error{stage: :update, status: 488}}}},
+                   500
+
+    assert :sys.get_state(call.flow).committed == {@mime, @bytes}
+    :ok = Sipper.hangup(call)
+    bye = packet(ctx)
+    assert bye.request_uri == String.replace(ctx.target, "callee", "changed1")
+    wire(ctx, Message.response(bye, 200, "OK"))
+  end
+
+  @tag inbound: true, timeout_ms: 150
+  test "a suspended responder cannot extend UPDATE beyond 504", ctx do
+    wire(ctx, incoming(ctx, 1, "new"))
+    assert_receive {:sipper_call, _, {:offer, _, x, :update_response, _, _}}, 500
+    :sys.suspend(ctx.call.flow)
+
+    try do
+      assert %{status: 504} = packet(ctx)
+    after
+      :sys.resume(ctx.call.flow)
+    end
+
+    assert_receive {:sipper_call, _, {:change, "a", ^x, {:failed, %Error{status: 504}}}}, 500
+    assert {:error, %Error{kind: :expired_exchange}} = Sipper.answer(ctx.call, x, "late")
+  end
+
+  @tag :inbound
+  test "crossing a bodyless client UPDATE gets 491 and no Retry-After", ctx do
+    {:ok, _} = Sipper.update(ctx.call, "a", offer: :none)
+    req = packet(ctx)
+    wire(ctx, incoming(ctx, 1, :none))
+    assert %{status: 491} = conflict = packet(ctx)
+    assert Message.get_all(conflict, "Retry-After") == []
+    wire(ctx, Message.response(req, 200, "OK"))
+    wire(ctx, incoming(ctx, 2, :none))
+    assert %{status: 200} = packet(ctx)
+  end
+
+  @tag :inbound
+  test "only an offered UPDATE collides with an outgoing re-INVITE", ctx do
+    {:ok, _} = Sipper.reoffer(ctx.call, "outgoing")
+    inv = packet(ctx)
+    wire(ctx, incoming(ctx, 1, "crossed"))
+    assert %{status: 491} = packet(ctx)
+    wire(ctx, incoming(ctx, 2, :none))
+    assert %{status: 200} = packet(ctx)
+    wire(ctx, Message.response(inv, 488, "Refused"))
+    assert %{method: "ACK"} = packet(ctx)
+    :ok = Sipper.hangup(ctx.call)
+    bye = packet(ctx)
+    assert bye.request_uri == String.replace(ctx.target, "callee", "changed2")
+    wire(ctx, Message.response(bye, 200, "OK"))
+  end
+
+  @tag :inbound
+  test "an UPDATE awaiting its decision excludes a peer re-INVITE", ctx do
+    wire(ctx, incoming(ctx, 1, "first"))
+    assert_receive {:sipper_call, _, {:offer, _, x, :update_response, _, _}}, 500
+    req = incoming(ctx, 2, "second") |> Message.put_first("CSeq", "2 INVITE")
+    wire(ctx, %{req | method: "INVITE"})
+    assert %{status: 100} = packet(ctx)
+    assert %{status: 500} = failure = packet(ctx)
+    assert [_] = Message.get_all(failure, "Retry-After")
+    :ok = Sipper.reject(ctx.call, x, :unacceptable)
+    assert %{status: 488} = packet(ctx)
+  end
+
+  for failure <- [408, 481, :timeout] do
+    @tag fix_update: true, failure: failure
+    test "UPDATE #{failure} removes the dialog independently of INVITE replay",
+         %{call: call} = ctx do
+      {:ok, x} = Sipper.update(call, "a", offer: :none)
+      req = packet(ctx)
+      ep = :sys.get_state(ctx.ua).endpoint
+
+      if ctx.failure == :timeout do
+        send(ep, {:timer, {Message.top_via_branch(req), "UPDATE"}, :f})
+      else
+        wire(ctx, Message.response(req, ctx.failure, "Gone"))
+      end
+
+      assert_receive {:sipper_call, ^call, {:change, "a", ^x, {:failed, _}}}, 500
+      assert_receive {:sipper_call, ^call, {:ended, _, cleanup}}, 500
+      bye = incoming(ctx, 1, :none) |> Message.put_first("CSeq", "1 BYE")
+      wire(ctx, %{bye | method: "BYE"})
+      assert %{status: 481} = packet(ctx)
+      assert cleanup != :no_request
+      assert %{} == :sys.get_state(ep).managed_dialogs
+      assert %{} == :sys.get_state(ep).dialogs
+    end
+  end
+
+  @tag :fix_update
+  test "a bodyless UPDATE blocks even an offerless re-INVITE", ctx do
+    {:ok, _} = Sipper.update(ctx.call, "a", offer: :none)
+    req = packet(ctx)
+    crossed = incoming(ctx, 1, :none) |> Message.put_first("CSeq", "1 INVITE")
+    wire(ctx, %{crossed | method: "INVITE"})
+    assert %{status: 100} = packet(ctx)
+    assert %{status: 491} = packet(ctx)
+    wire(ctx, Message.response(req, 200, "OK"))
+  end
+
+  @tag :fix_update
+  test "a queued UPDATE loses to an already received re-INVITE", ctx do
+    :sys.suspend(ctx.call.flow)
+
+    cmd =
+      :gen_server.send_request(ctx.call.flow, {:command, ctx.call, {:update, "a", [offer: "x"]}})
+
+    try do
+      crossed = incoming(ctx, 1, "peer") |> Message.put_first("CSeq", "1 INVITE")
+      wire(ctx, %{crossed | method: "INVITE"})
+      assert %{status: 100} = packet(ctx)
+      _ = :sys.get_state(:sys.get_state(ctx.ua).endpoint)
+    after
+      :sys.resume(ctx.call.flow)
+    end
+
+    assert {:reply, {:error, %Error{kind: :busy}}} = :gen_server.receive_response(cmd, 1000)
+    assert_receive {:sipper_call, _, {:offer, "a", x, :invite_response, _, _}}, 500
+    :ok = Sipper.reject(ctx.call, x, :unacceptable)
+    assert %{status: 488} = packet(ctx)
+  end
+
+  @tag :fix_update
+  test "a queued UPDATE cannot write after owner termination", ctx do
+    ep = :sys.get_state(ctx.ua).endpoint
+    :sys.suspend(ep)
+
+    cmd =
+      :gen_server.send_request(
+        ctx.call.flow,
+        {:command, ctx.call, {:update, "a", [offer: :none]}}
+      )
+
+    try do
+      Process.sleep(40)
+      assert {:messages, [_ | _]} = Process.info(ep, :messages)
+      :ok = Sipper.hangup(ctx.call)
+      assert_receive {:sipper_call, _, {:ending, :local}}, 500
+    after
+      :sys.resume(ep)
+    end
+
+    assert {:reply, {:error, _}} = :gen_server.receive_response(cmd, 1000)
+    assert %{method: "BYE"} = bye = packet(ctx)
+    assert Message.cseq(bye) == {2, "BYE"}
+    wire(ctx, Message.response(bye, 200, "OK"))
+  end
+
+  @spec incoming(map(), pos_integer(), :none | binary()) :: Message.t()
+  defp incoming(ctx, n, body) do
+    target = String.replace(ctx.target, "callee", "changed#{n}")
+
+    req =
+      Message.request("UPDATE", "sip:caller@127.0.0.1:#{ctx.src}")
+      |> Message.add(
+        "Via",
+        "SIP/2.0/UDP 127.0.0.1:#{elem(:inet.port(ctx.s), 1)};branch=z9hG4bKpeer#{n};rport"
+      )
+      |> Message.add("To", Message.get(ctx.inv, "From"))
+      |> Message.add("From", Message.get(ctx.inv, "To") <> ";tag=a")
+      |> Message.add("Call-ID", Message.call_id(ctx.inv))
+      |> Message.add("CSeq", "#{n} UPDATE")
+      |> Message.add("Contact", "<#{target}>")
+      |> Message.add("Max-Forwards", "70")
+
+    if body == :none, do: req, else: Message.set_body(req, body, @mime)
   end
 
   @spec packet(map()) :: Message.t()

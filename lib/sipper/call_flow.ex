@@ -803,7 +803,14 @@ defmodule Sipper.CallFlow do
         {:reply, {:ok, :declined}, release_losers(state)}
 
       :candidate ->
-        state = %{state | dialog: dialog, committed: body, phase: :confirmed}
+        state = %{
+          state
+          | dialog: dialog,
+            committed: body,
+            phase: :confirmed,
+            allow_update: Sipper.Update.supported?(answer.response)
+        }
+
         state = state |> cancel_deadlines() |> emit({:connected, Message.to_tag(answer.response)})
         {:reply, {:ok, :connected}, release_losers(state)}
     end
@@ -1159,7 +1166,22 @@ defmodule Sipper.CallFlow do
     {:noreply, put_in(state.deadlines.latest_invite, n)}
   end
 
-  def handle_info({:incoming_invite, key, request, offer, received}, state) do
+  def handle_info({:refresh_target, request}, %{phase: :confirmed} = state) do
+    if state.dialog.remote_tag == Message.from_tag(request) do
+      target =
+        OfferAnswer.refresh_target(
+          state.dialog.remote_target,
+          Dialog.remote_target(request),
+          SecureRoute.refresh_contact?(request)
+        )
+
+      {:noreply, state |> apply_change(%{body: :none}, :missing, target) |> renew_session()}
+    else
+      {:noreply, state}
+    end
+  end
+
+  def handle_info({:incoming_change, key, request, offer, received}, state) do
     deadline = answer_deadline(state, received, :candidate)
     {:noreply, open_incoming(state, key, request, offer, deadline)}
   end
@@ -1709,6 +1731,7 @@ defmodule Sipper.CallFlow do
   defp dialog_options(state, pending) do
     [
       reinvite: pending[:reinvite],
+      update_leg: if(pending.kind == :update, do: pending.leg),
       managed_dialog: pending.kind == :reinvite,
       tls_route: pending[:tls_route],
       route_service: state.opts[:route_service],
@@ -1716,7 +1739,8 @@ defmodule Sipper.CallFlow do
       prack_hop: pending[:prack_hop],
       destination: pending[:destination],
       commit_before: pending[:write_deadline] || pending[:cutoff],
-      accept_ref: pending[:cutoff] && state.stop_ref,
+      accept_ref:
+        if(pending[:cutoff] || pending.kind in [:update, :reinvite], do: state.stop_ref),
       invite_generation: pending[:generation],
       accepting_invite:
         pending[:cutoff] && {pending.generation, pending.leg, private_finals(state)},
@@ -2027,6 +2051,7 @@ defmodule Sipper.CallFlow do
 
   defp handle_transaction(ref, %{kind: kind} = pending, {:transport_error, _}, state)
        when kind in [:reinvite, :update] do
+    state = lose_dialog(state)
     error = Error.new(:transport, stage(kind))
     next = commit_failure(state, pending, error, ref)
     {:noreply, finish(next, {:failed, error}, {:unconfirmed, error})}
@@ -2103,6 +2128,7 @@ defmodule Sipper.CallFlow do
 
   defp handle_transaction(ref, %{kind: kind} = pending, {:timeout, reason}, state)
        when kind in [:reinvite, :update] do
+    state = lose_dialog(state)
     error = Error.new(timer_kind(reason), stage(kind))
     next = commit_failure(state, pending, error, ref)
     {:noreply, finish(next, {:failed, error}, {:unconfirmed, error})}
@@ -3144,13 +3170,14 @@ defmodule Sipper.CallFlow do
         x = Sipper.Exchange.new()
 
         pending = %{exchange: x, key: key, request: request, deadline: deadline}
-        event = {:offer, state.dialog.remote_tag, x, :invite_response, offer, deadline}
+        method = if request.method == "UPDATE", do: :update_response, else: :invite_response
+        event = {:offer, state.dialog.remote_tag, x, method, offer, deadline}
 
         deliver_offer(state, event)
         put_in(state.deadlines.inbound, pending)
 
       true ->
-        negative_change(state, key, request, 488)
+        negative_change(state, key, request, if(request.method == "UPDATE", do: 504, else: 488))
     end
   end
 
@@ -3195,8 +3222,10 @@ defmodule Sipper.CallFlow do
   end
 
   @spec close_incoming(t(), integer()) :: t()
-  defp close_incoming(state, status),
-    do: fail_incoming(state, Error.new(:change_rejected, :negotiate, status: status))
+  defp close_incoming(state, status) do
+    stage = if state.deadlines.inbound.request.method == "UPDATE", do: :update, else: :negotiate
+    fail_incoming(state, Error.new(:change_rejected, stage, status: status))
+  end
 
   @spec fail_incoming(t(), Error.t()) :: t()
   defp fail_incoming(%{deadlines: %{inbound: pending}} = state, error) do
@@ -3396,6 +3425,14 @@ defmodule Sipper.CallFlow do
       else: emit(next, {:target_changed, dialog.remote_tag, generation})
   end
 
+  @spec lose_dialog(t()) :: t()
+  defp lose_dialog(state) do
+    :ok = Endpoint.forget_dialog(state.endpoint, state.dialog)
+    state
+  catch
+    :exit, _ -> state
+  end
+
   @spec commit_failure(t(), map(), Error.t(), reference()) :: t()
   defp commit_failure(state, %{kind: :reinvite} = pending, error, ref) do
     next =
@@ -3404,7 +3441,9 @@ defmodule Sipper.CallFlow do
       |> emit({:change, state.dialog.remote_tag, pending.exchange, {:failed, error}})
       |> drop_pending(ref)
 
-    if error.status in [408, 481], do: finish(next, {:failed, error}, :final_acked), else: next
+    if error.status in [408, 481],
+      do: finish(lose_dialog(next), {:failed, error}, :final_acked),
+      else: next
   end
 
   defp commit_failure(state, pending, error, ref) do
@@ -3413,7 +3452,9 @@ defmodule Sipper.CallFlow do
       |> emit({:change, pending.leg, pending.exchange, {:failed, error}})
       |> drop_pending(ref)
 
-    if error.status in [408, 481], do: finish(next, {:failed, error}, :no_request), else: next
+    if error.status in [408, 481],
+      do: finish(lose_dialog(next), {:failed, error}, {:failed, error}),
+      else: next
   end
 
   @spec prack_failed(t(), binary(), Error.t()) :: t()

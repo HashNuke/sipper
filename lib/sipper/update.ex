@@ -21,6 +21,16 @@ defmodule Sipper.Update do
   def admit(true, leg, leg, false), do: :ok
   def admit(true, _, _, _), do: :update_disallowed
 
+  @type lock :: :incoming_update | :outgoing_update | :incoming_invite | :outgoing_invite | :idle
+  # RFC 3311 §5.2. A bodyless UPDATE may overlap the INVITE exchange.
+  @spec incoming(lock(), boolean()) :: 491 | 500 | :offer | :refresh
+  def incoming(:incoming_update, _), do: 500
+  def incoming(:outgoing_update, _), do: 491
+  def incoming(_, false), do: :refresh
+  def incoming(:incoming_invite, true), do: 500
+  def incoming(:outgoing_invite, true), do: 491
+  def incoming(:idle, true), do: :offer
+
   @spec offer(term()) :: {:ok, offer()} | :error
   def offer(offer: :none), do: {:ok, :none}
 

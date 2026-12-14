@@ -2038,6 +2038,25 @@ defmodule Sipper.Protocol.ManagedByeTest do
                      {:unconfirmed, %{stage: :prack}}}}
   end
 
+  @tag timers: [update: true], fix_update: true
+  test "a delayed-offer final establishes UPDATE capability", %{peer: c} do
+    msg =
+      Message.response(c.inv, 200, "OK", [
+        {"Contact", "<sip:a@127.0.0.1:#{c.port}>"},
+        {"Allow", "UPDATE"}
+      ])
+      |> Message.put_first("To", Message.get(c.inv, "To") <> ";tag=a")
+      |> Message.set_body("offer", "application/sdp")
+
+    :ok = :gen_udp.send(c.s, @ip, c.src, Message.encode(msg))
+    assert_receive {_, {:sipper_call, _, {:offer, "a", x, :ack, _, _}}}, 500
+    select_a(c, x)
+    assert {:ok, y} = Sipper.update(c.call, "a", offer: :none)
+    respond(c, receive_request(c, "UPDATE"), 200)
+    assert_receive {:sipper_call, _, {:change, "a", ^y, :committed}}, 500
+    end_a(c)
+  end
+
   @spec success(peer(), binary(), binary()) :: :ok
   defp success(c, tag, body) do
     m =

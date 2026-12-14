@@ -37,6 +37,35 @@ defmodule Sipper.SIPp.RaceTest do
     :ok = Sipper.close(ua)
   end
 
+  @tag :update
+  test "SIPp UPDATE changes the target then sees a refused change preserve that target" do
+    port = free_port()
+    peer = start_sipp("uas_incoming_update.xml", port)
+
+    {:ok, ua} =
+      Sipper.start_link(account: [aor: "sip:601@127.0.0.1", next_hop: {{127, 0, 0, 1}, port}])
+
+    {:ok, call} = Sipper.call(ua, "sip:600@127.0.0.1:#{port}", offer: @cancel_offer, update: true)
+    assert_receive {:sipper_call, ^call, {:connected, "peer"}}, 1500
+
+    assert_receive {:sipper_call, ^call,
+                    {:offer, "peer", x, :update_response, {"application/sdp", body}, _}},
+                   1500
+
+    assert body =~ "40002"
+    assert {:ok, :answered} = Sipper.answer(call, x, @cancel_offer)
+    assert_receive {:sipper_call, ^call, {:change, "peer", ^x, :committed}}, 1000
+    assert_receive {:sipper_call, ^call, {:target_changed, "peer", 1}}, 1000
+    assert_receive {:sipper_call, ^call, {:offer, "peer", y, :update_response, _, _}}, 1500
+    assert :ok = Sipper.reject(call, y, :unacceptable)
+    assert_receive {:sipper_call, ^call, {:change, "peer", ^y, {:failed, _}}}, 1000
+    :ok = Sipper.hangup(call)
+    assert_receive {:sipper_call, ^call, {:ended, :local, {:bye, :confirmed, _}}}, 2000
+    assert {0, _} = wait_sipp(peer, 2000)
+    :ok = Sipper.TestInviteTimers.expire_accepted(ua)
+    :ok = Sipper.close(ua)
+  end
+
   test "managed cancellation waits for 1xx and distinguishes CANCEL 200 from INVITE 487" do
     {socket, port, client, peer, ua, call, invite} = cancel_before_progress("uas_cancel_487.xml")
     ip = {127, 0, 0, 1}

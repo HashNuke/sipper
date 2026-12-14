@@ -297,6 +297,8 @@ defmodule Sipper.OfferAnswer do
   @doc false
   @spec change(change_result(), description() | nil, description(), binary(), binary() | nil) ::
           {description() | nil, binary() | nil}
+  @spec change(:missing, description() | nil, :none, binary(), binary() | nil) ::
+          {description() | nil, binary() | nil}
   def change(:rejected, old, _, target, _), do: {old, target}
   def change(:missing, old, _, _, contact), do: {old, contact}
   def change(:answered, _, offered, _, contact), do: {offered, contact}
