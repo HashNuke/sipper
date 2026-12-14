@@ -9,6 +9,84 @@ defmodule Sipper.SIPp.RaceTest do
 
   @moduletag :sipp
 
+  test "managed cancellation waits for 1xx and distinguishes CANCEL 200 from INVITE 487" do
+    {socket, port, client, peer, ua, call, invite} = cancel_before_progress("uas_cancel_487.xml")
+    ip = {127, 0, 0, 1}
+    assert "SIP/2.0 487 " <> _ = final = forward_packet(socket, port, client)
+    assert "ACK " <> _ = ack = forward_packet(socket, client, port)
+    assert raw_via(ack) == raw_via(invite)
+    assert_receive {:sipper_call, ^call, {:ended, :local, :cancelled}}, 500
+    :ok = :gen_udp.send(socket, ip, client, final)
+    assert ^ack = forward_packet(socket, client, port)
+    assert {0, _} = wait_sipp(peer, 2000)
+    refute_received {:sipper_call, ^call, {:ended, _, _}}
+    refute_received {:sipper_call, ^call, {:connected, _}}
+    assert :ok = Sipper.close(ua)
+  end
+
+  test "a crossing success after managed CANCEL replays ACK after the single BYE" do
+    {socket, port, client, peer, ua, call, invite} = cancel_before_progress("uas_cancel_race.xml")
+    ip = {127, 0, 0, 1}
+    assert "SIP/2.0 200 " <> _ = final = forward_packet(socket, port, client)
+    assert final =~ "CSeq: 1 INVITE\r\n"
+    assert "ACK " <> _ = ack = forward_packet(socket, client, port)
+    refute raw_via(ack) == raw_via(invite)
+    invite_branch = Message.top_via_branch(Message.parse!(invite, framing: :datagram))
+    ack_branch = Message.top_via_branch(Message.parse!(ack, framing: :datagram))
+    assert "z9hG4bK" <> _ = ack_branch
+    refute ack_branch == invite_branch
+    assert "BYE " <> _ = forward_packet(socket, client, port)
+    assert "SIP/2.0 200 " <> _ = forward_packet(socket, port, client)
+    assert_receive {:sipper_call, ^call, {:ended, :local, {:bye, :confirmed, _}}}, 500
+    assert {0, _} = wait_sipp(peer, 2000)
+    :ok = :gen_udp.send(socket, ip, client, final)
+    assert {:ok, {^ip, ^client, ^ack}} = :gen_udp.recv(socket, 0, 1000)
+    assert {:error, :timeout} = :gen_udp.recv(socket, 0, 100)
+    refute_received {:sipper_call, ^call, {:connected, _}}
+    refute_received {:sipper_call, ^call, {:ended, _, _}}
+    :ok = Sipper.TestInviteTimers.expire_accepted(ua)
+    assert :ok = Sipper.close(ua)
+  end
+
+  @spec cancel_before_progress(binary()) ::
+          {:gen_udp.socket(), :inet.port_number(), :inet.port_number(), port(), pid(),
+           Sipper.Call.t(), binary()}
+  defp cancel_before_progress(scenario) do
+    ip = {127, 0, 0, 1}
+    {:ok, socket} = :gen_udp.open(0, [:binary, active: false, ip: ip])
+    {:ok, proxy} = :inet.port(socket)
+    port = free_port()
+    peer = start_sipp(scenario, port, ["-nr", "-key", "relay", Integer.to_string(proxy)])
+    {:ok, ua} = Sipper.start_link(account: [aor: "sip:600@127.0.0.1", next_hop: {ip, proxy}])
+    {:ok, call} = Sipper.call(ua, "sip:600@127.0.0.1", offer: "local")
+    assert {:ok, {^ip, client, "INVITE " <> _ = invite}} = :gen_udp.recv(socket, 0, 1000)
+    assert :ok = Sipper.hangup(call)
+    assert_receive {:sipper_call, ^call, {:ending, :local}}
+    assert {:error, :timeout} = :gen_udp.recv(socket, 0, 80)
+    :ok = :gen_udp.send(socket, ip, port, invite)
+    assert "SIP/2.0 180 " <> _ = forward_packet(socket, port, client)
+    assert "CANCEL " <> _ = cancel = forward_packet(socket, client, port)
+    assert raw_via(cancel) == raw_via(invite)
+    assert "SIP/2.0 200 " <> _ = accepted = forward_packet(socket, port, client)
+    assert accepted =~ "CSeq: 1 CANCEL\r\n"
+    refute_receive {:sipper_call, ^call, {:ended, _, _}}, 80
+    {socket, port, client, peer, ua, call, invite}
+  end
+
+  @spec raw_via(binary()) :: binary()
+  defp raw_via(bytes) do
+    [via] = Enum.filter(:binary.split(bytes, "\r\n", [:global]), &String.starts_with?(&1, "Via:"))
+    via
+  end
+
+  @spec forward_packet(:gen_udp.socket(), :inet.port_number(), :inet.port_number()) :: binary()
+  defp forward_packet(socket, from, to) do
+    ip = {127, 0, 0, 1}
+    assert {:ok, {^ip, ^from, bytes}} = :gen_udp.recv(socket, 0, 1000)
+    :ok = :gen_udp.send(socket, ip, to, bytes)
+    bytes
+  end
+
   test "SIPp forks share RSeq, recover from a gap and survive a lost PRACK" do
     {:ok, socket} = :gen_udp.open(0, [:binary, active: false, ip: {127, 0, 0, 1}])
     {:ok, proxy} = :inet.port(socket)
@@ -127,7 +205,7 @@ defmodule Sipper.SIPp.RaceTest do
 
   test "CANCEL races a final 200 and the dialog is still acknowledged and ended" do
     port = free_port()
-    sipp = start_sipp("uas_cancel_race.xml", port)
+    sipp = start_sipp("uas_cancel_race.xml", port, ["-key", "relay", Integer.to_string(port)])
 
     {:ok, client} = Client.start_link(ip: {127, 0, 0, 1})
 

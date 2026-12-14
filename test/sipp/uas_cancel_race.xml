@@ -10,7 +10,7 @@ SIP/2.0 180 Ringing
 [last_To:];tag=sipp
 [last_Call-ID:]
 CSeq: [cseq] INVITE
-Contact: <sip:sipp@[local_ip]:[local_port]>
+Contact: <sip:sipp@[local_ip]:[relay]>
 Content-Length: 0
 
 ]]>
@@ -36,7 +36,7 @@ SIP/2.0 200 OK
 [last_To:];tag=sipp
 [last_Call-ID:]
 CSeq: [cseq] INVITE
-Contact: <sip:sipp@[local_ip]:[local_port]>
+Contact: <sip:sipp@[local_ip]:[relay]>
 Content-Length: 0
 
 ]]>
