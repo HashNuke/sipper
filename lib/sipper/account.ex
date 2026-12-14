@@ -2464,6 +2464,11 @@ defmodule Sipper.Account do
   @spec admit_call(binary(), keyword(), pid(), t()) :: {:ok, Call.t(), t()} | {:error, Error.t()}
   defp admit_call(uri, opts, owner, state) do
     with :ok <- validate_call_offer(opts, owner),
+         :ok <-
+           Sipper.SessionTimer.admit(
+             Keyword.get(opts, :session_timer, state.session_timer),
+             Keyword.get(opts, :update, false)
+           ),
          {:ok, opts} <- bind_reference(uri, opts, state),
          {:ok, opts} <- prepare_call_contact(uri, opts, state) do
       start_call(uri, opts, owner, state)

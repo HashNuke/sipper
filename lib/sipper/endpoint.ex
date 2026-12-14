@@ -3019,7 +3019,11 @@ defmodule Sipper.Endpoint do
   @spec notify_final_receipt(t(), map(), Message.t()) :: :ok
   defp notify_final_receipt(state, record, response) do
     if record.managed_invite? and is_nil(Sipper.Ack.cached(state.acks, response)) do
-      send(record.pid, {:sipper, record.ref, {:received_final, Message.to_tag(response)}})
+      send(
+        record.pid,
+        {:sipper, record.ref,
+         {:received_final, Message.to_tag(response), System.monotonic_time(:millisecond)}}
+      )
     end
 
     :ok

@@ -1384,6 +1384,39 @@ defmodule Sipper.Protocol.ManagedByeTest do
     assert {"CANCEL", ""} = wire(c, 500)
   end
 
+  @tag timers: [session_timer: [mode: :required], update: true], timer_grant: true
+  test "a missing required timer on an offerless INVITE uses a private ACK answer", %{peer: c} do
+    success(c, "a", "offer")
+    fallback = c.f
+    assert_receive {^fallback, {:sipper_fallback, _, {:decline_needed, "a", x, _, _}}}, 500
+    refute_received {_, {:sipper_call, _, {:offer, "a", _, :ack, _, _}}}
+    assert {:ok, :declined} = reply(c, c.f, x, {:decline, "no"})
+    assert {"ACK", "no"} = wire(c, 500)
+    respond(c, bye(c), 200)
+
+    assert_receive {:sipper_call, _,
+                    {:ended, {:failed, %{kind: :interval_refused}}, {:bye, :confirmed, _}}},
+                   500
+  end
+
+  @tag timers: [session_timer: [mode: :required], update: true], timer_grant: true
+  test "a delayed grant is published only after the application answers", %{peer: c} do
+    m =
+      Message.response(c.inv, 200, "OK", [
+        {"Contact", "<sip:a@127.0.0.1:#{c.port}>"},
+        {"Session-Expires", "120;refresher=uas"}
+      ])
+      |> Message.put_first("To", Message.get(c.inv, "To") <> ";tag=a")
+      |> Message.set_body("offer", "application/sdp")
+
+    :ok = :gen_udp.send(c.s, @ip, c.src, Message.encode(m))
+    assert_receive {_, {:sipper_call, _, {:offer, "a", x, :ack, _, _}}}, 500
+    refute_received {:sipper_call, _, {:session, _, _, _}}
+    assert {:ok, :connected} = reply(c, c.r, x, "yes")
+    assert {"ACK", "yes"} = wire(c, 500)
+    assert_receive {:sipper_call, _, {:session, :remote, 120, _}}, 500
+  end
+
   @tag timers: [reliable: :supported, update: true], receipt: true
   test "an out-of-turn RSeq cannot redirect a pending PRACK after refresh", %{peer: c} do
     x = early_offer(c, "a")

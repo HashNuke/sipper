@@ -75,6 +75,7 @@ defmodule Sipper.CallFlow do
            required(:exchange) => reference(),
            optional(:cleanup) => cleanup(),
            optional(:blocked_ack) => Error.t(),
+           optional(:final_received) => integer(),
            optional(:prack_answer) => OfferAnswer.early_answer(),
            optional(:route) => {:known, Dialog.t()},
            optional(:progress) => integer(),
@@ -832,6 +833,7 @@ defmodule Sipper.CallFlow do
           |> select_commitment(dialog.remote_tag, body)
           |> cancel_deadlines()
           |> emit({:connected, Message.to_tag(answer.response)})
+          |> start_session(answer.response)
 
         {:reply, {:ok, :connected}, release_losers(state)}
     end
@@ -1085,7 +1087,15 @@ defmodule Sipper.CallFlow do
 
   def handle_info({:sipper, _, {:prack_written, _, _, _}}, state), do: {:noreply, state}
 
-  def handle_info({:sipper, ref, {:received_final, leg}}, %{invite_ref: ref} = state) do
+  def handle_info({:sipper, ref, {:received_final, leg, received}}, %{invite_ref: ref} = state) do
+    state =
+      if state.session_timer != :disabled do
+        entry = state.early[leg] || %{exchange: make_ref()}
+        put_in(state.early[leg], Map.put_new(entry, :final_received, received))
+      else
+        state
+      end
+
     case state.early[leg] do
       %{sdp_due: _} -> {:noreply, put_in(state.early[leg][:premature], true)}
       _ -> {:noreply, state}
@@ -1185,6 +1195,11 @@ defmodule Sipper.CallFlow do
       {:ok, pending} -> handle_transaction(ref, pending, event, state)
     end
   end
+
+  def handle_info(
+        {:reschedule_session, generation},
+        %{phase: :confirmed, session: %{generation: generation}} = state
+      ), do: {:noreply, schedule_session(state)}
 
   def handle_info({:refresh, generation}, state) do
     if state.phase == :confirmed and state.session != nil and
@@ -2339,7 +2354,15 @@ defmodule Sipper.CallFlow do
       handle_provisional(ref, pending, response, state)
     else
       header = if response.status == 420, do: "Unsupported", else: "Require"
-      kind = OfferAnswer.failure_kind(response.status, OfferAnswer.rel_option?(response, header))
+
+      kind =
+        if response.status == 420 and state.session_timer != :disabled and
+             state.session_timer[:mode] == :required and
+             Sipper.SessionTimer.tagged?(response, header),
+           do: :interval_refused,
+           else:
+             OfferAnswer.failure_kind(response.status, OfferAnswer.rel_option?(response, header))
+
       error = Error.new(kind, :invite, status: response.status)
       finish(release_losers(state), {:failed, error}, :final_acked, ref)
     end
@@ -2930,6 +2953,11 @@ defmodule Sipper.CallFlow do
     leg = Message.to_tag(response)
     mode = if state.early[leg][:lost], do: :loser, else: final_mode(state, ref, early, leg)
 
+    mode =
+      if mode == :candidate and invalid_grant?(state, response),
+        do: refused_mode(state, leg),
+        else: mode
+
     case Endpoint.managed_ack(state.endpoint, ref, response, []) do
       {:ok, %{dialog: dialog}} ->
         dialog = carry_sequence(state, dialog)
@@ -3171,6 +3199,39 @@ defmodule Sipper.CallFlow do
     OfferAnswer.premature_mode(state.offer != :delayed, sibling)
   end
 
+  @spec invalid_grant?(t(), Message.t()) :: boolean()
+  defp invalid_grant?(state, response),
+    do: Sipper.SessionTimer.grant(state.session_timer, state.invite, response) == :invalid
+
+  @spec refused_mode(t(), binary()) :: :loser | {:cancelled, bye_cause()}
+  defp refused_mode(state, leg) do
+    sibling =
+      Enum.any?(state.early, fn {tag, entry} ->
+        is_binary(tag) and tag != leg and entry[:cleanup] == nil and entry[:lost] == nil and
+          entry[:premature] == nil
+      end)
+
+    if sibling, do: :loser, else: {:cancelled, {:failed, Error.new(:interval_refused, :session)}}
+  end
+
+  @spec select_grant(t(), reference(), Message.t(), invite_ack()) :: t()
+  defp select_grant(state, ref, response, receipt) do
+    if invalid_grant?(state, response) do
+      leg = Message.to_tag(response)
+
+      case refused_mode(state, leg) do
+        :loser ->
+          state = put_in(state.early[leg][:lost], true)
+          late_success(state, ref, response, receipt)
+
+        {:cancelled, cause} = mode ->
+          state |> retire_attempt(ref, mode) |> cancelled_success(response, receipt, cause)
+      end
+    else
+      eligible_success(ref, response, receipt, state)
+    end
+  end
+
   @spec handle_invite_success(reference(), Message.t(), invite_ack(), t()) :: t()
   defp handle_invite_success(ref, response, receipt, state) do
     now = System.monotonic_time(:millisecond)
@@ -3191,7 +3252,7 @@ defmodule Sipper.CallFlow do
         )
 
       _ ->
-        eligible_success(ref, response, receipt, state)
+        select_grant(state, ref, response, receipt)
     end
   end
 
@@ -4228,49 +4289,44 @@ defmodule Sipper.CallFlow do
   end
 
   @spec start_session(t(), Message.t()) :: t()
-  defp start_session(%{session_timer: :disabled} = state, _response), do: state
-
   defp start_session(state, response) do
-    case Message.get(response, "Session-Expires") do
-      nil ->
+    case Sipper.SessionTimer.grant(state.session_timer, state.invite, response) do
+      :off ->
         state
 
-      value ->
-        {interval, rest} = Integer.parse(value)
-        role = refresher(rest)
+      {interval, role} ->
+        received = state.early[Message.to_tag(response)].final_received
 
         session = %{
           interval: interval,
           role: role,
-          expires_at: System.monotonic_time(:millisecond) + interval * 1_000,
+          expires_at: received + interval * 1000,
           generation: make_ref()
         }
 
-        state = %{state | session: session}
-        state = emit(state, {:session, role, interval, session.expires_at})
-        schedule_session(state)
+        %{state | session: session}
+        |> emit({:session, role, interval, session.expires_at})
+        |> schedule_session()
     end
-  end
-
-  @spec refresher(binary()) :: session_role()
-  defp refresher(rest) do
-    if String.contains?(rest, "refresher=uac"), do: :local, else: :remote
   end
 
   @spec schedule_session(t()) :: t()
   defp schedule_session(%{session: nil} = state), do: state
 
-  defp schedule_session(state) do
-    session = state.session
-    generation = session.generation
+  defp schedule_session(%{session: session} = state) do
+    duration = session.interval * 1000
 
-    if session.role == :local do
-      delay = div(session.interval * 1_000, 2)
-      Process.send_after(self(), {:refresh, generation}, max(delay, 10))
+    {event, lead} =
+      if session.role == :local,
+        do: {:refresh, div(duration, 2)},
+        else: {:session_expiry, min(32_000, div(duration, 3))}
+
+    delay = max(0, session.expires_at - lead - System.monotonic_time(:millisecond))
+
+    if delay > 4_294_967_295 do
+      Process.send_after(self(), {:reschedule_session, session.generation}, 4_294_967_295)
     else
-      grace = min(32_000, div(session.interval * 1_000, 3))
-      delay = max(session.interval * 1_000 - grace, 10)
-      Process.send_after(self(), {:session_expiry, generation}, delay)
+      Process.send_after(self(), {event, session.generation}, delay)
     end
 
     state

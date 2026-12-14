@@ -3,6 +3,29 @@ defmodule Sipper.Laws.SessionTimerTest do
   use Lynx.Case
 
   laws "RFC 4028 session interval" do
+    law(required_without_method(mode),
+      ensures: Sipper.SessionTimer.allowed?(mode, :local, false) == (mode != :required),
+      proof: ~LEAN"""
+      simp [«required_without_method:ensures/1»,Elixir.Sipper.SessionTimer.«allowed?/3», Erlang.erlang.«/=/2», Erlang.erlang.«==/2»]
+      """
+    )
+
+    law(local_sender(role),
+      ensures: Sipper.SessionTimer.role(:uac, role) == role,
+      proof: ~LEAN"""
+      simp [«local_sender:ensures/1», Elixir.Sipper.SessionTimer.«role/2»]
+      """
+    )
+
+    law(remote_sender(role),
+      ensures:
+        Sipper.SessionTimer.role(:uas, role) == if(role == :local, do: :remote, else: :local),
+      proof: ~LEAN"""
+      simp [«remote_sender:ensures/1», Elixir.Sipper.SessionTimer.«role/2», Erlang.erlang.«==/2»]
+      split <;> simp_all
+      """
+    )
+
     law(retry_exhaustion(old, candidate),
       ensures: Sipper.SessionTimer.retry?(2, old, candidate) == false,
       proof: ~LEAN"""

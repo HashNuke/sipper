@@ -37,10 +37,10 @@ defmodule Sipper.SessionTimer do
       is_integer(opts[:min_se]) and interval?(opts[:interval], opts[:min_se])
   end
 
-  # RFC 4028 §§4–7.1. Use the same delta-seconds range as registration.
+  # RFC 4028 §§4–7.1.
   @spec interval?(integer(), integer()) :: boolean()
   def interval?(interval, minimum),
-    do: interval >= minimum and minimum >= 90 and interval <= 4_294_967_295
+    do: interval >= minimum and minimum >= 90
 
   @spec initial(config(), pos_integer() | nil) :: [{binary(), binary()}]
   def initial(:disabled, _), do: []
@@ -74,15 +74,113 @@ defmodule Sipper.SessionTimer do
     end
   end
 
-  @spec seconds([binary()]) :: non_neg_integer() | nil
-  defp seconds([field]) do
-    {value, _} = Message.parameters(field)
+  @type role :: :local | :remote
+  @type grant :: {pos_integer(), role()} | :off | :invalid
+  @typep params :: %{optional(binary()) => binary() | nil}
 
-    case Sipper.BindingGrant.seconds([Message.trim_ows(value)]) do
-      n when is_integer(n) -> n
+  @spec role(:uac | :uas, role()) :: role()
+  def role(:uac, role), do: role
+  def role(:uas, role), do: if(role == :local, do: :remote, else: :local)
+
+  @spec allowed?(:required | :supported, :local | :negotiate, boolean()) :: boolean()
+  def allowed?(mode, :local, false), do: mode != :required
+  def allowed?(_, _, _), do: true
+
+  @spec admit(config(), boolean()) :: :ok | {:error, Error.t()}
+  def admit(:disabled, _), do: :ok
+
+  def admit(config, update) do
+    opts = Keyword.merge(@defaults, config)
+
+    if allowed?(opts[:mode], opts[:refresher], update or opts[:reuse_local_offer]),
+      do: :ok,
+      else: {:error, Error.new(:invalid_option, :admit)}
+  end
+
+  @spec tagged?(Message.t(), binary()) :: boolean()
+  def tagged?(message, field) do
+    message
+    |> Message.get_all(field)
+    |> Enum.flat_map(&:binary.split(&1, ",", [:global]))
+    |> Enum.any?(&(Message.ascii_downcase(Message.trim_ows(&1)) == "timer"))
+  end
+
+  @spec grant(config(), Message.t(), Message.t()) :: grant()
+  def grant(:disabled, _, _), do: :off
+
+  def grant(config, request, response) do
+    case Message.get_all(response, "Session-Expires") do
+      [] ->
+        if config[:mode] == :required or tagged?(response, "Require"), do: :invalid, else: :off
+
+      fields ->
+        parse_grant(request, fields)
+    end
+  end
+
+  @spec parse_grant(Message.t(), [binary()]) :: grant()
+  defp parse_grant(request, fields) do
+    with {seconds, %{"refresher" => value}} when is_binary(value) <- parse(fields),
+         floor when is_integer(floor) <- seconds(Message.get_all(request, "Min-SE")),
+         ceiling when is_integer(ceiling) <- seconds(Message.get_all(request, "Session-Expires")),
+         true <- seconds >= floor and seconds <= ceiling,
+         name when name in ["uac", "uas"] <- Message.ascii_downcase(value) do
+      {seconds, role(:uac, if(name == "uac", do: :local, else: :remote))}
+    else
+      _ -> :invalid
+    end
+  end
+
+  @spec seconds([binary()]) :: non_neg_integer() | nil
+  defp seconds(fields) do
+    case parse(fields) do
+      {seconds, _} -> seconds
       _ -> nil
     end
   end
 
-  defp seconds(_), do: nil
+  # RFC 4028 §§4–5 and RFC 3261 §§7.3.1, 25.1. Reject malformed or
+  # duplicate parameters even when the extension itself is unknown.
+  @spec parse([binary()]) :: {non_neg_integer(), params()} | :error
+  defp parse([field]) do
+    [value | rest] = Message.split_unquoted(field, ?;)
+    digits = Message.trim_ows(value)
+
+    with true <- Regex.match?(~r/\A[0-9]+\z/, digits),
+         params when is_map(params) <- Enum.reduce_while(rest, %{}, &parameter/2) do
+      {String.to_integer(digits), params}
+    else
+      _ -> :error
+    end
+  end
+
+  defp parse(_), do: :error
+
+  @token ~r/\A[a-zA-Z0-9.!%*_+`'~-]+\z/
+  @quoted ~r/\A"(?:[\x09\x20\x21\x23-\x5b\x5d-\xff]|\\[\x00-\x09\x0b\x0c\x0e-\x7f])*"\z/
+  @spec parameter(binary(), params()) :: {:cont, params()} | {:halt, :error}
+  defp parameter(field, params) do
+    [raw | tail] = :binary.split(field, "=")
+    key = Message.ascii_downcase(Message.trim_ows(raw))
+    value = if tail != [], do: Message.trim_ows(hd(tail))
+
+    if Regex.match?(@token, key) and not Map.has_key?(params, key) and valid_value?(value),
+      do: {:cont, Map.put(params, key, value)},
+      else: {:halt, :error}
+  end
+
+  @spec valid_value?(binary() | nil) :: boolean()
+  defp valid_value?(nil), do: true
+
+  defp valid_value?("[" <> rest) do
+    with true <- String.ends_with?(rest, "]"),
+         ip = binary_part(rest, 0, byte_size(rest) - 1),
+         {:ok, _} <- :inet.parse_ipv6_address(:binary.bin_to_list(ip)) do
+      true
+    else
+      _ -> false
+    end
+  end
+
+  defp valid_value?(value), do: Regex.match?(@token, value) or Regex.match?(@quoted, value)
 end

@@ -67,6 +67,7 @@ defmodule Sipper.Protocol.SessionRefreshTimersTest do
       Sipper.call(ctx.ua, ctx.uri,
         offer: "opaque",
         reliable: :required,
+        update: true,
         session_timer: [mode: :required, interval: 120, min_se: 100, refresher: :local]
       )
 
@@ -110,7 +111,18 @@ defmodule Sipper.Protocol.SessionRefreshTimersTest do
     assert {:error, :timeout} = :gen_udp.recv(ctx.s, 0, 50)
   end
 
-  for minima <- [[], ["90"], ["91", "100"], ["120x"], ["-1"]] do
+  for minima <- [
+        [],
+        ["90"],
+        ["91", "100"],
+        ["120x"],
+        ["-1"],
+        ["120;"],
+        ["120;bad="],
+        ["120;x=1;X=2"],
+        ["120;y=\"open"],
+        ["120;a=bad space"]
+      ] do
     @tag minima: minima, retry: true
     test "422 refuses unusable minima #{inspect(minima)}", ctx do
       {:ok, call} = Sipper.call(ctx.ua, ctx.uri, offer: "opaque", session_timer: [interval: 90])
@@ -164,6 +176,113 @@ defmodule Sipper.Protocol.SessionRefreshTimersTest do
                    500
 
     assert :sys.get_state(ep).transactions == %{}
+  end
+
+  @tag :timer_hold
+  test "required local preference must have a usable refresh method at admission", ctx do
+    required = [mode: :required, refresher: :local]
+    {:ok, ua} = Sipper.start_link(account: Keyword.put(ctx.account, :session_timer, required))
+
+    for {ua, opts} <- [{ctx.ua, [session_timer: required]}, {ua, []}] do
+      assert {:error, %Error{kind: :invalid_option}} =
+               Sipper.call(ua, ctx.uri, [offer: "opaque"] ++ opts)
+    end
+
+    assert {:error, :timeout} = :gen_udp.recv(ctx.s, 0, 50)
+    assert {:ok, _} = Sipper.call(ua, ctx.uri, offer: "opaque", update: true)
+  end
+
+  @tag :timer_hold
+  test "a 420 refusing required timer carries the interval failure", ctx do
+    {:ok, call} = Sipper.call(ctx.ua, ctx.uri, offer: "opaque", session_timer: [mode: :required])
+    {inv, src} = packet(ctx)
+
+    final =
+      Message.response(inv, 420, "Bad Extension", [{"Unsupported", "other, TiMeR"}])
+      |> Message.put_first("To", Message.get(inv, "To") <> ";tag=a")
+
+    wire(ctx, src, final)
+    assert {%{method: "ACK"}, _} = packet(ctx)
+
+    assert_receive {:sipper_call, ^call,
+                    {:ended, {:failed, %Error{kind: :interval_refused, status: 420}},
+                     :final_acked}},
+                   500
+  end
+
+  @tag :timer_hold
+  test "session intervals and quoted Min-SE extensions are independent of registration bounds",
+       ctx do
+    {:ok, _} =
+      Sipper.call(ctx.ua, ctx.uri, offer: "opaque", session_timer: [interval: 4_294_967_296])
+
+    {inv, src} = packet(ctx)
+    assert Message.get(inv, "Session-Expires") == "4294967296"
+    challenge(ctx, src, inv, ["4294967297;test=\"a;b\""])
+    {retry, _} = packet(ctx)
+    assert Message.get(retry, "Min-SE") == "4294967297"
+  end
+
+  for fields <- [
+        [],
+        [{"Require", "timer"}],
+        [{"Session-Expires", "90"}],
+        [{"Session-Expires", "89;refresher=uac"}],
+        [{"Session-Expires", "181;refresher=uas"}],
+        [{"Session-Expires", "120;refresher=uac;REFRESHER=uas"}],
+        [{"Session-Expires", "120;refresher=uac"}, {"x", "120;refresher=uac"}],
+        [{"Session-Expires", "120;refresher=unknown"}],
+        [{"Session-Expires", "120;refresher=\"uas\""}],
+        [{"Session-Expires", "bad;refresher=uac"}],
+        [{"Session-Expires", "120;refresher=uac;bad="}]
+      ] do
+    @tag grant: true, fields: fields
+    test "an unusable required grant #{inspect(fields)} retires after ACK", ctx do
+      {:ok, call} =
+        Sipper.call(ctx.ua, ctx.uri,
+          offer: "opaque",
+          session_timer: [mode: :required, interval: 180]
+        )
+
+      {inv, src} = packet(ctx)
+      wire(ctx, src, success(ctx, inv, ctx.fields))
+      assert {%{method: "ACK"}, _} = packet(ctx)
+      assert {%{method: "BYE"} = bye, _} = packet(ctx)
+      wire(ctx, src, Message.response(bye, 200, "OK"))
+
+      assert_receive {:sipper_call, ^call,
+                      {:ended, {:failed, %Error{kind: :interval_refused}}, {:bye, :confirmed, _}}},
+                     500
+
+      refute_received {:sipper_call, ^call, {:connected, _}}
+      refute_received {:sipper_call, ^call, {:session, _, _, _}}
+    end
+  end
+
+  @tag :grant
+  test "a compact remote grant starts at receipt despite a stalled flow", ctx do
+    {:ok, call} = Sipper.call(ctx.ua, ctx.uri, offer: "opaque", session_timer: [interval: 180])
+    {inv, src} = packet(ctx)
+    final = success(ctx, inv, [{"X", "00120;ext=\"a;b\";ReFresher = UAS"}])
+    :sys.suspend(call.flow)
+    before = System.monotonic_time(:millisecond)
+
+    after_ack =
+      try do
+        wire(ctx, src, final)
+        assert {%{method: "ACK"}, _} = packet(ctx)
+        System.monotonic_time(:millisecond)
+      after
+        Process.sleep(100)
+        :sys.resume(call.flow)
+      end
+
+    assert_receive {:sipper_call, ^call, {:connected, "a"}}, 500
+    assert_receive {:sipper_call, ^call, {:session, :remote, 120, expires}}, 500
+    assert expires in (before + 120_000)..(after_ack + 120_000)
+    wire(ctx, src, final)
+    assert {%{method: "ACK"}, _} = packet(ctx)
+    refute_receive {:sipper_call, ^call, {:session, _, _, _}}, 50
   end
 
   @spec packet(map()) :: {Message.t(), :inet.port_number()}
