@@ -131,7 +131,12 @@ defmodule Sipper.Endpoint do
   @spec managed_bye(GenServer.server(), Sipper.Dialog.t(), keyword()) ::
           {:ok, reference()} | {:error, term()}
   def managed_bye(endpoint, dialog, opts),
-    do: GenServer.call(endpoint, {:bye, dialog, opts, self()}, 65_000)
+    do:
+      GenServer.call(
+        endpoint,
+        {:bye, dialog, Keyword.put(opts, :notify_request, true), self()},
+        65_000
+      )
 
   @doc false
   @spec prepare_cancel(GenServer.server(), reference()) ::
@@ -1326,6 +1331,17 @@ defmodule Sipper.Endpoint do
   defp probe_active?(nil), do: true
   defp probe_active?(ref), do: :atomics.get(ref, 1) == 0
 
+  @spec notify_retry(pid(), reference(), Message.t()) :: :ok
+  defp notify_retry(pid, ref, %{method: "BYE"}) do
+    send(pid, {:bye_retried, ref})
+    :ok
+  end
+
+  defp notify_retry(pid, ref, request) do
+    send(pid, {:sipper_request, ref, request})
+    :ok
+  end
+
   @spec notify_initial_invite(map(), reference(), Message.t()) :: :ok
   defp notify_initial_invite(
          %{notify_request?: true, managed_dialog?: true, pid: pid},
@@ -1619,7 +1635,8 @@ defmodule Sipper.Endpoint do
   defp correlated?(%{managed_dialog?: true, request: %{method: "INVITE"} = invite}, response),
     do: same_request?(invite, response)
 
-  defp correlated?(%{notify_request?: true, request: %{method: "PRACK"} = request}, response) do
+  defp correlated?(%{notify_request?: true, request: %{method: method} = request}, response)
+       when method in ["PRACK", "BYE"] do
     Sipper.OfferAnswer.same_prack?(
       same_request?(request, response),
       Message.to_tag(request),
@@ -1633,7 +1650,11 @@ defmodule Sipper.Endpoint do
   # mutating a managed transaction, including duplicate singleton fields.
   @spec same_request?(Message.t(), Message.t()) :: boolean()
   defp same_request?(request, response) do
-    with [cseq] <- Message.get_all(response, "CSeq"),
+    with true <-
+           Enum.all?(["From", "To"], fn h ->
+             Sipper.OfferAnswer.valid_tags?(Message.address_tags(Message.get(response, h)))
+           end),
+         [cseq] <- Message.get_all(response, "CSeq"),
          true <- Regex.match?(~r/\A[0-9]+[ \t]+[A-Za-z]+\z/, cseq),
          true <-
            Enum.all?(["Call-ID", "To", "From"], fn h ->
@@ -1962,9 +1983,7 @@ defmodule Sipper.Endpoint do
       new_ref = record.ref
       new_key = {Message.top_via_branch(request), request.method}
 
-      if record.notify_request? do
-        send(record.pid, {:sipper_request, new_ref, request})
-      end
+      if record.notify_request?, do: notify_retry(record.pid, new_ref, request)
 
       rejected =
         if challenge.stale do

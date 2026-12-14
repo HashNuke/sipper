@@ -45,6 +45,128 @@ defmodule Sipper.Protocol.ManagedForkTest do
     %{peer: {socket, port, source}, ua: ua, call: call, invite: invite}
   end
 
+  test "legal tag whitespace on a retransmission replays the original ACK", ctx do
+    final = success(ctx.peer, ctx.invite, "a")
+    send_packet(ctx.peer, final)
+    {_, bytes} = expect_packet(ctx.peer, "ACK", "a")
+    assert_receive {:sipper_call, _, {:connected, "a"}}
+
+    send_packet(
+      ctx.peer,
+      Message.put_first(final, "To", Message.get(ctx.invite, "To") <> ";tag = a")
+    )
+
+    assert {_, ^bytes} = expect_packet(ctx.peer, "ACK", "a")
+    assert_quiet(ctx.peer)
+  end
+
+  @tag reliable: :supported
+  test "conflicting To parameters cannot stage an answer", ctx do
+    send_packet(
+      ctx.peer,
+      reliable(ctx, "a", "1")
+      |> Message.put_first("To", Message.get(ctx.invite, "To") <> ";tag=a;TAG=b")
+      |> Message.set_body("foreign", "application/sdp")
+    )
+
+    assert_quiet(ctx.peer)
+    refute_received {:sipper_call, _, _}
+  end
+
+  @tag reliable: :supported
+  test "a tagged ringing response establishes the early route and target", ctx do
+    {:ok, s} = :gen_udp.open(0, [:binary, active: false, ip: @ip])
+    {:ok, port} = :inet.port(s)
+    proxy = {s, port, elem(ctx.peer, 2)}
+    route = "<sip:127.0.0.1:#{port};lr>"
+    send_packet(ctx.peer, progress(ctx, "a", 180) |> Message.add("Record-Route", route))
+
+    send_packet(
+      ctx.peer,
+      reliable(ctx, "a", "1") |> Message.put_first("Contact", "<#{target(ctx.peer, "other")}>")
+    )
+
+    {req, _} = expect_packet(proxy, "PRACK", "a")
+    assert req.request_uri == target(ctx.peer, "a")
+    assert Message.get(req, "Route") == route
+    assert_quiet(ctx.peer)
+  end
+
+  for {header, value} <- [
+        {"To", "<sip:bad@127.0.0.1>;tag=b"},
+        {"Call-ID", "foreign"},
+        {"CSeq", "999 BYE"}
+      ] do
+    @bad_header header
+    @bad_value value
+    test "a private BYE ignores foreign #{header} before processing refusal", ctx do
+      send_packet(ctx.peer, success(ctx.peer, ctx.invite, "a") |> Message.set_body(""))
+      expect_packet(ctx.peer, "ACK", "a")
+      {bye, _} = expect_packet(ctx.peer, "BYE", "a")
+
+      send_packet(
+        ctx.peer,
+        Message.response(bye, 200, "OK") |> Message.put_first(@bad_header, @bad_value)
+      )
+
+      send_packet(ctx.peer, Message.response(bye, 403, "Forbidden"))
+      assert_quiet(ctx.peer)
+      :ok = Sipper.TestInviteTimers.expire_accepted(ctx.ua)
+      assert_receive {:sipper_call, _, {:ended, _, {:failed, %{status: 403}}}}
+    end
+  end
+
+  for {which, status, disposition} <- [{:private, 200, :confirmed}, {:selected, 481, :gone}] do
+    @which which
+    @status status
+    @disposition disposition
+    @tag :authenticate
+    test "#{which} BYE remembers Digest retry through cleanup", ctx do
+      final = success(ctx.peer, ctx.invite, "a")
+      send_packet(ctx.peer, if(@which == :private, do: Message.set_body(final, ""), else: final))
+      expect_packet(ctx.peer, "ACK", "a")
+
+      if @which == :selected do
+        assert_receive {:sipper_call, _, {:connected, "a"}}
+        assert :ok = Sipper.hangup(ctx.call)
+      end
+
+      {bye, _} = expect_packet(ctx.peer, "BYE", "a")
+
+      send_packet(
+        ctx.peer,
+        Message.response(bye, 401, "Unauthorized")
+        |> Message.add("WWW-Authenticate", ~s(Digest realm="lab", nonce="abc", qop="auth"))
+      )
+
+      {signed, _} = expect_packet(ctx.peer, "BYE", "a")
+      assert Message.get(signed, "Authorization")
+      assert elem(Message.cseq(signed), 0) == elem(Message.cseq(bye), 0) + 1
+      send_packet(ctx.peer, Message.response(signed, @status, "Final"))
+      assert_quiet(ctx.peer)
+      if @which == :private, do: Sipper.TestInviteTimers.expire_accepted(ctx.ua)
+      assert_receive {:sipper_call, _, {:ended, _, {:bye, @disposition, :retried}}}
+    end
+  end
+
+  test "a private BYE still outstanding at Timer M stays unconfirmed", ctx do
+    send_packet(ctx.peer, success(ctx.peer, ctx.invite, "a") |> Message.set_body(""))
+    expect_packet(ctx.peer, "ACK", "a")
+    {bye, _} = expect_packet(ctx.peer, "BYE", "a")
+    :ok = Sipper.TestInviteTimers.expire_accepted(ctx.ua)
+    assert_receive {:sipper_call, _, {:ended, _, {:unconfirmed, %{stage: :bye}}}}
+    send_packet(ctx.peer, Message.response(bye, 200, "OK"))
+    refute_receive {:sipper_call, _, {:ended, _, _}}
+  end
+
+  test "a quoted display name and URI tag cannot change dialog identity", ctx do
+    final = success(ctx.peer, ctx.invite, "a")
+    to = ~s("A > B" <sip:600@127.0.0.1;tag=uri>;tag=a)
+    send_packet(ctx.peer, Message.put_first(final, "To", to))
+    expect_packet(ctx.peer, "ACK", "a")
+    assert_receive {:sipper_call, _, {:connected, "a"}}
+  end
+
   @spec reliable(map(), binary(), binary()) :: Message.t()
   defp reliable(ctx, tag, seq) do
     progress(ctx, tag, 183) |> Message.add("Require", "100rel") |> Message.add("RSeq", seq)
@@ -319,6 +441,7 @@ defmodule Sipper.Protocol.ManagedForkTest do
     assert_receive {:sipper_call, _, {:connected, "a"}}
 
     for {header, value, status} <- [
+          {"To", "<sip:a@127.0.0.1>;tag=a;tag=b", 481},
           {"CSeq", "9 PRACK", 481},
           {"From", "<sip:b@127.0.0.1>;tag=foreign", 481},
           {"Call-ID", "foreign", 481},

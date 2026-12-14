@@ -42,6 +42,27 @@ defmodule Sipper.OfferAnswer do
   def same_invite?(id, tag, seq, id, tag, seq), do: true
   def same_invite?(_, _, _, _, _, _), do: false
 
+  # RFC 3261 §§7.3.1, 13.2.2.1 and 15.1.1.
+  @doc false
+  @spec valid_tags?([binary() | nil]) :: boolean()
+  def valid_tags?([]), do: true
+  def valid_tags?([nil]), do: false
+  def valid_tags?([""]), do: false
+  def valid_tags?([_]), do: true
+  def valid_tags?(_), do: false
+
+  @doc false
+  @spec early_route(:new | {:known, Sipper.Dialog.t()}, Sipper.Dialog.t()) :: Sipper.Dialog.t()
+  def early_route({:known, first}, _), do: first
+  def early_route(:new, current), do: current
+
+  @doc false
+  @spec bye_result(200..699, :retried | :unchallenged) ::
+          {:bye, :confirmed | :gone, :retried | :unchallenged} | :failed
+  def bye_result(status, auth) when status < 300, do: {:bye, :confirmed, auth}
+  def bye_result(481, auth), do: {:bye, :gone, auth}
+  def bye_result(_, _), do: :failed
+
   @doc false
   @spec same_prack?(boolean(), binary() | nil, binary() | nil) :: boolean()
   def same_prack?(true, left, right), do: left == right

@@ -35,6 +35,38 @@ defmodule Sipper.Laws.AnswerStageTest do
       """
     )
 
+    law(ambiguous_tags(first, second, rest),
+      ensures: OfferAnswer.valid_tags?([first, second | rest]) == false,
+      proof: ~LEAN"""
+      simp [«ambiguous_tags:ensures/3», Elixir.Sipper.OfferAnswer.«valid_tags?/1»]
+      """
+    )
+
+    law(retried_success(auth),
+      ensures:
+        OfferAnswer.bye_result(200, auth) == {:bye, :confirmed, auth} and
+          OfferAnswer.bye_result(481, auth) == {:bye, :gone, auth},
+      proof: ~LEAN"""
+      simp [«retried_success:ensures/1», Elixir.Sipper.OfferAnswer.«bye_result/2», Lynx.Term.true]
+      """
+    )
+
+    law(early_route_stable(first, later),
+      ensures: OfferAnswer.early_route({:known, first}, later) == first,
+      proof: ~LEAN"""
+      simp [«early_route_stable:ensures/2», Elixir.Sipper.OfferAnswer.«early_route/2»]
+      """
+    )
+
+    law(unconfirmed_before_success(error, auth),
+      ensures:
+        OfferAnswer.combine_cleanup({:unconfirmed, error}, {:bye, :confirmed, auth}) ==
+          {:unconfirmed, error},
+      proof: ~LEAN"""
+      simp [«unconfirmed_before_success:ensures/2», Elixir.Sipper.OfferAnswer.«combine_cleanup/2»]
+      """
+    )
+
     law(failed_cleanup_persists(error, next),
       ensures: OfferAnswer.combine_cleanup({:failed, error}, next) == {:failed, error},
       proof: ~LEAN"""

@@ -608,6 +608,16 @@ defmodule Sipper.CallFlow do
     end
   end
 
+  def handle_info({:bye_retried, ref}, state) do
+    case state.pending[ref] do
+      %{kind: kind} when kind in [:fork_bye, :bye] ->
+        {:noreply, put_in(state.pending[ref].auth, :retried)}
+
+      _ ->
+        {:noreply, state}
+    end
+  end
+
   def handle_info({:sipper_request, ref, request}, state) do
     if ref == state.invite_ref do
       {cseq, _method} = Message.cseq(request)
@@ -942,8 +952,8 @@ defmodule Sipper.CallFlow do
        when status < 200,
        do: {:noreply, state}
 
-  defp handle_transaction(ref, %{kind: :fork_bye, leg: leg}, result, state) do
-    state = note_disposition(state, leg, result)
+  defp handle_transaction(ref, %{kind: :fork_bye, leg: leg, auth: auth}, result, state) do
+    state = note_disposition(state, leg, result, auth)
 
     state =
       case private_bye_error(result) do
@@ -1018,9 +1028,9 @@ defmodule Sipper.CallFlow do
     {:noreply, handle_refer_response(ref, pending, response, state)}
   end
 
-  defp handle_transaction(ref, %{kind: :bye}, {:response, response}, state) do
+  defp handle_transaction(ref, %{kind: :bye, auth: auth}, {:response, response}, state) do
     if bye_final?(response.status) do
-      {:noreply, finish(state, :local, bye_disposition(response.status), ref)}
+      {:noreply, finish(state, :local, bye_disposition(response.status, auth), ref)}
     else
       {:noreply, state}
     end
@@ -1144,6 +1154,14 @@ defmodule Sipper.CallFlow do
     if reliability == :preview and seen == key do
       state
     else
+      entry =
+        if leg != nil and key != 100 and Message.get(response, "Contact") != nil do
+          dialog = early_dialog(state, state.invite, response)
+          Map.put(entry, :route, {:known, dialog})
+        else
+          entry
+        end
+
       entry = Map.put(entry, :progress, key)
       emit(put_in(state.early[leg], entry), {:progress, leg, response.status})
     end
@@ -1428,13 +1446,13 @@ defmodule Sipper.CallFlow do
   defp private_bye_error({:timeout, _}), do: Error.new(:timer_f, :bye)
   defp private_bye_error(_), do: Error.new(:transport, :bye)
 
-  @spec note_disposition(t(), binary(), term()) :: t()
-  defp note_disposition(state, leg, result) do
+  @spec note_disposition(t(), binary(), term(), :retried | :unchallenged) :: t()
+  defp note_disposition(state, leg, result, auth) do
     case state.early[leg] do
       %{cleanup: _} ->
         outcome =
           case result do
-            {:response, response} -> bye_disposition(response.status)
+            {:response, response} -> bye_disposition(response.status, auth)
             _ -> {:unconfirmed, private_bye_error(result)}
           end
 
@@ -1449,11 +1467,11 @@ defmodule Sipper.CallFlow do
   defp private_bye(state, dialog) do
     case Endpoint.managed_bye(state.endpoint, dialog, credentials: state.opts[:credentials] || []) do
       {:ok, ref} ->
-        put_in(state.pending[ref], %{kind: :fork_bye, leg: dialog.remote_tag})
+        put_in(state.pending[ref], %{kind: :fork_bye, leg: dialog.remote_tag, auth: :unchallenged})
 
       {:error, _reason} ->
         state
-        |> note_disposition(dialog.remote_tag, :transport)
+        |> note_disposition(dialog.remote_tag, :transport, :unchallenged)
         |> report_private_failure(Error.new(:transport, :bye))
         |> arm_retirement()
     end
@@ -1840,10 +1858,13 @@ defmodule Sipper.CallFlow do
   @spec bye_final?(100..699) :: boolean()
   def bye_final?(status), do: status >= 200
 
-  @spec bye_disposition(200..699) :: cleanup()
-  defp bye_disposition(status) when status < 300, do: {:bye, :confirmed, :unchallenged}
-  defp bye_disposition(481), do: {:bye, :gone, :unchallenged}
-  defp bye_disposition(status), do: {:failed, Error.new(:sip_final, :bye, status: status)}
+  @spec bye_disposition(200..699, :retried | :unchallenged) :: cleanup()
+  defp bye_disposition(status, auth) do
+    case OfferAnswer.bye_result(status, auth) do
+      :failed -> {:failed, Error.new(:sip_final, :bye, status: status)}
+      disposition -> disposition
+    end
+  end
 
   @spec send_bye(t(), bye_cause()) :: {:noreply, t()}
   defp send_bye(state, cause) do
@@ -1854,7 +1875,12 @@ defmodule Sipper.CallFlow do
          ) do
       {:ok, ref} ->
         state = %{state | phase: :ending, cancel_cause: cause}
-        state = %{state | pending: Map.put(state.pending, ref, %{kind: :bye})}
+
+        state = %{
+          state
+          | pending: Map.put(state.pending, ref, %{kind: :bye, auth: :unchallenged})
+        }
+
         {:noreply, state}
 
       {:error, _reason} ->
@@ -1986,8 +2012,9 @@ defmodule Sipper.CallFlow do
   end
 
   @spec early_dialog(t(), Message.t(), Message.t()) :: Dialog.t()
-  defp early_dialog(_state, invite, response) do
-    Dialog.from_response(invite, response)
+  defp early_dialog(state, invite, response) do
+    known = get_in(state.early, [Message.to_tag(response), :route]) || :new
+    OfferAnswer.early_route(known, Dialog.from_response(invite, response))
   end
 
   # Actor commands go straight to this worker. The account may still be

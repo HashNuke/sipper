@@ -718,7 +718,7 @@ defmodule Sipper.Message do
     text = String.trim(text)
 
     case :binary.split(text, "=") do
-      [name, value] -> {String.trim(name), strip_quotes(value)}
+      [name, value] -> {String.trim(name), strip_quotes(String.trim_leading(value))}
       [name] -> {String.trim(name), nil}
     end
   end
@@ -814,15 +814,21 @@ defmodule Sipper.Message do
     end
   end
 
-  @spec address_header_parameter(binary() | nil, binary()) :: binary() | nil
-  defp address_header_parameter(value, name) do
-    param_source =
-      case :binary.split(value, ">") do
-        [_inside, suffix] -> suffix
-        [_plain] -> value
-      end
+  @doc false
+  @spec address_tags(binary()) :: [binary() | nil]
+  def address_tags(value) do
+    {_, params} = parameters(Sipper.Address.parameter_source(value))
+    for {key, tag} <- params, String.downcase(key) == "tag", do: tag
+  end
 
-    parameter(param_source, name)
+  @spec address_header_parameter(binary() | nil, binary()) :: binary() | nil
+  defp address_header_parameter(nil, _), do: nil
+
+  defp address_header_parameter(value, "tag") do
+    case address_tags(value) do
+      [tag] -> tag
+      _ -> nil
+    end
   end
 
   @doc "Returns the standard reason phrase for a status code."

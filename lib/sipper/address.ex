@@ -59,6 +59,15 @@ defmodule Sipper.Address do
     end
   end
 
+  @doc false
+  @spec parameter_source(binary()) :: binary()
+  def parameter_source(value) do
+    case angle_brackets(value) do
+      {_, _, suffix} -> suffix
+      nil -> value
+    end
+  end
+
   @spec angle_brackets(binary()) :: {binary(), binary(), binary()} | nil
   defp angle_brackets(value) do
     case find_unquoted(value, ?<) do
