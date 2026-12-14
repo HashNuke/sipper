@@ -114,8 +114,10 @@ defmodule Sipper.BindingFlow do
 
   def handle_cast({channel, :unregister}, %{channel: channel, retiring: false} = state) do
     pending =
-      Map.reject(state.pending, fn {_, request} ->
-        :atomics.compare_exchange(request.gate, 1, 0, 2) == :ok
+      Map.reject(state.pending, fn {ref, request} ->
+        withdrawn = :atomics.compare_exchange(request.gate, 1, 0, 2) == :ok
+        if withdrawn, do: Endpoint.abort_async(state.endpoint, ref)
+        withdrawn
       end)
 
     {:noreply, maybe_remove(%{state | retiring: true, pending: pending})}
@@ -428,6 +430,9 @@ defmodule Sipper.BindingFlow do
 
   defp handle_event(ref, pending, {:timeout, _}, state),
     do: failed_request(drop_pending(state, ref), pending, :timer_f)
+
+  defp handle_event(ref, pending, {:tls_error, kind}, state),
+    do: failed_request(drop_pending(state, ref), pending, kind)
 
   defp handle_event(ref, pending, {:transport_error, reason}, state),
     do:

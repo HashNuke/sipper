@@ -81,6 +81,14 @@ defmodule Sipper.Laws.RegistrationPolicyTest do
       """
     )
 
+    law(withdrawn_dial(alive, allowed),
+      requires: is_boolean(alive) and is_boolean(allowed),
+      ensures: RegistrationPolicy.resume?(false, alive, allowed) == false,
+      proof: ~LEAN"""
+      simp [«withdrawn_dial:ensures/2», Elixir.Sipper.RegistrationPolicy.«resume?/3»]
+      """
+    )
+
     law(first_failure(pending),
       requires: is_integer(pending),
       ensures:

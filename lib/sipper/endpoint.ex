@@ -716,19 +716,19 @@ defmodule Sipper.Endpoint do
   end
 
   def handle_cast({:submit_register, ref, target, opts, flow}, state) do
-    if Process.alive?(flow) do
-      opts = Keyword.put(opts, :register_ref, ref)
+    opts = Keyword.put(opts, :register_ref, ref)
+    destination = opts[:destination]
+    key = conn_key(state, destination, opts)
 
-      case submit_request(state, "REGISTER", target, opts, flow) do
-        {:reply, {:ok, ^ref}, next} ->
-          {:noreply, next}
+    cond do
+      not registration_ready?(flow, opts) ->
+        {:noreply, state}
 
-        {:reply, {:error, reason}, next} ->
-          send(flow, {:sipper, ref, {:transport_error, reason}})
-          {:noreply, next}
-      end
-    else
-      {:noreply, state}
+      reliable_transport?(state.transport) and not Map.has_key?(state.conns, key) ->
+        dial_registration(state, flow, ref, target, opts)
+
+      true ->
+        submit_registration(state, flow, ref, target, opts)
     end
   end
 
@@ -750,6 +750,12 @@ defmodule Sipper.Endpoint do
   end
 
   def handle_cast({:abort_registration, guard}, state) do
+    state =
+      Enum.reduce(state.stream_dials, state, fn
+        {ref, %{registration: {^guard, _, _}}}, acc -> cancel_stream_dial(acc, ref)
+        _, acc -> acc
+      end)
+
     next =
       Enum.reduce(state.by_ref, state, fn
         {ref, %{registration_guard: ^guard, tx: %{state: phase}}}, acc
@@ -764,6 +770,49 @@ defmodule Sipper.Endpoint do
   end
 
   def handle_cast({:abort, ref}, state), do: {:noreply, abort_request(state, ref)}
+
+  @spec registration_ready?(pid(), keyword()) :: boolean()
+  defp registration_ready?(flow, opts) do
+    available = :atomics.get(opts[:registration_gate], 1) == 0
+    guard = opts[:registration_guard]
+
+    live =
+      Sipper.RegistrationPolicy.live?(System.monotonic_time(:millisecond), :atomics.get(guard, 2))
+
+    allowed =
+      Sipper.RegistrationPolicy.write?(:atomics.get(guard, 1) == 1, opts[:expires] == 0, live)
+
+    Sipper.RegistrationPolicy.resume?(available, Process.alive?(flow), allowed)
+  end
+
+  @spec dial_registration(t(), pid(), reference(), binary(), keyword()) :: {:noreply, t()}
+  defp dial_registration(state, flow, ref, target, opts) do
+    guard = opts[:registration_guard]
+    deadline = min(:atomics.get(guard, 2), System.monotonic_time(:millisecond) + 5000)
+    dial = Keyword.merge(opts, probe_ref: ref, commit_before: deadline)
+
+    case check_destination(state, opts[:destination]) do
+      :ok ->
+        {:reply, {:ok, ^ref}, next} = begin_stream_dial(state, opts[:destination], dial, flow)
+        {:noreply, put_in(next.stream_dials[ref][:registration], {guard, target, opts})}
+
+      {:error, reason} ->
+        send(flow, {:sipper, ref, {:transport_error, reason}})
+        {:noreply, state}
+    end
+  end
+
+  @spec submit_registration(t(), pid(), reference(), binary(), keyword()) :: {:noreply, t()}
+  defp submit_registration(state, flow, ref, target, opts) do
+    case submit_request(state, "REGISTER", target, Keyword.put(opts, :stream_ready, true), flow) do
+      {:reply, {:ok, ^ref}, next} ->
+        {:noreply, next}
+
+      {:reply, {:error, reason}, next} ->
+        send(flow, {:sipper, ref, {:transport_error, reason}})
+        {:noreply, next}
+    end
+  end
 
   @spec abort_request(t(), reference()) :: t()
   defp abort_request(state, ref) do
@@ -918,9 +967,7 @@ defmodule Sipper.Endpoint do
 
       {dial, rest} ->
         Process.demonitor(dial.monitor, [:flush])
-        {event, state} = finish_stream_dial(state, dial.key, result)
-        send(dial.account, {:sipper, ref, event})
-        {:noreply, %{state | stream_dials: rest}}
+        complete_dial(%{state | stream_dials: rest}, dial, ref, result)
     end
   end
 
@@ -1153,6 +1200,29 @@ defmodule Sipper.Endpoint do
         close_handoff(state.transport, dial)
         %{state | stream_dials: rest}
     end
+  end
+
+  @spec complete_dial(t(), map(), reference(), stream_result()) :: {:noreply, t()}
+  defp complete_dial(state, %{registration: {_, target, opts}} = dial, ref, result) do
+    if registration_ready?(dial.account, opts) do
+      case finish_stream_dial(state, dial.key, result) do
+        {:stream_ready, next} ->
+          submit_registration(next, dial.account, ref, target, opts)
+
+        {event, next} ->
+          send(dial.account, {:sipper, ref, event})
+          {:noreply, next}
+      end
+    else
+      close_handoff(state.transport, dial)
+      {:noreply, state}
+    end
+  end
+
+  defp complete_dial(state, dial, ref, result) do
+    {event, next} = finish_stream_dial(state, dial.key, result)
+    send(dial.account, {:sipper, ref, event})
+    {:noreply, next}
   end
 
   @spec finish_stream_dial(t(), stream_key(), stream_result()) ::

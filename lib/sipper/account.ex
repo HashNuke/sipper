@@ -2861,9 +2861,10 @@ defmodule Sipper.Account do
     with :ok <- binding_options(opts, registrar),
          outbound = Keyword.get(opts, :outbound, state.outbound),
          :ok <- validate_outbound(outbound),
-         {:ok, destinations} <- registration_hops(state, registrar, outbound),
+         {:ok, uri} <- parse_registrar(registrar),
          {:ok, opts} <- bind_reference(registrar, opts, state),
-         {:ok, opts} <- registration_identity(state, registrar, opts) do
+         {:ok, opts} <- registration_identity(state, uri, opts),
+         {:ok, destinations} <- registration_hops(state, uri, outbound) do
       if map_size(state.bindings) == 0 do
         start_binding(
           state,
@@ -2878,10 +2879,9 @@ defmodule Sipper.Account do
     end
   end
 
-  @spec registration_identity(t(), binary(), keyword()) :: {:ok, keyword()} | {:error, Error.t()}
-  defp registration_identity(state, registrar, opts) do
+  @spec registration_identity(t(), URI.t(), keyword()) :: {:ok, keyword()} | {:error, Error.t()}
+  defp registration_identity(state, service, opts) do
     aor = URI.parse(state.aor)
-    service = URI.parse(registrar)
     reachable = state.transport != :tls or state.bind.advertised != nil
 
     case Sipper.RegistrationPolicy.profile(
@@ -2980,21 +2980,26 @@ defmodule Sipper.Account do
   # RFC 3261 §§10.2.6–7. Check literal next hops before publishing
   # a binding. Resolved destinations are checked by the endpoint too.
   @typep registration_routes :: %{pos_integer() => socket_address()}
-  @spec registration_hops(t(), binary(), keyword() | nil) ::
-          {:ok, registration_routes()} | {:error, Error.t()}
-  defp registration_hops(state, registrar, outbound) do
+  @spec parse_registrar(binary()) :: {:ok, URI.t()} | {:error, Error.t()}
+  defp parse_registrar(registrar) do
     with true <- is_binary(registrar),
          true <- Address.raw_route?(registrar),
          %URI{user: nil, password: nil, headers: []} = uri <- URI.parse(registrar),
-         true <- Credential.strict_host?(uri.host),
-         :ok <- registration_transport(uri, state, outbound) do
+         true <- Credential.strict_host?(uri.host) do
+      {:ok, uri}
+    else
+      _ -> {:error, Error.new(:invalid_target, :admit)}
+    end
+  end
+
+  @spec registration_hops(t(), URI.t(), keyword() | nil) ::
+          {:ok, registration_routes()} | {:error, Error.t()}
+  defp registration_hops(state, uri, outbound) do
+    with :ok <- registration_transport(uri, state, outbound) do
       case outbound && outbound[:flows] do
         [_ | _] = flows -> registration_edges(state, flows)
         _ -> registrar_destination(state, uri)
       end
-    else
-      {:error, _} = failure -> failure
-      _ -> {:error, Error.new(:invalid_target, :admit)}
     end
   end
 

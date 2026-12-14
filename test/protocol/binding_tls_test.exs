@@ -69,6 +69,63 @@ defmodule Sipper.Protocol.BindingTLSTest do
     :ok = Sipper.close(ua)
   end
 
+  for route <- [:missing, :incompatible, :udp] do
+    @tag route: route
+    test "secure refusal precedes #{route} routing", ctx do
+      config =
+        Keyword.merge(ctx.config,
+          aor: "sips:600@voice.example.test",
+          registrar: "sip:voice.example.test"
+        )
+
+      config =
+        case ctx.route do
+          :missing ->
+            Keyword.delete(config, :next_hop)
+
+          :incompatible ->
+            Keyword.put(config, :next_hop, {{0, 0, 0, 0, 0, 0, 0, 1}, ctx.peer.port})
+
+          :udp ->
+            Keyword.put(config, :registrar, "sip:voice.example.test;transport=udp")
+        end
+
+      {:ok, ua} = Sipper.start_link(account: config, advertised: @advertised)
+      assert {:error, %Error{stage: :admit, kind: :secure_route_required}} = Sipper.register(ua)
+      assert TLSPeer.connections(ctx.peer) == 0
+      :ok = Sipper.close(ua)
+    end
+  end
+
+  test "a pending registrar handshake cannot stall a call on an established connection", ctx do
+    config = Keyword.put(ctx.config, :registrar, "sips:pending.example.test")
+    {:ok, ua} = Sipper.start_link(account: config, advertised: @advertised)
+    {:ok, call} = Sipper.call(ua, "sips:601@voice.example.test", offer: "local")
+    assert_receive {:wire, %{method: "INVITE"} = inv}, 1500
+    # The single-session peer can only accept another handshake after
+    # the current service disconnects. The registrar has a distinct SNI.
+    {:ok, b} = Sipper.register(ua)
+    Process.sleep(100)
+
+    answer =
+      Message.response(inv, 200, "OK", [{"Contact", "<sips:601@voice.example.test>"}])
+      |> Message.put_first("To", Message.get(inv, "To") <> ";tag=callee")
+      |> Message.set_body("answer", "application/sdp")
+
+    TLSPeer.respond(ctx.peer, answer)
+    assert_receive {:wire, %{method: "ACK"}}, 750
+    assert_receive {:sipper_call, ^call, {:connected, _}}, 500
+    ep = :sys.get_state(ua).endpoint
+    assert map_size(:sys.get_state(ep).stream_dials) == 1
+    :ok = Sipper.unregister(b)
+    assert_receive {:sipper_registration, ^b, {:ended, :cancelled}}, 500
+    :ok = Sipper.hangup(call)
+    assert_receive {:sipper_call, ^call, {:ended, :local, {:bye, :confirmed, _}}}, 750
+    assert :sys.get_state(ep).stream_dials == %{}
+    :ok = Sipper.TestInviteTimers.expire_accepted(ua)
+    assert :ok = Sipper.close(ua)
+  end
+
   @tag reconnect: true
   test "SIPS registration renews and removes after a verified reconnect", ctx do
     config = Keyword.put(ctx.config, :aor, "sips:600@voice.example.test:5098")
@@ -167,7 +224,10 @@ defmodule Sipper.Protocol.BindingTLSTest do
     end
   end
 
-  @spec respond(Message.t(), map()) :: Message.t()
+  @spec respond(Message.t(), map()) :: Message.t() | nil
+  defp respond(%{method: method}, _) when method in ["INVITE", "ACK"], do: nil
+  defp respond(%{method: "BYE"} = req, _), do: Message.response(req, 200, "OK")
+
   defp respond(req, ctx) do
     expires = Message.get(req, "Expires")
 

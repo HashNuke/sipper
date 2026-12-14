@@ -20,6 +20,11 @@ defmodule Sipper.RegistrationPolicy do
   def conflict?(_, _, _), do: false
 
   @doc false
+  @spec resume?(boolean(), boolean(), boolean()) :: boolean()
+  def resume?(true, true, true), do: true
+  def resume?(_, _, _), do: false
+
+  @doc false
   @spec sign?(boolean(), boolean(), boolean()) :: boolean()
   def sign?(true, false, _), do: false
   def sign?(_, _, live), do: live
