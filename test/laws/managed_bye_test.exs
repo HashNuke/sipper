@@ -7,6 +7,13 @@ defmodule Sipper.Laws.ManagedByeTest do
   # RFC 3261 §§13.2.2.4, 17.1.2.2. The two cleanup arguments are opaque
   # to this selection. Production supplies a typed error and a disposition.
   laws "managed BYE disposition" do
+    law(retry_uses_chosen_decline(mime, bytes),
+      ensures: CallFlow.decline_options({mime, bytes}) == [content_type: mime, body: bytes],
+      proof: ~LEAN"""
+      simp [«retry_uses_chosen_decline:ensures/2», Elixir.Sipper.CallFlow.«decline_options/1»]
+      """
+    )
+
     law(unknown_dialog(sequence),
       ensures: Sipper.Endpoint.bye_status(false, sequence) == 481,
       proof: ~LEAN"""

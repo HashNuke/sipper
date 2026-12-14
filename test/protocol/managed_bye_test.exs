@@ -324,6 +324,102 @@ defmodule Sipper.Protocol.ManagedByeTest do
     bytes
   end
 
+  @tag separate_owner: true
+  test "queued owner loss precedes responder death", %{peer: c, owner: owner} do
+    x = offer(c)
+    assert {:ok, :reserved} = reply(c, c.f, x, {:decline, "no"})
+    :ok = :sys.suspend(c.ua)
+
+    try do
+      kill_owner(owner)
+      kill_owner(c.r)
+      assert {"ACK", "no"} = wire(c, 500)
+      assert :owner_down = :sys.get_state(c.call.flow).cancel_cause
+      respond(c, bye(c), 200)
+    after
+      :sys.resume(c.ua)
+    end
+  end
+
+  for action <- [:hangup, :responder_loss, :empty] do
+    @action action
+    test "automatic ACK recovery after #{action} preserves the original body and disposition", %{
+      peer: c
+    } do
+      x = offer(c)
+      bytes = if @action == :empty, do: "", else: "reserve"
+      if bytes != "", do: assert({:ok, :reserved} = reply(c, c.f, x, {:decline, bytes}))
+
+      interrupt_write(c, fn ->
+        case @action do
+          :hangup ->
+            assert :ok = Sipper.hangup(c.ua, c.call)
+
+          :responder_loss ->
+            kill_owner(c.r)
+
+          :empty ->
+            kill_owner(c.r)
+            assert_receive {:sipper_call, _, {:ending, :media_failed}}, 500
+            send(c.call.flow, {:answer_timeout, x})
+        end
+      end)
+
+      success(c, "a", "offer")
+      assert {"ACK", ^bytes} = wire(c, 700)
+      assert {"ACK", ^bytes} = wire(c, 300)
+      respond(c, bye(c), 200)
+      assert_receive {:sipper_call, _, {:ended, _, cleanup}}, 500
+
+      if bytes == "" do
+        assert {:unconfirmed, %{kind: :answer_unavailable}} = cleanup
+      else
+        assert {:bye, :confirmed, _} = cleanup
+      end
+    end
+  end
+
+  test "a recovered empty private ACK reports only the missing answer", %{peer: c} do
+    select_a(c, offer(c))
+    y = second(c)
+    interrupt_write(c, fn -> send(c.call.flow, {:answer_timeout, y}) end)
+    assert {"ACK", ""} = wire(c, 700)
+    respond(c, bye(c), 200)
+    assert_receive {:sipper_account, _, {:cleanup_failed, _, %{kind: :answer_unavailable}}}
+    refute_receive {:sipper_account, _, {:cleanup_failed, _, _}}, 300
+  end
+
+  test "a recovered reserved private ACK has no failure diagnostic", %{peer: c} do
+    x = offer(c)
+    y = second(c)
+    assert {:ok, :reserved} = reply(c, c.f, y, {:decline, "no-b"})
+    interrupt_write(c, fn -> send(c.call.flow, :owner_down) end)
+    assert {"ACK", "no-b"} = wire(c, 700)
+    respond(c, bye(c), 200)
+    assert {:ok, :declined} = reply(c, c.f, x, {:decline, "no-a"})
+    assert {"ACK", "no-a"} = wire(c, 500)
+    respond(c, bye(c), 200)
+    refute_receive {:sipper_account, _, {:cleanup_failed, _, _}}, 300
+  end
+
+  @spec interrupt_write(peer(), (-> term())) :: :ok
+  defp interrupt_write(c, action) do
+    ep = :sys.get_state(c.ua).endpoint
+    original = :sys.get_state(ep).socket
+    {:ok, closed} = :gen_udp.open(0, ip: @ip)
+    :gen_udp.close(closed)
+    :sys.replace_state(ep, &%{&1 | socket: closed})
+
+    try do
+      action.()
+      assert :timeout = wire(c, 80)
+    after
+      :sys.replace_state(ep, &%{&1 | socket: original})
+    end
+
+    :ok
+  end
+
   @spec relay(pid()) :: no_return()
   defp relay(parent) do
     receive do
