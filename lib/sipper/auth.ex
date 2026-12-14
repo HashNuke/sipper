@@ -17,6 +17,7 @@ defmodule Sipper.Auth do
           optional(:scope) => scope() | nil
         }
   @type credentials :: credential() | [credential()] | keyword()
+  @type profile :: :standard | :loopback_lab | :raw
   @type counts :: %{{scope(), binary(), binary()} => pos_integer()}
 
   @max_retries 3
@@ -30,12 +31,14 @@ defmodule Sipper.Auth do
   def checked_retry(request, response, credentials, progress, counts, branch) do
     role = scope(response.status)
 
-    with {:ok, challenge} <- select(challenges(response, role), credentials, role),
+    with {:ok, challenge} <-
+           select(permitted(response, role, progress[:profile] || :raw), credentials, role),
          true <- challenge.stale or not MapSet.member?(progress.rejected, {role, challenge.realm}),
          true <- retry_allowed?(progress.attempts) || {:error, :retry_exhausted},
          {:ok, signed, updated, _meta} <-
            retry_request(request, response, credentials,
              branch: branch,
+             profile: progress[:profile] || :raw,
              counts: counts,
              prior: progress.signed,
              body: request.body
@@ -57,6 +60,21 @@ defmodule Sipper.Auth do
       end
 
     Digest.parse_challenges(headers)
+  end
+
+  # RFC 8760 §2. The managed standard profile accepts only SHA families.
+  # The raw API retains its existing interoperability policy.
+  @doc false
+  @spec algorithm_allowed?(profile(), binary()) :: boolean()
+  def algorithm_allowed?(:standard, algorithm),
+    do: algorithm in ["SHA-256", "SHA-256-sess", "SHA-512-256", "SHA-512-256-sess"]
+
+  def algorithm_allowed?(profile, _), do: profile in [:loopback_lab, :raw]
+
+  @doc false
+  @spec permitted(Message.t(), scope(), profile()) :: [Digest.t()]
+  def permitted(response, scope, profile) do
+    Enum.filter(challenges(response, scope), &algorithm_allowed?(profile, &1.algorithm))
   end
 
   @doc "True when a credential scope may sign a challenge in the given scope."
@@ -181,7 +199,8 @@ defmodule Sipper.Auth do
         opts \\ []
       ) do
     with scope when not is_nil(scope) <- scope(status),
-         {:ok, challenge} <- select(challenges(response, scope), credentials, scope),
+         {:ok, challenge} <-
+           select(permitted(response, scope, opts[:profile] || :raw), credentials, scope),
          scoped_credentials = credentials_for(credentials, scope, challenge.realm),
          true <- scoped_credentials != [] do
       retry_with_challenge(request, credentials, scoped_credentials, scope, challenge, opts)

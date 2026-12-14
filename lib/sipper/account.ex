@@ -54,6 +54,7 @@ defmodule Sipper.Account do
           calls: %{reference() => map()},
           session_timer: keyword() | atom(),
           bind: %{
+            profile: :standard | :loopback_lab,
             local_contact: binary(),
             stream_tables: %{pid() => :ets.tid() | nil},
             ip: :inet.ip_address(),
@@ -321,6 +322,7 @@ defmodule Sipper.Account do
     with :ok <- validate_public_options(opts, mode),
          :ok <- validate_public_options(account, mode),
          {:ok, ip} <- validate_ip(Keyword.get(opts, :ip, @default_ip)),
+         {:ok, profile} <- validate_profile(Keyword.get(account, :profile, :standard), ip),
          {:ok, port} <- validate_port(Keyword.get(opts, :port, @default_port)),
          {:ok, advertised} <-
            validate_advertised(Keyword.get(opts, :advertised), ip),
@@ -337,7 +339,7 @@ defmodule Sipper.Account do
        %{
          aor: aor,
          user: uri.user,
-         bind: %{ip: ip, port: port, advertised: advertised, observer: observer},
+         bind: %{ip: ip, port: port, advertised: advertised, observer: observer, profile: profile},
          credentials: credentials,
          routing: routing,
          next_hop: next_hop,
@@ -370,6 +372,16 @@ defmodule Sipper.Account do
       {:error, Error.new(:invalid_option, :admit, summary: "invalid ip")}
     end
   end
+
+  @spec validate_profile(term(), :inet.ip_address()) ::
+          {:ok, :standard | :loopback_lab} | {:error, Error.t()}
+  defp validate_profile(:standard, _), do: {:ok, :standard}
+
+  defp validate_profile(:loopback_lab, ip) do
+    if loopback?(ip), do: {:ok, :loopback_lab}, else: {:error, Error.new(:invalid_option, :admit)}
+  end
+
+  defp validate_profile(_, _), do: {:error, Error.new(:invalid_option, :admit)}
 
   @spec validate_port(term()) :: {:ok, :inet.port_number()} | {:error, Error.t()}
   defp validate_port(port) when is_integer(port) and port >= 0 and port <= 65_535,
@@ -1848,6 +1860,7 @@ defmodule Sipper.Account do
       user: state.user,
       credentials: credentials,
       credential_holder: state.holder,
+      auth_profile: state.bind.profile,
       auth_progress: Keyword.get(opts, :auth_progress, {0, %{}}),
       tls_reference: opts[:tls_reference]
     ] ++ carry(opts)
@@ -2174,11 +2187,11 @@ defmodule Sipper.Account do
   @spec challenge_matches?(Auth.scope(), binary(), Auth.scope(), binary()) :: boolean()
   def challenge_matches?(scope, realm, role, offered), do: scope == role and realm == offered
 
-  @spec eligible_challenge?(Message.t(), [{Auth.scope(), binary()}]) :: boolean()
-  defp eligible_challenge?(response, authorities) do
+  @spec eligible_challenge?(Message.t(), [{Auth.scope(), binary()}], Auth.profile()) :: boolean()
+  defp eligible_challenge?(response, authorities, profile) do
     role = Auth.scope(response.status)
 
-    Enum.any?(Auth.challenges(response, role), fn challenge ->
+    Enum.any?(Auth.permitted(response, role, profile), fn challenge ->
       challenge.algorithm in Sipper.Digest.supported_algorithms() and
         Enum.any?(authorities, fn {scope, realm} ->
           challenge_matches?(scope, realm, role, challenge.realm)
@@ -2197,7 +2210,9 @@ defmodule Sipper.Account do
 
   @spec auth_error(Message.t(), map(), t()) :: Error.t()
   defp auth_error(response, pending, state) do
-    filtered? = pending.had_credentials and not eligible_challenge?(response, pending.authorities)
+    filtered? =
+      pending.had_credentials and
+        not eligible_challenge?(response, pending.authorities, state.bind.profile)
 
     kind =
       auth_outcome(
@@ -2440,6 +2455,7 @@ defmodule Sipper.Account do
       call_opts =
         opts
         |> Keyword.put(:t1, state.t1)
+        |> Keyword.put(:auth_profile, state.bind.profile)
         |> Keyword.put(:proxy_configured, state.outbound_proxy != nil)
         |> Keyword.put(:credentials, call_credentials(uri, opts, state))
         |> Keyword.put(:credential_holder, unless(opts[:auth] == :none, do: state.holder))
@@ -2582,6 +2598,7 @@ defmodule Sipper.Account do
         registrar: registrar,
         user: state.user,
         credentials: credentials_for(registrar, opts, state),
+        auth_profile: state.bind.profile,
         outbound: outbound,
         expires: opts[:expires] || 60,
         refresh: opts[:refresh] || :manual,

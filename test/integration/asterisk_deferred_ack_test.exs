@@ -24,6 +24,7 @@ defmodule Sipper.Integration.AsteriskDeferredAckTest do
       aor: "sip:#{user}@#{host}:#{port}",
       registrar: service,
       next_hop: {ip, String.to_integer(port)},
+      profile: :loopback_lab,
       credentials: [credential]
     ]
 

@@ -1312,6 +1312,18 @@ defmodule Sipper.Protocol.ManagedAccountTest do
                    2_000
   end
 
+  @tag :peer_policy
+  test "the lab profile requires a loopback bind and a recognized profile name" do
+    for {profile, bind} <- [{:loopback_lab, {0, 0, 0, 0}}, {:unknown, {127, 0, 0, 1}}] do
+      assert {:error, %Error{kind: :invalid_option, stage: :admit}} =
+               Sipper.start_link(
+                 account: [aor: "sip:600@127.0.0.1", profile: profile],
+                 ip: bind,
+                 advertised: {"ua.example.test", 5060}
+               )
+    end
+  end
+
   test "an unsigned challenge outside the role, realm or algorithm is a scope error" do
     variable = "SIPPER_TEST_SCOPE_#{System.unique_integer([:positive])}"
     System.put_env(variable, "test-only")
@@ -1692,6 +1704,7 @@ defmodule Sipper.Protocol.ManagedAccountTest do
   @spec direct_account(Peer.t(), keyword()) :: keyword()
   defp direct_account(peer, opts \\ []) do
     [
+      profile: :loopback_lab,
       aor: "sip:600@127.0.0.1",
       next_hop: {peer.ip, peer.port}
     ] ++ opts

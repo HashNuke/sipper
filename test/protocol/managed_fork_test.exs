@@ -30,7 +30,7 @@ defmodule Sipper.Protocol.ManagedForkTest do
             source: {:env, variable}
           )
 
-        Keyword.put(account, :credentials, [credential])
+        Keyword.merge(account, profile: :loopback_lab, credentials: [credential])
       else
         account
       end
@@ -48,6 +48,27 @@ defmodule Sipper.Protocol.ManagedForkTest do
     invite = Message.parse!(raw, framing: :datagram)
     assert invite.method == "INVITE"
     %{peer: {socket, port, source}, ua: ua, call: call, invite: invite}
+  end
+
+  @tag :peer_policy
+  @tag authenticate: true
+  test "only the selected UDP peer may deliver a challenge", ctx do
+    {_, _, source} = ctx.peer
+    {:ok, alternate} = :gen_udp.open(0, [:binary, active: false, ip: @ip])
+
+    challenge =
+      Message.response(ctx.invite, 401, "Unauthorized", [
+        {"WWW-Authenticate", ~s(Digest realm="lab", nonce="abc", algorithm=SHA-256, qop="auth")}
+      ])
+      |> Message.put_first("To", Message.get(ctx.invite, "To") <> ";tag=auth")
+
+    :ok = :gen_udp.send(alternate, @ip, source, Message.encode(challenge))
+    assert_quiet(ctx.peer)
+    send_packet(ctx.peer, challenge)
+    expect_packet(ctx.peer, "ACK", "auth")
+    {retry, _} = expect_packet(ctx.peer, "INVITE", nil)
+    assert Message.get(retry, "Authorization") =~ "algorithm=SHA-256"
+    :gen_udp.close(alternate)
   end
 
   @tag :challenge_policy

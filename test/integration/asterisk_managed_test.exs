@@ -285,6 +285,28 @@ defmodule Sipper.Integration.AsteriskManagedTest do
     :ok = Sipper.close(ua)
   end
 
+  test "standard account refuses the lab-only Digest algorithm for OPTIONS" do
+    env = env()
+    config = Keyword.delete(account(env), :profile)
+    {:ok, ua} = Sipper.start_link(account: config)
+    {:ok, probe} = Sipper.options(ua, target(env, "600"))
+    assert_receive {:sipper_options, ^probe, {:error, %{kind: :auth_scope, status: 401}}}, 2000
+    :ok = Sipper.close(ua)
+  end
+
+  test "standard account refuses the lab-only Digest algorithm for INVITE" do
+    env = env()
+    config = Keyword.delete(account(env), :profile)
+    {:ok, ua} = Sipper.start_link(account: config)
+    {:ok, call} = Sipper.call(ua, target(env, "600"), offer: pcmu_offer(1, 40_000))
+
+    assert_receive {:sipper_call, ^call,
+                    {:ended, {:failed, %{kind: :auth_scope, status: 401}}, :final_acked}},
+                   2000
+
+    :ok = Sipper.close(ua)
+  end
+
   test "600 resolves only the challenged realm" do
     env = env()
     config = account(env)
@@ -515,6 +537,7 @@ defmodule Sipper.Integration.AsteriskManagedTest do
       aor: "sip:#{env.user}@#{env.host}:#{env.port}",
       registrar: "sip:#{env.host}:#{env.port}",
       next_hop: {ip, String.to_integer(env.port)},
+      profile: :loopback_lab,
       credentials: [credential]
     ]
   end

@@ -42,7 +42,12 @@ defmodule Morse.Managed do
 
     {:ok, ua} =
       Sipper.start_link(
-        account: [aor: "sip:#{user}@#{@peer}", next_hop: {@ip, 15_060}, credentials: [cred]]
+        account: [
+          aor: "sip:#{user}@#{@peer}",
+          next_hop: {@ip, 15_060},
+          profile: :loopback_lab,
+          credentials: [cred]
+        ]
       )
 
     try do

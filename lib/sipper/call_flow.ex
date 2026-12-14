@@ -1045,6 +1045,7 @@ defmodule Sipper.CallFlow do
         to_uri: state.uri,
         user: state.opts[:user],
         credential_holder: state.opts[:credential_holder],
+        auth_profile: state.opts[:auth_profile],
         credentials: state.opts[:credentials],
         body: body,
         content_type: content_type,
@@ -2320,6 +2321,7 @@ defmodule Sipper.CallFlow do
     case Endpoint.managed_bye(state.endpoint, dialog,
            tls_route: state.opts[:tls_route],
            credential_holder: state.opts[:credential_holder],
+           auth_profile: state.opts[:auth_profile],
            credentials: state.opts[:credentials]
          ) do
       {:ok, ref} ->
@@ -2765,6 +2767,7 @@ defmodule Sipper.CallFlow do
     case Endpoint.managed_bye(state.endpoint, state.dialog,
            tls_route: state.opts[:tls_route],
            credential_holder: state.opts[:credential_holder],
+           auth_profile: state.opts[:auth_profile],
            credentials: state.opts[:credentials]
          ) do
       {:ok, ref} ->

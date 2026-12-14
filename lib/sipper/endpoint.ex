@@ -783,7 +783,7 @@ defmodule Sipper.Endpoint do
       {:ok, message, _rest} ->
         state =
           if Message.response?(message) do
-            handle_response(state, message, nil)
+            handle_response(state, message, {ip, port})
           else
             handle_request(state, message, {ip, port})
           end
@@ -2083,7 +2083,25 @@ defmodule Sipper.Endpoint do
 
   # -- responses ------------------------------------------------------------
 
-  @spec handle_response(t(), Sipper.Message.t(), port() | :ssl.sslsocket() | nil) :: t()
+  @typep response_source ::
+           port() | :ssl.sslsocket() | {:inet.ip_address(), :inet.port_number()} | nil
+
+  # Account policy adds a peer check for challenges after RFC 3261 §17.1.3
+  # transaction matching. A UDP address is not proof of server identity.
+  @doc false
+  @spec challenge_source?(response_source(), response_source()) :: boolean()
+  def challenge_source?(expected, actual), do: expected === actual
+
+  @spec source_allowed?(t(), map(), integer(), response_source()) :: boolean()
+  defp source_allowed?(%{handler: {:managed, _}, transport: transport}, record, status, source)
+       when status in [401, 407] do
+    expected = if transport == :udp, do: record.destination, else: record.connection
+    challenge_source?(expected, source)
+  end
+
+  defp source_allowed?(_, _, _, _), do: true
+
+  @spec handle_response(t(), Sipper.Message.t(), response_source()) :: t()
   defp handle_response(state, response, socket) do
     if Message.valid_response?(response) do
       handle_valid_response(state, response, socket)
@@ -2092,7 +2110,7 @@ defmodule Sipper.Endpoint do
     end
   end
 
-  @spec handle_valid_response(t(), Sipper.Message.t(), port() | :ssl.sslsocket() | nil) :: t()
+  @spec handle_valid_response(t(), Sipper.Message.t(), response_source()) :: t()
   defp handle_valid_response(state, response, socket) do
     branch = Message.top_via_branch(response)
     {_number, method} = Message.cseq(response) || {nil, nil}
@@ -2100,7 +2118,8 @@ defmodule Sipper.Endpoint do
 
     case Map.fetch(state.transactions, key) do
       {:ok, record} ->
-        if delivery_allowed?(state, record, socket) do
+        if delivery_allowed?(state, record, socket) and
+             source_allowed?(state, record, response.status, socket) do
           handle_matching_response(state, key, record, branch, method, response)
         else
           state
@@ -2113,7 +2132,7 @@ defmodule Sipper.Endpoint do
   end
 
   # Keep the TLS delivery policy separate from RFC 3261 §17.1.3 matching.
-  @spec delivery_allowed?(t(), map(), port() | :ssl.sslsocket() | nil) :: boolean()
+  @spec delivery_allowed?(t(), map(), response_source()) :: boolean()
   defp delivery_allowed?(%{transport: :tls} = state, record, socket) do
     Sipper.SecureRoute.matching_connection?(
       not is_nil(socket) and record.connection == socket,
@@ -2492,6 +2511,7 @@ defmodule Sipper.Endpoint do
         %{
           credentials: credentials,
           holder: opts[:credential_holder],
+          profile: opts[:auth_profile] || :raw,
           deadline: opts[:options_deadline] || opts[:commit_before],
           ring_timeout: opts[:ring_timeout],
           attempts: attempts,

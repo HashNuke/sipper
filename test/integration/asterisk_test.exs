@@ -31,6 +31,7 @@ defmodule Sipper.Integration.AsteriskTest do
         account: [
           aor: "sip:#{env.user}@#{env.host}:#{env.port}",
           next_hop: {ip, String.to_integer(env.port)},
+          profile: :loopback_lab,
           credentials: [credential]
         ]
       )
@@ -87,6 +88,7 @@ defmodule Sipper.Integration.AsteriskTest do
       Sipper.start_link(
         account: [
           aor: "sip:#{env.user}@#{env.host}:#{env.port}",
+          profile: :loopback_lab,
           credentials: [credential]
         ]
       )

@@ -217,6 +217,7 @@ defmodule Sipper.Protocol.OptionsRoutesTest do
         account: [
           aor: "sip:600@voice.example.test",
           next_hop: {peer.ip, peer.port},
+          profile: :loopback_lab,
           credentials: [first, second]
         ]
       )
@@ -366,6 +367,10 @@ defmodule Sipper.Protocol.OptionsRoutesTest do
       })
 
     resolver = DNS.resolver(nameservers: [Zone.address(zone)], timeout: 500)
-    Account.start_link([account: @account ++ options, observer: self()], resolver)
+
+    Account.start_link(
+      [account: @account ++ [profile: :loopback_lab] ++ options, observer: self()],
+      resolver
+    )
   end
 end

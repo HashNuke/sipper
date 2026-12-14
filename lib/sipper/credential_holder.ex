@@ -134,7 +134,8 @@ defmodule Sipper.CredentialHolder do
     scope = Auth.scope(response.status)
     realms = for credential <- eligible, credential.scope == scope, do: credential.realm
 
-    with {:ok, selected} <- Auth.preferred(Auth.challenges(response, scope), realms),
+    with {:ok, selected} <-
+           Auth.preferred(Auth.permitted(response, scope, progress.profile), realms),
          {:ok, credentials} <- resolve(needed(eligible, scope, selected, progress.signed)),
          {:ok, signed, updated, challenge} <-
            Auth.checked_retry(request, response, credentials, progress, counts, branch) do

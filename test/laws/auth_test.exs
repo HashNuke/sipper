@@ -7,6 +7,24 @@ defmodule Sipper.Laws.AuthTest do
   # A validated service and a scope/realm pair identify at most one account
   # credential. A selected address, endpoint or operation never changes it.
   laws "managed nonce identity" do
+    law(standard_digest(algorithm),
+      ensures:
+        Auth.algorithm_allowed?(:standard, algorithm) ==
+          algorithm in ["SHA-256", "SHA-256-sess", "SHA-512-256", "SHA-512-256-sess"],
+      proof: ~LEAN"""
+      simp [«standard_digest:ensures/1», Elixir.Sipper.Auth.«algorithm_allowed?/2», Erlang.erlang.«==/2»]
+      all_goals split <;> simp_all
+      """
+    )
+
+    law(source_match(expected, actual),
+      ensures: Sipper.Endpoint.challenge_source?(expected, actual) == (expected === actual),
+      proof: ~LEAN"""
+      simp [«source_match:ensures/2», Elixir.Sipper.Endpoint.«challenge_source?/2», Erlang.erlang.«==/2», Erlang.erlang.«=:=/2»]
+      all_goals split <;> simp_all
+      """
+    )
+
     law(retry_cutoff(setup, ring),
       ensures:
         Sipper.Endpoint.retry_cutoff(setup, ring) == if(ring < setup, do: ring, else: setup),

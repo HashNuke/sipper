@@ -148,14 +148,23 @@ defmodule Sipper.Protocol.CallCancellationTest do
     start = System.monotonic_time(:millisecond)
     assert {:ok, call} = Sipper.call(ua, "sip:600@127.0.0.1", offer: "offer")
     assert System.monotonic_time(:millisecond) - start < 200
-    assert :ok = Sipper.media_failed(call)
-    assert :ok = Sipper.hangup(call)
-    assert System.monotonic_time(:millisecond) - start < 200
+    # Keep both commands inside the same termination window. The queued
+    # INVITE can otherwise retire before the second command is submitted.
+    :erlang.suspend_process(call.flow)
+
+    try do
+      assert :ok = Sipper.media_failed(call)
+      assert :ok = Sipper.hangup(call)
+      assert System.monotonic_time(:millisecond) - start < 200
+    after
+      :erlang.resume_process(call.flow)
+    end
+
     assert_receive {:sipper_call, ^call, {:ending, :media_failed}}
+    assert_receive {:sipper_call, ^call, {:ended, :media_failed, :no_request}}, 300
     :ok = Task.await(task)
-    assert_receive {:request, %{method: "INVITE"} = invite}
-    :ok = Peer.send_message(peer, response(invite, 486, "Busy Here"))
-    assert_receive {:sipper_call, ^call, {:ended, :media_failed, :final_acked}}, 1000
+    refute_receive {:request, _}, 150
+    assert {:error, %{kind: :stale_handle}} = Sipper.hangup(call)
     assert :ok = Sipper.close(ua)
   end
 
@@ -428,7 +437,13 @@ defmodule Sipper.Protocol.CallCancellationTest do
         nil
       end)
 
-    account = [aor: "sip:600@127.0.0.1", next_hop: {peer.ip, peer.port}, credentials: credentials]
+    account = [
+      aor: "sip:600@127.0.0.1",
+      next_hop: {peer.ip, peer.port},
+      profile: :loopback_lab,
+      credentials: credentials
+    ]
+
     {:ok, ua} = Sipper.start_link(account: account)
     {:ok, call} = Sipper.call(ua, "sip:600@127.0.0.1", [offer: "offer"] ++ opts)
     assert_receive {:request, %{method: "INVITE"} = invite}, 1_000

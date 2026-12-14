@@ -46,7 +46,7 @@ defmodule Sipper.Protocol.ManagedByeTest do
             source: {:env, variable}
           )
 
-        Keyword.put(account, :credentials, [credential])
+        Keyword.merge(account, profile: :loopback_lab, credentials: [credential])
       else
         account
       end
