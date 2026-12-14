@@ -1055,6 +1055,7 @@ defmodule Sipper.CallFlow do
         secure_contact: state.opts[:secure_contact],
         tls_route: state.opts[:tls_route],
         managed_invite: true,
+        ring_timeout: state.deadlines.ring_timeout,
         managed_dialog: true,
         headers: reliable_headers(state) ++ timer_headers(state)
       ] ++ extra
@@ -1363,14 +1364,68 @@ defmodule Sipper.CallFlow do
     end)
   end
 
+  # Unconsumed challenges have no matching authority. The holder reports
+  # repeated rejection and exhausted budgets separately.
+  @spec challenge_failure(t(), 401 | 407) :: Error.t()
+  defp challenge_failure(state, status) do
+    had = is_pid(state.opts[:credential_holder])
+
+    kind =
+      Sipper.Account.auth_outcome(
+        status,
+        state.opts[:auth] || :account,
+        state.opts[:proxy_configured],
+        had,
+        had
+      )
+
+    Error.new(kind, :authenticate, status: status)
+  end
+
+  @spec challenge_cause(t(), Error.t()) :: bye_cause()
+  defp challenge_cause(state, error) do
+    now = System.monotonic_time(:millisecond)
+
+    case state.deadlines.limit do
+      {deadline, cause} when now >= deadline -> cause
+      _ -> state.cancel_cause || {:failed, error}
+    end
+  end
+
   @spec handle_transaction(reference(), map(), term(), t()) :: {:noreply, t()}
-  defp handle_transaction(ref, %{kind: :invite}, :auth_unavailable, state) do
-    failure = {:failed, Error.new(:auth_unavailable, :authenticate)}
-    {:noreply, finish(release_losers(state), state.cancel_cause || failure, :final_acked, ref)}
+  defp handle_transaction(ref, %{kind: kind} = pending, {:response, %{status: status}}, state)
+       when kind in [:invite, :bye, :fork_bye] and status in [401, 407] do
+    handle_transaction(ref, pending, {:auth_error, challenge_failure(state, status)}, state)
+  end
+
+  defp handle_transaction(ref, pending, {kind, status}, state)
+       when kind in [:auth_rejected, :auth_exhausted] do
+    error = Error.new(kind, :authenticate, status: status)
+    handle_transaction(ref, pending, {:auth_error, error}, state)
+  end
+
+  defp handle_transaction(ref, %{kind: :invite} = pending, :auth_unavailable, state) do
+    error = Error.new(:auth_unavailable, :authenticate)
+    handle_transaction(ref, pending, {:auth_error, error}, state)
+  end
+
+  defp handle_transaction(ref, %{kind: :invite}, {:auth_error, error}, state) do
+    cause = challenge_cause(state, error)
+    {:noreply, finish(release_losers(state), cause, :final_acked, ref)}
+  end
+
+  defp handle_transaction(ref, %{kind: :bye}, {:auth_error, error}, state) do
+    {:noreply, finish(state, state.cancel_cause || :local, {:failed, error}, ref)}
   end
 
   defp handle_transaction(ref, %{kind: :bye}, :auth_unavailable, state) do
-    {:noreply, finish(state, :local, {:failed, Error.new(:auth_unavailable, :bye)}, ref)}
+    {:noreply,
+     finish(
+       state,
+       state.cancel_cause || :local,
+       {:failed, Error.new(:auth_unavailable, :bye)},
+       ref
+     )}
   end
 
   defp handle_transaction(_ref, %{kind: :fork_bye}, {:response, %{status: status}}, state)
@@ -2232,6 +2287,7 @@ defmodule Sipper.CallFlow do
   defp private_bye_error({:error, reason}),
     do: Error.new(SecureRoute.failure(reason, :transport), :bye)
 
+  defp private_bye_error({:auth_error, error}), do: error
   defp private_bye_error(:auth_unavailable), do: Error.new(:auth_unavailable, :bye)
   defp private_bye_error({:timeout, _}), do: Error.new(:timer_f, :bye)
   defp private_bye_error(_), do: Error.new(:transport, :bye)
@@ -2243,6 +2299,7 @@ defmodule Sipper.CallFlow do
         outcome =
           case result do
             {:response, response} -> bye_disposition(response.status, auth)
+            {:auth_error, error} -> {:failed, error}
             _ -> {:unconfirmed, private_bye_error(result)}
           end
 

@@ -131,6 +131,11 @@ defmodule Sipper.SecureRoute do
   def next_service(nil, route, _), do: route
   def next_service(proxy, _, _), do: proxy
 
+  @spec cleanup_credentials(boolean(), [Sipper.Credential.t()] | nil) ::
+          [Sipper.Credential.t()] | nil
+  def cleanup_credentials(false, _), do: nil
+  def cleanup_credentials(true, credentials), do: credentials
+
   @spec plan(Dialog.t(), policy() | nil, boolean()) ::
           {:ok, Dialog.t(), keyword()} | {:error, :secure_route_required}
   def plan(dialog, nil, _), do: {:ok, dialog, []}

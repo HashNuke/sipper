@@ -285,6 +285,30 @@ defmodule Sipper.Integration.AsteriskManagedTest do
     :ok = Sipper.close(ua)
   end
 
+  test "600 resolves only the challenged realm" do
+    env = env()
+    config = account(env)
+    [origin] = config[:credentials]
+    other = %{origin | realm: "unrelated", source: {:env, "SIPPER_TEST_ABSENT_OTHER_REALM"}}
+    {:ok, ua} = Sipper.start_link(account: Keyword.put(config, :credentials, [other, origin]))
+    {:ok, call} = Sipper.call(ua, target(env, "600"), offer: pcmu_offer(1, 40_000))
+    assert_receive {:sipper_call, ^call, {:connected, _}}, 5000
+    :ok = Sipper.hangup(call)
+    assert_receive {:sipper_call, ^call, {:ended, :local, {:bye, :confirmed, _}}}, 5000
+  end
+
+  test "600 reports required authentication when disabled" do
+    env = env()
+    {:ok, ua} = Sipper.start_link(account: account(env))
+    {:ok, call} = Sipper.call(ua, target(env, "600"), offer: pcmu_offer(1, 40_000), auth: :none)
+
+    assert_receive {:sipper_call, ^call,
+                    {:ended,
+                     {:failed, %{kind: :auth_required, stage: :authenticate, status: 401}},
+                     :final_acked}},
+                   2000
+  end
+
   test "managed INVITE 600 establishes and a re-INVITE commits" do
     env = env()
     {:ok, ua} = Sipper.start_link(account: account(env))

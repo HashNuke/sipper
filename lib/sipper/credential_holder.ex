@@ -97,6 +97,22 @@ defmodule Sipper.CredentialHolder do
   def eligible?(false, _, _), do: false
   def eligible?(true, authorized, current), do: authorized === current
 
+  @doc false
+  @spec required?(Auth.scope(), binary(), Auth.scope(), binary()) :: boolean()
+  def required?(role, realm, role, offered), do: realm === offered
+  def required?(_, _, _, _), do: false
+
+  @spec needed([Credential.t()], Auth.scope(), Sipper.Digest.t(), map()) :: [Credential.t()]
+  defp needed(eligible, scope, challenge, prior) do
+    active = Map.put(prior, scope, challenge)
+
+    Enum.filter(eligible, fn credential ->
+      Enum.any?(active, fn {role, current} ->
+        required?(credential.scope, credential.realm, role, current.realm)
+      end)
+    end)
+  end
+
   # The entire read, signed increment and publication is one GenServer call.
   # Select by the logical service, never a resolved endpoint or SRV port.
   @spec sign(Message.t(), Message.t(), map(), binary(), map()) ::
@@ -115,7 +131,11 @@ defmodule Sipper.CredentialHolder do
 
     counts = scoped_counts(state.counts, services, progress, response)
 
-    with {:ok, credentials} <- resolve(eligible),
+    scope = Auth.scope(response.status)
+    realms = for credential <- eligible, credential.scope == scope, do: credential.realm
+
+    with {:ok, selected} <- Auth.preferred(Auth.challenges(response, scope), realms),
+         {:ok, credentials} <- resolve(needed(eligible, scope, selected, progress.signed)),
          {:ok, signed, updated, challenge} <-
            Auth.checked_retry(request, response, credentials, progress, counts, branch) do
       active = Map.put(progress.signed, Auth.scope(response.status), challenge)

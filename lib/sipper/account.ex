@@ -2440,6 +2440,7 @@ defmodule Sipper.Account do
       call_opts =
         opts
         |> Keyword.put(:t1, state.t1)
+        |> Keyword.put(:proxy_configured, state.outbound_proxy != nil)
         |> Keyword.put(:credentials, call_credentials(uri, opts, state))
         |> Keyword.put(:credential_holder, unless(opts[:auth] == :none, do: state.holder))
         |> Keyword.put_new(:from_uri, state.aor)

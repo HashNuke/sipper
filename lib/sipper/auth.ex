@@ -81,6 +81,22 @@ defmodule Sipper.Auth do
     end)
   end
 
+  # Parsed challenges already have validated algorithms and qop. Select
+  # metadata in the same preference order before any environment access.
+  @doc false
+  @spec preferred([Digest.t()], [binary()]) ::
+          {:ok, Digest.t()} | {:error, :no_supported_challenge}
+  def preferred(challenges, realms) do
+    matching = Enum.filter(challenges, &(&1.realm in realms))
+
+    case Enum.find_value(@preference, fn algorithm ->
+           Enum.find(matching, &algorithm_matches?(&1.algorithm, algorithm))
+         end) do
+      nil -> {:error, :no_supported_challenge}
+      challenge -> {:ok, challenge}
+    end
+  end
+
   @spec filter_scope(credentials(), scope() | nil) :: [credential()]
   defp filter_scope(credentials, nil), do: credential_list(credentials)
 

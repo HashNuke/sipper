@@ -50,6 +50,57 @@ defmodule Sipper.Protocol.ManagedForkTest do
     %{peer: {socket, port, source}, ua: ua, call: call, invite: invite}
   end
 
+  @tag :challenge_policy
+  @tag authenticate: true
+  test "an unconfigured proxy challenge reports the scope", ctx do
+    challenge =
+      Message.response(ctx.invite, 407, "Proxy Authentication Required", [
+        {"Proxy-Authenticate", ~s(Digest realm="lab", nonce="abc", qop="auth")}
+      ])
+      |> Message.put_first("To", Message.get(ctx.invite, "To") <> ";tag=auth")
+
+    send_packet(ctx.peer, challenge)
+    expect_packet(ctx.peer, "ACK", "auth")
+
+    assert_receive {:sipper_call, _,
+                    {:ended, {:failed, %{kind: :auth_scope, stage: :authenticate, status: 407}},
+                     :final_acked}},
+                   500
+
+    assert_quiet(ctx.peer)
+  end
+
+  @tag :challenge_policy
+  @tag authenticate: true, extra: [ring_timeout: 200]
+  test "a delayed holder cannot retry beyond the ringing deadline", ctx do
+    holder = :sys.get_state(ctx.ua).holder
+    :ok = :sys.suspend(holder)
+
+    try do
+      progress =
+        Message.response(ctx.invite, 180, "Ringing")
+        |> Message.put_first("To", Message.get(ctx.invite, "To") <> ";tag=early")
+
+      send_packet(ctx.peer, progress)
+      assert_receive {:sipper_call, _, {:progress, "early", 180}}, 500
+
+      challenge =
+        Message.response(ctx.invite, 401, "Unauthorized", [
+          {"WWW-Authenticate", ~s(Digest realm="lab", nonce="abc", qop="auth")}
+        ])
+        |> Message.put_first("To", Message.get(ctx.invite, "To") <> ";tag=auth")
+
+      send_packet(ctx.peer, challenge)
+      Process.sleep(300)
+    after
+      :ok = :sys.resume(holder)
+    end
+
+    expect_packet(ctx.peer, "ACK", "auth")
+    assert_quiet(ctx.peer)
+    assert_receive {:sipper_call, _, {:ended, :ring_timeout, _}}, 500
+  end
+
   @tag :holder
   @tag authenticate: true, extra: [auth: :none]
   test "auth none keeps the holder out of the call", ctx do

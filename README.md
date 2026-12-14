@@ -25,7 +25,7 @@ authentication, retransmissions, dialogs, and when an SDP offer or answer is due
 | --- | --- |
 | OPTIONS and outbound call control | Available. INVITE, ACK, CANCEL, and BYE against a configured peer (RFC 3261). |
 | Registration | Available. REGISTER with explicit refresh and removal (RFC 3261). |
-| SIP Digest | Available. Asterisk verifies origin Digest with MD5. Proxy challenges and SHA variants have scripted coverage (RFC 7616, RFC 8760). |
+| SIP Digest | Available. Asterisk verifies origin Digest with MD5. Proxy challenges and SHA variants have scripted coverage (RFC 7616, RFC 8760). Managed calls resolve credentials for the challenged realm on demand. Asterisk covers disabled authentication and an unrelated unavailable realm. The managed policy review remains open. |
 | SIP transactions | Available in the first client profile. Retransmissions, timeouts, forked responses, and late responses (RFC 3261, RFC 4320, RFC 6026). |
 | UDP and symmetric response routing | Available. Supports `rport` (RFC 3581). |
 | TCP | Managed calls use cancellable TCP setup and track the socket during the INVITE write. Loopback checks withdrawal and a 486 followed by ACK. Broader interoperability verification is open. |
@@ -37,7 +37,7 @@ authentication, retransmissions, dialogs, and when an SDP offer or answer is due
 | UPDATE | In progress. Offer, bodyless refresh and 491 glare are covered. The call review gate is open. |
 | Session timers | In progress. Local refresh, remote expiry and session events are covered. 422, re-INVITE fallback and review remain open. |
 | SIP Outbound and flow recovery | In progress. Instance, reg-id, `ob`, 439 and surviving-sibling registration are covered. Keepalive recovery review remains open. |
-| Call transfer via REFER | In progress. In-dialog REFER and refer NOTIFY success/failure are covered. Modern GRUU/Target-Dialog and Replaces review remain open. |
+| Call transfer via REFER | In progress. In-dialog REFER and refer NOTIFY success/failure are covered. Loopback tests check dialog tags, REFER CSeq and retirement after a terminal notification. Modern GRUU/Target-Dialog and Replaces review remain open. |
 | Inbound calling | Lab responder available. A production incoming-call API is open. |
 
 Asterisk verifies UDP registration and outbound call control. SIPp covers

@@ -7,6 +7,32 @@ defmodule Sipper.Laws.AuthTest do
   # A validated service and a scope/realm pair identify at most one account
   # credential. A selected address, endpoint or operation never changes it.
   laws "managed nonce identity" do
+    law(retry_cutoff(setup, ring),
+      ensures:
+        Sipper.Endpoint.retry_cutoff(setup, ring) == if(ring < setup, do: ring, else: setup),
+      proof: ~LEAN"""
+      simp [«retry_cutoff:ensures/2», Elixir.Sipper.Endpoint.«retry_cutoff/2», Erlang.erlang.«</2», Erlang.erlang.«==/2»]
+      all_goals split <;> simp_all
+      """
+    )
+
+    law(unrelated_realm(role, current, other),
+      requires: current !== other,
+      ensures: Sipper.CredentialHolder.required?(role, current, role, other) == false,
+      proof: ~LEAN"""
+      simp [«unrelated_realm:requires/3», «unrelated_realm:ensures/3»,
+        Elixir.Sipper.CredentialHolder.«required?/4», Erlang.erlang.«=/=/2», Erlang.erlang.«=:=/2», Lynx.Term.true] at *
+      split <;> simp_all
+      """
+    )
+
+    law(off_service_cleanup(credentials),
+      ensures: Sipper.SecureRoute.cleanup_credentials(false, credentials) == nil,
+      proof: ~LEAN"""
+      simp [«off_service_cleanup:ensures/1», Elixir.Sipper.SecureRoute.«cleanup_credentials/2»]
+      """
+    )
+
     law(frozen_scope_only(service),
       ensures: Sipper.CredentialHolder.eligible?(false, service, service) == false,
       proof: ~LEAN"""

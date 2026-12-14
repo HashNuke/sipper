@@ -1253,13 +1253,62 @@ defmodule Sipper.Protocol.TLSTransportIntegrationTest do
         name, type -> resolver.(name, type)
       end
 
+      config = discovery_tls_account(ctx.ca)
+
+      config =
+        if ctx[:unsigned_cleanup] do
+          credential =
+            Sipper.Credential.new!(
+              scope: :origin,
+              realm: "lab",
+              username: "600",
+              service: "sips:voice.example.test",
+              source: {:env, "SIPPER_TEST_ABSENT_OTHER_REALM"}
+            )
+
+          Keyword.put(config, :credentials, [credential])
+        else
+          config
+        end
+
       {:ok, ua} =
         Account.start_link(
-          [account: discovery_tls_account(ctx.ca), advertised: {"ua.example.test", 5091}],
+          [account: config, advertised: {"ua.example.test", 5091}],
           resolver
         )
 
       %{ua: ua, origin: origin, early: early}
+    end
+
+    @tag :unsigned_cleanup
+    test "unsigned cleanup reaches both verified off-service dialogs", ctx do
+      {:ok, call} =
+        Sipper.call(ctx.ua, "sips:601@voice.example.test", offer: "local", reliable: :supported)
+
+      assert_receive {:origin, %{method: "INVITE"} = inv}, 1000
+      assert_receive {:early, %{method: "PRACK"}}, 1000
+
+      for leg <- ["early", "private"] do
+        final =
+          Message.response(inv, 200, "OK", [{"Contact", "<sips:callee@fast.example.test>"}])
+          |> Message.put_first("To", Message.get(inv, "To") <> ";tag=" <> leg)
+          |> Message.set_body("remote", "application/sdp")
+
+        TLSPeer.respond(ctx.origin, final)
+        assert_receive {:early, %{method: "ACK"}}, 1000
+        if leg == "early", do: assert_receive({:sipper_call, ^call, {:connected, "early"}}, 1000)
+      end
+
+      assert_receive {:early, %{method: "BYE"} = private}, 1000
+      assert Message.to_tag(private) == "private"
+      refute Message.get(private, "Authorization")
+      :ok = Sipper.hangup(call)
+      assert_receive {:early, %{method: "BYE"} = selected}, 1000
+      assert Message.to_tag(selected) == "early"
+      refute Message.get(selected, "Authorization")
+      assert_receive {:sipper_call, ^call, {:ended, :local, {:bye, :confirmed, _}}}, 1000
+      :ok = Sipper.TestInviteTimers.expire_accepted(ctx.ua)
+      :ok = Sipper.close(ctx.ua)
     end
 
     test "setup bounds a stalled automatic PRACK without late answer delivery", ctx do

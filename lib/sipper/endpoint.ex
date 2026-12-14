@@ -593,13 +593,13 @@ defmodule Sipper.Endpoint do
   end
 
   def handle_call({:bye, dialog, opts, pid}, _from, state) do
+    scoped = match?({:ok, _, _}, SecureRoute.plan(dialog, opts[:tls_route], true))
+
+    opts =
+      Keyword.put(opts, :credentials, SecureRoute.cleanup_credentials(scoped, opts[:credentials]))
+
     with {:ok, dialog, route} <-
-           SecureRoute.resolve(
-             dialog,
-             opts[:tls_route],
-             opts[:credentials] not in [nil, []],
-             opts[:commit_before]
-           ),
+           SecureRoute.resolve(dialog, opts[:tls_route], false, opts[:commit_before]),
          opts = Keyword.merge(opts, route),
          {:ok, destination} <- destination(state, Dialog.routing(dialog).destination, opts) do
       request = Dialog.request(dialog, "BYE", body: opts[:body])
@@ -2228,10 +2228,27 @@ defmodule Sipper.Endpoint do
 
   defp track_early_dialog(state, _, _, _), do: state
 
+  @doc false
+  @spec retry_cutoff(integer(), integer()) :: integer()
+  def retry_cutoff(setup, ring), do: if(ring < setup, do: ring, else: setup)
+
+  @spec bound_retry(map(), integer(), integer()) :: map()
+  defp bound_retry(%{managed_invite?: true, auth: %{ring_timeout: ms} = auth} = record, 180, now)
+       when is_integer(ms) do
+    limit = retry_cutoff(auth.deadline, now + ms)
+    %{record | auth: %{auth | deadline: limit, ring_timeout: nil}}
+  end
+
+  defp bound_retry(record, _, _), do: record
+
   @spec mark_provisional(map(), Sipper.Transaction.t(), Sipper.Message.t()) :: map()
   defp mark_provisional(record, tx, response) do
     if Message.response?(response) and response.status < 200 and tx.state == :proceeding do
+      now = System.monotonic_time(:millisecond)
+
       %{record | tx: tx, provisional: true}
+      |> Map.put(:provisional_at, now)
+      |> bound_retry(response.status, now)
     else
       %{record | tx: tx}
     end
@@ -2476,6 +2493,7 @@ defmodule Sipper.Endpoint do
           credentials: credentials,
           holder: opts[:credential_holder],
           deadline: opts[:options_deadline] || opts[:commit_before],
+          ring_timeout: opts[:ring_timeout],
           attempts: attempts,
           counts: counts,
           signed: %{},
@@ -2494,6 +2512,7 @@ defmodule Sipper.Endpoint do
          true <- Enum.any?(effects, &match?({:deliver, ^response}, &1)),
          true <- Message.final_response?(response),
          scope when not is_nil(scope) <- Sipper.Auth.scope(response.status),
+         :ok <- check_write(auth.deadline),
          {:ok, request, counts, challenge} <- sign_retry(state, record, response, auth),
          :ok <- check_write(auth.deadline),
          :ok <- check_signed_size(record, request),
@@ -2542,7 +2561,7 @@ defmodule Sipper.Endpoint do
       new_record = sync_timers(new_record)
       old_record = sync_timers(record)
       notify_signed(new_record)
-      write_request(state, record, request, nil)
+      write_request(state, %{record | options_deadline: auth.deadline}, request, nil)
 
       state = %{
         state
@@ -2558,6 +2577,12 @@ defmodule Sipper.Endpoint do
     else
       {:error, :auth_unavailable} ->
         finish_retry(state, key, record, effects, :auth_unavailable)
+
+      {:error, reason}
+      when reason in [:auth_rejected, :nonce_count_exhausted, :retry_exhausted] and
+             is_pid(record.auth.holder) and is_nil(record.options_deadline) ->
+        kind = if reason == :auth_rejected, do: :auth_rejected, else: :auth_exhausted
+        finish_retry(state, key, record, effects, {kind, response.status})
 
       {:error, :limit} ->
         finish_retry(state, key, record, effects, :limit)
@@ -2602,7 +2627,7 @@ defmodule Sipper.Endpoint do
           term(),
           map(),
           [Transaction.effect()],
-          :limit | :auth_unavailable | {:auth_exhausted, 401 | 407}
+          :limit | :auth_unavailable | {:auth_exhausted | :auth_rejected, 401 | 407}
         ) :: {:retried, t()}
   defp finish_retry(state, key, record, effects, event) do
     send(record.pid, {:sipper, record.ref, event})
@@ -2703,7 +2728,7 @@ defmodule Sipper.Endpoint do
        when status in 100..199 do
     send(
       record.pid,
-      {:sipper, record.ref, {:provisional, message, System.monotonic_time(:millisecond)}}
+      {:sipper, record.ref, {:provisional, message, record.provisional_at}}
     )
   end
 
