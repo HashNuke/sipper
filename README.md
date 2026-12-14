@@ -1,8 +1,8 @@
 # Sipper
 
-[![Elixir 1.19+](https://img.shields.io/badge/Elixir-1.19%2B-4B275F)](mix.exs)
+[![Elixir 1.19+](https://img.shields.io/badge/Elixir-1.19%2B-4B275F)](https://github.com/HashNuke/sipper/blob/main/mix.exs)
 [![GitHub Actions](https://github.com/HashNuke/sipper/actions/workflows/check.yml/badge.svg)](https://github.com/HashNuke/sipper/actions/workflows/check.yml)
-[![Apache 2.0](https://img.shields.io/badge/License-Apache%202.0-blue)](LICENSE)
+[![Apache 2.0](https://img.shields.io/badge/License-Apache%202.0-blue)](https://github.com/HashNuke/sipper/blob/main/LICENSE)
 
 **Add SIP calling to your Elixir application.**
 
@@ -48,7 +48,7 @@ TCP and TLS peers exercise routing, flow recovery and transfer. These
 checks cover the client profiles above. Carrier interoperability depends
 on the provider's configuration.
 
-The [standalone Morse application](dev/morse/README.md#managed-call) checks
+The [standalone Morse application](https://github.com/HashNuke/sipper/blob/main/dev/morse/README.md#managed-call) checks
 decoded audio across a bridged call. The demonstration has seen intermittent
 timing and decoding misses.
 
@@ -57,14 +57,14 @@ timing and decoding misses.
 Add Sipper to your Mix project's dependencies. It requires Elixir 1.19 or later.
 
 ```elixir
-{:sipper, github: "HashNuke/sipper"}
+{:sipper, "~> 0.1.0"}
 ```
 
 ### Check your SIP peer
 
 In `iex -S mix`, use a local SIP account to send OPTIONS. Set
 `SIPPER_ASTERISK_USER` and `SIPPER_ASTERISK_PASSWORD` before starting IEx.
-The [Asterisk setup](dev/asterisk/README.md) describes the local peer.
+The [Asterisk setup](https://github.com/HashNuke/sipper/blob/main/dev/asterisk/README.md) describes the local peer.
 
 ```elixir
 alias Sipper.Client
@@ -170,7 +170,7 @@ end
 Startup sends no REGISTER. Configure scoped `Sipper.Credential` entries
 with environment locators when authentication is required. Keep passwords
 out of supervisor arguments. The consumer owns the call and media lifecycle.
-See the [managed example](dev/morse/README.md#managed-call) for answer
+See the [managed example](https://github.com/HashNuke/sipper/blob/main/dev/morse/README.md#managed-call) for answer
 delivery and hangup. Keep each existing dialog on its original endpoint.
 Let the managed account send its own ACKs. Drain with `Sipper.close(ua)`
 before `Supervisor.stop(supervisor)` and monitor the new PID after a restart.
@@ -182,7 +182,7 @@ Make sure `lake` is on PATH. The project pins Lean in `lean-toolchain`.
 
 ```sh
 mix local.hex --force
-mix setup
+bin/setup-tests
 mix check
 ```
 
@@ -201,9 +201,33 @@ When upgrading Lynx, retest the unmodified worker with
 `LYNX_CACHE=0 mix test test/laws/lynx_test.exs` and remove the workaround
 once that passes on Linux.
 
+## Releases
+
+Keep user-facing changes under `## Unreleased` in [CHANGELOG.md](CHANGELOG.md).
+Create that heading with the first change after a release. Run
+`bin/bump-version patch`, `minor` or `major` with Python 3, then update the
+installation example if needed. Rename the heading to `## X.Y.Z - YYYY-MM-DD`
+and commit the version, release notes and any README updates together.
+
+From a clean checkout with Hex publishing access, run the following commands.
+Replace the example tag with the version in `mix.exs`.
+
+```sh
+bin/setup-tests
+mix hex.publish --dry-run --yes
+mix check
+bin/release
+git push origin v0.1.0
+mix hex.publish
+```
+
+`bin/release` creates only the local tag. Check the package contents before
+confirming publication. Verify the release on Hex and its documentation on
+HexDocs. If publishing needs a retry, use the same tagged checkout.
+
 ## License
 
 Copyright 2026 Akash Manohar John.
 
-Sipper is licensed under the [Apache License, Version 2.0](LICENSE).
-See [NOTICE](NOTICE) for copyright attribution.
+Sipper is licensed under the [Apache License, Version 2.0](https://github.com/HashNuke/sipper/blob/main/LICENSE).
+See [NOTICE](https://github.com/HashNuke/sipper/blob/main/NOTICE) for copyright attribution.

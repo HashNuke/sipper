@@ -12,6 +12,8 @@ defmodule Sipper do
   alias Sipper.{Account, Binding, Call, Error, Invitation, Probe}
 
   @type ua :: GenServer.server()
+  @type answer_result ::
+          {:ok, :connected | :answered | :declined | :reserved} | {:error, Error.t()}
   @type start_option ::
           {:name, atom()}
           | {:account, keyword()}
@@ -118,7 +120,7 @@ defmodule Sipper do
   For a reliable provisional offer, `{:ok, :answered}` means the PRACK was
   sent. Wait for the connected event after the successful INVITE and ACK.
   """
-  @spec answer(Call.t(), reference(), term()) :: Sipper.CallFlow.answer_result()
+  @spec answer(Call.t(), reference(), term()) :: answer_result()
   def answer(%Call{account: ua} = call, exchange, body), do: answer(ua, call, exchange, body)
 
   @doc "Requests rejection without replacing a mandatory answer."
@@ -136,7 +138,7 @@ defmodule Sipper do
 
   @doc "Supplies the application answer required in ACK or PRACK."
   @spec answer(ua(), Call.t(), reference(), term()) ::
-          Sipper.CallFlow.answer_result()
+          answer_result()
   def answer(ua, call, exchange, body), do: Account.answer(ua, call, exchange, body)
 
   @doc "Rejects a pending application offer where a negative final is allowed."
