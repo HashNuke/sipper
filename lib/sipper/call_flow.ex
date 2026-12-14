@@ -1539,11 +1539,33 @@ defmodule Sipper.CallFlow do
     Dialog.from_response(invite, response)
   end
 
+  # A 2xx is already in hand. Retain one visible BYE disposition and
+  # keep every other dialog private, including replies still in flight.
+  @spec abandon_answers(t(), bye_cause()) :: t()
+  defp abandon_answers(state, cause) do
+    [{key, answer} | _] = Map.to_list(state.answers)
+    state = state |> cancel_deadlines() |> emit_ending(cause) |> drop_pending(answer.ref)
+
+    state = %{
+      state
+      | phase: :ending,
+        cancel_cause: cause,
+        answers: Map.delete(state.answers, key)
+    }
+
+    state = release_losers(state)
+    answer = %{answer | mode: {:cancelled, cause}}
+    state = put_in(state.answers[key], answer)
+
+    if Map.has_key?(answer, :fallback), do: timeout_answer(state, answer), else: state
+  end
+
   @spec process_loss(:account | :owner, t()) :: {:noreply, t()} | {:stop, :normal, t()}
   defp process_loss(source, state) do
     case CallCancellation.loss(source, state.phase) do
       :stop -> stop_without_endpoint(state)
       :keep -> {:noreply, state}
+      :decline -> {:noreply, abandon_answers(state, :owner_down)}
       :bye -> send_bye(state, :owner_down)
       :cancel -> {:noreply, begin_cancel(state, :owner_down)}
     end
@@ -1789,7 +1811,14 @@ defmodule Sipper.CallFlow do
     %{emit(state, {:ending, cause}) | ending: %{ack_result: ack_result}}
   end
 
-  defp emit_ending(state, _cause, _ack_result), do: state
+  defp emit_ending(state, _cause, ack_result) do
+    update_in(state.ending.ack_result, &retain_ack(&1, ack_result))
+  end
+
+  @doc false
+  @spec retain_ack(ack_result(), ack_result()) :: ack_result()
+  def retain_ack(:ok, result), do: result
+  def retain_ack({:error, _} = failure, _), do: failure
 
   @spec drop_pending(t(), reference()) :: t()
   defp drop_pending(state, ref), do: %{state | pending: Map.delete(state.pending, ref)}

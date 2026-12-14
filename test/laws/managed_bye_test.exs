@@ -7,6 +7,20 @@ defmodule Sipper.Laws.ManagedByeTest do
   # RFC 3261 §§13.2.2.4, 17.1.2.2. The two cleanup arguments are opaque
   # to this selection. Production supplies a typed error and a disposition.
   laws "managed BYE disposition" do
+    law(late_answer_failure(error),
+      ensures: CallFlow.retain_ack(:ok, {:error, error}) == {:error, error},
+      proof: ~LEAN"""
+      simp [«late_answer_failure:ensures/1», Elixir.Sipper.CallFlow.«retain_ack/2»]
+      """
+    )
+
+    law(first_failure_survives(error, later),
+      ensures: CallFlow.retain_ack({:error, error}, later) == {:error, error},
+      proof: ~LEAN"""
+      simp [«first_failure_survives:ensures/2», Elixir.Sipper.CallFlow.«retain_ack/2»]
+      """
+    )
+
     law(preserve_reserve(mime, bytes),
       ensures: CallFlow.decline_body({{mime, bytes}, true}) == {mime, bytes},
       proof: ~LEAN"""

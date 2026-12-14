@@ -8,9 +8,11 @@ defmodule Sipper.CallCancellation do
 
   # The account owns the endpoint. Only owner loss leaves a usable
   # transaction layer for RFC 3261 sections 9.1 and 15.1.
-  @spec loss(:account | :owner, Sipper.CallFlow.phase()) :: :stop | :cancel | :bye | :keep
+  @spec loss(:account | :owner, Sipper.CallFlow.phase()) ::
+          :stop | :cancel | :decline | :bye | :keep
   def loss(:account, _phase), do: :stop
   def loss(:owner, :calling), do: :cancel
+  def loss(:owner, :answering), do: :decline
   def loss(:owner, :confirmed), do: :bye
   def loss(:owner, :ending), do: :keep
   def loss(:owner, :ended), do: :keep

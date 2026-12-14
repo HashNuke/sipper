@@ -17,7 +17,7 @@ defmodule Sipper.Protocol.ManagedByeTest do
            inv: Message.t()
          }
 
-  setup do
+  setup ctx do
     parent = self()
     r = spawn_link(fn -> relay(parent) end)
     f = spawn_link(fn -> relay(parent) end)
@@ -32,16 +32,60 @@ defmodule Sipper.Protocol.ManagedByeTest do
     account = [aor: "sip:600@127.0.0.1", next_hop: {@ip, port}, t1: 400, t2: 800]
     {:ok, ua} = Sipper.Account.start_link([account: account], fn _, _ -> {:error, :nodata} end)
 
-    {:ok, call} =
-      Sipper.call(ua, "sip:600@127.0.0.1",
-        offer: :delayed,
-        responder: r,
-        fallback: f
-      )
+    start_call = fn ->
+      Sipper.call(ua, "sip:600@127.0.0.1", offer: :delayed, responder: r, fallback: f)
+    end
 
+    owner =
+      if ctx[:separate_owner] do
+        spawn_link(fn ->
+          send(parent, start_call.())
+          Process.sleep(:infinity)
+        end)
+      else
+        send(parent, start_call.())
+        parent
+      end
+
+    assert_receive {:ok, call}, 1000
     {:ok, {@ip, src, raw}} = :gen_udp.recv(s, 0, 1000)
     inv = Message.parse!(raw, framing: :datagram)
-    %{peer: %{r: r, f: f, ua: ua, call: call, s: s, src: src, port: port, inv: inv}}
+    %{owner: owner, peer: %{r: r, f: f, ua: ua, call: call, s: s, src: src, port: port, inv: inv}}
+  end
+
+  @tag separate_owner: true
+  test "owner loss while answering sends the reserved decline then BYE", %{peer: c, owner: owner} do
+    x = offer(c)
+    assert {:ok, :reserved} = reply(c, c.f, x, {:decline, "reserve"})
+    Process.unlink(owner)
+    Process.exit(owner, :kill)
+    assert {"ACK", "reserve"} = wire(c, 500)
+    assert {"BYE", ""} = wire(c, 500)
+  end
+
+  @tag separate_owner: true
+  test "a fallback can still decline after the owner dies", %{peer: c, owner: owner} do
+    x = offer(c)
+    Process.unlink(owner)
+    Process.exit(owner, :kill)
+    assert :timeout = wire(c, 100)
+    assert {:error, %{kind: :expired_exchange}} = reply(c, c.r, x, "yes")
+    assert {:ok, :declined} = reply(c, c.f, x, {:decline, "no"})
+    assert {"ACK", "no"} = wire(c, 500)
+    respond(c, bye(c), 200)
+  end
+
+  test "missing decline after cancellation remains unconfirmed after BYE", %{peer: c} do
+    assert :ok = Sipper.hangup(c.ua, c.call)
+    assert_receive {:sipper_call, _, {:ending, :local}}, 400
+    x = second(c)
+    send(c.call.flow, {:answer_timeout, x})
+    assert {"ACK", ""} = wire(c, 500)
+    respond(c, bye(c), 200)
+
+    assert_receive {:sipper_call, _,
+                    {:ended, :local, {:unconfirmed, %{kind: :answer_unavailable}}}},
+                   500
   end
 
   @spec relay(pid()) :: no_return()
