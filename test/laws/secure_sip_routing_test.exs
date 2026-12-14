@@ -33,6 +33,14 @@ defmodule Sipper.Laws.SecureSipRoutingTest do
   end
 
   laws "incoming verified dialog connection" do
+    law(terminal_state(token),
+      ensures: SecureRoute.terminal?(token) == (token === "terminated"),
+      proof: ~LEAN"""
+      simp [«terminal_state:ensures/1», Elixir.Sipper.SecureRoute.«terminal?/1», Erlang.erlang.«=:=/2», Erlang.erlang.«==/2»]
+      all_goals split <;> simp_all
+      """
+    )
+
     law(no_foreign_refer(event),
       ensures: SecureRoute.refer_matches?(nil, event) == false,
       proof: ~LEAN"""

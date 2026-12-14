@@ -41,6 +41,10 @@ defmodule Sipper.SecureRoute do
   def dialog_delivery(true, false, _), do: :reject
   def dialog_delivery(false, false, _), do: :deliver
 
+  # RFC 6665 §8.4. Compare the entire normalized substate token.
+  @spec terminal?(binary()) :: boolean()
+  def terminal?(token), do: token === "terminated"
+
   # RFC 3515 §§2.4.4 and 2.4.6. For a first REFER, the event id
   # is optional. When supplied it names the REFER CSeq.
   @spec refer_matches?(binary() | nil, [binary() | nil]) :: boolean()

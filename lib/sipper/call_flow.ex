@@ -915,8 +915,8 @@ defmodule Sipper.CallFlow do
     end
   end
 
-  def handle_info({:notify, request}, state) do
-    {:noreply, handle_notify(state, request)}
+  def handle_info({:notify, request, terminal}, state) do
+    {:noreply, handle_refer_notify(state, request, terminal)}
   end
 
   def handle_info({:remote_bye, request}, %{phase: :confirmed, dialog: dialog} = state) do
@@ -2440,27 +2440,18 @@ defmodule Sipper.CallFlow do
     end
   end
 
-  @spec handle_notify(t(), Message.t()) :: t()
-  defp handle_notify(state, request) do
-    case Message.parameters(Message.get(request, "Event") || "") do
-      {"refer", _} -> handle_refer_notify(state, request)
-      _other -> state
-    end
-  end
+  @spec handle_refer_notify(t(), Message.t(), boolean()) :: t()
+  defp handle_refer_notify(%{transfer: nil} = state, _request, _terminal), do: state
 
-  @spec handle_refer_notify(t(), Message.t()) :: t()
-  defp handle_refer_notify(%{transfer: nil} = state, _request), do: state
-
-  defp handle_refer_notify(state, request) do
+  defp handle_refer_notify(state, request, terminal) do
     body = Message.body(request) || ""
     status = sipfrag_status(body)
-    subscription = Message.get(request, "Subscription-State") || ""
 
     cond do
       status == nil ->
         state
 
-      String.starts_with?(subscription, "terminated") ->
+      terminal ->
         result =
           if status in 200..299 do
             :succeeded

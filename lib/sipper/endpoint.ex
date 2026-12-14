@@ -3420,8 +3420,9 @@ defmodule Sipper.Endpoint do
   @spec check_referral(t(), dialog_id(), Message.t()) :: :ok | :unmatched
   defp check_referral(state, id, %{method: "NOTIFY"} = request) do
     with [value] <- Message.get_all(request, "Event"),
-         {"refer", params} <- Message.parameters(value),
-         ids = for({k, v} <- params, Message.ascii_downcase(k) == "id", do: v),
+         [event | params] = Message.split_unquoted(value, ?;),
+         "refer" <- Message.trim_ows(event),
+         ids = referral_ids(params),
          true <- SecureRoute.refer_matches?(state.managed_dialogs[id].refer_cseq, ids) do
       :ok
     else
@@ -3431,19 +3432,30 @@ defmodule Sipper.Endpoint do
 
   defp check_referral(_, _, _), do: :ok
 
+  # RFC 6665 §8.2.1 requires a token. Preserve quotes so a quoted
+  # value cannot match a decimal REFER CSeq.
+  @spec referral_ids([binary()]) :: [binary()]
+  defp referral_ids(params) do
+    for param <- params,
+        [name | rest] = :binary.split(param, "="),
+        Message.ascii_downcase(Message.trim_ows(name)) == "id",
+        do: Message.trim_ows(List.first(rest, ""))
+  end
+
   # The endpoint matched both tags, Call-ID and the TLS generation.
   # Dispatch directly to that owner rather than searching by Call-ID.
   @spec deliver_dialog_request(t(), pid(), {:request, Message.t(), term()}) :: t()
   defp deliver_dialog_request(state, flow, {:request, %{method: "NOTIFY"} = request, key}) do
     id = {Message.call_id(request), Message.to_tag(request), Message.from_tag(request)}
     {status, _} = Message.parameters(Message.get(request, "Subscription-State") || "")
+    terminal = status |> Message.trim_ows() |> Message.ascii_downcase() |> SecureRoute.terminal?()
 
     state =
-      if status == "terminated",
+      if terminal,
         do: clear_referral(state, id),
         else: state
 
-    send(flow, {:notify, request})
+    send(flow, {:notify, request, terminal})
     dialog_response(state, key, request, 200)
   end
 
