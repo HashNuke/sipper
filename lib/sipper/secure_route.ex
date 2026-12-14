@@ -203,14 +203,29 @@ defmodule Sipper.SecureRoute do
   def parameters_allowed?(false, false), do: true
   def parameters_allowed?(_, _), do: false
 
+  # RFC 3263 §4.1. The managed endpoint is already bound to one
+  # transport. Do not silently substitute it for another named hop.
+  @spec dialog_transport?(:udp | :tcp | :tls, [binary()]) :: boolean()
+  def dialog_transport?(_, []), do: true
+  def dialog_transport?(:udp, [value]), do: value === "udp"
+  def dialog_transport?(:tcp, [value]), do: value === "tcp"
+  def dialog_transport?(:tls, [value]), do: value === "tcp"
+  def dialog_transport?(_, _), do: false
+
+  @spec supports_hop?(URI.t(), :udp | :tcp | :tls) :: boolean()
+  def supports_hop?(uri, transport) do
+    transports =
+      for {k, v} <- uri.params,
+          Message.ascii_downcase(k) == "transport",
+          do: Message.ascii_downcase(v || "")
+
+    valid_parameters?(uri) and dialog_transport?(transport, transports)
+  end
+
   @spec compatible?(URI.t()) :: boolean()
   defp compatible?(uri) do
-    transports =
-      for {k, v} <- uri.params, String.downcase(k) == "transport", do: String.downcase(v || "")
-
-    valid_parameters?(uri) and uri.password == nil and uri.headers == [] and
-      Credential.strict_host?(uri.host) and
-      transports in [[], ["tcp"]]
+    supports_hop?(uri, :tls) and uri.password == nil and uri.headers == [] and
+      Credential.strict_host?(uri.host)
   end
 
   @spec route_allowed?(boolean(), boolean()) :: boolean()

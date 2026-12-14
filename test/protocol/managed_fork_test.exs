@@ -56,6 +56,28 @@ defmodule Sipper.Protocol.ManagedForkTest do
   end
 
   for leg <- ["selected", "private"] do
+    @tag :route_transport
+    @tag authenticate: true, via_proxy: true, cleanup_leg: leg
+    test "#{leg} dialog with a TCP Route cannot transmit through the UDP endpoint", ctx do
+      {_, port, _} = ctx.peer
+
+      if ctx.cleanup_leg == "private" do
+        send_packet(ctx.peer, success(ctx.peer, ctx.invite, "winner"))
+        expect_packet(ctx.peer, "ACK", "winner")
+        assert_receive {:sipper_call, _, {:connected, "winner"}}
+      end
+
+      response =
+        success(ctx.peer, ctx.invite, ctx.cleanup_leg)
+        |> Message.add("Record-Route", "<sip:127.0.0.1:#{port};transport=tcp;lr>")
+
+      send_packet(ctx.peer, response)
+      assert_quiet(ctx.peer)
+      refute_received {:sipper_call, _, {:connected, _}}
+    end
+  end
+
+  for leg <- ["selected", "private"] do
     @tag :cleanup_scope
     @tag authenticate: true, via_proxy: true, cleanup_leg: leg
     test "#{leg} BYE cannot use a proxy account on a different Route", ctx do

@@ -1312,6 +1312,20 @@ defmodule Sipper.Protocol.ManagedAccountTest do
                    2_000
   end
 
+  @tag :route_transport
+  test "public registration refuses a literal registrar incompatible with the bind" do
+    {:ok, ua} =
+      Sipper.start_link(
+        account: [aor: "sip:600@127.0.0.1", registrar: "sip:[::1]:5099", profile: :loopback_lab]
+      )
+
+    assert {:error, %Error{kind: :unreachable_bind, stage: :admit}} =
+             Sipper.register(ua, expires: 60)
+
+    assert :sys.get_state(ua).bindings == %{}
+    :ok = Sipper.close(ua)
+  end
+
   @tag :cleanup_scope
   test "a managed endpoint checks the bind before sending REGISTER to a different address family" do
     {:ok, ua} = Sipper.start_link(account: [aor: "sip:600@127.0.0.1", profile: :loopback_lab])

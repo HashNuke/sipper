@@ -2592,9 +2592,11 @@ defmodule Sipper.Account do
   defp admit_binding(opts, owner, state) do
     outbound = opts[:outbound] || state.outbound
 
-    with :ok <- validate_outbound(outbound) do
+    registrar = opts[:registrar] || state.registrar || default_registrar(state)
+
+    with :ok <- validate_outbound(outbound),
+         :ok <- validate_registration_hops(state, registrar, outbound) do
       binding = Binding.new(self(), state.incarnation, make_ref(), nil)
-      registrar = opts[:registrar] || state.registrar || default_registrar(state)
 
       config = %{
         endpoint: state.endpoint,
@@ -2633,6 +2635,29 @@ defmodule Sipper.Account do
     "sip:#{user}@#{ip}:#{port}"
   end
 
+  # RFC 3261 §§10.2.6–7. Check literal next hops before publishing
+  # a binding. Resolved destinations are checked by the endpoint too.
+  @spec validate_registration_hops(t(), binary(), keyword() | nil) :: :ok | {:error, Error.t()}
+  defp validate_registration_hops(state, registrar, outbound) do
+    hops =
+      case outbound && outbound[:flows] do
+        [_ | _] = flows -> Enum.map(flows, &elem(&1, 1))
+        _ -> [registrar]
+      end
+
+    Enum.reduce_while(hops, :ok, fn hop, _ ->
+      with true <- is_binary(hop),
+           %URI{} = uri <- URI.parse(hop),
+           :ok <- validate_route_service(uri, state),
+           {:ok, :resolve} <- admit_service(uri, state, make_ref()) do
+        {:cont, :ok}
+      else
+        {:error, _} = failure -> {:halt, failure}
+        _ -> {:halt, {:error, Error.new(:invalid_target, :admit)}}
+      end
+    end)
+  end
+
   @spec default_registrar(t()) :: binary()
   defp default_registrar(state) do
     case URI.parse(state.aor) do
@@ -2641,7 +2666,7 @@ defmodule Sipper.Account do
     end
   end
 
-  @spec validate_outbound(map() | nil) :: :ok | {:error, Error.t()}
+  @spec validate_outbound(keyword() | nil) :: :ok | {:error, Error.t()}
   defp validate_outbound(nil), do: :ok
 
   defp validate_outbound(outbound) when is_list(outbound) do

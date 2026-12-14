@@ -3783,6 +3783,12 @@ defmodule Sipper.Endpoint do
 
   # -- destinations and sockets --------------------------------------------
 
+  @spec hop_supported?(t(), URI.t()) :: boolean()
+  defp hop_supported?(%{handler: {:managed, _}} = state, uri),
+    do: SecureRoute.supports_hop?(uri, state.transport)
+
+  defp hop_supported?(_, _), do: true
+
   @spec destination(t(), binary(), keyword()) ::
           {:ok, {:inet.ip_address(), :inet.port_number()}} | {:error, atom()}
   defp destination(state, target, opts) do
@@ -3795,6 +3801,9 @@ defmodule Sipper.Endpoint do
       uri.scheme == "sips" and state.transport != :tls ->
         {:error, :sips_not_supported}
 
+      not hop_supported?(state, uri) ->
+        {:error, :no_route}
+
       opts[:destination] ->
         {:ok, opts[:destination]}
 
@@ -3802,10 +3811,16 @@ defmodule Sipper.Endpoint do
         {:ok, {ip, URI.effective_port(uri)}}
 
       true ->
-        case :inet.getaddr(String.to_charlist(uri.host), :inet) do
-          {:ok, ip} -> {:ok, {ip, URI.effective_port(uri)}}
-          {:error, _} -> {:error, :unresolvable_target}
-        end
+        resolve_hostname(uri)
+    end
+  end
+
+  @spec resolve_hostname(URI.t()) ::
+          {:ok, {:inet.ip_address(), :inet.port_number()}} | {:error, :unresolvable_target}
+  defp resolve_hostname(uri) do
+    case :inet.getaddr(String.to_charlist(uri.host), :inet) do
+      {:ok, ip} -> {:ok, {ip, URI.effective_port(uri)}}
+      {:error, _} -> {:error, :unresolvable_target}
     end
   end
 
