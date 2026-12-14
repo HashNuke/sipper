@@ -14,6 +14,7 @@ defmodule Sipper.BindingFlow do
           cseq: non_neg_integer(),
           state: :new | :registered | :failed,
           expires_at: integer() | nil,
+          grant: non_neg_integer() | nil,
           generation: reference(),
           failures: non_neg_integer()
         }
@@ -135,6 +136,7 @@ defmodule Sipper.BindingFlow do
         cseq: 1,
         state: :new,
         expires_at: nil,
+        grant: nil,
         generation: make_ref(),
         failures: 0
       }
@@ -150,6 +152,7 @@ defmodule Sipper.BindingFlow do
             cseq: 1,
             state: :new,
             expires_at: nil,
+            grant: nil,
             generation: make_ref(),
             failures: 0
           }
@@ -220,7 +223,14 @@ defmodule Sipper.BindingFlow do
 
     case Endpoint.request(state.endpoint, "REGISTER", state.registrar, opts) do
       {:ok, ref} ->
-        pending = %{flow_id: flow.id, expires: expires, outbound?: outbound?, sent_at: now()}
+        pending = %{
+          flow_id: flow.id,
+          expires: expires,
+          contact: contact,
+          outbound?: outbound?,
+          sent_at: now()
+        }
+
         {:ok, %{state | pending: Map.put(state.pending, ref, pending)}, ref}
 
       {:error, _reason} ->
@@ -295,16 +305,28 @@ defmodule Sipper.BindingFlow do
   defp handle_success(state, nil, _response, _pending), do: state
 
   defp handle_success(state, flow, response, pending) do
-    expires = contact_expiry(response, state.expires)
+    case response_grant(response, pending, state.expires) do
+      :mismatch ->
+        mismatch(state, flow)
 
-    flow = %{
-      flow
-      | state: :registered,
-        expires_at: now() + expires * 1_000,
-        failures: 0,
-        generation: make_ref()
-    }
+      expires ->
+        expires = if pending.expires == 0, do: 0, else: expires
 
+        flow = %{
+          flow
+          | state: :registered,
+            expires_at: now() + expires * 1_000,
+            grant: expires,
+            failures: 0,
+            generation: make_ref()
+        }
+
+        success(state, flow, pending)
+    end
+  end
+
+  @spec success(t(), flow(), map()) :: t()
+  defp success(state, flow, pending) do
     state = %{state | flows: replace_flow(state.flows, flow), generation: state.generation + 1}
     info = info(state, flow)
 
@@ -316,8 +338,16 @@ defmodule Sipper.BindingFlow do
       end
 
     state = emit(state, event)
-    if state.refresh == :auto and expires > 0, do: schedule_refresh(state, flow, expires)
+    if state.refresh == :auto and flow.grant > 0, do: schedule_refresh(state, flow, flow.grant)
     state
+  end
+
+  @spec mismatch(t(), flow()) :: t()
+  defp mismatch(state, flow) do
+    error = Error.new(:invalid_expiry, :register, summary: "binding Contact mismatch")
+    flow = %{flow | state: :failed, expires_at: nil, grant: nil}
+    state = %{state | flows: replace_flow(state.flows, flow)}
+    emit(state, {:ended, {:failed, error}})
   end
 
   @spec retry_min_expires(t(), flow() | nil, Message.t()) :: t()
@@ -374,30 +404,55 @@ defmodule Sipper.BindingFlow do
     %{
       aor: state.aor,
       contact: contact(state, flow, state.outbound != nil),
-      expires:
-        if flow.expires_at do
-          max(div(max(flow.expires_at - now(), 0) + 999, 1_000), 0)
-        else
-          0
-        end,
+      expires: flow.grant || 0,
       expires_at_ms: flow.expires_at || 0,
       generation: state.generation,
       refresh: state.refresh
     }
   end
 
-  @spec contact_expiry(Message.t(), pos_integer()) :: pos_integer()
-  defp contact_expiry(response, fallback) do
-    case Message.get(response, "Expires") do
-      nil ->
-        case Message.get(response, "Contact") do
-          nil -> fallback
-          contact -> contact_param(contact, "expires") || fallback
-        end
+  # RFC 3261 §10.2.3 and §10.3. The matched Contact's expires parameter
+  # wins over a global Expires. A response naming only foreign contacts
+  # cannot confirm our binding.
+  @spec response_grant(Message.t(), map(), pos_integer()) :: pos_integer() | :mismatch
+  defp response_grant(response, pending, fallback) do
+    global = response |> Message.get("Expires") |> parse_positive()
 
-      value ->
-        parse_positive(value) || fallback
+    case Message.get_all(response, "Contact") do
+      [] ->
+        global || fallback
+
+      contacts ->
+        case Enum.find(contacts, &contact_matches?(&1, pending.contact)) do
+          nil -> :mismatch
+          contact -> effective_grant(contact_param(contact, "expires"), global, fallback)
+        end
     end
+  end
+
+  @doc false
+  @spec effective_grant(pos_integer() | nil, pos_integer() | nil, pos_integer()) ::
+          pos_integer()
+  def effective_grant(contact, _global, _fallback) when is_integer(contact), do: contact
+  def effective_grant(nil, global, _fallback) when is_integer(global), do: global
+  def effective_grant(nil, nil, fallback), do: fallback
+
+  @spec contact_matches?(binary(), binary()) :: boolean()
+  defp contact_matches?(header, ours) do
+    header
+    |> String.split(",")
+    |> Enum.any?(&(String.downcase(contact_uri(&1)) == String.downcase(contact_uri(ours))))
+  end
+
+  @spec contact_uri(binary()) :: binary()
+  defp contact_uri(value) do
+    value
+    |> String.split(";", parts: 2)
+    |> hd()
+    |> String.trim()
+    |> String.trim_leading("<")
+    |> String.trim_trailing(">")
+    |> String.trim()
   end
 
   @spec min_expires(Message.t()) :: pos_integer() | nil
