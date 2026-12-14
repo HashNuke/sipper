@@ -343,6 +343,28 @@ defmodule Sipper.Integration.AsteriskManagedTest do
                    2000
   end
 
+  test "600 negotiates a required local session timer after authentication" do
+    env = env()
+    {:ok, ua} = Sipper.start_link(account: account(env))
+
+    {:ok, call} =
+      Sipper.call(ua, target(env, "600"),
+        offer: pcmu_offer(1, 40_000),
+        update: true,
+        session_timer: [mode: :required, interval: 1800, min_se: 120, refresher: :local]
+      )
+
+    assert_receive {:sipper_call, ^call, {:connected, _}}, 3000
+    assert_receive {:sipper_call, ^call, {:session, :local, 1800, _}}, 1000
+    invite = :sys.get_state(call.flow).invite
+    assert Sipper.Message.get(invite, "Min-SE") == "120"
+    assert "timer" in Sipper.Message.get_all(invite, "Require")
+    assert :ok = Sipper.hangup(call)
+    assert_receive {:sipper_call, ^call, {:ended, :local, {:bye, :confirmed, _}}}, 3000
+    :ok = Sipper.TestInviteTimers.expire_accepted(ua)
+    assert :ok = Sipper.close(ua)
+  end
+
   test "600 answers an enabled UPDATE and confirms a bodyless refresh" do
     env = env()
     {:ok, ua} = Sipper.start_link(account: account(env))

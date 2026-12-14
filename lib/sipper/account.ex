@@ -52,7 +52,7 @@ defmodule Sipper.Account do
           closing: false | %{from: GenServer.from(), deadline: integer(), failed: [reference()]},
           pending: %{reference() => map()},
           calls: %{reference() => map()},
-          session_timer: keyword() | atom(),
+          session_timer: Sipper.SessionTimer.config(),
           bind: %{
             retired_failures: [reference()],
             profile: :standard | :loopback_lab,
@@ -343,6 +343,7 @@ defmodule Sipper.Account do
 
     with :ok <- validate_public_options(opts, mode),
          :ok <- validate_public_options(account, mode),
+         :ok <- Sipper.SessionTimer.validate(Keyword.get(account, :session_timer, :disabled)),
          {:ok, ip} <- validate_ip(Keyword.get(opts, :ip, @default_ip)),
          {:ok, profile} <- validate_profile(Keyword.get(account, :profile, :standard), ip),
          {:ok, port} <- validate_port(Keyword.get(opts, :port, @default_port)),
@@ -2523,6 +2524,7 @@ defmodule Sipper.Account do
   @spec validate_call_offer(keyword(), pid()) :: :ok | {:error, Error.t()}
   defp validate_call_offer(opts, owner) do
     with :ok <- validate_call_keys(opts),
+         :ok <- Sipper.SessionTimer.validate(Keyword.get(opts, :session_timer, :disabled)),
          :ok <- validate_offer(opts[:offer], opts, owner) do
       validate_call_timers(opts)
     end

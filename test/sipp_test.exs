@@ -10,6 +10,29 @@ defmodule Sipper.SIPp.RaceTest do
   @moduletag :sipp
   @cancel_offer "v=0\r\no=ua 1 1 IN IP4 127.0.0.1\r\ns=-\r\nc=IN IP4 127.0.0.1\r\nt=0 0\r\nm=audio 40000 RTP/AVP 0\r\n"
 
+  @tag :timer_retry
+  test "SIPp sees ACK then 422 retry and negotiates the remote refresher" do
+    port = free_port()
+    peer = start_sipp("uas_timer_422.xml", port)
+
+    {:ok, ua} =
+      Sipper.start_link(account: [aor: "sip:601@127.0.0.1", next_hop: {{127, 0, 0, 1}, port}])
+
+    {:ok, call} =
+      Sipper.call(ua, "sip:600@127.0.0.1:#{port}",
+        offer: @cancel_offer,
+        session_timer: [interval: 90]
+      )
+
+    assert_receive {:sipper_call, ^call, {:connected, "peer"}}, 1500
+    assert_receive {:sipper_call, ^call, {:session, :remote, 120, _}}, 1000
+    :ok = Sipper.hangup(call)
+    assert_receive {:sipper_call, ^call, {:ended, :local, {:bye, :confirmed, _}}}, 2000
+    assert {0, _} = wait_sipp(peer, 2000)
+    :ok = Sipper.TestInviteTimers.expire_accepted(ua)
+    :ok = Sipper.close(ua)
+  end
+
   test "SIPp changes the target then sees a refused change preserve that target" do
     port = free_port()
     peer = start_sipp("uas_incoming_change.xml", port)

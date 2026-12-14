@@ -65,11 +65,13 @@ defmodule Sipper.Protocol.ManagedDialogFeaturesTest do
     assert {:ok, call} =
              Sipper.call(ua, "sip:600@127.0.0.1",
                offer: @offer,
-               session_timer: [mode: :supported, interval: 2, min_se: 90, refresher: :local]
+               update: true,
+               session_timer: [mode: :supported, interval: 90, min_se: 90, refresher: :local]
              )
 
-    assert_receive {:sipper_call, ^call, {:session, :local, 2, _expires}}, 2_000
-    assert_receive {:sipper_call, ^call, {:session, :local, 2, _expires}}, 3_000
+    assert_receive {:sipper_call, ^call, {:session, :local, 90, _expires}}, 2_000
+    send(call.flow, {:refresh, :sys.get_state(call.flow).session.generation})
+    assert_receive {:sipper_call, ^call, {:session, :local, 90, _expires}}, 3_000
     assert :ok = Sipper.hangup(ua, call)
     assert_receive {:sipper_call, ^call, {:ended, _cause, _cleanup}}, 2_000
   end
@@ -166,10 +168,11 @@ defmodule Sipper.Protocol.ManagedDialogFeaturesTest do
     assert {:ok, call} =
              Sipper.call(ua, "sip:600@127.0.0.1",
                offer: @offer,
-               session_timer: [mode: :supported, interval: 2, min_se: 90, refresher: :remote]
+               session_timer: [mode: :supported, interval: 90, min_se: 90, refresher: :negotiate]
              )
 
-    assert_receive {:sipper_call, ^call, {:session, :remote, 2, _expires}}, 2_000
+    assert_receive {:sipper_call, ^call, {:session, :remote, 90, _expires}}, 2_000
+    send(call.flow, {:session_expiry, :sys.get_state(call.flow).session.generation})
     assert_receive {:sipper_call, ^call, {:ended, :session_expired, _cleanup}}, 3_000
   end
 
@@ -195,7 +198,7 @@ defmodule Sipper.Protocol.ManagedDialogFeaturesTest do
 
     defp handle_invite(request, %{mode: :timer} = state) do
       response = success(request, contact(), state.offer)
-      {Message.add(response, "Session-Expires", "2;refresher=uac"), state}
+      {Message.add(response, "Session-Expires", "90;refresher=uac"), state}
     end
 
     defp handle_invite(request, %{mode: :refer} = state) do
@@ -220,7 +223,7 @@ defmodule Sipper.Protocol.ManagedDialogFeaturesTest do
 
     defp handle_invite(request, %{mode: :timer_remote} = state) do
       response = success(request, contact(), state.offer)
-      {Message.add(response, "Session-Expires", "2;refresher=uas"), state}
+      {Message.add(response, "Session-Expires", "90;refresher=uas"), state}
     end
 
     defp handle_invite(request, state) do
@@ -251,7 +254,7 @@ defmodule Sipper.Protocol.ManagedDialogFeaturesTest do
 
     defp handle_update(request, %{mode: :timer} = state) do
       response = Message.response(request, 200, "OK")
-      {Message.put_first(response, "Session-Expires", "2;refresher=uac"), state}
+      {Message.put_first(response, "Session-Expires", "90;refresher=uac"), state}
     end
 
     defp handle_update(request, %{mode: :update} = state) do

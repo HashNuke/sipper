@@ -3083,7 +3083,7 @@ defmodule Sipper.Endpoint do
          %{status: status} = response,
          [{:deliver, _}, {:send_ack, _}] = effects
        )
-       when status in [401, 407, 503] do
+       when status in [401, 407, 422, 503] do
     if status == 503 do
       delay = Sipper.Retry.delay_seconds(Message.get_all(response, "Retry-After"))
       if delay, do: send(record.pid, {:sipper, record.ref, {:suppress, delay}})
@@ -3094,7 +3094,7 @@ defmodule Sipper.Endpoint do
         state = start_challenge_timer(state, key, record)
         record = Map.fetch!(state.by_ref, record.ref)
 
-        if status != 503 && record[:ring_seen] && record.auth && record.auth.retry_window do
+        if status in [401, 407] && record[:ring_seen] && record.auth && record.auth.retry_window do
           wait_for_ring(state, record)
         else
           finish_response(state, key, record, response, [{:deliver, response}])

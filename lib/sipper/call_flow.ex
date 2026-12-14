@@ -109,6 +109,8 @@ defmodule Sipper.CallFlow do
           invite_cseq: integer() | nil,
           phase: phase(),
           discovery: %{
+            min_retry: pos_integer() | nil,
+            timer_retries: 0..2,
             candidates: [map()],
             previous_cleanup: cleanup() | nil,
             auth_progress: {non_neg_integer(), map()}
@@ -120,7 +122,7 @@ defmodule Sipper.CallFlow do
           committed: {binary(), binary()} | nil,
           target_generation: non_neg_integer(),
           session: session() | nil,
-          session_timer: keyword() | atom(),
+          session_timer: Sipper.SessionTimer.config(),
           transfer: map() | nil,
           tls_reference: binary() | nil,
           account: pid() | nil,
@@ -163,7 +165,13 @@ defmodule Sipper.CallFlow do
             invite_ref: nil,
             invite_cseq: nil,
             phase: :calling,
-            discovery: %{candidates: [], previous_cleanup: nil, auth_progress: {0, %{}}},
+            discovery: %{
+              min_retry: nil,
+              timer_retries: 0,
+              candidates: [],
+              previous_cleanup: nil,
+              auth_progress: {0, %{}}
+            },
             reliable: :disabled,
             allow_update: false,
             pending: %{},
@@ -1399,7 +1407,9 @@ defmodule Sipper.CallFlow do
         ring_timeout: state.deadlines.ring_timeout,
         reliable_policy: state.reliable,
         managed_dialog: true,
-        headers: reliable_headers(state) ++ timer_headers(state)
+        headers:
+          reliable_headers(state) ++
+            Sipper.SessionTimer.initial(state.session_timer, state.discovery.min_retry)
       ] ++ extra ++ invite_identity(state)
 
     {state, result} = submit_invite(state, request_opts)
@@ -1687,23 +1697,6 @@ defmodule Sipper.CallFlow do
       :supported -> [{"Supported", "100rel"}, {"Allow", allow <> ", PRACK"}]
       :required -> [{"Require", "100rel"}, {"Supported", "100rel"}, {"Allow", allow <> ", PRACK"}]
     end
-  end
-
-  @spec timer_headers(t()) :: [{binary(), binary()}]
-  defp timer_headers(%{session_timer: :disabled}), do: [{"Supported", "timer"}]
-
-  defp timer_headers(%{session_timer: config}) when is_list(config) do
-    interval = Keyword.get(config, :interval, 1800)
-    refresher = Keyword.get(config, :refresher, :negotiate)
-
-    value =
-      case refresher do
-        :local -> "#{interval};refresher=uac"
-        :remote -> "#{interval};refresher=uas"
-        _negotiate -> Integer.to_string(interval)
-      end
-
-    [{"Supported", "timer"}, {"Session-Expires", value}]
   end
 
   @spec glare_wait?(integer() | nil) :: boolean()
@@ -2002,6 +1995,49 @@ defmodule Sipper.CallFlow do
     end
   end
 
+  # RFC 4028 §§7.3–7.4 and verified erratum 1681. This is a new
+  # initial INVITE. Keep the attempt budget and Call-ID but discard tags.
+  @spec retry_interval(t(), reference(), Message.t()) :: t()
+  defp retry_interval(state, ref, response) do
+    case Sipper.SessionTimer.retry(state.invite, response, state.discovery.timer_retries) do
+      :error ->
+        error = Error.new(:interval_refused, :invite, status: 422)
+        finish(release_losers(state), challenge_cause(state, error), :final_acked, ref)
+
+      {:ok, minimum} ->
+        old = state |> refuse_incoming(487) |> release_losers() |> drop_pending(ref)
+        send(old.account, {:call_retried, old.call.ref, self()})
+        request = Message.put_first(old.invite, "From", "<#{old.opts[:from_uri] || old.uri}>")
+
+        next = %{
+          old
+          | early: %{},
+            invite: request,
+            invite_ref: nil,
+            invite_cseq: old.invite_cseq + 1,
+            discovery: %{
+              old.discovery
+              | min_retry: minimum,
+                timer_retries: old.discovery.timer_retries + 1
+            }
+        }
+
+        case send_invite(next) do
+          {:ok, active} ->
+            active
+
+          {:error, error, failed} ->
+            finish(failed, challenge_cause(failed, error), :final_acked)
+
+          {:stopped, cause, failed} ->
+            finish(failed, cause, :final_acked)
+
+          {:uncertain, cause, failed} ->
+            finish(failed, cause, {:unconfirmed, Error.new(:transport, :invite)})
+        end
+    end
+  end
+
   @spec handle_transaction(reference(), map(), term(), t()) :: {:noreply, t()}
   defp handle_transaction(ref, %{kind: kind} = pending, {:response, %{status: status}}, state)
        when kind in [:invite, :bye, :fork_bye] and status in [401, 407] do
@@ -2129,6 +2165,16 @@ defmodule Sipper.CallFlow do
     end
 
     {:noreply, state}
+  end
+
+  defp handle_transaction(
+         ref,
+         %{kind: :invite},
+         {:response, %{status: 422} = response},
+         %{phase: :calling, session_timer: config} = state
+       )
+       when config != :disabled do
+    {:noreply, retry_interval(state, ref, response)}
   end
 
   defp handle_transaction(ref, %{kind: :invite}, {:response, %{status: 503} = response}, state) do
