@@ -7,6 +7,7 @@ defmodule Sipper.RegistrationRoute do
           owner: pid(),
           stop: reference(),
           guard: reference(),
+          physical_guard: reference(),
           deadline: integer(),
           transport: Sipper.Account.transport(),
           destination: {:inet.ip_address(), :inet.port_number()},
@@ -45,7 +46,8 @@ defmodule Sipper.RegistrationRoute do
 
   @spec live?(t()) :: boolean()
   def live?(route) do
-    :atomics.get(route.stop, 1) == 0 and :atomics.get(route.guard, 1) == 0 and
+    :atomics.get(route.physical_guard, 1) == 0 and :atomics.get(route.stop, 1) == 0 and
+      :atomics.get(route.guard, 1) == 0 and
       System.monotonic_time(:millisecond) < route.deadline and Process.alive?(route.owner)
   end
 
@@ -64,6 +66,10 @@ defmodule Sipper.RegistrationRoute do
   def writable(nil, _, _), do: :ok
 
   def writable(route, kind, same_socket) do
-    if Outbound.write?(kind, live?(route), same_socket), do: :ok, else: {:error, :transport}
+    if Outbound.write?(
+         kind,
+         live?(route),
+         same_socket and :atomics.get(route.physical_guard, 1) == 0
+       ), do: :ok, else: {:error, :transport}
   end
 end

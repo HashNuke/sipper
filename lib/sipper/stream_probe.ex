@@ -15,7 +15,7 @@ defmodule Sipper.StreamProbe do
 
   @spec enable(t(), socket(), UdpProbe.spec(), boolean()) :: t()
   def enable(pings, socket, spec, false) do
-    notify(spec, :failed)
+    UdpProbe.notify(spec, :failed)
     Map.delete(pings, socket)
   end
 
@@ -83,7 +83,7 @@ defmodule Sipper.StreamProbe do
 
       {p, rest} ->
         cancel(p)
-        notify(p.spec, :failed)
+        UdpProbe.notify(p.spec, :failed)
         rest
     end
   end
@@ -282,7 +282,7 @@ defmodule Sipper.StreamProbe do
 
       %{phase: phase} = p when phase in [:pending, :finishing, :checking] ->
         Process.cancel_timer(p.timer)
-        notify(p.spec, :ok)
+        UdpProbe.notify(p.spec, :ok)
 
         next =
           case p.queued do
@@ -318,12 +318,4 @@ defmodule Sipper.StreamProbe do
   @spec missing?(t(), socket(), reference()) :: boolean()
   def missing?(pings, socket, timer),
     do: match?(%{phase: :checking, timer: ^timer}, pings[socket]) and finishing?(pings, socket)
-
-  @spec notify(UdpProbe.spec(), :ok | :failed) :: :ok
-  defp notify(spec, result) do
-    if UdpProbe.active?(spec),
-      do: send(spec.owner, {:probe, self(), spec.id, spec.generation, result})
-
-    :ok
-  end
 end

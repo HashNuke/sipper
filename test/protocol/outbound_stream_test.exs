@@ -461,4 +461,36 @@ defmodule Sipper.Protocol.OutboundStreamTest do
 
     assert {:ok, <<"ACK ", _::binary>>} = :gen_tcp.recv(s, 0, 700)
   end
+
+  @tag :physical_loss
+  test "a closed stream is fenced before the binding consumes the loss" do
+    {ua, b, l, {:gen_tcp, s} = stream} = tcp()
+    grant(stream, "1")
+    assert_receive {:sipper_registration, ^b, {:registered, _}}, 500
+    {:ok, port} = :inet.port(l)
+    [f] = :sys.get_state(b.flow).flows
+    :sys.suspend(b.flow)
+
+    try do
+      :ok = :gen_tcp.close(s)
+      await_closed(f.endpoint, 100)
+      assert {:ok, _} = Sipper.options(ua, "sip:peer@127.0.0.1:#{port}")
+      assert {:ok, fresh} = :gen_tcp.accept(l, 700)
+      assert {:ok, <<"OPTIONS ", _::binary>>} = :gen_tcp.recv(fresh, 0, 700)
+    after
+      :sys.resume(b.flow)
+    end
+  end
+
+  @spec await_closed(pid(), non_neg_integer()) :: :ok
+  defp await_closed(_, 0), do: flunk("stream still connected")
+
+  defp await_closed(endpoint, n) do
+    if :sys.get_state(endpoint).conns == %{} do
+      :ok
+    else
+      Process.sleep(2)
+      await_closed(endpoint, n - 1)
+    end
+  end
 end

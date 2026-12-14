@@ -5,6 +5,7 @@ defmodule Sipper.UdpProbe do
   @type spec :: %{
           owner: pid(),
           guard: reference(),
+          physical_guard: reference(),
           generation: key(),
           id: pos_integer(),
           peer: {:inet.ip_address(), :inet.port_number()},
@@ -177,7 +178,8 @@ defmodule Sipper.UdpProbe do
   end
 
   @spec notify(spec(), :ok | :failed) :: :ok
-  defp notify(spec, result) do
+  def notify(spec, result) do
+    if result == :failed, do: :atomics.put(spec.physical_guard, 1, 1)
     if active?(spec), do: send(spec.owner, {:probe, self(), spec.id, spec.generation, result})
     :ok
   end
