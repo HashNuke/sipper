@@ -2335,6 +2335,7 @@ defmodule Sipper.Endpoint do
       probe_ref: opts[:probe_ref],
       registration_guard: opts[:registration_guard],
       registered_route: opts[:registered_route],
+      original_socket: state.socket,
       outbound_binding?: opts[:outbound_identity] != nil,
       stop_ref: opts[:stop_ref],
       managed_invite?: Keyword.get(opts, :managed_invite, false),
@@ -2828,7 +2829,9 @@ defmodule Sipper.Endpoint do
          :ok <-
            Sipper.RegistrationRoute.writable(
              record[:registered_route],
-             socket || state.conns[record[:conn_key]]
+             kind,
+             record.original_socket == state.socket and
+               record[:registered_route][:socket] == (socket || state.conns[record[:conn_key]])
            ),
          true <- registration_open?(record, kind),
          true <- probe_active?(record[:probe_ref]),
@@ -2873,7 +2876,8 @@ defmodule Sipper.Endpoint do
   @spec add_contact(Sipper.Message.t(), t(), binary(), keyword()) :: Sipper.Message.t()
   defp add_contact(request, state, method, opts) do
     if opts[:contact] || method in ["REGISTER", "INVITE"] do
-      base = "<#{opts[:contact] || default_contact_uri(state, opts)}>"
+      suffix = Sipper.Outbound.contact_suffix(opts[:outbound_enabled] == true, method)
+      base = "<#{opts[:contact] || default_contact_uri(state, opts)}#{suffix}>"
       Message.add(request, "Contact", contact_identity(base, method, opts[:outbound_identity]))
     else
       request

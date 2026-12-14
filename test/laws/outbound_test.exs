@@ -7,6 +7,36 @@ defmodule Sipper.Laws.OutboundTest do
   # Input domain: integer reg-ids and flow generations. Expected result: only
   # 1..2^31-1 are valid, and only the matching generation applies a disconnect.
   laws "outbound flow decisions" do
+    law(retransmit_on_original_socket(live),
+      ensures: Outbound.write?(:retransmit, live, true) == true,
+      proof: ~LEAN"""
+      simp [«retransmit_on_original_socket:ensures/1», Elixir.Sipper.Outbound.«write?/3»]
+      """
+    )
+
+    law(replaced_socket(kind, live),
+      ensures: Outbound.write?(kind, live, false) == false,
+      proof: ~LEAN"""
+      simp [«replaced_socket:ensures/2», Elixir.Sipper.Outbound.«write?/3»]
+      """
+    )
+
+    law(ordinary_contact(method),
+      ensures: Outbound.contact_suffix(false, method) == "",
+      proof: ~LEAN"""
+      simp [«ordinary_contact:ensures/1», Elixir.Sipper.Outbound.«contact_suffix/2»]
+      """
+    )
+
+    law(dialog_contact(enabled),
+      requires: enabled == true,
+      ensures: Outbound.contact_suffix(enabled, "INVITE") == ";ob",
+      proof: ~LEAN"""
+      simp [«dialog_contact:requires/1», Erlang.erlang.«==/2»] at requires
+      cases enabled <;> simp_all [«dialog_contact:ensures/1», Elixir.Sipper.Outbound.«contact_suffix/2»]
+      """
+    )
+
     law(ordinary_ambiguity(identified),
       ensures: Outbound.unnegotiated(identified, :protocol) == :protocol,
       proof: ~LEAN"""

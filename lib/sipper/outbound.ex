@@ -20,6 +20,17 @@ defmodule Sipper.Outbound do
         }
   @type draw :: (non_neg_integer() -> integer())
 
+  # RFC 5626 §4.3. An initial dialog Contact without a GRUU identifies its flow.
+  @spec contact_suffix(boolean(), binary()) :: binary()
+  def contact_suffix(true, "INVITE"), do: ";ob"
+  def contact_suffix(_, _), do: ""
+
+  # RFC 3261 §17.1.1.2. Renewal cannot change a committed transaction.
+  @spec write?(:new | :retransmit, boolean(), boolean()) :: boolean()
+  def write?(_, _, false), do: false
+  def write?(:retransmit, _, true), do: true
+  def write?(:new, live, true), do: live
+
   @max_reg_id 2_147_483_647
   @default_max_time 1_800
   @default_all_failed_base 30

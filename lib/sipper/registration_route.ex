@@ -38,6 +38,11 @@ defmodule Sipper.RegistrationRoute do
     end
   end
 
+  @spec initial_headers(t() | nil, boolean()) :: [{binary(), binary()}]
+  def initial_headers(_, false), do: []
+  def initial_headers(nil, true), do: [{"Supported", "outbound"}]
+  def initial_headers(route, true), do: [{"Supported", "outbound"} | route.headers]
+
   @spec live?(t()) :: boolean()
   def live?(route) do
     :atomics.get(route.stop, 1) == 0 and :atomics.get(route.guard, 1) == 0 and
@@ -55,10 +60,10 @@ defmodule Sipper.RegistrationRoute do
     end)
   end
 
-  @spec writable(t() | nil, Sipper.StreamProbe.socket() | nil) :: :ok | {:error, :transport}
-  def writable(nil, _), do: :ok
+  @spec writable(t() | nil, :new | :retransmit, boolean()) :: :ok | {:error, :transport}
+  def writable(nil, _, _), do: :ok
 
-  def writable(route, socket) do
-    if live?(route) and route.socket == socket, do: :ok, else: {:error, :transport}
+  def writable(route, kind, same_socket) do
+    if Outbound.write?(kind, live?(route), same_socket), do: :ok, else: {:error, :transport}
   end
 end

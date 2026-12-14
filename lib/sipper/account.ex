@@ -1200,7 +1200,10 @@ defmodule Sipper.Account do
   def handle_info({:call_routes, ref, flow, token, routes}, state) do
     case state.calls[ref] do
       %{flow: ^flow, ending_delivered?: false} when state.closing == false ->
-        send(flow, {:resolved_call, token, available_routes(routes, state)})
+        send(
+          flow,
+          {:resolved_call, token, available_routes(routes, state, state.calls[ref].tls_reference)}
+        )
 
       %{flow: ^flow} ->
         send(flow, {:resolved_call, token, {:stopped, :closing}})
@@ -2014,7 +2017,7 @@ defmodule Sipper.Account do
     request_opts =
       [
         registered_route: route,
-        headers: if(route, do: route.headers, else: []),
+        headers: Sipper.RegistrationRoute.initial_headers(route, not is_nil(state.outbound)),
         options_deadline: attempt.deadline,
         options_owner: owner,
         stream_ready: attempt[:stream_ready]
@@ -2168,9 +2171,9 @@ defmodule Sipper.Account do
     end
   end
 
-  @spec available_routes(nonempty_list(map()), t()) ::
+  @spec available_routes(nonempty_list(map()), t(), binary() | nil) ::
           {:ok, pid(), nonempty_list(map())} | {:error, Error.t()}
-  defp available_routes(routes, state) do
+  defp available_routes(routes, state, reference) do
     now = System.monotonic_time(:millisecond)
 
     case Retry.filter(routes, state.suppressed, now) do
@@ -2180,7 +2183,12 @@ defmodule Sipper.Account do
 
       [first | _] ->
         # A temporary suppression can expire while this dial is in flight.
-        {:ok, Map.fetch!(state.endpoints, first.transport), [first | List.delete(routes, first)]}
+        route = registered_route(state, first, reference)
+
+        endpoint =
+          if route, do: route.endpoint, else: Map.fetch!(state.endpoints, first.transport)
+
+        {:ok, endpoint, [Map.put(first, :registered_route, route) | List.delete(routes, first)]}
     end
   end
 
@@ -2701,6 +2709,7 @@ defmodule Sipper.Account do
         opts
         |> Keyword.put(:t1, state.t1)
         |> Keyword.put(:auth_profile, state.bind.profile)
+        |> Keyword.put(:outbound_enabled, not is_nil(state.outbound))
         |> Keyword.put(:proxy_configured, state.outbound_proxy != nil)
         |> Keyword.put(
           :route_service,
@@ -2751,6 +2760,7 @@ defmodule Sipper.Account do
           owner_monitor = Process.monitor(owner)
 
           record = %{
+            tls_reference: config.tls_reference,
             stop_ref: config.stop_ref,
             flow: flow,
             owner: owner,

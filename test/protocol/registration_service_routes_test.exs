@@ -53,6 +53,7 @@ defmodule Sipper.Protocol.RegistrationServiceRoutesTest do
     assert req.request_uri == ctx.target
     assert Message.get_all(req, "Route") == routes
     refute Message.get(req, "Path")
+    assert "outbound" in Message.get_all(req, "Supported")
     :ok = :gen_udp.send(ctx.s, @ip, port, Message.encode(Message.response(req, 200, "OK")))
     assert_receive {:sipper_options, ^p, {:ok, 200}}, 500
     port
@@ -121,5 +122,83 @@ defmodule Sipper.Protocol.RegistrationServiceRoutesTest do
       port = grant(ctx, ["<sip:allowed.test;lr>", ctx.invalid])
       assert ^port = probe(ctx, [])
     end
+  end
+
+  @tag :registered_invite
+  test "an initial INVITE uses a live edge and keeps its dialog after route changes", ctx do
+    routes = ["<sip:initial.example.test;lr>"]
+    port = grant(ctx, routes)
+    assert {:ok, call} = Sipper.call(ctx.ua, ctx.target, offer: "local")
+    {^port, invite} = receive_request(ctx, "INVITE")
+    assert Message.get_all(invite, "Route") == routes
+    assert Message.get(invite, "Contact") =~ ":#{port};ob>"
+    assert Enum.any?(Message.get_all(invite, "Supported"), &String.contains?(&1, "outbound"))
+
+    response =
+      Message.response(invite, 200, "OK", [{"Contact", "<#{ctx.target}>"}])
+      |> Message.put_first("To", Message.get(invite, "To") <> ";tag=leg")
+      |> Message.set_body("answer", "application/sdp")
+
+    :ok = :gen_udp.send(ctx.s, @ip, port, Message.encode(response))
+    {^port, ack} = receive_request(ctx, "ACK")
+    assert Message.get_all(ack, "Route") == []
+    assert_receive {:sipper_call, ^call, {:connected, "leg"}}, 500
+    renew(ctx)
+    assert ^port = grant(ctx, ["<sip:changed.example.test;lr>"])
+    b = ctx.b
+    :ok = Sipper.unregister(b)
+    {^port, zero} = receive_request(ctx, "REGISTER")
+    :ok = :gen_udp.send(ctx.s, @ip, port, Message.encode(Message.response(zero, 200, "OK")))
+    assert_receive {:sipper_registration, ^b, {:ended, :removed}}, 500
+    :ok = Sipper.hangup(call)
+    {^port, bye} = receive_request(ctx, "BYE")
+    assert Message.get_all(bye, "Route") == []
+    :ok = :gen_udp.send(ctx.s, @ip, port, Message.encode(Message.response(bye, 200, "OK")))
+    assert_receive {:sipper_call, ^call, {:ended, _, _}}, 500
+  end
+
+  test "CANCEL and transaction ACK retain initial routes after renewal", ctx do
+    routes = ["<sip:initial.example.test;lr>", "<sip:last.example.test;lr>"]
+    port = grant(ctx, routes)
+    {:ok, call} = Sipper.call(ctx.ua, ctx.target, offer: "local")
+    {^port, invite} = receive_request(ctx, "INVITE")
+
+    tagged = fn status ->
+      response =
+        Message.response(invite, status, "Response", [{"Contact", "<#{ctx.target}>"}])
+        |> Message.put_first("To", Message.get(invite, "To") <> ";tag=leg")
+
+      :ok = :gen_udp.send(ctx.s, @ip, port, Message.encode(response))
+    end
+
+    tagged.(180)
+    assert_receive {:sipper_call, ^call, {:progress, "leg", 180}}, 500
+    renew(ctx)
+    assert ^port = grant(ctx, [])
+    :ok = Sipper.hangup(call)
+    {^port, cancel} = receive_request(ctx, "CANCEL")
+    assert Message.get_all(cancel, "Route") == routes
+    :ok = :gen_udp.send(ctx.s, @ip, port, Message.encode(Message.response(cancel, 200, "OK")))
+    tagged.(487)
+    {^port, ack} = receive_request(ctx, "ACK")
+    assert Message.get_all(ack, "Route") == routes
+  end
+
+  test "an in-flight INVITE retransmits unchanged after renewal", ctx do
+    port = grant(ctx, ["<sip:initial.example.test;lr>"])
+    {:ok, _} = Sipper.call(ctx.ua, ctx.target, offer: "local")
+    {^port, invite} = receive_request(ctx, "INVITE")
+    renew(ctx)
+    assert ^port = grant(ctx, [])
+    assert {^port, ^invite} = receive_request(ctx, "INVITE")
+  end
+
+  test "OPTIONS Timer E keeps committed bytes when renewal clears the route set", ctx do
+    port = grant(ctx, ["<sip:initial.example.test;lr>"])
+    {:ok, _} = Sipper.options(ctx.ua, ctx.target)
+    {^port, req} = receive_request(ctx, "OPTIONS")
+    renew(ctx)
+    assert ^port = grant(ctx, [])
+    assert {^port, ^req} = receive_request(ctx, "OPTIONS")
   end
 end

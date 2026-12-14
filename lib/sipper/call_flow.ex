@@ -1082,7 +1082,20 @@ defmodule Sipper.CallFlow do
           %{clear_early_timers(state) | early: %{}}
         end
 
-      {:noreply, %{state | invite: request, invite_cseq: cseq}}
+      opts =
+        if state.opts[:outbound_enabled] do
+          Keyword.put(
+            state.opts,
+            :contact,
+            Message.get(request, "Contact")
+            |> String.trim_leading("<")
+            |> String.trim_trailing(">")
+          )
+        else
+          state.opts
+        end
+
+      {:noreply, %{state | opts: opts, invite: request, invite_cseq: cseq}}
     else
       {:noreply, state}
     end
@@ -1538,7 +1551,10 @@ defmodule Sipper.CallFlow do
   @spec send_invite_request(t(), binary() | nil, binary(), keyword()) ::
           attempt()
   defp send_invite_request(state, body, content_type, extra) do
-    destination = state.discovery.candidates |> List.first() |> candidate_destination()
+    candidate = List.first(state.discovery.candidates)
+    destination = candidate_destination(candidate)
+    route = candidate[:registered_route]
+    enabled = state.opts[:outbound_enabled] == true
     deadline = invite_write_deadline(state)
 
     request_opts =
@@ -1559,6 +1575,8 @@ defmodule Sipper.CallFlow do
         secure_contact: state.opts[:secure_contact],
         tls_route: state.opts[:tls_route],
         managed_invite: true,
+        registered_route: route,
+        outbound_enabled: enabled,
         session_timer: state.session_timer,
         answer_timeout: Keyword.get(state.opts, :answer_timeout, @answer_timeout),
         route_service: state.opts[:route_service],
@@ -1567,7 +1585,8 @@ defmodule Sipper.CallFlow do
         reliable_policy: state.reliable,
         managed_dialog: true,
         headers:
-          reliable_headers(state) ++
+          Sipper.RegistrationRoute.initial_headers(route, enabled) ++
+            reliable_headers(state) ++
             Sipper.SessionTimer.initial(state.session_timer, state.discovery.min_retry)
       ] ++ extra ++ invite_identity(state)
 

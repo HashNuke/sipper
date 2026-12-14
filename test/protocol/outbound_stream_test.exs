@@ -440,4 +440,25 @@ defmodule Sipper.Protocol.OutboundStreamTest do
 
     assert_receive {:sipper_options, ^probe, {:ok, 200}}, 500
   end
+
+  test "an initial INVITE and negative ACK share the registered stream" do
+    {ua, b, l, {:gen_tcp, s} = stream} = tcp()
+    grant(stream, "1")
+    assert_receive {:sipper_registration, ^b, {:registered, _}}, 500
+    {:ok, port} = :inet.port(l)
+    assert {:ok, _} = Sipper.call(ua, "sip:peer@127.0.0.1:#{port}", offer: "local")
+    assert {:ok, <<"INVITE ", _::binary>> = request} = :gen_tcp.recv(s, 0, 700)
+    assert request =~ ";transport=tcp;ob>"
+    assert request =~ "Supported: outbound\r\n"
+    fields = request |> String.split("\r\n") |> copy_fields() |> Enum.take(5)
+
+    :ok =
+      :gen_tcp.send(s, [
+        "SIP/2.0 486 Busy Here\r\n",
+        Enum.join(fields, "\r\n"),
+        "\r\nContent-Length: 0\r\n\r\n"
+      ])
+
+    assert {:ok, <<"ACK ", _::binary>>} = :gen_tcp.recv(s, 0, 700)
+  end
 end
