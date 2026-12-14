@@ -670,7 +670,13 @@ defmodule Sipper.Account do
       state =
         Enum.reduce(Map.keys(state.pending), state, fn key, acc -> drop_pending(acc, key) end)
 
+      open_refs =
+        state.calls
+        |> Enum.filter(fn {_ref, record} -> record.invite_window == :open end)
+        |> Enum.map(fn {ref, _record} -> ref end)
+
       {state, result} = drain_calls(state, System.monotonic_time(:millisecond) + budget)
+      result = incomplete_windows(open_refs, budget, result)
       Enum.each(state.calls, fn {_ref, record} -> send(record.flow, :retire) end)
 
       Enum.each(state.endpoints, fn {_transport, endpoint} -> stop_endpoint(endpoint) end)
@@ -1045,11 +1051,30 @@ defmodule Sipper.Account do
     {:noreply, relay_call_event(state, call.ref, event)}
   end
 
+  def handle_info({:call_window, ref, status, _deadline}, state) do
+    calls =
+      case Map.fetch(state.calls, ref) do
+        {:ok, record} -> Map.put(state.calls, ref, %{record | invite_window: status})
+        :error -> state.calls
+      end
+
+    {:noreply, %{state | calls: calls}}
+  end
+
   def handle_info({:sipper_server, {:request, request, key}}, state) do
     {:noreply, handle_server_request(request, key, state)}
   end
 
   def handle_info(_message, state), do: {:noreply, state}
+
+  @spec incomplete_windows([reference()], integer(), :ok | {:error, Error.t()}) ::
+          :ok | {:error, Error.t()}
+  defp incomplete_windows([], _budget, result), do: result
+
+  defp incomplete_windows(refs, budget, :ok) when budget <= 1_000,
+    do: {:error, Error.new(:drain_incomplete, :drain, incomplete: refs)}
+
+  defp incomplete_windows(_refs, _budget, result), do: result
 
   @spec drain_calls(t(), integer()) :: {t(), :ok | {:error, Error.t()}}
   defp drain_calls(state, deadline) do
@@ -2188,6 +2213,7 @@ defmodule Sipper.Account do
             monitor: monitor,
             owner_monitor: owner_monitor,
             first_cause: nil,
+            invite_window: :closed,
             ending_delivered?: false,
             ended_delivered?: false,
             cleanup: nil
