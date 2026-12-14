@@ -2627,6 +2627,7 @@ defmodule Sipper.Account do
     :answer_timeout,
     :reliable,
     :update,
+    :transfer,
     :responder,
     :fallback,
     :session_timer
@@ -2647,6 +2648,7 @@ defmodule Sipper.Account do
          Enum.uniq_by(opts, &elem(&1, 0)) == opts and
          Keyword.get(opts, :auth, :account) in [:none, :account] and
          is_boolean(Keyword.get(opts, :update, false)) and
+         is_boolean(Keyword.get(opts, :transfer, false)) and
          Keyword.get(opts, :reliable, :disabled) in [:disabled, :supported, :required] and
          Sipper.CallContentType.valid?(Keyword.get(opts, :content_type, "application/sdp")) do
       :ok

@@ -57,6 +57,59 @@ defmodule Sipper.Gruu do
   defp compatible?(uri),
     do: SecureRoute.supports_hop?(uri, :udp) or SecureRoute.supports_hop?(uri, :tcp)
 
+  # RFC 7647 §4. Presence alone rules out the legacy dialog usage,
+  # even if policy would reject the target for a new subscription.
+  @spec marked?(binary() | nil) :: boolean()
+  def marked?(nil), do: false
+
+  def marked?(raw) do
+    case URI.parse(raw) do
+      %URI{} = uri ->
+        Enum.any?(URI.policy_parameters(uri).params, fn {name, _} ->
+          Message.ascii_downcase(name) == "gr"
+        end)
+
+      nil ->
+        false
+    end
+  end
+
+  @spec legacy_allowed?(boolean(), boolean()) :: boolean()
+  def legacy_allowed?(false, false), do: true
+  def legacy_allowed?(_, _), do: false
+
+  @spec contact(Sipper.RegistrationRoute.t() | nil, boolean()) :: binary() | nil
+  def contact(nil, _), do: nil
+
+  def contact(route, secure) do
+    if Sipper.RegistrationRoute.live?(route) do
+      select(current(route), secure)
+    end
+  end
+
+  @spec current(Sipper.RegistrationRoute.t()) :: t() | nil
+  defp current(route) do
+    case :ets.lookup(route.identities, :current) do
+      [{:current, pairs}] -> pairs[route.physical_guard]
+      [] -> nil
+    end
+  rescue
+    ArgumentError -> nil
+  end
+
+  @opaque source :: {Sipper.RegistrationRoute.t(), boolean(), binary()}
+  @spec source(Sipper.RegistrationRoute.t(), boolean(), binary()) :: source()
+  def source(route, secure, fallback),
+    do: {%{Map.put(route, :retry, true) | gruu: nil}, secure, fallback}
+
+  @spec refresh(Message.t(), source() | nil) :: Message.t()
+  def refresh(message, nil), do: message
+
+  def refresh(message, {route, secure, fallback}) do
+    uri = contact(route, secure) || fallback
+    Message.put_first(message, "Contact", "<#{uri}>")
+  end
+
   @spec select(t() | nil, boolean()) :: binary() | nil
   def select(nil, _), do: nil
 

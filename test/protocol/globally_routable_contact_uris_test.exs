@@ -127,4 +127,195 @@ defmodule Sipper.Protocol.GloballyRoutableContactUrisTest do
       refute Gruu.select(route.gruu, false)
     end
   end
+
+  @tag :dialog_gruu
+  test "opt-in INVITE and re-INVITE use an unchanged registered GRUU", ctx do
+    grant(ctx, ~s(;pub-gruu="#{@public}"))
+    assert {:ok, call} = Sipper.call(ctx.ua, ctx.target, offer: "first", transfer: true)
+    {port, invite} = request(ctx)
+    assert Message.get(invite, "Contact") == "<#{@public}>"
+    assert "tdialog" in Message.get_all(invite, "Supported")
+    assert "gruu" in Message.get_all(invite, "Supported")
+    answer(ctx, port, invite, ctx.target <> ";gr")
+    {^port, %{method: "ACK"}} = request(ctx)
+    assert_receive {:sipper_call, ^call, {:connected, "leg"}}, 500
+    assert {:ok, _} = Sipper.reoffer(call, "next")
+    {^port, refresh} = request(ctx)
+    assert Message.get(refresh, "Contact") == "<#{@public}>"
+  end
+
+  @tag :dialog_gruu
+  test "legacy in-dialog REFER is prohibited when the peer Contact is a GRUU", ctx do
+    grant(ctx, "")
+    {:ok, call} = Sipper.call(ctx.ua, ctx.target, offer: "first")
+    {port, invite} = request(ctx)
+    answer(ctx, port, invite, ctx.target <> ";gr")
+    {^port, %{method: "ACK"}} = request(ctx)
+    assert_receive {:sipper_call, ^call, {:connected, "leg"}}, 500
+    assert {:error, %{kind: :refer_denied}} = Sipper.refer(ctx.ua, call, ctx.target)
+    assert {:error, :timeout} = :gen_udp.recv(ctx.s, 0, 80)
+  end
+
+  @tag :dialog_gruu
+  test "a shared registrar targets one of two instances and rotates its temporary GRUU", ctx do
+    [_, service] = String.split(ctx.target, "@")
+    alice = "sip:a@#{service};gr"
+    bob = "sip:b@#{service};gr"
+    first = grant(ctx, ~s(;temp-gruu="#{alice}"))
+
+    policy = [
+      instance: "urn:uuid:bb7c9f5e-1a2b-4c3d-8e9f-0123456789ab",
+      flows: [{1, "sip:#{service}"}],
+      mode: :required
+    ]
+
+    {:ok, other} =
+      Sipper.start_link(
+        account: [aor: "sip:600@127.0.0.1", registrar: "sip:#{service}", outbound: policy]
+      )
+
+    {:ok, b} = Sipper.register(other)
+    second = grant(%{ctx | b: b, ua: other}, ~s(;temp-gruu="#{bob}"))
+    {a, local_a} = advertised(ctx)
+    {b_port, local_b} = advertised(%{ctx | ua: other})
+    assert {local_a, local_b} == {alice, bob}
+    refute a == b_port
+    locations = %{alice => a, bob => b_port}
+    target_instance(ctx, locations, local_b, b_port)
+    next = "sip:new@#{service};gr"
+    renew(ctx)
+    third = grant(ctx, ~s(;temp-gruu="#{next}"))
+    refute Sipper.RegistrationRoute.live?(first)
+    assert Sipper.RegistrationRoute.live?(second)
+    assert Sipper.RegistrationRoute.live?(third)
+    assert {^a, ^next} = advertised(ctx)
+    locations = Map.put(locations, next, a)
+    target_instance(ctx, locations, next, a)
+    target_instance(ctx, locations, local_a, a)
+    target_instance(ctx, locations, local_b, b_port)
+  end
+
+  for operation <- [:rotate, :withdraw] do
+    @tag refresh_gruu: operation
+    test "target refresh selects live identity after #{operation}", ctx do
+      grant(ctx, ~s(;pub-gruu="#{@public}"))
+      {:ok, call} = Sipper.call(ctx.ua, ctx.target, offer: "local", transfer: true, update: true)
+      {port, invite} = request(ctx)
+      answer(ctx, port, invite, ctx.target <> ";gr")
+      {^port, %{method: "ACK"}} = request(ctx)
+      assert_receive {:sipper_call, ^call, {:connected, "leg"}}, 500
+      next = "sip:new@example.test;gr"
+
+      case ctx.refresh_gruu do
+        :rotate ->
+          renew(ctx)
+          grant(ctx, ~s(;temp-gruu="#{next}"))
+
+        :withdraw ->
+          :ok = Sipper.unregister(ctx.b)
+          {^port, %{method: "REGISTER"}} = request(ctx)
+      end
+
+      assert {:ok, _} = Sipper.update(call, "leg", offer: :none)
+      {^port, %{method: "UPDATE"} = update} = request(ctx)
+      contact = Message.get(update, "Contact")
+      refute contact == "<#{@public}>"
+
+      if ctx.refresh_gruu == :rotate,
+        do: assert(contact == "<#{next}>"),
+        else: assert(contact =~ ";ob>")
+    end
+  end
+
+  for offered <- [true, false] do
+    @tag incoming_gruu: offered
+    test "an UPDATE response uses the renewed identity with offer #{offered}", ctx do
+      grant(ctx, ~s(;pub-gruu="#{@public}"))
+      {:ok, call} = Sipper.call(ctx.ua, ctx.target, offer: "local", transfer: true, update: true)
+      {port, invite} = request(ctx)
+      answer(ctx, port, invite, ctx.target <> ";gr")
+      {^port, %{method: "ACK"}} = request(ctx)
+      assert_receive {:sipper_call, ^call, {:connected, "leg"}}, 500
+      next = "sip:new@example.test;gr"
+      renew(ctx)
+      grant(ctx, ~s(;temp-gruu="#{next}"))
+      {:ok, src} = :inet.port(ctx.s)
+
+      update =
+        Message.request("UPDATE", @public)
+        |> Message.add("Via", "SIP/2.0/UDP 127.0.0.1:#{src};branch=z9hG4bK-remote;rport")
+        |> Message.add("From", Message.get(invite, "To") <> ";tag=leg")
+        |> Message.add("To", Message.get(invite, "From"))
+        |> Message.add("Call-ID", Message.call_id(invite))
+        |> Message.add("CSeq", "1 UPDATE")
+        |> Message.add("Contact", "<#{ctx.target};gr>")
+        |> Message.add("Max-Forwards", "70")
+
+      update =
+        if ctx.incoming_gruu,
+          do: Message.set_body(update, "offer", "application/sdp"),
+          else: update
+
+      :ok = :gen_udp.send(ctx.s, @ip, port, Message.encode(update))
+
+      if ctx.incoming_gruu do
+        assert_receive {:sipper_call, ^call, {:offer, "leg", x, :update_response, _, _}}, 500
+        assert {:ok, :answered} = Sipper.answer(call, x, "answer")
+      end
+
+      {^port, %{status: 200} = reply} = request(ctx)
+      assert Message.get(reply, "Contact") == "<#{next}>"
+    end
+  end
+
+  @spec advertised(map()) :: {:inet.port_number(), binary()}
+  defp advertised(ctx) do
+    {:ok, call} = Sipper.call(ctx.ua, ctx.target, offer: "local", transfer: true)
+    {port, invite} = request(ctx)
+    assert invite.method == "INVITE"
+    [_, uri] = Regex.run(~r/^<([^>]+)>$/, Message.get(invite, "Contact"))
+
+    busy =
+      Message.response(invite, 486, "Busy")
+      |> Message.put_first("To", Message.get(invite, "To") <> ";tag=busy")
+
+    :ok = :gen_udp.send(ctx.s, @ip, port, Message.encode(busy))
+    {^port, %{method: "ACK"}} = request(ctx)
+    assert_receive {:sipper_call, ^call, {:ended, _, _}}, 500
+    {port, uri}
+  end
+
+  @spec target_instance(map(), %{binary() => :inet.port_number()}, binary(), :inet.port_number()) ::
+          :ok
+  defp target_instance(ctx, locations, uri, expected) do
+    {:ok, port} = :inet.port(ctx.s)
+    n = System.unique_integer([:positive])
+
+    wire = [
+      "OPTIONS #{uri} SIP/2.0\r\nVia: SIP/2.0/UDP 127.0.0.1:#{port};branch=z9hG4bK-#{n};rport\r\n",
+      "Max-Forwards: 69\r\nFrom: <sip:remote@example.test>;tag=peer\r\nTo: <sip:600@127.0.0.1>\r\n",
+      "Call-ID: probe-#{n}\r\nCSeq: 1 OPTIONS\r\nContent-Length: 0\r\n\r\n"
+    ]
+
+    :ok = :gen_udp.send(ctx.s, @ip, Map.fetch!(locations, uri), wire)
+    assert {:ok, {@ip, ^expected, raw}} = :gen_udp.recv(ctx.s, 0, 500)
+    assert String.starts_with?(raw, "SIP/2.0 200 ")
+    assert raw =~ "Call-ID: probe-#{n}\r\n"
+    assert {:error, :timeout} = :gen_udp.recv(ctx.s, 0, 40)
+    :ok
+  end
+
+  @spec answer(map(), :inet.port_number(), Message.t(), binary()) :: :ok
+  defp answer(ctx, port, invite, target) do
+    reply =
+      Message.response(invite, 200, "OK", [
+        {"Contact", "<#{target}>"},
+        {"Supported", "tdialog"},
+        {"Allow", "INVITE, UPDATE"}
+      ])
+      |> Message.put_first("To", Message.get(invite, "To") <> ";tag=leg")
+      |> Message.set_body("answer", "application/sdp")
+
+    :gen_udp.send(ctx.s, @ip, port, Message.encode(reply))
+  end
 end

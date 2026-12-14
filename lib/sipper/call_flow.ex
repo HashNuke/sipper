@@ -13,6 +13,7 @@ defmodule Sipper.CallFlow do
     Dialog,
     Endpoint,
     Error,
+    Gruu,
     Message,
     OfferAnswer,
     SecureRoute
@@ -989,25 +990,33 @@ defmodule Sipper.CallFlow do
 
   defp dispatch({:refer, target}, %{phase: :confirmed} = state)
        when is_binary(target) do
-    if state.transfer != nil do
-      {:reply, {:error, Error.new(:busy, :refer)}, state}
-    else
-      request =
-        Dialog.request(state.dialog, "REFER")
-        |> Message.add("Refer-To", "<#{target}>")
-        |> Message.add("Referred-By", "<#{state.call.account_aor}>")
-        |> Message.add("Contact", "<#{state.call.account_aor}>")
+    cond do
+      not Gruu.legacy_allowed?(
+        Gruu.marked?(state.opts[:contact]),
+        Gruu.marked?(state.dialog.remote_target)
+      ) ->
+        {:reply, {:error, Error.new(:refer_denied, :refer)}, state}
 
-      exchange = make_ref()
+      state.transfer != nil ->
+        {:reply, {:error, Error.new(:busy, :refer)}, state}
 
-      case send_in_dialog(state, request, %{kind: :refer, exchange: exchange, target: target}) do
-        {:ok, state} ->
-          state = %{state | transfer: %{exchange: exchange, target: target, result: nil}}
-          {:reply, {:ok, exchange}, state}
+      true ->
+        request =
+          Dialog.request(state.dialog, "REFER")
+          |> Message.add("Refer-To", "<#{target}>")
+          |> Message.add("Referred-By", "<#{state.call.account_aor}>")
+          |> Message.add("Contact", "<#{state.call.account_aor}>")
 
-        {:error, error} ->
-          {:reply, {:error, error}, state}
-      end
+        exchange = make_ref()
+
+        case send_in_dialog(state, request, %{kind: :refer, exchange: exchange, target: target}) do
+          {:ok, state} ->
+            state = %{state | transfer: %{exchange: exchange, target: target, result: nil}}
+            {:reply, {:ok, exchange}, state}
+
+          {:error, error} ->
+            {:reply, {:error, error}, state}
+        end
     end
   end
 
@@ -1556,6 +1565,8 @@ defmodule Sipper.CallFlow do
     route = candidate[:registered_route]
 
     enabled = state.opts[:outbound_enabled] == true
+    transfer = state.opts[:transfer] == true
+    support = if transfer, do: [{"Supported", "gruu"}, {"Supported", "tdialog"}], else: []
     deadline = invite_write_deadline(state)
 
     request_opts =
@@ -1573,11 +1584,13 @@ defmodule Sipper.CallFlow do
         notify_request: true,
         stop_ref: state.stop_ref,
         commit_before: deadline,
-        secure_contact: state.opts[:secure_contact],
+        secure_contact:
+          Sipper.RegistrationRoute.secure_contact?(route, state.opts[:secure_contact] == true),
         tls_route: state.opts[:tls_route],
         managed_invite: true,
         registered_route: route,
         outbound_enabled: enabled,
+        transfer_contact: transfer and not is_nil(route),
         session_timer: state.session_timer,
         answer_timeout: Keyword.get(state.opts, :answer_timeout, @answer_timeout),
         route_service: state.opts[:route_service],
@@ -1587,6 +1600,7 @@ defmodule Sipper.CallFlow do
         managed_dialog: true,
         headers:
           Sipper.RegistrationRoute.initial_headers(route, enabled, state.uri) ++
+            support ++
             reliable_headers(state) ++
             Sipper.SessionTimer.initial(state.session_timer, state.discovery.min_retry)
       ] ++ extra ++ invite_identity(state)

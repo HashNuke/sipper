@@ -158,6 +158,47 @@ defmodule Sipper.Protocol.OutboundStreamTest do
     end
   end
 
+  for mode <- [:ordinary, :public, :temporary] do
+    @tag secure_gruu: mode
+    test "a SIPS top Service-Route requires secure Contact in #{mode} mode", ctx do
+      {ua, b, s, host} = tls_edge()
+      {:ok, register} = :ssl.recv(s, 0, 1500)
+      params = ~s(;pub-gruu="sip:unsafe@example.test;gr")
+
+      extra =
+        if ctx.secure_gruu == :temporary, do: ~s(;temp-gruu="sips:safe@example.test;gr"), else: ""
+
+      fields =
+        register
+        |> String.split("\r\n")
+        |> copy_fields()
+        |> List.update_at(5, &(&1 <> params <> extra))
+
+      :ok =
+        :ssl.send(s, [
+          "SIP/2.0 200 OK\r\n",
+          Enum.join(fields, "\r\n"),
+          "\r\nRequire: outbound\r\nService-Route: <sips:first.test;lr>\r\nContent-Length: 0\r\n\r\n"
+        ])
+
+      assert_receive {:sipper_registration, ^b, {:registered, _}}, 500
+
+      assert {:ok, _} =
+               Sipper.call(ua, "sip:peer@#{host}",
+                 offer: "local",
+                 transfer: ctx.secure_gruu != :ordinary
+               )
+
+      assert {:ok, <<"INVITE ", _::binary>> = raw} = :ssl.recv(s, 0, 1000)
+      assert raw =~ "Route: <sips:first.test;lr>"
+      assert raw =~ "Contact: <sips:"
+
+      if ctx.secure_gruu == :temporary,
+        do: assert(raw =~ "Contact: <sips:safe@example.test;gr>"),
+        else: assert(raw =~ ";ob>")
+    end
+  end
+
   test "TLS ping and fragmented pong use the verified registration channel" do
     {_, b, s, _} = tls_edge()
     grant({:ssl, s}, "1")

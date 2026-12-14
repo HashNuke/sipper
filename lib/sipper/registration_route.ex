@@ -14,6 +14,7 @@ defmodule Sipper.RegistrationRoute do
           destination: {:inet.ip_address(), :inet.port_number()},
           reference: binary() | nil,
           socket: Sipper.StreamProbe.socket() | nil,
+          identities: :ets.tid(),
           gruu: Sipper.Gruu.t() | nil,
           headers: [{binary(), binary()}]
         }
@@ -41,6 +42,20 @@ defmodule Sipper.RegistrationRoute do
     else
       _ -> false
     end
+  end
+
+  # RFC 5630 §5.1.1 and RFC 3261 §8.1.1.8 apply to the first
+  # preloaded Route as well as the Request-URI.
+  @spec secure_contact?(t() | nil, boolean()) :: boolean()
+  def secure_contact?(route, secure),
+    do: SecureRoute.secure_contact?(secure, secure_top?(route[:headers] || []))
+
+  @spec secure_top?([{binary(), binary()}]) :: boolean()
+  defp secure_top?([]), do: false
+
+  defp secure_top?([{_, row} | _]) do
+    first = row |> Address.split_list() |> hd() |> Address.parse()
+    first.uri.scheme == "sips"
   end
 
   @spec initial_headers(t() | nil, boolean(), binary()) :: [{binary(), binary()}]

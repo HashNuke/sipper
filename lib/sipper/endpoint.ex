@@ -10,6 +10,7 @@ defmodule Sipper.Endpoint do
            flow: pid(),
            allow: binary(),
            contact: binary() | nil,
+           identity: Sipper.Gruu.source() | nil,
            update?: boolean(),
            timer: Sipper.SessionTimer.negotiation(),
            peer_grant: reference() | nil,
@@ -762,7 +763,7 @@ defmodule Sipper.Endpoint do
          true <- current_change?(state, record),
          true <- commit_allowed?(System.monotonic_time(:millisecond), deadline),
          {:ok, record} <- current_timer(state, record) do
-      response = timer_headers(record, response)
+      response = refresh_response(state, record, timer_headers(record, response))
       prepared = prepare_response(response, record.request, record.source, record.to_tag)
       {tx, [{:send_response, ^prepared}]} = Transaction.respond(record.tx, prepared)
 
@@ -2302,7 +2303,30 @@ defmodule Sipper.Endpoint do
     end
   end
 
+  @spec contact_source(t(), Message.t(), keyword(), pid()) :: Sipper.Gruu.source() | nil
+  defp contact_source(state, message, opts, pid) do
+    cond do
+      opts[:transfer_contact] ->
+        fallback = default_contact_uri(state, opts) <> ";ob"
+        Sipper.Gruu.source(opts[:registered_route], opts[:secure_contact] == true, fallback)
+
+      opts[:reinvite] || opts[:update_dialog] ->
+        id = {Message.call_id(message), Message.from_tag(message), Message.to_tag(message)}
+
+        case state.managed_dialogs[id] do
+          %{flow: ^pid, identity: source} -> source
+          _ -> nil
+        end
+
+      true ->
+        nil
+    end
+  end
+
   defp do_request_message(state, message, opts, pid, destination) do
+    source = contact_source(state, message, opts, pid)
+    opts = Keyword.put(opts, :identity, source)
+    message = Sipper.Gruu.refresh(message, source)
     message = if opts[:timer_receipt], do: add_session_headers(state, message, pid), else: message
     message = Sipper.SessionTimer.advertise(message, opts[:session_timer] || :disabled)
     message = prepare_message(message, state)
@@ -2389,6 +2413,7 @@ defmodule Sipper.Endpoint do
       probe_ref: opts[:probe_ref],
       registration_guard: opts[:registration_guard],
       registered_route: opts[:registered_route],
+      identity: opts[:identity],
       original_socket: udp_socket(state, message) || state.socket,
       outbound_binding?: opts[:outbound_identity] != nil,
       stop_ref: opts[:stop_ref],
@@ -2494,6 +2519,7 @@ defmodule Sipper.Endpoint do
       flow: record.pid,
       allow: Message.get(record.request, "Allow") || "OPTIONS",
       contact: Message.get(record.request, "Contact"),
+      identity: record.identity,
       update?: Sipper.Update.supported?(record.request),
       timer: Sipper.SessionTimer.negotiation(record.session_timer),
       peer_grant: nil,
@@ -4083,9 +4109,17 @@ defmodule Sipper.Endpoint do
   # Keep the original record for transaction ACK and cleanup.
   @spec retry_bounds(t(), map()) :: map()
   defp retry_bounds(state, %{timer_receipt?: true} = record),
-    do: %{record | request: add_session_headers(state, record.request, record.pid)}
+    do: %{
+      record
+      | request:
+          Sipper.Gruu.refresh(
+            add_session_headers(state, record.request, record.pid),
+            record.identity
+          )
+    }
 
-  defp retry_bounds(_, record), do: record
+  defp retry_bounds(_, record),
+    do: %{record | request: Sipper.Gruu.refresh(record.request, record.identity)}
 
   @spec sign_retry(t(), map(), Message.t(), map()) :: Sipper.Auth.retry_result()
   defp sign_retry(state, record, response, %{holder: nil} = auth) do
@@ -4913,6 +4947,23 @@ defmodule Sipper.Endpoint do
     Sipper.Responder.trying_allowed?(elapsed, record.tx.reliable, record.tx.t1, record.tx.t2)
   end
 
+  @spec refresh_response(t(), map(), Message.t()) :: Message.t()
+  defp refresh_response(
+         state,
+         %{change_flow: flow, request: request},
+         %{status: status} = response
+       )
+       when status in 200..299 do
+    id = {Message.call_id(request), Message.to_tag(request), Message.from_tag(request)}
+
+    case state.managed_dialogs[id] do
+      %{flow: ^flow, identity: source} -> Sipper.Gruu.refresh(response, source)
+      _ -> response
+    end
+  end
+
+  defp refresh_response(_, _, response), do: response
+
   @spec do_respond_to_server(t(), term(), map(), Sipper.Message.t()) ::
           {{:ok, Sipper.Message.t()} | {:error, atom()}, t()}
   defp do_respond_to_server(state, key, record, response) do
@@ -5298,6 +5349,7 @@ defmodule Sipper.Endpoint do
   @spec refresh_dialog(t(), term(), map(), binary()) :: t()
   defp refresh_dialog(state, key, record, contact) do
     response = Message.response(record.request, 200, "OK", [{"Contact", contact}])
+    response = refresh_response(state, record, response)
 
     final =
       prepare_response(

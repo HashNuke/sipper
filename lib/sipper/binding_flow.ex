@@ -47,6 +47,7 @@ defmodule Sipper.BindingFlow do
           binding: Binding.t(),
           channel: reference(),
           stop_ref: reference(),
+          identities: :ets.tid() | nil,
           retiring: boolean(),
           possible: MapSet.t(pos_integer()),
           removal_error: Error.t() | nil,
@@ -80,6 +81,7 @@ defmodule Sipper.BindingFlow do
             binding: nil,
             channel: nil,
             stop_ref: nil,
+            identities: nil,
             retiring: false,
             possible: MapSet.new(),
             removal_error: nil,
@@ -124,6 +126,7 @@ defmodule Sipper.BindingFlow do
       struct(
         __MODULE__,
         config
+        |> Map.put(:identities, if(config.outbound, do: :ets.new(:identities, [:protected])))
         |> Map.put(:account_monitor, Process.monitor(config.binding.account))
         |> Map.put(:endpoint_monitor, Process.monitor(config.endpoint))
       )
@@ -152,6 +155,7 @@ defmodule Sipper.BindingFlow do
         withdrawn
       end)
 
+    if state.identities, do: :ets.delete_all_objects(state.identities)
     flows = Enum.map(state.flows, &%{&1 | gruu: nil})
     {:noreply, maybe_remove(%{state | retiring: true, pending: pending, flows: flows})}
   end
@@ -1591,10 +1595,18 @@ defmodule Sipper.BindingFlow do
           transport: state.transport,
           socket: flow.socket,
           reference: registration_reference(state, flow),
+          identities: state.identities,
           gruu: flow.gruu,
           headers: Sipper.RegistrationRoute.headers(flow.service_routes, state.transport)
         }
       end
+
+    # One atomic snapshot per binding, bounded by the configured flows.
+    # A physical replacement never inherits a prior dialog's identity.
+    unless stopped?(state) do
+      entries = Map.new(routes, &{&1.physical_guard, &1.gruu})
+      :ets.insert(state.identities, {:current, entries})
+    end
 
     emit(state, {:routes, routes})
   end
