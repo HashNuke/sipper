@@ -21,6 +21,9 @@ defmodule Sipper.Protocol.SecureSipRoutingTest do
       send(owner, {:wire, req})
 
       case req.method do
+        "OPTIONS" ->
+          Message.response(req, 200, "OK")
+
         "INVITE" ->
           if ctx[:crossed], do: Process.put(:original_invite, req)
           response = invite_response(req, ctx[:contact])
@@ -616,6 +619,33 @@ defmodule Sipper.Protocol.SecureSipRoutingTest do
     :sys.get_state(endpoint)
     refute_receive {:trace, ^endpoint, :spawn, _, _}, 200
     assert :ok = Sipper.close(ua)
+  end
+
+  test "forced drain fences a stalled TLS probe even without calls", ctx do
+    {:ok, ua} = Sipper.start_link(account: ctx.account)
+    endpoint = :sys.get_state(ua).endpoint
+    target = "sips:601@voice.example.test"
+    {:ok, first} = Sipper.options(ua, target)
+    assert_receive {:sipper_options, ^first, {:ok, 200}}, 1500
+    assert_receive {:wire, %{method: "OPTIONS"}}
+    [socket] = Map.values(:sys.get_state(endpoint).conns)
+    sender = elem(socket, 3)
+    true = :erlang.suspend_process(sender)
+
+    try do
+      {:ok, probe} = Sipper.options(ua, target)
+
+      wait_for(fn ->
+        match?({:message_queue_len, n} when n > 0, Process.info(sender, :message_queue_len))
+      end)
+
+      assert {:error, %Error{kind: :drain_incomplete}} = Sipper.close(ua, 150)
+      assert_receive {:sipper_options, ^probe, {:error, %Error{kind: :closing}}}
+    after
+      if Process.alive?(sender), do: :erlang.resume_process(sender)
+    end
+
+    refute_receive {:wire, _}, 250
   end
 
   for pause <- [:sender, :both, :forced, :endpoint_loss, :flow_loss] do

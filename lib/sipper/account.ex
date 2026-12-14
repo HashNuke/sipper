@@ -1179,7 +1179,7 @@ defmodule Sipper.Account do
 
     shutdown =
       Enum.map(state.endpoints, fn {_, endpoint} ->
-        stop_endpoint(endpoint, state.closing.deadline)
+        stop_endpoint(endpoint, state.closing.deadline, state.bind.tls_registry)
       end)
 
     result =
@@ -2209,15 +2209,16 @@ defmodule Sipper.Account do
     :exit, _reason -> :ok
   end
 
-  @spec stop_endpoint(pid() | nil, integer()) :: :ok | :forced
-  defp stop_endpoint(nil, _), do: :ok
+  @spec stop_endpoint(pid() | nil, integer(), :ets.tid() | nil) :: :ok | :forced
+  defp stop_endpoint(nil, _, _), do: :ok
 
-  defp stop_endpoint(endpoint, deadline) do
+  defp stop_endpoint(endpoint, deadline, registry) do
     remaining = max(0, deadline - System.monotonic_time(:millisecond))
     if Process.alive?(endpoint), do: GenServer.stop(endpoint, :normal, remaining)
     :ok
   catch
     :exit, _ ->
+      Endpoint.close_transports(registry)
       Process.unlink(endpoint)
       Process.exit(endpoint, :kill)
       :forced
