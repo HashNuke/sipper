@@ -673,6 +673,106 @@ defmodule Sipper.Protocol.ReinviteAndTargetRefreshTest do
     finish(ctx, ctx.peer, 2)
   end
 
+  @tag race_hold: true, decision: 200
+  test "crossing an outgoing change keeps 491 during a paused decision", %{call: call} = ctx do
+    {:ok, _} = Sipper.reoffer(call, "out")
+    {inv, _, _} = recv(ctx.peer, "INVITE")
+    :sys.suspend(call.flow)
+
+    try do
+      reply(ctx.peer, ctx.port, incoming(ctx, 1, "INVITE"))
+      response(ctx.peer, 100)
+      response(ctx.peer, 491)
+    after
+      :sys.resume(call.flow)
+    end
+
+    reply(ctx.peer, ctx.port, Message.response(inv, 488, "Rejected"))
+    recv(ctx.peer, "ACK")
+    finish(ctx, ctx.peer, 3)
+  end
+
+  @tag race_hold: true, decision: 300
+  test "a second incoming change gets 500 before a paused first decision expires",
+       %{call: call} = ctx do
+    incoming_offer(ctx, ctx.target)
+    :sys.suspend(call.flow)
+
+    try do
+      reply(ctx.peer, ctx.port, incoming(ctx, 2, "INVITE"))
+      response(ctx.peer, 100)
+      {second, _} = response(ctx.peer, 500)
+      assert [_] = Message.get_all(second, "Retry-After")
+      response(ctx.peer, 488)
+    after
+      :sys.resume(call.flow)
+    end
+
+    finish(ctx, ctx.peer, 2)
+  end
+
+  @tag race_hold: true, decision: 200
+  test "expiry survives ACK and Timer I before the worker resumes", %{call: call} = ctx do
+    x = incoming_offer(ctx, ctx.target)
+    :sys.suspend(call.flow)
+
+    try do
+      response(ctx.peer, 488)
+      inv = incoming(ctx, 1, "INVITE")
+      ack = Message.put_first(incoming(ctx, 1, "ACK"), "Via", Message.get(inv, "Via"))
+      reply(ctx.peer, ctx.port, ack)
+      ep = :sys.get_state(ctx.ua).endpoint
+      Process.sleep(40)
+      [key] = Map.keys(:sys.get_state(ep).servers)
+      send(ep, {:server_timer, key, :i})
+      assert %{} == :sys.get_state(ep).servers
+    after
+      :sys.resume(call.flow)
+    end
+
+    assert_receive {:sipper_call, ^call, {:change, _, ^x, {:failed, %Error{status: 488}}}}, 500
+    finish(ctx, ctx.peer, 2)
+  end
+
+  @tag :race_hold
+  test "intent already delivered by the account suppresses a queued offer", %{call: call} = ctx do
+    :sys.suspend(call.flow)
+
+    try do
+      req = incoming(ctx, 1, "INVITE") |> Message.set_body(@bytes, @mime)
+      reply(ctx.peer, ctx.port, req)
+      response(ctx.peer, 100)
+      _ = :sys.get_state(:sys.get_state(ctx.ua).endpoint)
+      :ok = Sipper.hangup(call)
+      assert_receive {:sipper_call, ^call, {:ending, :local}}, 500
+    after
+      :sys.resume(call.flow)
+    end
+
+    response(ctx.peer, 487)
+    refute_receive {:sipper_call, ^call, {:offer, _, _, _, _, _}}, 100
+    {bye, port, _} = recv(ctx.peer, "BYE")
+    reply(ctx.peer, port, Message.response(bye, 200, "OK"))
+  end
+
+  @tag :race_hold
+  test "automatic offerless refusal tolerates endpoint loss", %{call: call} = ctx do
+    monitor = Process.monitor(call.flow)
+    ep = :sys.get_state(ctx.ua).endpoint
+    Process.unlink(ctx.ua)
+    :sys.suspend(call.flow)
+
+    try do
+      reply(ctx.peer, ctx.port, incoming(ctx, 1, "INVITE"))
+      response(ctx.peer, 100)
+      GenServer.stop(ep, :normal)
+    after
+      :sys.resume(call.flow)
+    end
+
+    assert_receive {:DOWN, ^monitor, :process, _, :normal}, 1000
+  end
+
   @spec after_replays(:gen_udp.socket(), binary()) :: {Message.t(), :inet.port_number()}
   defp after_replays(peer, raw) do
     case :gen_udp.recv(peer, 0, 500) do

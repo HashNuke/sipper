@@ -987,6 +987,7 @@ defmodule Sipper.Endpoint do
       %{decision: ^timer, tx: %{state: :proceeding}} = record ->
         response = Message.response(record.request, 488, "Not Acceptable Here")
         {_, next} = respond_to_server(state, key, record, response)
+        send(record.change_flow, {:change_final, key, 488})
         {:noreply, next}
 
       _ ->
@@ -3883,7 +3884,7 @@ defmodule Sipper.Endpoint do
             Message.response(invite, 487, "Request Terminated")
           )
 
-        send(flow, {:cancel_change, invite_key})
+        send(flow, {:change_final, invite_key, 487})
         state
 
       %{change_flow: _} ->
@@ -4205,16 +4206,54 @@ defmodule Sipper.Endpoint do
     end)
   end
 
+  @spec invite_collision(t(), pid()) :: :incoming | :outgoing | :idle
+  defp invite_collision(state, flow) do
+    cond do
+      Enum.any?(state.servers, fn {_, r} ->
+        r[:change_flow] == flow and r.tx.state == :proceeding
+      end) ->
+        :incoming
+
+      Enum.any?(state.transactions, fn {_, r} ->
+        r.pid == flow and r[:reinvite] != nil and r.tx.state in [:calling, :proceeding]
+      end) ->
+        :outgoing
+
+      true ->
+        :idle
+    end
+  end
+
   # The endpoint matched both tags, Call-ID and the TLS generation.
   # Dispatch directly to that owner rather than searching by Call-ID.
   @spec deliver_dialog_request(t(), pid(), {:request, Message.t(), term()}) :: t()
   defp deliver_dialog_request(state, flow, {:request, %{method: "INVITE"} = request, key}) do
-    record = state.servers[key]
-    send(flow, {:incoming_invite, key, request, record.started_at})
+    record = Map.put(state.servers[key], :change_flow, flow)
+    send(flow, {:server_open, key, Message.cseq(request)})
     id = {Message.call_id(request), Message.to_tag(request), Message.from_tag(request)}
-    timeout = min(state.managed_dialogs[id].answer_timeout, min(63 * state.t1, 31_500))
-    timer = :erlang.start_timer(record.started_at + timeout, self(), {:decision, key}, abs: true)
-    put_in(state.servers[key], Map.merge(record, %{change_flow: flow, decision: timer}))
+
+    # RFC 3261 §14.2. Classify at receipt, before a stalled worker or
+    # a later transaction timer can change the collision response.
+    offer = Sipper.OfferAnswer.description(request)
+
+    case Sipper.OfferAnswer.incoming(invite_collision(state, flow), offer != nil) do
+      :offer ->
+        send(flow, {:incoming_invite, key, request, offer, record.started_at})
+        timeout = min(state.managed_dialogs[id].answer_timeout, min(63 * state.t1, 31_500))
+
+        timer =
+          :erlang.start_timer(record.started_at + timeout, self(), {:decision, key}, abs: true)
+
+        put_in(state.servers[key], Map.put(record, :decision, timer))
+
+      status ->
+        headers =
+          if status == 500, do: [{"Retry-After", Integer.to_string(Enum.random(0..10))}], else: []
+
+        response = Message.response(request, status, Message.reason_phrase(status), headers)
+        {_, next} = respond_to_server(state, key, record, response)
+        next
+    end
   end
 
   defp deliver_dialog_request(state, flow, {:request, %{method: "NOTIFY"} = request, key}) do
