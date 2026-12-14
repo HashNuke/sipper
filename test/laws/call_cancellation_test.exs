@@ -7,17 +7,30 @@ defmodule Sipper.Laws.CallCancellationTest do
   # The endpoint belongs to the account. Its loss ends the worker
   # without any attempt to send through it, regardless of call phase.
   laws "managed call process loss" do
-    law(responder_loss_while_answering(),
-      ensures: CallCancellation.loss(:responder, :answering) == :decline,
+    law(responder_loss_while_answering(phase),
+      ensures:
+        CallCancellation.loss(:responder, phase) ==
+          if(phase === :answering, do: :decline, else: :keep),
       proof: ~LEAN"""
-      simp [«responder_loss_while_answering:ensures/0», Elixir.Sipper.CallCancellation.«loss/2»]
+      simp [«responder_loss_while_answering:ensures/1», Elixir.Sipper.CallCancellation.«loss/2», Erlang.erlang.«=:=/2»]
+      split <;> simp_all
       """
     )
 
-    law(owner_loss_preserves_ack(),
-      ensures: CallCancellation.loss(:owner, :answering) == :decline,
+    law(owner_loss_preserves_ack(phase),
+      requires: phase in [:calling, :answering, :confirmed, :ending, :ended],
+      ensures:
+        CallCancellation.loss(:owner, phase) ==
+          case phase do
+            :calling -> :cancel
+            :answering -> :decline
+            :confirmed -> :bye
+            _ -> :keep
+          end,
       proof: ~LEAN"""
-      simp [«owner_loss_preserves_ack:ensures/0», Elixir.Sipper.CallCancellation.«loss/2»]
+      simp [«owner_loss_preserves_ack:requires/1», Lynx.Term.true] at requires
+      simp [«owner_loss_preserves_ack:ensures/1», Elixir.Sipper.CallCancellation.«loss/2»]
+      split <;> simp_all
       """
     )
 
