@@ -3732,7 +3732,8 @@ defmodule Sipper.Endpoint do
   defp probe_address?(field) do
     with %Sipper.Address{uri: uri} <- Sipper.Address.parse(field),
          true <- Sipper.Credential.strict_host?(uri.host),
-         true <- SecureRoute.valid_parameters?(URI.policy_parameters(uri)) do
+         policy = URI.policy_parameters(uri),
+         true <- SecureRoute.valid_parameters?(policy) and SecureRoute.request_parameters?(policy) do
       if Sipper.Address.angle_brackets(field) do
         Sipper.Address.route_entry?(field)
       else

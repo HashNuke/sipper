@@ -7,16 +7,16 @@ defmodule Sipper.Laws.AccountTest do
 
   laws "OPTIONS admission work" do
     law(reject_multicast(method),
-      ensures: Account.probe_parameters?(true, method) == false,
+      ensures: Sipper.SecureRoute.probe_parameters?(true, method) == false,
       proof: ~LEAN"""
-      simp [«reject_multicast:ensures/1», Elixir.Sipper.Account.«probe_parameters?/2»]
+      simp [«reject_multicast:ensures/1», Elixir.Sipper.SecureRoute.«probe_parameters?/2»]
       """
     )
 
     law(reject_uri_method(multicast),
-      ensures: Account.probe_parameters?(multicast, true) == false,
+      ensures: Sipper.SecureRoute.probe_parameters?(multicast, true) == false,
       proof: ~LEAN"""
-      simp [«reject_uri_method:ensures/1», Elixir.Sipper.Account.«probe_parameters?/2»]
+      simp [«reject_uri_method:ensures/1», Elixir.Sipper.SecureRoute.«probe_parameters?/2»]
       """
     )
 
@@ -74,6 +74,33 @@ defmodule Sipper.Laws.AccountTest do
   # RFC 3263 §§4.1–4.2 and API-001. A proxy changes the service being
   # resolved, independent of the request target retained by the operation.
   laws "managed discovery service" do
+    law(inherit_transport(transport),
+      ensures: Account.route_transport(transport, nil) == transport,
+      proof: ~LEAN"""
+      simp [«inherit_transport:ensures/1», Elixir.Sipper.Account.«route_transport/2»]
+      """
+    )
+
+    law(proxy_transport(transport),
+      ensures: Account.route_transport(nil, transport) == transport,
+      proof: ~LEAN"""
+      simp [«proxy_transport:ensures/1», Elixir.Sipper.Account.«route_transport/2»]
+      all_goals split <;> simp_all
+      """
+    )
+
+    law(conflicting_transport(transport),
+      ensures:
+        Account.route_transport("tcp", "udp") == :conflict and
+          Account.route_transport("udp", "tcp") == :conflict and
+          Account.route_transport(transport, transport) == transport,
+      proof: ~LEAN"""
+      simp [«conflicting_transport:ensures/1», Elixir.Sipper.Account.«route_transport/2»]
+      all_goals split <;> simp_all
+      all_goals rfl
+      """
+    )
+
     law(no_empty_uri_user(host),
       ensures: Account.valid_service_host?(host, "") == false,
       proof: ~LEAN"""

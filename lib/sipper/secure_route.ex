@@ -214,6 +214,26 @@ defmodule Sipper.SecureRoute do
     end
   end
 
+  # RFC 3261 §§19.1.1, 25.1 and Table 1. This profile has no
+  # multicast route. Method is only valid for external references.
+  @spec request_parameters?(URI.t()) :: boolean()
+  def request_parameters?(uri) do
+    Enum.all?(uri.params, fn {name, value} ->
+      case Message.ascii_downcase(name) do
+        token when token in ["user", "transport"] ->
+          is_binary(value) and Regex.match?(~r/\A[a-zA-Z0-9.!%*_+`'~-]+\z/, value)
+
+        other ->
+          probe_parameters?(other in ["ttl", "maddr"], other == "method")
+      end
+    end)
+  end
+
+  @doc false
+  @spec probe_parameters?(boolean(), boolean()) :: boolean()
+  def probe_parameters?(false, false), do: true
+  def probe_parameters?(_, _), do: false
+
   @spec valid_parameters?(URI.t()) :: boolean()
   def valid_parameters?(uri) do
     names = Enum.map(uri.params, fn {name, _} -> String.downcase(name, :ascii) end)

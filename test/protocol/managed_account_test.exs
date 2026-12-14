@@ -2441,7 +2441,8 @@ defmodule Sipper.Protocol.ManagedAccountTest do
     assert :ok = Sipper.close(ua)
   end
 
-  for param <- ["%74ransport=tcp", "transport=%74cp"], proxy <- [false, true] do
+  for param <- ["transport=tcp", "%74ransport=tcp", "transport=%74cp"],
+      proxy <- [:none, :explicit, :implicit, :matching] do
     @tag :probe_service
     @tag param: param, proxy: proxy
     test "OPTIONS selects TCP for #{param} with proxy #{proxy}", ctx do
@@ -2449,9 +2450,23 @@ defmodule Sipper.Protocol.ManagedAccountTest do
       {:ok, port} = :inet.port(listener)
       {:ok, udp} = :gen_udp.open(port, [:binary, active: false, ip: {127, 0, 0, 1}])
       service = "127.0.0.1:#{port};#{ctx.param}"
-      target = if ctx.proxy, do: "sip:600@voice.example.test", else: "sip:600@" <> service
+
+      target =
+        case ctx.proxy do
+          :none -> "sip:600@" <> service
+          :explicit -> "sip:600@voice.example.test"
+          _ -> "sip:600@voice.example.test;" <> ctx.param
+        end
+
       account = [aor: "sip:600@127.0.0.1", routing: :rfc3263]
-      opts = if ctx.proxy, do: [outbound_proxy: "sip:" <> service], else: []
+
+      opts =
+        case ctx.proxy do
+          :none -> []
+          :implicit -> [outbound_proxy: "sip:127.0.0.1:#{port}"]
+          _ -> [outbound_proxy: "sip:" <> service]
+        end
+
       {:ok, ua} = Sipper.start_link(account: account ++ opts)
       {:ok, probe} = Sipper.options(ua, target)
       assert {:error, :timeout} = :gen_udp.recv(udp, 0, 50)
@@ -2461,6 +2476,35 @@ defmodule Sipper.Protocol.ManagedAccountTest do
       assert req.request_uri == target
       :ok = :gen_tcp.send(socket, Message.encode(Message.response(req, 200, "OK")))
       assert_receive {:sipper_options, ^probe, {:ok, 200}}, 1000
+      :ok = Sipper.close(ua)
+    end
+  end
+
+  for {target, proxy} <- [{"tcp", "udp"}, {"udp", "tcp"}, {"%74cp", "udp"}] do
+    @tag :probe_service
+    @tag target: target, proxy: proxy
+    test "refuse #{target} through a #{proxy} proxy before scheduling a route", ctx do
+      peer = Peer.start(fn _ -> nil end)
+
+      account = [
+        aor: "sip:600@127.0.0.1",
+        routing: :rfc3263,
+        outbound_proxy: "sip:127.0.0.1:#{peer.port};transport=#{ctx.proxy}"
+      ]
+
+      {:ok, ua} = Sipper.start_link(account: account, observer: self())
+      uri = "sip:test@voice.example.test;transport=" <> ctx.target
+
+      assert {:error, %Error{kind: :invalid_option, stage: :admit, correlation: ref}} =
+               Sipper.options(ua, uri)
+
+      assert is_reference(ref)
+
+      assert {:error, %Error{kind: :invalid_option, stage: :admit}} =
+               Sipper.call(ua, uri, offer: "local")
+
+      refute_receive {:route, _, _, _}, 50
+      assert Peer.requests(peer) == []
       :ok = Sipper.close(ua)
     end
   end
@@ -2492,6 +2536,11 @@ defmodule Sipper.Protocol.ManagedAccountTest do
   for {address, valid} <- [
         {~s(sip:peer@127.0.0.1;tag=t;other="<"), true},
         {~s(<sip:peer@127.0.0.1>;tag=t;other="<"), true},
+        {"<sip:peer@127.0.0.1;user=bad:token>;tag=t", false},
+        {"<sip:peer@127.0.0.1;%75ser=bad:token>;tag=t", false},
+        {"<sip:peer@127.0.0.1;transport=bad:token>;tag=t", false},
+        {"<sip:peer@127.0.0.1;ttl=foo>;tag=t", false},
+        {"<sip:peer@127.0.0.1;method=INVITE>;tag=t", false},
         {"<sip:peer@127.0.0.1;user=phone;user=phone>;tag=t", false},
         {"<sip:peer@127.0.0.1;user=phone;%75ser=phone>;tag=t", false}
       ] do

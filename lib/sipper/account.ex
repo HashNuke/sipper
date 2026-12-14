@@ -1087,7 +1087,7 @@ defmodule Sipper.Account do
   end
 
   @spec prepare_options(binary(), keyword(), t(), reference()) ::
-          {:ok, {:direct, [map()]} | :resolve} | {:error, Error.t()}
+          {:ok, {:direct, [map()]} | {:resolve, binary()}} | {:error, Error.t()}
   defp prepare_options(uri, opts, state, correlation) when is_binary(uri) do
     case Address.raw_route?(uri) && URI.parse(uri) do
       %URI{} = parsed -> validate_parsed_options(parsed, uri, opts, state, correlation)
@@ -1099,7 +1099,7 @@ defmodule Sipper.Account do
     do: {:error, Error.new(:invalid_target, :admit, correlation: correlation)}
 
   @spec validate_parsed_options(URI.t(), binary(), keyword(), t(), reference()) ::
-          {:ok, {:direct, [map()]} | :resolve} | {:error, Error.t()}
+          {:ok, {:direct, [map()]} | {:resolve, binary()}} | {:error, Error.t()}
   defp validate_parsed_options(parsed, uri, opts, state, correlation) do
     with :ok <- validate_probe_service(parsed, state),
          :ok <- validate_probe_service(state.outbound_proxy, state) do
@@ -1116,31 +1116,45 @@ defmodule Sipper.Account do
 
   defp validate_probe_service(service, state) do
     policy = URI.policy_parameters(service)
-    with :ok <- validate_probe_parameters(policy), do: validate_route_service(policy, state)
+
+    if SecureRoute.request_parameters?(policy),
+      do: validate_route_service(policy, state),
+      else: {:error, Error.new(:invalid_target, :admit)}
   end
 
-  # RFC 3261 §19.1.1 and Table 1. This profile has no multicast
-  # route, and method is for external references only.
+  # Both transport parameters constrain the selected next hop. The
+  # logical target and credential services keep their original spelling.
   @doc false
-  @spec probe_parameters?(boolean(), boolean()) :: boolean()
-  def probe_parameters?(false, false), do: true
-  def probe_parameters?(_, _), do: false
+  @spec route_transport(binary() | nil, binary() | nil) :: binary() | nil | :conflict
+  def route_transport(target, nil), do: target
+  def route_transport(nil, proxy), do: proxy
+  def route_transport(same, same), do: same
+  def route_transport(_, _), do: :conflict
 
-  @spec validate_probe_parameters(URI.t()) :: :ok | {:error, Error.t()}
-  defp validate_probe_parameters(uri) do
-    multicast = uri_param(uri, "ttl") != nil or uri_param(uri, "maddr") != nil
-    user = uri_param(uri, "user")
+  @spec discovery_target(URI.t(), URI.t() | nil) ::
+          {:ok, {:resolve, binary()}} | {:error, Error.t()}
+  defp discovery_target(target, proxy) do
+    selected =
+      discovery_service(target.raw, proxy && proxy.raw) |> URI.parse() |> URI.policy_parameters()
 
-    if probe_parameters?(multicast, uri_param(uri, "method") != nil) and
-         (user == nil or Regex.match?(~r/\A[a-z0-9.!%*_+`'~-]+\z/, user)) do
-      :ok
-    else
-      {:error, Error.new(:invalid_target, :admit)}
+    constraint = uri_param(URI.policy_parameters(target), "transport")
+    configured = uri_param(selected, "transport")
+
+    case route_transport(constraint, configured) do
+      :conflict ->
+        {:error, Error.new(:invalid_option, :admit)}
+
+      ^configured ->
+        {:ok, {:resolve, URI.to_string(selected)}}
+
+      inherited ->
+        service = %{selected | params: [{"transport", inherited} | selected.params]}
+        {:ok, {:resolve, URI.to_string(service)}}
     end
   end
 
   @spec validated_routing(URI.t(), binary(), keyword(), t(), reference()) ::
-          {:ok, {:direct, [map()]} | :resolve} | {:error, Error.t()}
+          {:ok, {:direct, [map()]} | {:resolve, binary()}} | {:error, Error.t()}
   defp validated_routing(parsed, uri, opts, state, correlation) do
     cond do
       parsed.scheme not in ["sip", "sips"] ->
@@ -1161,7 +1175,8 @@ defmodule Sipper.Account do
         end
 
       true ->
-        admit_service(state.outbound_proxy || parsed, state, correlation)
+        with {:ok, :resolve} <- admit_service(state.outbound_proxy || parsed, state, correlation),
+             do: discovery_target(parsed, state.outbound_proxy)
     end
   end
 
@@ -1263,8 +1278,8 @@ defmodule Sipper.Account do
         {:direct, candidates} ->
           admit_direct(uri, candidates, owner, opts, state, correlation)
 
-        :resolve ->
-          admit_resolving(uri, owner, opts, state, correlation)
+        {:resolve, service} ->
+          admit_resolving(uri, service, owner, opts, state, correlation)
       end
     else
       {:error, %Error{} = error} ->
@@ -1313,9 +1328,9 @@ defmodule Sipper.Account do
     {:ok, probe, state}
   end
 
-  @spec admit_resolving(binary(), pid(), keyword(), t(), reference()) ::
+  @spec admit_resolving(binary(), binary(), pid(), keyword(), t(), reference()) ::
           {:ok, Probe.t(), t()} | {:error, Error.t(), t()}
-  defp admit_resolving(uri, owner, opts, state, correlation) do
+  defp admit_resolving(uri, service, owner, opts, state, correlation) do
     probe = Probe.new(self(), state.incarnation, correlation)
 
     pending = %{
@@ -1331,6 +1346,7 @@ defmodule Sipper.Account do
       had_credentials: state.credentials != [],
       deadline: System.monotonic_time(:millisecond) + timeout_ms(opts),
       ordinal: 1,
+      service: service,
       phase: :resolving
     }
 
@@ -1346,7 +1362,7 @@ defmodule Sipper.Account do
         send(
           account,
           {:probe_resolved, correlation,
-           resolve_for_options(pending.uri, state, pending.deadline)}
+           discovery_candidates(pending.service, state, pending.deadline)}
         )
       end)
 
@@ -1368,14 +1384,6 @@ defmodule Sipper.Account do
   @spec discovery_scheme(binary(), [transport()]) :: binary()
   def discovery_scheme(_, [:tls]), do: "sips"
   def discovery_scheme(scheme, _), do: scheme
-
-  @spec resolve_for_options(binary(), t(), integer()) ::
-          {:ok, [map()]} | {:error, Error.t()}
-  defp resolve_for_options(uri, state, deadline) do
-    proxy = state.outbound_proxy && URI.to_string(state.outbound_proxy)
-    service = discovery_service(uri, proxy) |> URI.parse() |> URI.policy_parameters()
-    discovery_candidates(URI.to_string(service), state, deadline)
-  end
 
   @spec timeout_ms(keyword()) :: pos_integer()
   defp timeout_ms(opts) when is_list(opts), do: Keyword.get(opts, :timeout_ms, 65_000)
@@ -2542,9 +2550,7 @@ defmodule Sipper.Account do
   end
 
   defp call_route(uri, opts, state) do
-    with {:ok, :resolve} <- prepare_options(uri, opts, state, make_ref()) do
-      proxy = state.outbound_proxy && URI.to_string(state.outbound_proxy)
-      service = discovery_service(uri, proxy)
+    with {:ok, {:resolve, service}} <- prepare_options(uri, opts, state, make_ref()) do
       config = Map.take(state, [:resolver, :supported])
       ip = state.bind.ip
 
