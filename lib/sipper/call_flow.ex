@@ -219,21 +219,28 @@ defmodule Sipper.CallFlow do
     case state.answer do
       %{exchange: ^exchange, response: response, ref: ref} = answer ->
         if answer[:timer], do: Process.cancel_timer(answer.timer)
-        {content_type, bytes} = normalize_answer(body)
-
-        case Endpoint.ack(state.endpoint, state.invite_ref, response,
-               body: bytes,
-               content_type: content_type
-             ) do
-          {:ok, %{dialog: dialog}} ->
-            finish_answer(state, response, ref, {content_type, bytes}, decline?, dialog)
-
-          {:error, _reason} ->
-            {:reply, {:error, Error.new(:ack_failed, :ack)}, state}
-        end
+        prepared_answer(state, response, ref, normalize_answer(body), decline?)
 
       _other ->
         {:reply, {:error, Error.new(:expired_exchange, :negotiate)}, state}
+    end
+  end
+
+  @spec prepared_answer(t(), Message.t(), reference(), {binary(), binary()}, boolean()) ::
+          {:reply, result(), t()}
+  defp prepared_answer(state, _response, _ref, {_content_type, ""}, _decline?),
+    do: {:reply, {:error, Error.new(:invalid_option, :negotiate)}, state}
+
+  defp prepared_answer(state, response, ref, {content_type, bytes}, decline?) do
+    case Endpoint.ack(state.endpoint, state.invite_ref, response,
+           body: bytes,
+           content_type: content_type
+         ) do
+      {:ok, %{dialog: dialog}} ->
+        finish_answer(state, response, ref, {content_type, bytes}, decline?, dialog)
+
+      {:error, _reason} ->
+        {:reply, {:error, Error.new(:ack_failed, :ack)}, state}
     end
   end
 
@@ -274,6 +281,11 @@ defmodule Sipper.CallFlow do
 
   defp dispatch({:reject, _exchange, _reason}, state),
     do: {:reply, {:error, Error.new(:unsupported, :negotiate)}, state}
+
+  defp dispatch(:hangup, %{phase: :answering} = state) do
+    _ = Endpoint.ack(state.endpoint, state.invite_ref, state.answer.response, [])
+    {:reply, :ok, finish(state, :local, :cancelled)}
+  end
 
   defp dispatch(:hangup, %{phase: :confirmed} = state) do
     {:noreply, state} = send_bye(state, :local)

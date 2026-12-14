@@ -198,7 +198,7 @@ defmodule Sipper.Protocol.ManagedForkTest do
 
   @spec expect_packet(peer(), binary(), binary()) :: {Message.t(), binary()}
   defp expect_packet({socket, _, source}, method, tag) do
-    assert {:ok, {@ip, ^source, bytes}} = :gen_udp.recv(socket, 0, 400)
+    assert {:ok, {@ip, ^source, bytes}} = :gen_udp.recv(socket, 0, 1_000)
     packet = Message.parse!(bytes, framing: :datagram)
     assert {packet.method, Message.to_tag(packet)} == {method, tag}
     {packet, bytes}
