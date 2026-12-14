@@ -28,6 +28,7 @@ defmodule Sipper.BindingFlow do
           interval: pos_integer() | nil,
           retry_remaining: non_neg_integer(),
           retry_due?: boolean(),
+          minimum_retry: {pos_integer(), 1..2, non_neg_integer()} | nil,
           replace?: boolean(),
           recovered?: boolean(),
           contacts: MapSet.t(binary()),
@@ -486,6 +487,7 @@ defmodule Sipper.BindingFlow do
         socket: nil,
         interval: nil,
         retry_remaining: 0,
+        minimum_retry: nil,
         retry_due?: false,
         replace?: false,
         recovered?: false,
@@ -518,6 +520,7 @@ defmodule Sipper.BindingFlow do
             socket: nil,
             interval: nil,
             retry_remaining: 0,
+            minimum_retry: nil,
             retry_due?: false,
             replace?: false,
             recovered?: false,
@@ -554,7 +557,11 @@ defmodule Sipper.BindingFlow do
     if stopped?(state) do
       state
     else
-      case send_register(state, flow, state.expires) do
+      {expires, retries, attempts} = flow.minimum_retry || {state.expires, 0, 0}
+      flow = %{flow | minimum_retry: nil}
+      state = %{state | flows: replace_flow(state.flows, flow)}
+
+      case send_register(state, flow, expires, {retries, attempts}) do
         {:ok, state, _ref} -> state
         {:error, error, state} -> mark_failed(state, flow, error)
       end
@@ -728,7 +735,22 @@ defmodule Sipper.BindingFlow do
        when status >= 200 do
     case Outbound.withdrawn(status, Outbound.negotiated?(response)) do
       :recover ->
-        state
+        case BindingGrant.resolve(
+               response,
+               state.aor,
+               pending.contact,
+               pending.expires,
+               pending.identity
+             ) do
+          {:grant, _} ->
+            state
+
+          error when error in [:protocol, :invalid_expiry, :binding_missing] ->
+            put_in(state.pending[ref][:terminal], {:failed, Error.new(error, :register)})
+        end
+
+      :minimum ->
+        withdrawn_minimum(state, ref, pending, response)
 
       :reject ->
         put_in(
@@ -799,6 +821,26 @@ defmodule Sipper.BindingFlow do
 
   defp handle_event(ref, pending, _, state),
     do: failed_request(drop_pending(state, ref), pending, :protocol)
+
+  # RFC 3261 §10.2.8. The new physical association continues
+  # the same interval negotiation and challenge budget.
+  @spec withdrawn_minimum(t(), reference(), map(), Message.t()) :: t()
+  defp withdrawn_minimum(state, ref, pending, response) do
+    minimum = BindingGrant.seconds(Message.get_all(response, "Min-Expires"))
+
+    case RegistrationPolicy.retry(pending.expires, minimum, pending.retries) do
+      {:retry, expires} ->
+        flow = Enum.find(state.flows, &(&1.id == pending.flow_id))
+        retry = {expires, pending.retries + 1, pending.attempts}
+        %{state | flows: replace_flow(state.flows, %{flow | minimum_retry: retry})}
+
+      :error ->
+        put_in(
+          state.pending[ref][:terminal],
+          {:failed, Error.new(:invalid_expiry, :register, status: 423)}
+        )
+    end
+  end
 
   @spec withdrawn_grant(t(), map(), Message.t()) :: {:failed | :unsupported, Error.t()}
   defp withdrawn_grant(_, _, %{status: 439}),

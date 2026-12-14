@@ -1270,4 +1270,80 @@ defmodule Sipper.Protocol.SipOutboundFlowsTest do
       assert {:error, :timeout} = :gen_udp.recv(elem(a, 0), 0, 100)
     end
   end
+
+  for outcome <- [:absent, :zero, :duplicate, :minimum, :nonincreasing, :no_min, :spent] do
+    @tag crossing: true, outcome: outcome
+    test "crossing renewal retains #{outcome} evidence", ctx do
+      a = edge()
+      {_, b} = register_edges([a], a, :required)
+      grant(request(a), 60)
+      assert_receive {:sipper_registration, ^b, {:flow, 1, g, :up}}, 500
+      f = hd(:sys.get_state(b.flow).flows)
+      send(b.flow, {:timeout, f.renew_timer, {:lease, :renew, 1, f.generation}})
+
+      if ctx.outcome == :spent do
+        for minimum <- ["80", "100"], do: reply(request(a), 423, [{"Min-Expires", minimum}])
+      end
+
+      {_, _, req} = r = request(a)
+      :sys.suspend(f.endpoint)
+
+      try do
+        case ctx.outcome do
+          :absent ->
+            reply(r, 200, [{"Require", "outbound"}])
+
+          :zero ->
+            grant(r, 0)
+
+          :duplicate ->
+            grant(r, 60, [{"Require", "outbound"}, {"Contact", Message.get(req, "Contact")}])
+
+          :nonincreasing ->
+            reply(r, 423, [{"Min-Expires", "60"}])
+
+          :no_min ->
+            reply(r, 423, [])
+
+          _ ->
+            reply(r, 423, [{"Min-Expires", "150"}])
+        end
+
+        Process.sleep(30)
+        send(b.flow, {:probe, f.endpoint, 1, g, :failed})
+        assert_receive {:sipper_registration, ^b, {:lost, _}}, 500
+        send(b.flow, {:timeout, hd(:sys.get_state(b.flow).flows).recovery, {:recover, 1, g}})
+        :sys.get_state(b.flow)
+      after
+        :sys.resume(f.endpoint)
+      end
+
+      {_, _, next} = p = request(a)
+
+      if ctx.outcome == :minimum do
+        assert Message.get(next, "Expires") == "150"
+        reply(p, 423, [{"Min-Expires", "180"}])
+        {_, _, second} = q = request(a)
+        assert Message.get(second, "Expires") == "180"
+        reply(q, 423, [{"Min-Expires", "200"}])
+        {_, _, zero} = cleanup = request(a)
+        assert Message.get(zero, "Expires") == "0"
+        reply(cleanup, 200, [])
+      else
+        assert Message.get(next, "Expires") == "0"
+        reply(p, 200, [])
+      end
+
+      assert_receive {:sipper_registration, ^b, {:ended, {:failed, error}}}, 500
+
+      expected =
+        case ctx.outcome do
+          kind when kind in [:absent, :zero] -> :binding_missing
+          :duplicate -> :protocol
+          _ -> :invalid_expiry
+        end
+
+      assert error.kind == expected
+    end
+  end
 end

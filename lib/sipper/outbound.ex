@@ -45,9 +45,9 @@ defmodule Sipper.Outbound do
   def unnegotiated(_, _), do: :unsupported
 
   @doc false
-  @spec withdrawn(200..699, boolean()) :: :recover | :unsupported | :reject
+  @spec withdrawn(200..699, boolean()) :: :recover | :minimum | :unsupported | :reject
   def withdrawn(439, _), do: :unsupported
-  def withdrawn(423, _), do: :recover
+  def withdrawn(423, _), do: :minimum
   def withdrawn(503, _), do: :recover
   def withdrawn(status, _) when status >= 300, do: :reject
   def withdrawn(_, false), do: :unsupported

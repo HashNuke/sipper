@@ -63,6 +63,13 @@ defmodule Sipper.Laws.OutboundTest do
       """
     )
 
+    law(withdrawn_minimum(negotiated),
+      ensures: Outbound.withdrawn(423, negotiated) == :minimum,
+      proof: ~LEAN"""
+      simp [«withdrawn_minimum:ensures/1», Elixir.Sipper.Outbound.«withdrawn/2»]
+      """
+    )
+
     law(withdrawn_denial(status),
       requires:
         is_integer(status) and status >= 400 and status < 500 and status != 423 and status != 439,
