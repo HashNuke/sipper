@@ -108,7 +108,7 @@ defmodule Sipper.Laws.SecureSipRoutingTest do
       requires: reason === :nxdomain or reason === :no_route,
       ensures: SecureRoute.managed_error(reason) == :no_route,
       proof: ~LEAN"""
-      simp [«managed_dns_failure:requires/1», Erlang.erlang.«=:=/2», Lynx.Term.true] at requires
+      simp [«managed_dns_failure:requires/1», Lynx.Term.true] at requires
       simp [«managed_dns_failure:ensures/1», Elixir.Sipper.SecureRoute.«managed_error/1»]
       split <;> simp_all
       """
@@ -153,6 +153,13 @@ defmodule Sipper.Laws.SecureSipRoutingTest do
       ensures: SecureRoute.retry_source(:tls_handshake, response) == response,
       proof: ~LEAN"""
       simp [«verified_route_is_frozen:ensures/1», Elixir.Sipper.SecureRoute.«retry_source/2»]
+      """
+    )
+
+    law(failed_discovery_isolated(secure),
+      ensures: SecureRoute.ack_failure(secure, :dns_unavailable) == {:blocked, :dns_unavailable},
+      proof: ~LEAN"""
+      simp [«failed_discovery_isolated:ensures/1», Elixir.Sipper.SecureRoute.«ack_failure/2»]
       """
     )
 

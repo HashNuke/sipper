@@ -177,6 +177,215 @@ defmodule Sipper.Protocol.ManagedAccountTest do
   end
 
   @tag :learned_service
+  test "a PRACK service lookup stops at commit_before without writing" do
+    owner = self()
+
+    resolver = fn _, _ ->
+      send(owner, {:waiting, self()})
+      Process.sleep(:infinity)
+      {:error, :temporary}
+    end
+
+    {:ok, ua} = start_discovery(resolver, transport: :udp)
+    endpoint = :sys.get_state(ua).endpoint
+    target = "sip:600@lost.example.test;transport=udp"
+    request = Message.request("PRACK", target)
+    deadline = System.monotonic_time(:millisecond) + 250
+
+    result =
+      Task.async(fn ->
+        Sipper.Endpoint.request_message(endpoint, request,
+          dialog_target: target,
+          commit_before: deadline
+        )
+      end)
+
+    assert_receive {:waiting, worker}, 200
+    monitor = Process.monitor(worker)
+    assert_receive {:DOWN, ^monitor, :process, ^worker, _}, 500
+    assert {:error, :expired_exchange} = Task.await(result, 500)
+    socket = :sys.get_state(endpoint).socket
+    assert {:ok, [send_cnt: 0]} = :inet.getstat(socket, [:send_cnt])
+    :ok = Sipper.close(ua)
+  end
+
+  @tag :learned_service
+  test "duplicate successes share one lookup and replay both ACKs to the original target" do
+    owner = self()
+
+    peer =
+      Peer.start(fn
+        %{method: "INVITE"} = inv ->
+          send(owner, {:invite, inv})
+          nil
+
+        %{method: "ACK"} = ack ->
+          send(owner, {:wire_ack, ack})
+          nil
+
+        %{method: "BYE"} = bye ->
+          Message.response(bye, 200, "OK")
+      end)
+
+    resolver = fn
+      "dialog.example.test", :a ->
+        send(owner, {:waiting, self()})
+
+        receive do
+          :release -> {:ok, [%{type: :a, address: peer.ip, ttl: 20}]}
+        end
+
+      _, _ ->
+        {:error, :nodata}
+    end
+
+    {:ok, ua} = start_discovery(resolver, transport: :udp, t1: 30)
+    {:ok, call} = Sipper.call(ua, "sip:600@127.0.0.1:#{peer.port}", offer: "local")
+    assert_receive {:invite, inv}, 500
+    target = "sip:600@dialog.example.test:#{peer.port}"
+
+    final =
+      Message.response(inv, 200, "OK", [{"Contact", "<#{target}>"}])
+      |> Message.put_first("To", Message.get(inv, "To") <> ";tag=winner")
+      |> Message.set_body("answer", "application/sdp")
+
+    :ok = Peer.send_message(peer, final)
+    assert_receive {:waiting, worker}, 500
+    :ok = Peer.send_message(peer, Message.put_first(final, "Contact", "<sip:wrong@127.0.0.1:9>"))
+    refute_receive {:sipper_call, ^call, {:connected, _}}, 100
+    send(worker, :release)
+    assert_receive {:wire_ack, %{request_uri: ^target} = ack}, 500
+    assert_receive {:wire_ack, ^ack}, 500
+    assert_receive {:sipper_call, ^call, {:connected, "winner"}}, 500
+    refute_received {:waiting, _}
+    :ok = Sipper.hangup(call)
+    assert_receive {:waiting, cleanup}, 500
+    send(cleanup, :release)
+    assert_receive {:sipper_call, ^call, {:ended, :local, {:bye, :confirmed, _}}}, 500
+    :ok = Sipper.close(ua)
+  end
+
+  @tag :learned_service
+  test "Timer M retires an unresolved ACK even without any winning sibling" do
+    owner = self()
+
+    peer =
+      Peer.start(fn
+        %{method: "INVITE"} = inv ->
+          Message.response(inv, 200, "OK", [
+            {"Contact", "<sip:600@lost.example.test;transport=udp>"}
+          ])
+          |> Message.put_first("To", Message.get(inv, "To") <> ";tag=lost")
+          |> Message.set_body("answer", "application/sdp")
+
+        _ ->
+          nil
+      end)
+
+    resolver = fn _, _ ->
+      send(owner, {:waiting, self()})
+      Process.sleep(:infinity)
+      {:error, :temporary}
+    end
+
+    {:ok, ua} = start_discovery(resolver, transport: :udp, t1: 10)
+    {:ok, call} = Sipper.call(ua, "sip:600@127.0.0.1:#{peer.port}", offer: "local")
+    assert_receive {:waiting, worker}, 500
+    monitor = Process.monitor(worker)
+    assert_receive {:DOWN, ^monitor, :process, ^worker, _}, 1200
+
+    assert_receive {:sipper_call, ^call,
+                    {:ended, {:failed, %Error{kind: :dns_unavailable}},
+                     {:unconfirmed, %Error{stage: :ack}}}},
+                   500
+
+    ref = call.ref
+    assert {:error, %Error{kind: :drain_incomplete, incomplete: [^ref]}} = Sipper.close(ua, 1000)
+  end
+
+  for fault <- [:temporary, :crash, :stall] do
+    @tag :learned_service
+    @tag fault: fault
+    test "a learned service #{fault} cannot block a sibling or another probe", %{fault: fault} do
+      owner = self()
+
+      peer =
+        Peer.start(fn
+          %{method: "INVITE"} = inv ->
+            send(owner, {:inv, inv})
+            nil
+
+          %{method: "OPTIONS"} = req ->
+            Message.response(req, 200, "OK")
+
+          %{method: "ACK"} = ack ->
+            send(owner, {:ack, Message.to_tag(ack)})
+            nil
+
+          %{method: "BYE"} = bye ->
+            Message.response(bye, 200, "OK")
+        end)
+
+      resolver = fn
+        "_sip._udp.lost.example.test", :srv ->
+          send(owner, {:looking, self()})
+
+          case fault do
+            :temporary ->
+              {:error, :temporary}
+
+            :crash ->
+              Process.exit(self(), :kill)
+
+            :stall ->
+              receive do
+                :release -> {:error, :temporary}
+              end
+          end
+
+        _, _ ->
+          {:error, :nodata}
+      end
+
+      {:ok, ua} = start_discovery(resolver, transport: :udp, t1: 40)
+      Process.unlink(ua)
+      on_exit(fn -> if Process.alive?(ua), do: Process.exit(ua, :kill) end)
+      target = "sip:600@127.0.0.1:#{peer.port}"
+      {:ok, call} = Sipper.call(ua, target, offer: "local")
+      assert_receive {:inv, inv}, 500
+
+      final = fn tag, contact ->
+        Message.response(inv, 200, "OK", [{"Contact", "<#{contact}>"}])
+        |> Message.put_first("To", Message.get(inv, "To") <> ";tag=" <> tag)
+        |> Message.set_body("answer", "application/sdp")
+      end
+
+      :ok = Peer.send_message(peer, final.("lost", "sip:600@lost.example.test;transport=udp"))
+      assert_receive {:looking, worker}, 500
+
+      if fault != :stall do
+        monitor = Process.monitor(worker)
+        assert_receive {:DOWN, ^monitor, :process, ^worker, _}, 500
+        Process.sleep(50)
+      end
+
+      assert Process.alive?(ua)
+      {:ok, probe} = Sipper.options(ua, target, timeout_ms: 400)
+      assert_receive {:sipper_options, ^probe, {:ok, 200}}, 500
+      :ok = Peer.send_message(peer, final.("winner", target))
+      assert_receive {:ack, "winner"}, 500
+      assert_receive {:sipper_call, ^call, {:connected, "winner"}}, 500
+      send(worker, :release)
+      :ok = Sipper.hangup(call)
+      assert_receive {:sipper_call, ^call, {:ended, :local, {:bye, :confirmed, _}}}, 500
+      ref = call.ref
+
+      assert {:error, %Error{kind: :drain_incomplete, incomplete: [^ref]}} =
+               Sipper.close(ua, 4000)
+    end
+  end
+
+  @tag :learned_service
   test "a successful INVITE routes ACK and BYE to the learned SRV service after failover" do
     ip = {127, 0, 0, 1}
 

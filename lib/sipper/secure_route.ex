@@ -15,6 +15,9 @@ defmodule Sipper.SecureRoute do
   def retry_source(_, response), do: response
 
   @spec ack_failure(boolean(), term()) :: :error | {:blocked, Sipper.Error.kind()}
+  def ack_failure(_, :dns_unavailable), do: {:blocked, :dns_unavailable}
+  def ack_failure(_, :no_route), do: {:blocked, :no_route}
+  def ack_failure(_, :unreachable_bind), do: {:blocked, :unreachable_bind}
   def ack_failure(true, {:transport_error, _}), do: {:blocked, :transport}
   def ack_failure(true, reason), do: {:blocked, failure(reason, :ack_failed)}
   def ack_failure(false, _), do: :error

@@ -14,14 +14,23 @@ defmodule Sipper.Endpoint do
            secure: boolean(),
            refer_cseq: binary() | nil
          }
-  @typep routing :: %{tcp_switch: boolean(), resolver: Sipper.Discovery.resolver() | nil}
+  @typep lookup :: {:discover, URI.t(), integer() | nil}
+  @typep resolution :: {:ok, {:inet.ip_address(), :inet.port_number()}} | {:error, atom()}
+  @typep lookup_key :: reference() | {reference(), Sipper.Ack.key()}
+  @typep continuation :: {:reply, GenServer.from(), tuple()} | {:offer, Message.t()}
+  @typep routing :: %{
+           tcp_switch: boolean(),
+           resolver: Sipper.Discovery.resolver() | nil,
+           jobs: %{optional(lookup_key()) => {pid(), reference(), continuation()}},
+           answer: resolution() | nil
+         }
   @opaque t :: %__MODULE__{
             managed_dialogs: %{optional(dialog_id()) => managed_dialog()},
             routing: routing()
           }
 
   defstruct transport: :udp,
-            routing: %{tcp_switch: false, resolver: nil},
+            routing: %{tcp_switch: false, resolver: nil, jobs: %{}, answer: nil},
             socket: nil,
             ip: nil,
             advertised: nil,
@@ -466,6 +475,8 @@ defmodule Sipper.Endpoint do
           t4: Keyword.get(opts, :t4, 5_000),
           routing: %{
             resolver: opts[:dialog_resolver],
+            jobs: %{},
+            answer: nil,
             tcp_switch: Keyword.get(opts, :tcp_switch, false)
           }
         }
@@ -498,6 +509,8 @@ defmodule Sipper.Endpoint do
           t4: Keyword.get(opts, :t4, 5_000),
           routing: %{
             resolver: opts[:dialog_resolver],
+            jobs: %{},
+            answer: nil,
             tcp_switch: Keyword.get(opts, :tcp_switch, false)
           }
         }
@@ -531,9 +544,9 @@ defmodule Sipper.Endpoint do
     {:reply, fits_transport?(state.transport, bytes), state}
   end
 
-  def handle_call({:request_message, message, opts, pid}, _from, state) do
+  def handle_call({:request_message, message, opts, pid} = command, from, state) do
     {reply, state} = request_message(state, message, opts, pid)
-    {:reply, reply, state}
+    dialog_reply(state, command, from, reply)
   end
 
   def handle_call({:cancel, invite_ref}, _from, state) do
@@ -590,7 +603,7 @@ defmodule Sipper.Endpoint do
     {:reply, fits, state}
   end
 
-  def handle_call({:ack, invite_ref, response, opts, _pid}, {caller, _}, state) do
+  def handle_call({:ack, invite_ref, response, opts, _pid} = command, {caller, _} = from, state) do
     with {:ok, record} <- ack_context(state, invite_ref, caller),
          :ok <- valid_ack(record, response) do
       dialog = Dialog.from_response(record.request, response)
@@ -605,7 +618,7 @@ defmodule Sipper.Endpoint do
 
         {:fresh, true} ->
           {result, state} = build_and_send_ack(state, record, dialog, response, opts, key)
-          {:reply, result, flush_deferred(state, record, key, result)}
+          dialog_reply(flush_deferred(state, record, key, result), command, from, result)
 
         {cached, _} ->
           cached_ack_reply(state, dialog, cached, record.managed_invite?)
@@ -616,7 +629,7 @@ defmodule Sipper.Endpoint do
     end
   end
 
-  def handle_call({:bye, dialog, opts, pid}, _from, state) do
+  def handle_call({:bye, dialog, opts, pid} = command, from, state) do
     with {:ok, dialog, route} <-
            SecureRoute.resolve(dialog, opts[:tls_route], false, opts[:commit_before]),
          opts = Keyword.merge(opts, route),
@@ -628,7 +641,7 @@ defmodule Sipper.Endpoint do
       {reply, state} = send_bye(state, request, opts, pid, destination, dialog)
       {:reply, reply, state}
     else
-      {:error, reason} -> {:reply, {:error, reason}, state}
+      {:error, reason} -> dialog_reply(state, command, from, {:error, reason})
     end
   end
 
@@ -983,6 +996,24 @@ defmodule Sipper.Endpoint do
 
   def handle_info({:expire_answers, ref}, state), do: {:noreply, clear_answers(state, ref)}
 
+  def handle_info({{:dialog_dns, key}, monitor, :process, pid, reason}, state) do
+    case state.routing.jobs[key] do
+      {^pid, ^monitor, continuation} ->
+        answer =
+          case reason do
+            {:resolved, result} -> result
+            _ -> {:error, :dns_unavailable}
+          end
+
+        state = update_in(state.routing.jobs, &Map.delete(&1, key))
+        next = resume_lookup(put_in(state.routing.answer, answer), key, continuation)
+        {:noreply, put_in(next.routing.answer, nil)}
+
+      _ ->
+        {:noreply, state}
+    end
+  end
+
   def handle_info({:DOWN, monitor, :process, _pid, _reason}, state) do
     case Enum.find(state.stream_dials, fn {_ref, dial} -> dial.monitor == monitor end) do
       nil ->
@@ -1002,7 +1033,7 @@ defmodule Sipper.Endpoint do
   def format_status(status), do: Sipper.Status.redact(status)
 
   @spec message_destination(t(), Sipper.Message.t(), keyword()) ::
-          {:ok, {:inet.ip_address(), :inet.port_number()}} | {:error, atom()}
+          {:ok, {:inet.ip_address(), :inet.port_number()}} | {:error, atom() | lookup()}
   @spec check_destination(t(), {:inet.ip_address(), :inet.port_number()}) ::
           :ok | {:error, :unreachable_bind}
   defp check_destination(%{handler: {:managed, _}, ip: bind}, {ip, _}) do
@@ -1389,7 +1420,7 @@ defmodule Sipper.Endpoint do
   end
 
   @spec routed_destination(t(), Message.t(), keyword()) ::
-          {:ok, {:inet.ip_address(), :inet.port_number()}} | {:error, atom()}
+          {:ok, {:inet.ip_address(), :inet.port_number()}} | {:error, atom() | lookup()}
   defp routed_destination(state, message, opts) do
     case opts[:dialog_target] do
       nil ->
@@ -1398,7 +1429,7 @@ defmodule Sipper.Endpoint do
       target ->
         # RFC 3262 §4. Keep the early dialog target and validate its
         # transport even when the admitted socket supplies the address.
-        pinned = pin_dialog([], target, opts[:prack_hop], nil)
+        pinned = pin_dialog(Keyword.take(opts, [:commit_before]), target, opts[:prack_hop], nil)
         destination(state, target, pinned)
     end
   end
@@ -2819,6 +2850,16 @@ defmodule Sipper.Endpoint do
   defp acknowledge_offer(state, record, response, count) do
     key = Sipper.Ack.key(response)
 
+    if Map.has_key?(state.routing.jobs, {record.ref, key}) do
+      {state, put_in(record.deferred_acks[key], {:pending, count})}
+    else
+      attempt_offer_ack(state, record, response, key, count)
+    end
+  end
+
+  @spec attempt_offer_ack(t(), map(), Message.t(), Sipper.Ack.key(), pos_integer()) ::
+          {t(), map()}
+  defp attempt_offer_ack(state, record, response, key, count) do
     {result, state} = offer_ack(state, record, response)
 
     # Do not let a retransmission change the route of an unacknowledged
@@ -2839,6 +2880,10 @@ defmodule Sipper.Endpoint do
         send(record.pid, {:sipper, record.ref, {:invite_ack, response, {:ok, dialog}}})
         {state, record}
 
+      {:error, {:discover, _, _} = lookup} when record.tx.state != :terminated ->
+        state = start_lookup(state, {record.ref, key}, record.pid, lookup, {:offer, response})
+        {state, put_in(record.deferred_acks[key], {:pending, count})}
+
       {:error, reason} ->
         failure = SecureRoute.ack_failure(is_map(record.tls_route), reason)
 
@@ -2852,8 +2897,10 @@ defmodule Sipper.Endpoint do
   end
 
   @spec finish_offers(t(), map()) :: {t(), map()}
-  defp finish_offers(state, %{tx: %{state: :terminated}, failed_offers: failures} = record) do
-    Enum.reduce(failures, {state, record}, fn {key, response}, {acc, entry} ->
+  defp finish_offers(state, %{tx: %{state: :terminated}, failed_offers: _} = record) do
+    {state, record} = retire_lookups(state, record)
+
+    Enum.reduce(record.failed_offers, {state, record}, fn {key, response}, {acc, entry} ->
       {acc, entry} =
         if response do
           {:pending, count} = entry.deferred_acks[key]
@@ -4099,7 +4146,7 @@ defmodule Sipper.Endpoint do
   defp hop_supported?(_, _), do: true
 
   @spec destination(t(), binary(), keyword()) ::
-          {:ok, {:inet.ip_address(), :inet.port_number()}} | {:error, atom()}
+          {:ok, {:inet.ip_address(), :inet.port_number()}} | {:error, atom() | lookup()}
   defp destination(state, target, opts) do
     uri = URI.parse(target)
 
@@ -4127,7 +4174,7 @@ defmodule Sipper.Endpoint do
   def dialog_source(false, false, false), do: :direct
 
   @spec select_destination(t(), URI.t(), keyword()) ::
-          {:ok, {:inet.ip_address(), :inet.port_number()}} | {:error, atom()}
+          {:ok, {:inet.ip_address(), :inet.port_number()}} | {:error, atom() | lookup()}
   defp select_destination(state, uri, opts) do
     ip = URI.ip(uri)
 
@@ -4135,20 +4182,111 @@ defmodule Sipper.Endpoint do
       :pin -> {:ok, opts[:destination]}
       :literal -> {:ok, {ip, URI.effective_port(uri)}}
       :direct -> resolve_hostname(uri)
-      :discovery -> discover_destination(state, uri, opts[:commit_before])
+      :discovery -> learned_destination(state.routing.answer, uri, opts[:commit_before])
     end
   end
 
-  @spec discover_destination(t(), URI.t(), integer() | nil) ::
+  @spec learned_destination(resolution() | nil, URI.t(), integer() | nil) ::
+          resolution() | {:error, lookup()}
+  defp learned_destination(answer, uri, deadline) do
+    if commit_allowed?(System.monotonic_time(:millisecond), deadline),
+      do: answer || {:error, {:discover, uri, deadline}},
+      else: {:error, :expired_exchange}
+  end
+
+  @spec dialog_reply(t(), tuple(), GenServer.from(), term()) ::
+          {:reply, term(), t()} | {:noreply, t()}
+  defp dialog_reply(state, command, {caller, _} = from, {:error, {:discover, _, _} = lookup}) do
+    {:noreply, start_lookup(state, make_ref(), caller, lookup, {:reply, from, command})}
+  end
+
+  defp dialog_reply(state, _, _, reply), do: {:reply, reply, state}
+
+  # A resolver question may crash or consume its full budget. Keep it
+  # outside the signaling loop and correlate the monitor with one operation.
+  @spec start_lookup(t(), lookup_key(), pid(), lookup(), continuation()) :: t()
+  defp start_lookup(state, key, caller, {:discover, uri, deadline}, continuation) do
+    endpoint = self()
+    config = {state.routing.resolver, state.transport, state.ip}
+
+    {pid, monitor} =
+      :erlang.spawn_opt(
+        fn ->
+          receive do
+            {:protected, _} -> exit({:resolved, discover_destination(config, uri, deadline)})
+          end
+        end,
+        monitor: [tag: {:dialog_dns, key}]
+      )
+
+    spawn(fn -> guard_worker(pid, caller, endpoint) end)
+    put_in(state.routing.jobs[key], {pid, monitor, continuation})
+  end
+
+  @spec resume_lookup(t(), lookup_key(), continuation()) :: t()
+  defp resume_lookup(state, _, {:reply, {caller, _} = from, command}) do
+    if Process.alive?(caller) do
+      {:reply, result, next} = handle_call(command, from, state)
+      GenServer.reply(from, result)
+      next
+    else
+      state
+    end
+  end
+
+  defp resume_lookup(state, {ref, key}, {:offer, response}) do
+    case state.by_ref[ref] do
+      %{deferred_acks: %{^key => {:pending, count}}} = record ->
+        {state, record} = acknowledge_offer(state, record, response, count)
+        store_invite(state, record)
+
+      _ ->
+        state
+    end
+  end
+
+  @spec retire_lookups(t(), map()) :: {t(), map()}
+  defp retire_lookups(state, record) do
+    Enum.reduce(record.deferred_acks, {state, record}, fn {key, _}, {acc, entry} ->
+      case Map.pop(acc.routing.jobs, {record.ref, key}) do
+        {nil, _} ->
+          {acc, entry}
+
+        {{pid, monitor, {:offer, response}}, jobs} ->
+          Process.demonitor(monitor, [:flush])
+          Process.exit(pid, :kill)
+          notify_lookup_expiry(entry, key, response)
+          {put_in(acc.routing.jobs, jobs), put_in(entry.failed_offers[key], nil)}
+      end
+    end)
+  end
+
+  @spec notify_lookup_expiry(map(), Sipper.Ack.key(), Message.t()) :: :ok
+  defp notify_lookup_expiry(record, key, response) do
+    unless Map.has_key?(record.failed_offers, key) do
+      send(
+        record.pid,
+        {:sipper, record.ref, {:invite_ack, response, {:blocked, :dns_unavailable}}}
+      )
+    end
+
+    :ok
+  end
+
+  @spec discover_destination(
+          {Sipper.Discovery.resolver(), :udp | :tcp, :inet.ip_address()},
+          URI.t(),
+          integer() | nil
+        ) ::
           {:ok, {:inet.ip_address(), :inet.port_number()}} | {:error, atom()}
-  defp discover_destination(state, uri, deadline) do
+  defp discover_destination({resolver, transport, ip}, uri, deadline) do
     case Sipper.Discovery.resolve(URI.to_string(uri),
-           resolver: state.routing.resolver,
-           supported: [state.transport],
+           resolver: resolver,
+           supported: [transport],
            deadline_ms: deadline
          ) do
       {:ok, candidates} ->
-        case Enum.find(candidates, &Sipper.Account.bind_allows?(state.ip, &1.address)) do
+        case Enum.find(candidates, &Sipper.Account.bind_allows?(ip, &1.address)) do
           nil -> {:error, :unreachable_bind}
           candidate -> {:ok, {candidate.address, candidate.port}}
         end
@@ -4177,7 +4315,7 @@ defmodule Sipper.Endpoint do
   end
 
   @spec resolve_uri(t(), binary() | nil) ::
-          {:ok, {:inet.ip_address(), :inet.port_number()}} | {:error, atom()}
+          {:ok, {:inet.ip_address(), :inet.port_number()}} | {:error, atom() | lookup()}
   defp resolve_uri(state, target), do: destination(state, target, [])
 
   @spec send_datagram(t(), Sipper.AckFields.destination(), Sipper.Message.t()) ::
