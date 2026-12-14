@@ -14,10 +14,14 @@ defmodule Sipper.Endpoint do
            secure: boolean(),
            refer_cseq: binary() | nil
          }
-  @opaque t :: %__MODULE__{managed_dialogs: %{optional(dialog_id()) => managed_dialog()}}
+  @typep routing :: %{tcp_switch: boolean(), resolver: Sipper.Discovery.resolver() | nil}
+  @opaque t :: %__MODULE__{
+            managed_dialogs: %{optional(dialog_id()) => managed_dialog()},
+            routing: routing()
+          }
 
   defstruct transport: :udp,
-            tcp_switch: false,
+            routing: %{tcp_switch: false, resolver: nil},
             socket: nil,
             ip: nil,
             advertised: nil,
@@ -460,7 +464,10 @@ defmodule Sipper.Endpoint do
           t1: Keyword.get(opts, :t1, 500),
           t2: Keyword.get(opts, :t2, 4_000),
           t4: Keyword.get(opts, :t4, 5_000),
-          tcp_switch: Keyword.get(opts, :tcp_switch, false)
+          routing: %{
+            resolver: opts[:dialog_resolver],
+            tcp_switch: Keyword.get(opts, :tcp_switch, false)
+          }
         }
 
         {:ok, state}
@@ -489,7 +496,10 @@ defmodule Sipper.Endpoint do
           t1: Keyword.get(opts, :t1, 500),
           t2: Keyword.get(opts, :t2, 4_000),
           t4: Keyword.get(opts, :t4, 5_000),
-          tcp_switch: Keyword.get(opts, :tcp_switch, false)
+          routing: %{
+            resolver: opts[:dialog_resolver],
+            tcp_switch: Keyword.get(opts, :tcp_switch, false)
+          }
         }
 
         {:ok, state}
@@ -1746,7 +1756,7 @@ defmodule Sipper.Endpoint do
     encoded = IO.iodata_to_binary(Message.encode(message))
 
     parsed = Message.parse(encoded, framing: :datagram)
-    fits = state.tcp_switch or fits_transport?(state.transport, byte_size(encoded))
+    fits = state.routing.tcp_switch or fits_transport?(state.transport, byte_size(encoded))
 
     case request_size(match?({:ok, _, _}, parsed), fits) do
       :ok ->
@@ -1775,7 +1785,7 @@ defmodule Sipper.Endpoint do
           {{:ok, reference()} | {:error, term()}, t()}
   defp do_request_after_size(state, message, encoded, opts, pid, destination) do
     {state, message, _encoded, reliable, socket} =
-      if state.tcp_switch and not fits_transport?(state.transport, byte_size(encoded)) do
+      if state.routing.tcp_switch and not fits_transport?(state.transport, byte_size(encoded)) do
         switch_to_tcp(state, message, encoded, destination)
       else
         {state, message, encoded, reliable_transport?(state.transport), nil}
@@ -4103,14 +4113,48 @@ defmodule Sipper.Endpoint do
       not hop_supported?(state, uri) ->
         {:error, :no_route}
 
-      opts[:destination] ->
-        {:ok, opts[:destination]}
-
-      ip = URI.ip(uri) ->
-        {:ok, {ip, URI.effective_port(uri)}}
-
       true ->
-        resolve_hostname(uri)
+        select_destination(state, uri, opts)
+    end
+  end
+
+  # RFC 3263 §§4.2–4.4. A new dialog service needs its own lookup.
+  @doc false
+  @spec dialog_source(boolean(), boolean(), boolean()) :: :pin | :literal | :discovery | :direct
+  def dialog_source(true, _, _), do: :pin
+  def dialog_source(false, true, _), do: :literal
+  def dialog_source(false, false, true), do: :discovery
+  def dialog_source(false, false, false), do: :direct
+
+  @spec select_destination(t(), URI.t(), keyword()) ::
+          {:ok, {:inet.ip_address(), :inet.port_number()}} | {:error, atom()}
+  defp select_destination(state, uri, opts) do
+    ip = URI.ip(uri)
+
+    case dialog_source(opts[:destination] != nil, ip != nil, state.routing.resolver != nil) do
+      :pin -> {:ok, opts[:destination]}
+      :literal -> {:ok, {ip, URI.effective_port(uri)}}
+      :direct -> resolve_hostname(uri)
+      :discovery -> discover_destination(state, uri, opts[:commit_before])
+    end
+  end
+
+  @spec discover_destination(t(), URI.t(), integer() | nil) ::
+          {:ok, {:inet.ip_address(), :inet.port_number()}} | {:error, atom()}
+  defp discover_destination(state, uri, deadline) do
+    case Sipper.Discovery.resolve(URI.to_string(uri),
+           resolver: state.routing.resolver,
+           supported: [state.transport],
+           deadline_ms: deadline
+         ) do
+      {:ok, candidates} ->
+        case Enum.find(candidates, &Sipper.Account.bind_allows?(state.ip, &1.address)) do
+          nil -> {:error, :unreachable_bind}
+          candidate -> {:ok, {candidate.address, candidate.port}}
+        end
+
+      {:error, reason} ->
+        {:error, SecureRoute.managed_error(reason)}
     end
   end
 

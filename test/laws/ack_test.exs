@@ -2,7 +2,27 @@ defmodule Sipper.Laws.AckTest do
   use ExUnit.Case, async: true
   use Lynx.Case
 
-  alias Sipper.{Ack, Message}
+  alias Sipper.{Ack, Endpoint, Message}
+
+  laws "dialog destination selection" do
+    law(pinned_dialog(numeric, discovery),
+      ensures: Endpoint.dialog_source(true, numeric, discovery) == :pin,
+      proof: ~LEAN"""
+      simp [«pinned_dialog:ensures/2», Elixir.Sipper.Endpoint.«dialog_source/3»]
+      """
+    )
+
+    law(learned_service(enabled),
+      requires: is_boolean(enabled),
+      ensures:
+        Endpoint.dialog_source(false, false, enabled) ==
+          if(enabled, do: :discovery, else: :direct),
+      proof: ~LEAN"""
+      simp only [«learned_service:requires/1», Erlang.erlang.«is_boolean/1»] at requires
+      split at requires <;> simp_all [«learned_service:ensures/1», Elixir.Sipper.Endpoint.«dialog_source/3», Lynx.Term.true, Lynx.Term.false]
+      """
+    )
+  end
 
   # Input domain: binary ACK and INVITE branches and a positive CSeq number.
   # Expected result: the production ACK identity carries one Via with the ACK

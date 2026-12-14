@@ -176,6 +176,66 @@ defmodule Sipper.Protocol.ManagedAccountTest do
     end
   end
 
+  @tag :learned_service
+  test "a successful INVITE routes ACK and BYE to the learned SRV service after failover" do
+    ip = {127, 0, 0, 1}
+
+    [{primary, p1}, {winner, p2}, {backup, p3}, {dialog, p4}] =
+      for _ <- 1..4 do
+        {:ok, socket} = :gen_tcp.listen(0, [:binary, active: false, ip: ip])
+        {:ok, port} = :inet.port(socket)
+        {socket, port}
+      end
+
+    srv = "_sip._tcp.voice.example.test"
+    learned = "_sip._tcp.dialog.example.test"
+
+    zone =
+      start_supervised!(
+        {Zone,
+         %{
+           {srv, :srv} => [
+             {:srv, 0, 1, p1, "edge.example.test"},
+             {:srv, 1, 1, p2, "edge.example.test"},
+             {:srv, 2, 1, p3, "edge.example.test"}
+           ],
+           {learned, :srv} => [{:srv, 0, 1, p4, "edge.example.test"}],
+           {"edge.example.test", :a} => [{:a, ip}]
+         }}
+      )
+
+    resolver = DNS.resolver(nameservers: [Zone.address(zone)], timeout: 500)
+    {:ok, ua} = start_discovery(resolver, transport: :tcp, t1: 20)
+    {:ok, call} = Sipper.call(ua, "sip:600@voice.example.test;transport=tcp", offer: "local")
+    assert {:ok, first} = :gen_tcp.accept(primary, 1500)
+    {inv, ""} = read_frame(first, "")
+    :ok = :gen_tcp.send(first, Message.encode(Message.response(inv, 503, "Busy")))
+    assert {%Message{method: "ACK"}, ""} = read_frame(first, "")
+    assert {:ok, second} = :gen_tcp.accept(winner, 1500)
+    {retry, ""} = read_frame(second, "")
+    target = "sip:callee@dialog.example.test;transport=tcp"
+
+    accepted =
+      Message.response(retry, 200, "OK", [{"Contact", "<#{target}>"}])
+      |> Message.put_first("To", Message.get(retry, "To") <> ";tag=winner")
+      |> Message.set_body("answer", "application/sdp")
+
+    :ok = :gen_tcp.send(second, Message.encode(accepted))
+    assert {:ok, stream} = :gen_tcp.accept(dialog, 1500)
+    assert {%Message{method: "ACK", request_uri: ^target} = ack, ""} = read_frame(stream, "")
+    assert Message.call_id(ack) == Message.call_id(inv)
+    assert {learned, :srv} in Zone.queries(zone)
+    assert_receive {:sipper_call, ^call, {:connected, _}}, 1000
+    :ok = :gen_tcp.close(second)
+    assert {:error, :timeout} = :gen_tcp.accept(backup, 300)
+    :ok = Sipper.hangup(call)
+    assert {%Message{method: "BYE", request_uri: ^target} = bye, ""} = read_frame(stream, "")
+    :ok = :gen_tcp.send(stream, Message.encode(Message.response(bye, 200, "OK")))
+    assert_receive {:sipper_call, ^call, {:ended, :local, {:bye, :confirmed, _}}}, 1000
+    assert :ok = Sipper.close(ua)
+    assert {:error, :timeout} = :gen_tcp.accept(backup, 100)
+  end
+
   test "a managed INVITE resolves its proxy and preserves the logical request URI" do
     parent = self()
 
