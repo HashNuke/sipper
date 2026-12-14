@@ -303,9 +303,10 @@ defmodule Sipper.Protocol.OutboundRegistrationTest do
     assert_receive {:sipper_registration, ^binding, {:registered, _info}}, 2_000
 
     assert_receive {:sipper_registration, ^binding,
-                    {:refresh_failed, %Error{kind: :timer_f}, _info}},
+                    {:flow, 1, _, {:down, %Error{kind: :timer_f}}}},
                    2_000
 
+    refute_receive {:sipper_registration, ^binding, {:refresh_failed, _, _}}
     assert Peer.requests(accepting) != []
   end
 

@@ -98,7 +98,7 @@ defmodule Sipper.Protocol.BindingSequenceTest do
     ep = :sys.get_state(ctx.ua).endpoint
     parent = self()
     shim = spawn_link(fn -> forward(ep, parent) end)
-    :sys.replace_state(ctx.b.flow, &%{&1 | endpoint: shim})
+    :sys.replace_state(ctx.b.flow, &put_in(&1.flows, [%{hd(&1.flows) | endpoint: shim}]))
     :ok = Sipper.refresh(ctx.b)
     assert_receive :held, 500
     Process.sleep(15_100)
@@ -106,7 +106,7 @@ defmodule Sipper.Protocol.BindingSequenceTest do
     assert_receive {:request, refresh}, 1000
     grant(ctx, refresh)
     assert_receive {:sipper_registration, _, event}, 1000
-    :sys.replace_state(ctx.b.flow, &%{&1 | endpoint: ep})
+    :sys.replace_state(ctx.b.flow, &put_in(&1.flows, [%{hd(&1.flows) | endpoint: ep}]))
     Process.unlink(shim)
     Process.exit(shim, :kill)
     :ok = Sipper.unregister(ctx.b)

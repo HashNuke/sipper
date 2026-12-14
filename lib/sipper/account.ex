@@ -29,6 +29,7 @@ defmodule Sipper.Account do
   }
 
   @type transport :: :udp | :tcp | :tls
+  @typep endpoints :: %{(transport() | {:edge, pos_integer()}) => pid()}
 
   # API-000 default: bind UDP to loopback port 0. Every direct and resolved
   # destination must share this address family before any packet is sent.
@@ -38,7 +39,7 @@ defmodule Sipper.Account do
 
   @type t :: %__MODULE__{
           endpoint: pid(),
-          endpoints: %{transport() => pid()},
+          endpoints: endpoints(),
           incarnation: reference(),
           aor: binary(),
           user: binary(),
@@ -58,6 +59,7 @@ defmodule Sipper.Account do
             retired_failures: [reference()],
             profile: :standard | :loopback_lab,
             local_contact: binary(),
+            edge_contacts: %{pid() => binary()},
             stream_tables: %{pid() => :ets.tid() | nil},
             ip: :inet.ip_address(),
             port: :inet.port_number(),
@@ -303,6 +305,14 @@ defmodule Sipper.Account do
             bind:
               config.bind
               |> Map.put(:retired_failures, [])
+              |> Map.put(
+                :edge_contacts,
+                for(
+                  {{:edge, _}, pid} <- endpoints,
+                  into: %{},
+                  do: {pid, local_contact(pid, config.user)}
+                )
+              )
               |> Map.put(:local_contact, local_contact(endpoint, config.user))
               |> Map.put(
                 :stream_tables,
@@ -325,7 +335,7 @@ defmodule Sipper.Account do
     end
   end
 
-  @spec start_holder(map(), %{transport() => pid()}) :: {:ok, pid() | nil} | {:error, Error.t()}
+  @spec start_holder(map(), endpoints()) :: {:ok, pid() | nil} | {:error, Error.t()}
   defp start_holder(%{credentials: []}, _endpoints), do: {:ok, nil}
 
   defp start_holder(config, endpoints) do
@@ -646,15 +656,40 @@ defmodule Sipper.Account do
   end
 
   @spec start_endpoints(map()) ::
-          {:ok, %{transport() => pid()}} | {:error, Error.t()}
+          {:ok, endpoints()} | {:error, Error.t()}
   defp start_endpoints(config) do
-    Enum.reduce_while(config.transports, {:ok, %{}}, fn transport, {:ok, acc} ->
-      case start_endpoint(config, transport) do
-        {:ok, endpoint} -> {:cont, {:ok, Map.put(acc, transport, endpoint)}}
+    keys = config.transports ++ extra_edges(config.outbound)
+
+    Enum.reduce_while(keys, {:ok, %{}}, fn key, {:ok, acc} ->
+      case open_endpoint(config, key) do
+        {:ok, endpoint} -> {:cont, {:ok, Map.put(acc, key, endpoint)}}
         {:error, %Error{} = error} -> {:halt, {:error, error}}
       end
     end)
   end
+
+  # RFC 5626 §2.1. Coincident next hops still require distinct associations.
+  @spec extra_edges(term()) :: [{:edge, pos_integer()}]
+  defp extra_edges(nil), do: []
+
+  defp extra_edges(policy) do
+    if validate_outbound(policy) == :ok do
+      for {id, _} <- tl(policy[:flows]), Outbound.valid_reg_id?(id), uniq: true, do: {:edge, id}
+    else
+      []
+    end
+  end
+
+  @spec open_endpoint(map(), transport() | {:edge, pos_integer()}) ::
+          {:ok, pid()} | {:error, Error.t()}
+  defp open_endpoint(config, {:edge, _}) do
+    config
+    |> put_in([:bind, :port], 0)
+    |> Map.put(:tls_listen, nil)
+    |> start_endpoint(config.transport)
+  end
+
+  defp open_endpoint(config, transport), do: start_endpoint(config, transport)
 
   @spec start_endpoint(map(), transport()) ::
           {:ok, pid()} | {:error, Error.t()}
@@ -2777,7 +2812,11 @@ defmodule Sipper.Account do
   @spec release_binding(t(), map(), boolean()) :: t()
   defp release_binding(state, record, failed) do
     :atomics.put(record.stop_ref, 2, -9_223_372_036_854_775_808)
-    Endpoint.abort_registration(state.endpoint, record.stop_ref)
+
+    Enum.each(state.endpoints, fn {_, endpoint} ->
+      Endpoint.abort_registration(endpoint, record.stop_ref)
+    end)
+
     if record.timer, do: Process.cancel_timer(record.timer)
     Process.demonitor(record.monitor, [:flush])
     Process.demonitor(record.owner_monitor, [:flush])
@@ -2799,6 +2838,17 @@ defmodule Sipper.Account do
 
   @spec relay_binding(t(), map(), term()) :: t()
   defp relay_binding(state, %{phase: :removing}, {:ended, {:failed, _}}), do: state
+
+  defp relay_binding(state, record, {:failed_cleanup, error}) do
+    cause =
+      if record.phase == :removing,
+        do: {:removal_unconfirmed, Error.new(:flow_failed, :remove)},
+        else: {:failed, error}
+
+    send(record.owner, {:sipper_registration, record.binding, {:ended, cause}})
+    BindingFlow.command(record.flow, record.channel, :retire)
+    release_binding(state, record, true)
+  end
 
   defp relay_binding(state, record, {:ended, cause} = event) do
     unless record.expired, do: send(record.owner, {:sipper_registration, record.binding, event})
@@ -2961,6 +3011,18 @@ defmodule Sipper.Account do
     end
   end
 
+  @spec edge_endpoints(t(), keyword()) :: %{pos_integer() => {pid(), binary()}}
+  defp edge_endpoints(state, opts) do
+    for {{:edge, id}, pid} <- state.endpoints, into: %{} do
+      contact =
+        if state.bind.advertised,
+          do: opts[:binding_contact],
+          else: Map.fetch!(state.bind.edge_contacts, pid)
+
+      {id, {pid, contact}}
+    end
+  end
+
   @spec fallback_route(t(), binary(), keyword() | nil) ::
           {registration_routes(), binary() | nil} | nil
   defp fallback_route(_, _, nil), do: nil
@@ -3012,6 +3074,7 @@ defmodule Sipper.Account do
       auth_profile: state.bind.profile,
       outbound: outbound,
       fallback_route: fallback_route(state, registrar, outbound),
+      edge_endpoints: edge_endpoints(state, opts),
       expires: opts[:expires] || 60,
       refresh: opts[:refresh] || :manual,
       tls_reference: opts[:tls_reference]

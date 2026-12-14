@@ -409,4 +409,109 @@ defmodule Sipper.Protocol.SipOutboundFlowsTest do
     reply(request(a), 200, [])
     assert_receive {:sipper_registration, ^binding, {:flow, 1, ^g, :removed}}, 500
   end
+
+  @tag :neg_holds
+  test "coincident edge addresses use different UDP associations" do
+    a = edge()
+    {ua, b} = register_edges([a, a], a, :required)
+    {_, src, one} = p = request(a)
+    {_, other, two} = q = request(a)
+    refute src == other
+    refute Message.get(one, "Contact") == Message.get(two, "Contact")
+    grant(p, 60)
+    grant(q, 60)
+    assert_receive {:sipper_registration, ^b, {:refreshed, _}}, 500
+    :ok = Sipper.unregister(b)
+    for _ <- 1..2, do: reply(request(a), 200, [])
+    assert_receive {:sipper_registration, ^b, {:ended, :removed}}, 500
+    assert :ok = Sipper.close(ua)
+  end
+
+  for mode <- [:preferred, :required], evidence <- [:bare, :missing_expiry, :positive] do
+    @tag neg_holds: true, mode: mode, evidence: evidence
+    test "#{mode} verifies unsupported #{evidence} cleanup before downgrade", ctx do
+      a = edge()
+      registrar = edge()
+      {ua, b} = register_edges([a], registrar, ctx.mode)
+      {_, _, req} = p = request(a)
+      bare = Message.get(req, "Contact") |> String.split(">") |> hd() |> Kernel.<>(">")
+
+      case ctx.evidence do
+        :bare -> reply(p, 200, [{"Contact", bare}, {"Expires", "60"}])
+        :missing_expiry -> reply(p, 200, [{"Contact", Message.get(req, "Contact")}])
+        :positive -> grant(p, 60, [])
+      end
+
+      {_, _, zero} = removal = request(a)
+      assert Message.get(zero, "Expires") == "0"
+      reply(removal, 200, [{"Contact", bare}, {"Expires", "60"}])
+      assert_receive {:sipper_registration, ^b, {:ended, result}}, 500
+
+      if ctx.mode == :preferred do
+        assert {:removal_unconfirmed, _} = result
+      else
+        assert {:failed, %Error{kind: :outbound_required}} = result
+      end
+
+      assert {:error, :timeout} = :gen_udp.recv(elem(registrar, 0), 0, 100)
+      assert {:error, %Error{kind: :drain_incomplete}} = Sipper.close(ua)
+    end
+  end
+
+  for order <- [:positive, :negative] do
+    @tag neg_holds: true, order: order
+    test "retirement retains crossing #{order} while unsupported cleanup settles", ctx do
+      a = edge()
+      b = edge()
+      {ua, binding} = register_edges([a, b], a, :preferred)
+      grant(request(a), 60, [])
+      initial = request(b)
+      cleanup = request(a)
+      :ok = Sipper.unregister(binding)
+
+      if ctx.order == :positive do
+        grant(initial, 60)
+        Process.sleep(40)
+        reply(cleanup, 200, [])
+        {_, _, zero} = r = request(b)
+        assert Message.get(zero, "Expires") == "0"
+        reply(r, 200, [])
+      else
+        reply(cleanup, 200, [])
+        assert_receive {:sipper_registration, ^binding, {:flow, 1, _, :removed}}, 500
+        reply(initial, 430, [])
+      end
+
+      assert_receive {:sipper_registration, ^binding, {:ended, :removed}}, 500
+      assert :ok = Sipper.close(ua)
+    end
+  end
+
+  @tag :neg_holds
+  test "first rejection on a sibling is not a failed renewal" do
+    a = edge()
+    b = edge()
+    {_, binding} = register_edges([a, b], a, :required)
+    grant(request(a), 60)
+    assert_receive {:sipper_registration, ^binding, {:registered, _}}, 500
+    reply(request(b), 430, [])
+
+    assert_receive {:sipper_registration, ^binding, {:flow, 2, _, {:down, %Error{status: 430}}}},
+                   500
+
+    refute_receive {:sipper_registration, ^binding, {:refresh_failed, _, _}}, 80
+  end
+
+  @tag :neg_holds
+  test "a crossing bare grant still requires positive proof of removal" do
+    a = edge()
+    {ua, b} = register_edges([a], a, :required)
+    {_, _, req} = p = request(a)
+    bare = Message.get(req, "Contact") |> String.split(">") |> hd() |> Kernel.<>(">")
+    :ok = Sipper.unregister(b)
+    reply(p, 200, [{"Contact", bare}, {"Expires", "60"}])
+    reply(request(a), 200, [{"Contact", bare}, {"Expires", "60"}])
+    assert_receive {:sipper_registration, ^b, {:ended, {:removal_unconfirmed, _}}}, 500
+    assert {:error, %Error{kind: :drain_incomplete}} = Sipper.close(ua)
+  end
 end
