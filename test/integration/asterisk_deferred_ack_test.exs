@@ -113,6 +113,36 @@ defmodule Sipper.Integration.AsteriskDeferredAckTest do
     assert :ok = Sipper.close(c.ua)
   end
 
+  test "600 responder death uses the decline without waiting for the cutoff", c do
+    send(c.fallback, {:reserve, c.call, c.exchange})
+    assert_receive {:reserved, {:ok, :reserved}}, 1000
+    Process.unlink(c.responder)
+    Process.exit(c.responder, :kill)
+    assert_receive {:sipper_call, _, {:ended, :media_failed, {:bye, :confirmed, _}}}, 1500
+    :ok = Sipper.TestInviteTimers.expire_accepted(c.ua)
+    assert :ok = Sipper.close(c.ua)
+  end
+
+  @tag separate_owner: true
+  test "600 fallback uses the decline when owner death is queued", c do
+    :ok = :sys.suspend(c.ua)
+
+    try do
+      Process.unlink(c.owner)
+      ref = Process.monitor(c.owner)
+      Process.exit(c.owner, :kill)
+      assert_receive {:DOWN, ^ref, :process, _, :killed}
+      send(c.fallback, {:reserve, c.call, c.exchange})
+      assert_receive {:reserved, {:ok, :declined}}, 1000
+    after
+      :sys.resume(c.ua)
+    end
+
+    assert {:owner_down, {:bye, :confirmed, _}} = cleanup(c.ua, c.call.ref, 100)
+    :ok = Sipper.TestInviteTimers.expire_accepted(c.ua)
+    assert :ok = Sipper.close(c.ua)
+  end
+
   @spec cleanup(pid(), reference(), non_neg_integer()) :: {atom(), term()} | :missing
   defp cleanup(ua, ref, attempts) do
     case :sys.get_state(ua).calls[ref] do

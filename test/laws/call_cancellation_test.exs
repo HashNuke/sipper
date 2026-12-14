@@ -7,6 +7,13 @@ defmodule Sipper.Laws.CallCancellationTest do
   # The endpoint belongs to the account. Its loss ends the worker
   # without any attempt to send through it, regardless of call phase.
   laws "managed call process loss" do
+    law(responder_loss_while_answering(),
+      ensures: CallCancellation.loss(:responder, :answering) == :decline,
+      proof: ~LEAN"""
+      simp [«responder_loss_while_answering:ensures/0», Elixir.Sipper.CallCancellation.«loss/2»]
+      """
+    )
+
     law(owner_loss_preserves_ack(),
       ensures: CallCancellation.loss(:owner, :answering) == :decline,
       proof: ~LEAN"""

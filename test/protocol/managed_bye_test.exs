@@ -167,7 +167,100 @@ defmodule Sipper.Protocol.ManagedByeTest do
     assert {"ACK", ""} = wire(c, 500)
     respond(c, bye(c), 200)
     ref = c.call.ref
-    assert_receive {:cleanup_failed, ^ref, :ack, :answer_unavailable}, 500
+    ua = c.ua
+
+    assert_receive {:sipper_account, ^ua,
+                    {:cleanup_failed, ^ref, %Sipper.Error{stage: :ack, kind: :answer_unavailable}}},
+                   500
+  end
+
+  test "responder death consumes a reserved decline immediately", %{peer: c} do
+    x = offer(c)
+    assert {:ok, :reserved} = reply(c, c.f, x, {:decline, "reserve"})
+    Process.unlink(c.r)
+    Process.exit(c.r, :kill)
+    assert {"ACK", "reserve"} = wire(c, 500)
+    respond(c, bye(c), 200)
+    assert_receive {:sipper_call, _, {:ended, :media_failed, {:bye, :confirmed, _}}}, 500
+  end
+
+  test "the fallback can decline immediately after primary loss", %{peer: c} do
+    x = offer(c)
+    Process.unlink(c.r)
+    Process.exit(c.r, :kill)
+    assert_receive {:sipper_call, _, {:ending, :media_failed}}, 500
+    assert {:ok, :declined} = reply(c, c.f, x, {:decline, "no"})
+    assert {"ACK", "no"} = wire(c, 500)
+    respond(c, bye(c), 200)
+  end
+
+  @tag separate_owner: true
+  test "a fallback cannot overtake queued owner death", %{peer: c, owner: owner} do
+    x = offer(c)
+    :ok = :sys.suspend(c.ua)
+
+    try do
+      kill_owner(owner)
+      assert {:ok, :declined} = reply(c, c.f, x, {:decline, "no"})
+      assert {"ACK", "no"} = wire(c, 500)
+      respond(c, bye(c), 200)
+    after
+      :sys.resume(c.ua)
+    end
+  end
+
+  @tag separate_owner: true
+  test "a timeout cannot overtake queued owner death", %{peer: c, owner: owner} do
+    x = offer(c)
+    assert {:ok, :reserved} = reply(c, c.f, x, {:decline, "no"})
+    :ok = :sys.suspend(c.ua)
+
+    try do
+      kill_owner(owner)
+      send(c.call.flow, {:answer_timeout, x})
+      assert {"ACK", "no"} = wire(c, 500)
+      assert :owner_down = :sys.get_state(c.call.flow).cancel_cause
+      respond(c, bye(c), 200)
+    after
+      :sys.resume(c.ua)
+    end
+  end
+
+  @spec kill_owner(pid()) :: :ok
+  defp kill_owner(owner) do
+    Process.unlink(owner)
+    ref = Process.monitor(owner)
+    Process.exit(owner, :kill)
+    assert_receive {:DOWN, ^ref, :process, ^owner, :killed}
+    :ok
+  end
+
+  @tag separate_owner: true
+  test "a failed automatic ACK retries the same decline for every receipt", %{
+    peer: c,
+    owner: owner
+  } do
+    x = offer(c)
+    assert {:ok, :reserved} = reply(c, c.f, x, {:decline, "no"})
+    ep = :sys.get_state(c.ua).endpoint
+    original = :sys.get_state(ep).socket
+    {:ok, closed} = :gen_udp.open(0, ip: @ip)
+    :gen_udp.close(closed)
+    :sys.replace_state(ep, &%{&1 | socket: closed})
+
+    try do
+      kill_owner(owner)
+      assert :timeout = wire(c, 80)
+    after
+      :sys.replace_state(ep, &%{&1 | socket: original})
+    end
+
+    assert {:error, %{kind: :expired_exchange}} = reply(c, c.f, x, {:decline, "replacement"})
+    success(c, "a", "offer")
+    assert {:ok, {_, _, ack}} = :gen_udp.recv(c.s, 0, 1000)
+    assert %Message{method: "ACK", body: "no"} = Message.parse!(ack, framing: :datagram)
+    assert {:ok, {_, _, ^ack}} = :gen_udp.recv(c.s, 0, 500)
+    respond(c, bye(c), 200)
   end
 
   @spec relay(pid()) :: no_return()

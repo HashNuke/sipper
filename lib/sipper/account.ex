@@ -1051,7 +1051,13 @@ defmodule Sipper.Account do
       when kind in [:ack_failed, :answer_unavailable] do
     case state.calls[ref] do
       %{flow: ^flow} ->
-        if state.bind.observer, do: send(state.bind.observer, {:cleanup_failed, ref, :ack, kind})
+        if state.bind.observer,
+          do:
+            send(
+              state.bind.observer,
+              {:sipper_account, self(), {:cleanup_failed, ref, Error.new(kind, :ack)}}
+            )
+
         {:noreply, put_in(state.calls[ref].private_failure, kind)}
 
       _ ->

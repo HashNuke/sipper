@@ -7,6 +7,15 @@ defmodule Sipper.Laws.ManagedByeTest do
   # RFC 3261 §§13.2.2.4, 17.1.2.2. The two cleanup arguments are opaque
   # to this selection. Production supplies a typed error and a disposition.
   laws "managed BYE disposition" do
+    law(retry_before_deadline(now, deadline),
+      requires: is_integer(now) and is_integer(deadline),
+      ensures: CallFlow.retry_ack?(now, deadline) == now < deadline,
+      proof: ~LEAN"""
+      simp [«retry_before_deadline:ensures/2», Elixir.Sipper.CallFlow.«retry_ack?/2»,
+        Erlang.erlang.«==/2», Erlang.erlang.«</2»]
+      """
+    )
+
     law(keep_cancelled_cause(cause, error),
       ensures: CallFlow.failure_cause({:cancelled, cause}, error) == cause,
       proof: ~LEAN"""
