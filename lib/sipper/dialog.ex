@@ -151,9 +151,8 @@ defmodule Sipper.Dialog do
   def uac_route_set(%Message{} = response) do
     response
     |> Message.get_all("Record-Route")
-    |> Enum.flat_map(&Message.split_unquoted(&1, ?,))
+    |> Enum.flat_map(&Address.split_list/1)
     |> Enum.map(&String.trim/1)
-    |> Enum.reject(&(&1 == ""))
     |> Enum.reverse()
   end
 

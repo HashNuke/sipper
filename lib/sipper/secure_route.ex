@@ -77,13 +77,17 @@ defmodule Sipper.SecureRoute do
       transports in [[], ["tcp"]]
   end
 
+  @spec route_allowed?(boolean(), boolean()) :: boolean()
+  def route_allowed?(false, _compatible), do: false
+  def route_allowed?(true, compatible), do: compatible
+
   # RFC 5630 §5.1.1. Convert Route entries before strict routing.
   @spec routes([binary()], boolean()) :: {:ok, [URI.t()]} | :error
   defp routes([], _), do: {:ok, []}
 
   defp routes([entry | rest], secure) do
     with %Address{uri: uri} <- Address.parse(entry),
-         true <- compatible?(uri),
+         true <- route_allowed?(Address.route_entry?(entry), compatible?(uri)),
          {:ok, tail} <- routes(rest, secure) do
       {:ok, [if(secure, do: %{uri | scheme: "sips"}, else: uri) | tail]}
     else

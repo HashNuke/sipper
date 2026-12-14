@@ -3,6 +3,39 @@ defmodule Sipper.Protocol.DialogTest do
 
   alias Sipper.{Client, Dialog, Message, TestLoopbackPeer}
 
+  test "a comma inside a Record-Route URI stays in that entry" do
+    first = ~s("Edge, A" <sip:user,day@voice.example.test;lr>;ext="a,b")
+    second = "<sip:voice.example.test;lr>"
+    response = success_response(invite_request(), [{"Record-Route", first <> ", " <> second}])
+    assert Dialog.uac_route_set(response) == [second, first]
+  end
+
+  test "secure routes require a complete name-addr and valid generic parameters" do
+    route = "<sip:user,day@voice.example.test;lr>"
+    uri = Sipper.URI.parse("sips:voice.example.test")
+    policy = %{origin: uri, proxy: nil, socket: nil}
+
+    plan = fn entry ->
+      dialog = %Dialog{remote_target: "sips:a@voice.example.test", route_set: [entry]}
+      Sipper.SecureRoute.plan(dialog, policy, false)
+    end
+
+    for entry <- [
+          route <> " wrong",
+          route <> ";x=",
+          route <> ";=bad",
+          route <> ";x=bad word",
+          route <> ";x=1;X=2",
+          "sip:voice.example.test;lr",
+          "bad@name " <> route
+        ] do
+      assert {:error, :secure_route_required} == plan.(entry), entry
+    end
+
+    assert {:ok, dialog, _} = plan.(~s("Edge, A" ) <> route <> ~s(;x="a;b";flag;v=[::1]))
+    assert dialog.route_set == ["<sips:user,day@voice.example.test;lr>"]
+  end
+
   test "UAC route set is the reversed list of individual Record-Route URIs" do
     invite = invite_request()
 

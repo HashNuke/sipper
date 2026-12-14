@@ -22,6 +22,20 @@ defmodule Sipper.Laws.SecureSipRoutingTest do
 
   # RFC 5630 §5.1.1.2. The inputs describe the logical target and first Route.
   laws "local Contact policy" do
+    law(malformed_entry_is_rejected(compatible),
+      ensures: SecureRoute.route_allowed?(false, compatible) == false,
+      proof: ~LEAN"""
+      simp [«malformed_entry_is_rejected:ensures/1», Elixir.Sipper.SecureRoute.«route_allowed?/2»]
+      """
+    )
+
+    law(valid_entry_needs_compatible_uri(compatible),
+      ensures: SecureRoute.route_allowed?(true, compatible) == compatible,
+      proof: ~LEAN"""
+      simp [«valid_entry_needs_compatible_uri:ensures/1», Elixir.Sipper.SecureRoute.«route_allowed?/2»]
+      """
+    )
+
     law(duplicates_are_invalid(maddr),
       ensures: SecureRoute.parameters_allowed?(true, maddr) == false,
       proof: ~LEAN"""

@@ -48,16 +48,79 @@ defmodule Sipper.Address do
   # can contain a comma. Keep unparseable entries as nil.
   @doc false
   @spec parse_list(binary()) :: nonempty_list(t() | nil)
-  def parse_list(value) do
+  def parse_list(value), do: Enum.map(split_list(value), &parse/1)
+
+  @doc false
+  @spec split_list(binary()) :: nonempty_list(binary())
+  def split_list(value) do
     case find_unquoted(value, ?,) do
       nil ->
-        [parse(value)]
+        [value]
 
       index ->
         <<first::binary-size(index), ?,, rest::binary>> = value
-        [parse(first) | parse_list(rest)]
+        [first | split_list(rest)]
     end
   end
+
+  # RFC 3261 §25.1 rec-route, display-name and generic-param.
+  @token ~r/\A[a-zA-Z0-9.!%*_+`'~-]+\z/
+  @quoted ~r/\A"(?:[\t !\x23-\x5B\x5D-\x7E\x80-\xFF]|\\[\x00-\x09\x0B\x0C\x0E-\x7F])*"\z/
+
+  @doc false
+  @spec route_entry?(binary()) :: boolean()
+  def route_entry?(entry) do
+    case angle_brackets(entry) do
+      {display, _, suffix} ->
+        display_valid?(display) and parameters_valid?(Message.split_unquoted(suffix, ?;))
+
+      nil ->
+        false
+    end
+  end
+
+  @spec display_valid?(binary()) :: boolean()
+  defp display_valid?(display) do
+    String.valid?(display) and
+      (Regex.match?(@quoted, String.trim(display)) or
+         Enum.all?(String.split(display, [" ", "\t"], trim: true), &Regex.match?(@token, &1)))
+  end
+
+  @spec parameters_valid?(nonempty_list(binary())) :: boolean()
+  defp parameters_valid?([start | params]) do
+    entries =
+      Enum.map(params, fn param ->
+        param |> String.split("=", parts: 2) |> Enum.map(&String.trim/1)
+      end)
+
+    names = Enum.map(entries, &String.downcase(hd(&1), :ascii))
+
+    String.trim(start) == "" and names == Enum.uniq(names) and
+      Enum.all?(entries, &parameter_valid?/1)
+  end
+
+  @spec parameter_valid?(nonempty_list(binary())) :: boolean()
+  defp parameter_valid?([key]), do: Regex.match?(@token, key)
+
+  defp parameter_valid?([key, value]) do
+    Regex.match?(@token, key) and
+      (Regex.match?(@token, value) or
+         (String.valid?(value) and Regex.match?(@quoted, value)) or ipv6_value?(value))
+  end
+
+  @spec ipv6_value?(binary()) :: boolean()
+  defp ipv6_value?("[" <> rest) do
+    case :binary.split(rest, "]") do
+      [ip, ""] ->
+        String.valid?(ip) and
+          match?({:ok, _}, :inet.parse_ipv6strict_address(String.to_charlist(ip)))
+
+      _ ->
+        false
+    end
+  end
+
+  defp ipv6_value?(_), do: false
 
   @doc false
   @spec parameter_source(binary()) :: binary() | :invalid
