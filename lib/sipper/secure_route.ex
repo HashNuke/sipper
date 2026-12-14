@@ -1,8 +1,9 @@
 defmodule Sipper.SecureRoute do
   @moduledoc false
-  alias Sipper.{Address, Credential, Dialog, Message, URI}
+  alias Sipper.{Address, Credential, Dialog, Discovery, Message, URI}
 
   @type policy :: %{
+          optional(:resolver) => Discovery.resolver() | nil,
           origin: URI.t(),
           proxy: URI.t() | nil,
           socket: {:inet.ip_address(), :inet.port_number()} | nil
@@ -26,6 +27,12 @@ defmodule Sipper.SecureRoute do
   @spec recovered?(boolean(), boolean()) :: boolean()
   def recovered?(false, _), do: false
   def recovered?(true, done), do: done
+
+  @spec prack_failure(Sipper.Error.kind()) :: Sipper.Error.kind()
+  def prack_failure(:tls_identity), do: :tls_identity
+  def prack_failure(:tls_handshake), do: :tls_handshake
+  def prack_failure(:secure_route_required), do: :secure_route_required
+  def prack_failure(_), do: :prack_failed
 
   @spec failure(term(), Sipper.Error.kind()) :: Sipper.Error.kind()
   def failure({:tls_identity, _}, _), do: :tls_identity
@@ -82,11 +89,31 @@ defmodule Sipper.SecureRoute do
       entries = Enum.map(routes, &("<" <> URI.to_string(&1) <> ">"))
 
       {:ok, %{dialog | secure: secure, route_set: entries},
-       [tls_reference: host, destination: policy.socket]}
+       [tls_reference: host, destination: policy.socket, service: next]}
     else
       _ -> {:error, :secure_route_required}
     end
   end
+
+  # RFC 3263 §§4.1–4.2. Only the socket comes from DNS. The reference
+  # remains the service selected before strict routing rewrites the URI.
+  @spec resolve(Dialog.t(), policy() | nil, boolean(), integer() | nil) ::
+          {:ok, Dialog.t(), keyword()} | {:error, Discovery.error()}
+  def resolve(dialog, %{socket: nil, resolver: resolver} = policy, signed, deadline)
+      when is_function(resolver, 2) do
+    with {:ok, routed, route} <- plan(dialog, policy, signed),
+         service = %{route[:service] | scheme: "sips"},
+         {:ok, [%{transport: :tls, address: ip, port: port} | _]} <-
+           Discovery.resolve(URI.to_string(service),
+             resolver: resolver,
+             supported: [:tls],
+             deadline_ms: deadline
+           ) do
+      {:ok, routed, Keyword.put(route, :destination, {ip, port})}
+    end
+  end
+
+  def resolve(dialog, policy, signed, _), do: plan(dialog, policy, signed)
 
   @spec single_contact?(Message.t()) :: boolean()
   def single_contact?(response) do

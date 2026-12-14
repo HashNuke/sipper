@@ -1197,7 +1197,7 @@ defmodule Sipper.CallFlow do
            request,
            dialog_target: pending[:dialog_target],
            destination: pending[:destination],
-           commit_before: pending[:cutoff],
+           commit_before: pending[:write_deadline] || pending[:cutoff],
            accept_ref: pending[:cutoff] && state.stop_ref,
            accepting_invite: pending[:cutoff] && {state.invite_ref, pending.generation},
            tls_reference: pending[:tls_reference] || state.tls_reference,
@@ -1567,6 +1567,11 @@ defmodule Sipper.CallFlow do
     previous = get_in(state.early, [leg, :rseq])
     description = OfferAnswer.description(response)
 
+    # RFC 3262 §4 orders received responses independently of PRACK transport.
+    entry = state.early[leg] || %{exchange: make_ref()}
+    admitted = Map.merge(entry, %{rseq: rseq, gap: OfferAnswer.remaining_gap(entry[:gap], rseq)})
+    state = put_in(state.early[leg], admitted)
+
     case OfferAnswer.prack_action(state.offer, previous, description != nil) do
       :offer ->
         dialog = carry_sequence(state, early_dialog(state, state.invite, response))
@@ -1657,23 +1662,33 @@ defmodule Sipper.CallFlow do
   defp send_prack(state, response, leg, rseq) do
     dialog = carry_sequence(state, early_dialog(state, state.invite, response))
 
-    case write_prack(state, dialog, rseq, nil, nil) do
-      {:ok, state} ->
-        state
+    result = write_prack(state, dialog, rseq, nil, nil)
+    now = System.monotonic_time(:millisecond)
 
-      {:error, %Error{kind: kind} = error}
-      when kind in [:secure_route_required, :tls_identity, :tls_handshake] ->
-        prack_failed(state, leg, error)
+    case {state.deadlines.limit, result} do
+      {{deadline, cause}, _} when now >= deadline ->
+        active =
+          case result do
+            {:ok, sent} -> sent
+            {:error, _} -> state
+          end
 
-      {:error, _} ->
-        prack_failed(state, leg, Error.new(:prack_failed, :prack))
+        begin_cancel(active, expiry_cause(active, cause))
+
+      {_, {:ok, sent}} ->
+        sent
+
+      {_, {:error, %Error{kind: kind}}} ->
+        prack_failed(state, leg, Error.new(SecureRoute.prack_failure(kind), :prack))
     end
   end
 
   @spec write_prack(t(), Dialog.t(), pos_integer(), {binary(), binary()} | nil, integer() | nil) ::
           {:ok, t()} | {:error, Error.t()}
   defp write_prack(state, dialog, rseq, body, cutoff) do
-    case SecureRoute.plan(dialog, state.opts[:tls_route], false) do
+    deadline = cutoff || invite_write_deadline(state)
+
+    case SecureRoute.resolve(dialog, state.opts[:tls_route], false, deadline) do
       {:ok, routed, route} -> submit_prack(state, routed, rseq, body, cutoff, route)
       {:error, reason} -> {:error, Error.new(reason, :prack)}
     end
@@ -1701,6 +1716,7 @@ defmodule Sipper.CallFlow do
       tls_reference: route[:tls_reference],
       dialog_target: unless(route[:destination], do: Dialog.routing(dialog).destination),
       generation: dialog.invite_cseq,
+      write_deadline: cutoff || invite_write_deadline(state),
       cutoff: cutoff
     }
 
@@ -1708,8 +1724,6 @@ defmodule Sipper.CallFlow do
       {:ok, state} when current ->
         entry =
           Map.merge(state.early[leg] || %{exchange: make_ref()}, %{
-            rseq: rseq,
-            gap: OfferAnswer.remaining_gap(get_in(state.early, [leg, :gap]), rseq),
             local_cseq: Dialog.advance(dialog).local_cseq
           })
 
@@ -2427,9 +2441,9 @@ defmodule Sipper.CallFlow do
       {:reply, {:ok, _}, state} ->
         state
 
-      {:reply, {:error, _}, state} ->
+      {:reply, {:error, %Error{kind: kind}}, state} ->
         state = %{state | answers: Map.delete(state.answers, answer.exchange)}
-        error = Error.new(:prack_failed, :prack)
+        error = Error.new(SecureRoute.prack_failure(kind), :prack)
 
         fail_prack_write(state, answer, error)
     end

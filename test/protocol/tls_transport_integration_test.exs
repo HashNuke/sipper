@@ -736,7 +736,9 @@ defmodule Sipper.Protocol.TLSTransportIntegrationTest do
           end
         end,
         cert,
-        key, close_after: true)
+        key,
+        close_after: true
+      )
 
     {:ok, endpoint} = Endpoint.start_link(transport: :tls, tls: [cacertfile: ca])
     opts = [destination: {{127, 0, 0, 1}, peer.port}, tls_reference: "voice.example.test"]
@@ -1122,6 +1124,209 @@ defmodule Sipper.Protocol.TLSTransportIntegrationTest do
         {_other, _type} ->
           {:error, :nodata}
       end
+    end
+  end
+
+  describe "early SIPS service" do
+    setup ctx do
+      owner = self()
+
+      origin =
+        TLSPeer.start(
+          fn req ->
+            send(owner, {:origin, req})
+
+            case req.method do
+              "INVITE" ->
+                Process.put(:invite, req)
+
+                Message.response(req, 183, "Progress", [
+                  {"Contact", "<sips:callee@voice.example.test>"},
+                  {"Record-Route", "<sip:fast.example.test;lr>"},
+                  {"Require", "100rel"},
+                  {"RSeq", "17"}
+                ])
+                |> Message.put_first("To", Message.get(req, "To") <> ";tag=early")
+                |> Message.set_body("remote", "application/sdp")
+
+              "CANCEL" ->
+                inv = Process.get(:invite)
+
+                terminated =
+                  Message.response(inv, 487, "Terminated")
+                  |> Message.put_first("To", Message.get(inv, "To") <> ";tag=early")
+
+                if ctx[:gap],
+                  do: Message.response(req, 200, "OK"),
+                  else: [Message.response(req, 200, "OK"), terminated]
+
+              "ACK" ->
+                nil
+
+              "PRACK" ->
+                Message.response(req, 200, "OK")
+
+              "BYE" ->
+                Message.response(req, 200, "OK")
+            end
+          end,
+          ctx.cert,
+          ctx.key
+        )
+
+      {cert, key} =
+        case ctx[:failure] do
+          :tls_identity -> {ctx.bad_cert, ctx.bad_key}
+          :tls_handshake -> {ctx.wrong_cert, ctx.wrong_key}
+          nil -> {ctx.fast_cert, ctx.fast_key}
+        end
+
+      early =
+        TLSPeer.start(
+          fn req ->
+            send(owner, {:early, req})
+            Message.response(req, 200, "OK")
+          end,
+          cert,
+          key
+        )
+
+      on_exit(fn ->
+        TLSPeer.stop(origin)
+        TLSPeer.stop(early)
+      end)
+
+      resolver =
+        sips_resolver(%{
+          {"_sips._tcp.voice.example.test", :srv} => [srv(0, origin.port, "origin.test")],
+          {"origin.test", :a} => [a_record()],
+          {"_sips._tcp.fast.example.test", :srv} => [srv(0, early.port, "edge.test")],
+          {"edge.test", :a} => [a_record()]
+        })
+
+      {:ok, ua} =
+        Account.start_link(
+          [account: discovery_tls_account(ctx.ca), advertised: {"ua.example.test", 5091}],
+          resolver
+        )
+
+      %{ua: ua, origin: origin, early: early}
+    end
+
+    test "setup bounds a stalled automatic PRACK without late answer delivery", ctx do
+      :erlang.suspend_process(ctx.early.pid)
+
+      {:ok, call} =
+        Sipper.call(ctx.ua, "sips:601@voice.example.test",
+          offer: "local",
+          reliable: :supported,
+          setup_timeout: 350
+        )
+
+      assert_receive {:sipper_call, ^call, {:reliable, "early", 17}}, 1000
+      Process.sleep(550)
+      :erlang.resume_process(ctx.early.pid)
+      assert_receive {:sipper_call, ^call, {:ending, :setup_timeout}}, 1000
+      assert_receive {:origin, %{method: "CANCEL"}}
+      assert_receive {:origin, %{method: "ACK"}}
+      assert_receive {:sipper_call, ^call, {:ended, :setup_timeout, :cancelled}}
+      refute_received {:sipper_call, ^call, {:answer, _, _, _, _}}
+      refute_received {:early, _}
+      :ok = Sipper.close(ctx.ua)
+    end
+
+    @tag failure: :tls_identity, gap: true
+    test "an unsuccessful PRACK still admits RSeq 17 and blocks 19", ctx do
+      {:ok, call} =
+        Sipper.call(ctx.ua, "sips:601@voice.example.test", offer: "local", reliable: :supported)
+
+      assert_receive {:origin, %{method: "INVITE"} = inv}, 1000
+      assert_receive {:origin, %{method: "CANCEL"}}, 1000
+      assert get_in(:sys.get_state(call.flow).early, ["early", :rseq]) == 17
+
+      gap =
+        Message.response(inv, 183, "Progress", [
+          {"Contact", "<sips:callee@voice.example.test>"},
+          {"Require", "100rel"},
+          {"RSeq", "19"}
+        ])
+        |> Message.put_first("To", Message.get(inv, "To") <> ";tag=early")
+
+      TLSPeer.respond(ctx.origin, gap)
+
+      TLSPeer.respond(
+        ctx.origin,
+        Message.response(inv, 487, "Terminated")
+        |> Message.put_first("To", Message.get(inv, "To") <> ";tag=early")
+      )
+
+      assert_receive {:origin, %{method: "ACK"}}, 1000
+      refute_received {:origin, %{method: "PRACK"}}
+      assert_receive {:sipper_call, ^call, {:ended, _, :cancelled}}
+      :ok = Sipper.close(ctx.ua)
+    end
+
+    for kind <- [:tls_identity, :tls_handshake] do
+      @tag failure: kind
+      test "fallback retains #{kind} from the PRACK attempt", ctx do
+        owner = self()
+
+        responder =
+          spawn(fn ->
+            receive do
+              {:sipper_call, call, {:offer, _, exchange, :prack, _, _}} ->
+                send(owner, {:primary, Sipper.answer(call, exchange, "local")})
+            end
+
+            Process.sleep(:infinity)
+          end)
+
+        fallback = spawn(fn -> Process.sleep(:infinity) end)
+        on_exit(fn -> for pid <- [responder, fallback], do: Process.exit(pid, :kill) end)
+
+        {:ok, call} =
+          Sipper.call(ctx.ua, "sips:601@voice.example.test",
+            offer: :delayed,
+            reliable: :supported,
+            responder: responder,
+            fallback: fallback,
+            answer_timeout: 1300
+          )
+
+        kind = ctx.failure
+        assert_receive {:primary, {:error, %Error{kind: ^kind}}}, 1000
+
+        assert_receive {:sipper_call, ^call,
+                        {:ending, {:failed, %Error{kind: ^kind, stage: :prack}}}},
+                       2000
+
+        assert_receive {:origin, %{method: "ACK"}}, 1000
+        assert_receive {:sipper_call, ^call, {:ended, _, {:unconfirmed, %Error{kind: ^kind}}}}
+        :ok = Sipper.close(ctx.ua)
+      end
+    end
+
+    test "PRACK discovers the first Route and final ACK and BYE rediscover Contact", ctx do
+      {:ok, call} =
+        Sipper.call(ctx.ua, "sips:601@voice.example.test", offer: "local", reliable: :supported)
+
+      assert_receive {:origin, %{method: "INVITE"} = inv}, 1500
+      assert_receive {:early, %{method: "PRACK"} = req}, 1000
+      assert Message.get(req, "RAck") == "17 1 INVITE"
+      assert TLSPeer.sni(ctx.early) == "fast.example.test"
+
+      final =
+        Message.response(inv, 200, "OK", [{"Contact", "<sips:callee@voice.example.test>"}])
+        |> Message.put_first("To", Message.get(inv, "To") <> ";tag=early")
+
+      TLSPeer.respond(ctx.origin, final)
+      assert_receive {:origin, %{method: "ACK"}}, 1000
+      assert_receive {:sipper_call, ^call, {:connected, "early"}}
+      :ok = Sipper.hangup(call)
+      assert_receive {:origin, %{method: "BYE"}}, 1000
+      assert_receive {:sipper_call, ^call, {:ended, :local, {:bye, :confirmed, _}}}
+      :ok = Sipper.TestInviteTimers.expire_accepted(ctx.ua)
+      :ok = Sipper.close(ctx.ua)
     end
   end
 

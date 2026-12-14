@@ -2244,7 +2244,14 @@ defmodule Sipper.Account do
          :ok <- validate_call_service(state.outbound_proxy, state),
          {:ok, _} <- prepare_options(uri, opts, state, make_ref()) do
       secure = SecureRoute.secure_contact?(target.scheme == "sips", false)
-      policy = %{origin: target, proxy: state.outbound_proxy, socket: state.next_hop}
+
+      policy = %{
+        origin: target,
+        proxy: state.outbound_proxy,
+        socket: state.next_hop,
+        resolver: state.resolver
+      }
+
       {:ok, Keyword.merge(opts, secure_contact: secure, tls_route: policy)}
     end
   end

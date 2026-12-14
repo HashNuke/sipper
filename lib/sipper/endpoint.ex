@@ -573,7 +573,12 @@ defmodule Sipper.Endpoint do
 
   def handle_call({:bye, dialog, opts, pid}, _from, state) do
     with {:ok, dialog, route} <-
-           SecureRoute.plan(dialog, opts[:tls_route], opts[:credentials] not in [nil, []]),
+           SecureRoute.resolve(
+             dialog,
+             opts[:tls_route],
+             opts[:credentials] not in [nil, []],
+             opts[:commit_before]
+           ),
          opts = Keyword.merge(opts, route),
          {:ok, destination} <- destination(state, Dialog.routing(dialog).destination, opts) do
       request = Dialog.request(dialog, "BYE", body: opts[:body])
@@ -1298,10 +1303,12 @@ defmodule Sipper.Endpoint do
       )
 
     with true <- record[:tls_route] == nil or SecureRoute.single_contact?(response),
-         {:ok, dialog, route} <- SecureRoute.plan(dialog, record[:tls_route], signed) do
+         {:ok, dialog, route} <-
+           SecureRoute.resolve(dialog, record[:tls_route], signed, opts[:commit_before]) do
       send_dialog_ack(state, record, dialog, Keyword.merge(opts, route), key)
     else
-      _ -> {{:error, :secure_route_required}, state}
+      false -> {{:error, :secure_route_required}, state}
+      {:error, reason} -> {{:error, reason}, state}
     end
   end
 

@@ -4,6 +4,19 @@ defmodule Sipper.Laws.SecureSipRoutingTest do
 
   alias Sipper.SecureRoute
 
+  laws "PRACK transport errors" do
+    law(tls_failure_survives_fallback(kind),
+      requires:
+        kind === :tls_identity or kind === :tls_handshake or kind === :secure_route_required,
+      ensures: SecureRoute.prack_failure(kind) == kind,
+      proof: ~LEAN"""
+      simp [«tls_failure_survives_fallback:requires/1», Erlang.erlang.«=:=/2», Lynx.Term.true] at requires
+      simp [«tls_failure_survives_fallback:ensures/1», Elixir.Sipper.SecureRoute.«prack_failure/1»]
+      split <;> simp_all
+      """
+    )
+  end
+
   laws "private secure fork recovery" do
     law(pending_private_bye_can_recover(kind),
       ensures: SecureRoute.recoverable?(:bye, kind) == (kind == :drain_incomplete),
