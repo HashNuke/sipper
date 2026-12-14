@@ -240,8 +240,7 @@ defmodule Sipper.CallFlow do
           | {:transfer, term(), term()}
           | {:answer, reference(), term()}
           | {:reject, reference(), term()}
-  @type answer_result ::
-          {:ok, :connected | :answered | :declined | :reserved} | {:error, Error.t()}
+  @type answer_result :: Sipper.answer_result()
   @type result :: :ok | {:ok, reference() | Sipper.Transfer.t()} | answer_result()
 
   @spec command(GenServer.server(), Call.t(), command()) :: result()

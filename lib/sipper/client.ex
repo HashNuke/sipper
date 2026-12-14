@@ -4,7 +4,7 @@ defmodule Sipper.Client do
 
   Starts an endpoint on an ephemeral loopback port, builds requests with a
   unique branch, tracks client transactions, and delivers responses to the
-  caller as `{ref, event}` messages. `await/2` is a convenience for tests and
+  caller as `{:sipper, ref, event}` messages. `await/2` is a convenience for tests and
   scripts. Applications supply and receive bodies unchanged.
   """
 
@@ -26,9 +26,11 @@ defmodule Sipper.Client do
           | {:answer_required, map()}
           | {:timeout, map()}
 
+  @doc "Starts a linked UDP endpoint for low-level transactions."
   @spec start_link(keyword()) :: GenServer.on_start()
   defdelegate start_link(opts \\ []), to: Endpoint
 
+  @doc "Returns a supervisor child specification for the UDP endpoint."
   @spec child_spec(keyword()) :: Supervisor.child_spec()
   defdelegate child_spec(opts), to: Endpoint
 

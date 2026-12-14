@@ -1,0 +1,14 @@
+# Changelog
+
+## 0.1.0 - 2026-12-14
+
+### Added
+
+- Register with a SIP peer, refresh or remove a binding, and probe availability with OPTIONS.
+- Place outbound calls, receive progress and answer events, cancel ringing calls and hang up established dialogs.
+- Use Digest authentication, UDP, TCP, TLS and DNS service discovery.
+- Negotiate re-INVITE, reliable provisional responses, UPDATE and session timers. Use SIP Outbound and blind transfer with compatible peers.
+- Pass SDP bytes between Sipper and your media application. Use the low-level client for direct transaction control.
+
+The managed account supports outbound calls and requests within those dialogs.
+Registration alone does not enable incoming calls.

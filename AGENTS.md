@@ -78,3 +78,11 @@ Commit small, coherent changes as you go. Review `git diff --cached` before
 each commit and keep unrelated edits out. Use an imperative subject and a
 detailed body explaining what changed, why it was needed, and how you verified
 it. Include tests and documentation with the behavior they describe.
+
+## Releases
+
+Include user-facing changes in the same commit under `## Unreleased` in
+`CHANGELOG.md`. Group entries by Added, Changed, Fixed or Removed. Create
+the section with the first change after each release. Follow the README
+release steps to date and commit the notes before tagging. Tag pushes and
+Hex publication require explicit authorization.

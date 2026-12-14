@@ -1,10 +1,27 @@
 defmodule Sipper.MixProject do
   use Mix.Project
 
+  @version "0.1.0"
+  @source_url "https://github.com/HashNuke/sipper"
+
   def project do
     [
       app: :sipper,
-      version: "0.1.0",
+      version: @version,
+      description:
+        "Pure Elixir SIP signaling for registration, outbound calls and dialog management.",
+      source_url: @source_url,
+      package: [
+        licenses: ["Apache-2.0"],
+        links: %{"GitHub" => @source_url},
+        authors: ["Akash Manohar John"],
+        files: ~w(lib mix.exs README.md CHANGELOG.md LICENSE NOTICE)
+      ],
+      docs: [
+        main: "readme",
+        extras: ["README.md", "CHANGELOG.md"],
+        source_ref: "v#{@version}"
+      ],
       elixir: "~> 1.19",
       elixirc_paths: elixirc_paths(Mix.env()),
       start_permanent: Mix.env() == :prod,
@@ -60,6 +77,7 @@ defmodule Sipper.MixProject do
   defp deps do
     [
       {:lynx, "0.3.0", only: :test},
+      {:ex_doc, "~> 0.34", only: :dev, runtime: false},
       {:credo, "~> 1.7", only: [:dev, :test], runtime: false}
     ]
   end

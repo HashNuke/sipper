@@ -1,0 +1,42 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+commit=$(git rev-parse HEAD)
+if [[ -f CHANGELOG.md ]] && grep -Eiq '^ {0,3}##[[:blank:]]+Unreleased([[:blank:]]+#+)?[[:space:]]*$' CHANGELOG.md; then
+  echo "Cannot release: CHANGELOG.md still contains '## Unreleased'. Rename it to '## X.Y.Z - YYYY-MM-DD' using the release version and date, commit the change, then rerun bin/release." >&2
+  exit 1
+fi
+if ! git cat-file -e "${commit}:CHANGELOG.md"; then
+  echo "Cannot release: commit CHANGELOG.md with the release notes, then rerun bin/release." >&2
+  exit 1
+fi
+if [[ -n "$(git status --porcelain --untracked-files=normal)" ]]; then
+  echo "Commit or set aside outstanding changes before running bin/release." >&2
+  exit 1
+fi
+
+version=$(git show "${commit}:mix.exs" | sed -nE 's/^[[:space:]]*@version "([0-9]+\.[0-9]+\.[0-9]+)"$/\1/p')
+if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+  echo "Expected exactly one stable project version in mix.exs." >&2
+  exit 1
+fi
+
+heading=$(grep -m1 '^## ' CHANGELOG.md || true)
+if [[ ! "$heading" =~ ^##[[:space:]]([0-9]+[.][0-9]+[.][0-9]+)[[:space:]]-[[:space:]][0-9]{4}-[0-9]{2}-[0-9]{2}$ || "${BASH_REMATCH[1]}" != "$version" ]]; then
+  echo "Expected first changelog entry '## $version - YYYY-MM-DD'." >&2
+  exit 1
+fi
+
+tag="v${version}"
+if git show-ref --verify --quiet "refs/tags/$tag"; then
+  echo "Tag already exists locally: $tag" >&2
+  exit 1
+fi
+remote_tag=$(git ls-remote --tags origin "refs/tags/$tag")
+if [[ -n "$remote_tag" ]]; then
+  echo "Tag already exists on origin: $tag" >&2
+  exit 1
+fi
+git tag "$tag" "$commit"
+echo "Created local tag $tag"
