@@ -395,6 +395,20 @@ defmodule Sipper.Message do
     end
   end
 
+  # RFC 3420 §2 permits omitting the whole original body, even if a
+  # length was retained. A present body still requires exact framing.
+  @doc false
+  @spec fragment_fields(binary()) :: {:ok, t()} | :error
+  def fragment_fields(rest) do
+    with {:ok, headers, body} <- take_headers(rest, []),
+         {:ok, size} <- content_length(headers),
+         true <- body == "" or byte_size(body) == size do
+      {:ok, %__MODULE__{headers: headers, body: body}}
+    else
+      _ -> :error
+    end
+  end
+
   @spec take_headers(binary(), keyword()) ::
           {:ok, [header()], binary()} | {:incomplete, term()} | {:error, atom()}
   defp take_headers(rest, opts) do

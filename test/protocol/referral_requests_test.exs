@@ -128,4 +128,29 @@ defmodule Sipper.Protocol.ReferralRequestsTest do
       assert Referral.evidence(msg) == {:ok, :terminated, 200, nil}
     end
   end
+
+  for field <- [
+        "Contact: <>",
+        "Via: SIP/2.0/UDP server.test:notaport",
+        "Via: SIP/2.0/UDP server.test;branch=a;branch=b",
+        "From: <sip:test@host>;x==foo"
+      ] do
+    @tag optional_bad: field
+    test "do not normalize invalid #{field} into success", ctx do
+      msg = notification("terminated", "SIP/2.0 200 OK\r\n#{ctx.optional_bad}\r\n")
+      assert Referral.evidence(msg) == :invalid_notify
+    end
+  end
+
+  for field <- [
+        "Content-Length: 500",
+        "Via: SIP / 2.0 / UDP  server.test : 5060;branch=a",
+        "To: <tel:+14085551212>;tag=t"
+      ] do
+    @tag optional_good: field
+    test "accept optional #{field}", ctx do
+      msg = notification("terminated", "SIP/2.0 200 OK\r\n#{ctx.optional_good}\r\n")
+      assert Referral.evidence(msg) == {:ok, :terminated, 200, nil}
+    end
+  end
 end
