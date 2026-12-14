@@ -10,6 +10,7 @@
   Receive ACK, hangup and cleanup outcomes through the account.
 - Prepare an outbound attempt, correlate it before submission and withdraw
   it against first INVITE write authorization.
+- Run the standalone supervised owner example against loopback UDP peers.
 
 ### Changed
 

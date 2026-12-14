@@ -20,6 +20,10 @@ authentication, retransmissions, dialogs, and when an SDP offer or answer is due
 - **Media stack of your choice** with SDP bytes passed through to your application.
 - **Tested with independent SIP peers** including Asterisk and SIPp.
 
+See the [supervised owner example](examples/managed/README.md) for a
+runnable loopback consumer. It handles incoming assignment, provisional
+answers on two outbound forks, cancellation and account loss.
+
 ## Protocol support
 
 The managed client places outbound calls and handles requests on their early
