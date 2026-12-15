@@ -1671,6 +1671,10 @@ defmodule Sipper.Protocol.TLSTransportIntegrationTest do
 
         assert_receive {:origin, %{method: "ACK"}}, 1000
         assert_receive {:sipper_call, ^call, {:ended, _, {:unconfirmed, %Error{kind: ^kind}}}}
+
+        # Closing during retirement would include this unconfirmed cleanup in the drain.
+        ref = Sipper.correlation(call)
+        wait_until(fn -> not Map.has_key?(:sys.get_state(ctx.ua).calls, ref) end)
         :ok = Sipper.close(ctx.ua)
       end
     end
