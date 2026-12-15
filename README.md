@@ -4,6 +4,7 @@
 
 [![Hex](https://img.shields.io/hexpm/v/sipper.svg)](https://hex.pm/packages/sipper)
 [![CI](https://github.com/HashNuke/sipper/actions/workflows/check.yml/badge.svg)](https://github.com/HashNuke/sipper/actions/workflows/check.yml)
+[![License: Apache 2.0](https://img.shields.io/badge/license-Apache%202.0-blue)](https://github.com/HashNuke/sipper/blob/main/LICENSE)
 
 Place calls from your Elixir processes and receive call events as messages.
 Sipper handles SIP authentication, retransmissions and dialog cleanup.
