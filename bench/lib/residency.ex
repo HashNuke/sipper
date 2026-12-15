@@ -24,7 +24,7 @@ defmodule SipperBench.Residency do
     counts.calls == total and counts.dialogs == total and counts.managed == total and
       counts.owner_monitors == total and
       Enum.all?(
-        [:acks, :by_ref, :transactions, :pending, :owed_answers, :udp_pins],
+        [:acks, :ack_groups, :by_ref, :transactions, :pending, :owed_answers, :udp_pins],
         &(counts[&1] == 0)
       )
   end

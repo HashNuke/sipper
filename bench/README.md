@@ -315,3 +315,11 @@ whole inventory on one image. To replay earlier residency or soak
 results after diagnostics, keep the full archive in `bench/results`.
 The reporter checks qualification before the first supplied trial
 and checks all attempts for the selected phase.
+
+### ACK retirement evidence
+
+The endpoint probe counts cached ACKs and INVITE groups separately.
+A baseline without the index reports zero groups. Both counts must
+reach zero for drain and remain zero throughout a residency plateau.
+Replay older soak and residency manifests with their original benchmark
+revision because those reports lack the group count.

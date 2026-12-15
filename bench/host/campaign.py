@@ -288,7 +288,7 @@ def plateau(params, row):
                 or not 60000 <= row["plateau_ms"] < 60500
                 or row["teardown_ms"] + row["drain_ms"] > calls * 100 + 90000):
             return False
-        for key in ("calls","dialogs","managed","owner_monitors","acks","by_ref","transactions","pending","udp_pins","owed_answers"):
+        for key in ("calls","dialogs","managed","owner_monitors","acks","ack_groups","by_ref","transactions","pending","udp_pins","owed_answers"):
             target = calls if key in ("calls","dialogs","managed","owner_monitors") else 0
             if stats[key]["min"] != target or stats[key]["max"] != target:
                 return False
@@ -371,7 +371,7 @@ def soak_verdict(row):
 
 
 RETAINED = ("calls","invitations","bindings","by_ref","transactions","entries","dialogs",
-            "managed","acks","pending","owner_monitors","owed_answers","udp_pins","transfers")
+            "managed","acks","ack_groups","pending","owner_monitors","owed_answers","udp_pins","transfers")
 
 
 def soak_pair(idle, load):

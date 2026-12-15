@@ -44,6 +44,7 @@ defmodule SipperBench.ResidencyTest do
       dialogs: 10,
       managed: 10,
       acks: 0,
+      ack_groups: 0,
       by_ref: 0,
       transactions: 0
     }
@@ -52,6 +53,7 @@ defmodule SipperBench.ResidencyTest do
     refute Residency.ready?(%{counts | pending: 1}, 10)
     refute Residency.ready?(%{counts | owner_monitors: 9}, 10)
     refute Residency.ready?(%{counts | acks: 1}, 10)
+    refute Residency.ready?(%{counts | ack_groups: 1}, 10)
     refute Residency.ready?(%{counts | calls: 9}, 10)
     refute Residency.ready?(%{counts | transactions: 1}, 10)
   end

@@ -20,7 +20,7 @@ class ResidencyTest(unittest.TestCase):
         stats = {k:span(100) for k in ("calls","dialogs","managed","owner_monitors")}
         for key in ("beam","rss","carriers","container","container_anon","container_file","container_shmem","peer_rss"):
             stats[key] = span(1024)
-        for key in ("transactions","by_ref","acks","late","probe_ms","pending","udp_pins","owed_answers","worker_queue","account_queue","endpoint_queue"):
+        for key in ("transactions","by_ref","acks","ack_groups","late","probe_ms","pending","udp_pins","owed_answers","worker_queue","account_queue","endpoint_queue"):
             stats[key] = span(0)
         peer = dict(first_invites=100,success=100,failed=0,retransmissions=0,
                     status=0,service={"count":100,"max":4})
@@ -28,13 +28,14 @@ class ResidencyTest(unittest.TestCase):
                    plateau_ms=60000,teardown_ms=9900,drain_ms=5000,retired=True,samples=stats)
         params,_ = campaign.residency(10,100)
         self.assertTrue(campaign.plateau(params,row))
-        for missing in ("container_anon","container_file","container_shmem"):
+        for missing in ("ack_groups","container_anon","container_file","container_shmem"):
             incomplete = {k:v for k,v in stats.items() if k != missing}
             self.assertFalse(campaign.plateau(params,row | {"samples":incomplete}))
         for change in ({"plateau_ms":59999},{"completed":99},{"peer":None},
                        {"peer":peer | {"success":99}},{"accounts":1},
                        {"samples":stats | {"calls":span(99)}},
                        {"samples":stats | {"pending":span(1)}},
+                       {"samples":stats | {"ack_groups":span(1)}},
                        {"samples":stats | {"worker_queue":span(4096)}},
                        {"samples":stats | {"owner_monitors":span(99)}},
                        {"samples":stats | {"container":span(0)}},
@@ -52,7 +53,7 @@ class ResidencyTest(unittest.TestCase):
     def test_idle_plateau_and_interrupted_watchdog(self):
         params,_ = campaign.residency(1,0)
         stats = {k:dict(n=60,min=0,max=0) for k in
-                 ("calls","dialogs","managed","acks","by_ref","transactions","late","probe_ms",
+                 ("calls","dialogs","managed","acks","ack_groups","by_ref","transactions","late","probe_ms",
                   "owner_monitors","owed_answers","pending","udp_pins","account_queue",
                   "endpoint_queue","worker_queue")}
         for key in ("beam","rss","carriers","container","container_anon","container_file","container_shmem"):
@@ -90,6 +91,7 @@ class ResidencyTest(unittest.TestCase):
         with patch.object(campaign,"verify",return_value="pin"), patch.object(campaign,"soak_verdict",return_value="pass"):
             self.assertEqual(campaign.soak_pair(idle,load),["one","two"])
             for changed in ({"cid":"one"},{"image":"b"},{"output":[live]},
+                            {"output":[dict(retirement=end | {"ack_groups":1},carriers=5),live]},
                             {"output":[dict(retirement=end | {"acks":1},carriers=5),live]}):
                 with self.assertRaises(ValueError):
                     campaign.soak_pair(idle,load | changed)
