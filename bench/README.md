@@ -160,7 +160,7 @@ sum and sample count. Use differences for cumulative CPU ticks,
 scheduler busy and total time, reductions and GC counters. Use the sum
 divided by count for mean visible backlog. BEAM memory and RSS are
 in bytes. CPU ticks come from Linux procfs. Worker queue length samples
-one tracked worker. The watchdog retains the first 320 and last 360
+one tracked worker. The watchdog retains the first 320 and last 420
 samples in longer trials. Reports omit local paths and raw diagnostic
 strings. Inspect the original local manifest for failures.
 
@@ -224,3 +224,18 @@ down. If that gives zero, record the missing soak. Compare the first
 and last 300 scheduled seconds, retaining the middle interval separately.
 Use the latency histograms under `cohorts` and runtime statistics under
 `windows`. The retirement snapshot precedes administrative close.
+
+Use `bench/report --residency FILE ...` with the three idle baselines
+and 21 loaded manifests to validate the image, runtime, peer, watchdog
+and comparison counts together. Estimate marginal BEAM bytes per dialog
+from differences between loaded plateaus on one account. The estimate
+includes the application owner and measurement tasks. Idle trials omit
+SIPp, so container differences from idle also include the peer and
+scratch files. Compare allocator carrier totals separately.
+
+Use `bench/report --soak IDLE_FILE OUTBOUND_FILE` to check the pinned
+pair, complete five-minute windows, losses by scheduled cohort and
+pre-close retirement counts. The ring keeps the first 320 and last 420
+watchdog samples. It tracks gaps across the entire run. Timer checks
+cover the owning transaction, answer, binding and call records. The
+benchmark does not enumerate VM timers.

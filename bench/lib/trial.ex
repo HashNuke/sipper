@@ -1,5 +1,11 @@
 defmodule SipperBench.Trial do
   @moduledoc false
+  @spec prefix() :: binary()
+  def prefix, do: "b" <> Base.encode16(:crypto.strong_rand_bytes(6), case: :lower)
+
+  @spec token(binary(), non_neg_integer()) :: binary()
+  def token(prefix, slot), do: "#{prefix}-#{slot}"
+
   @type window :: :warm | :first | :last | :middle | :drain
   @spec window(integer(), pos_integer()) :: window()
   def window(ms, 1800) when ms < 300_000, do: :first

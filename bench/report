@@ -7,10 +7,24 @@ import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parent / "host"))
 from report import compact
+import campaign
 
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("files", nargs="+", type=Path)
+group = parser.add_mutually_exclusive_group()
+group.add_argument("--residency",action="store_true")
+group.add_argument("--soak",action="store_true")
 args = parser.parse_args()
+if args.residency or args.soak:
+    logs = [json.loads(p.read_text()) for p in args.files]
+    if args.residency:
+        points = campaign.comparison(logs)
+        print(json.dumps({"image":logs[0]["image"],"residency":[
+            dict(accounts=a,calls=c,runs=r) for (a,c),r in points.items()]}))
+    else:
+        if len(logs) != 2:
+            parser.error("provide idle and outbound soak files in order")
+        print(json.dumps({"image":logs[0]["image"],"soak":campaign.soak_pair(*logs)}))
 for file in args.files:
     log = json.loads(file.read_text())
     if "samples" in log:

@@ -35,8 +35,22 @@ defmodule SipperBench.ResidencyTest do
   end
 
   test "no plateau starts while setup transactions are retained" do
-    counts = %{calls: 10, dialogs: 10, managed: 10, acks: 0, by_ref: 0, transactions: 0}
+    counts = %{
+      pending: 0,
+      owed_answers: 0,
+      udp_pins: 0,
+      owner_monitors: 10,
+      calls: 10,
+      dialogs: 10,
+      managed: 10,
+      acks: 0,
+      by_ref: 0,
+      transactions: 0
+    }
+
     assert Residency.ready?(counts, 10)
+    refute Residency.ready?(%{counts | pending: 1}, 10)
+    refute Residency.ready?(%{counts | owner_monitors: 9}, 10)
     refute Residency.ready?(%{counts | acks: 1}, 10)
     refute Residency.ready?(%{counts | calls: 9}, 10)
     refute Residency.ready?(%{counts | transactions: 1}, 10)
@@ -61,5 +75,30 @@ defmodule SipperBench.ResidencyTest do
     assert Sample.container(path) == 111_222_333
     File.write!(path, "max\n")
     assert_raise ArgumentError, fn -> Sample.container(path) end
+  end
+
+  test "trial-specific tokens satisfy the actual SIPp receiver" do
+    xml = File.read!("scenarios/rate.xml")
+    [_, pattern] = Regex.run(~r/regexp="(INVITE [^"]+)"/, xml)
+    a = SipperBench.Trial.prefix()
+    refute a == SipperBench.Trial.prefix()
+
+    for i <- [0, 199] do
+      token = SipperBench.Trial.token(a, i)
+      assert [_, ^token] = Regex.run(Regex.compile!(pattern), "INVITE sip:#{token}@127.0.0.1")
+    end
+
+    assert xml =~ ~s(request="BYE" timeout="250000")
+  end
+
+  test "drain peer output without consuming owner or exit notifications" do
+    peer = self()
+    send(self(), {peer, {:data, "poll"}})
+    send(self(), {peer, {:exit_status, 0}})
+    send(self(), :unrelated)
+    assert :ok = Residency.discard_output(peer)
+    refute_received {^peer, {:data, _}}
+    assert_received {^peer, {:exit_status, 0}}
+    assert_received :unrelated
   end
 end

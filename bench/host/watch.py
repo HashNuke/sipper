@@ -104,7 +104,7 @@ def charge(size, message):
 
 
 class SampleRing:
-    """Reserve start-up and the first five minutes alongside a six-minute tail."""
+    """Reserve start-up and the first five minutes alongside a seven-minute tail."""
     def __init__(self):
         self.costs = []
         self.size = 0
@@ -116,7 +116,7 @@ class SampleRing:
             sampling["max_gap"] = max(sampling.get("max_gap", gap), gap)
             sampling["min_gap"] = min(sampling.get("min_gap", gap), gap)
         sampling["count"] += 1
-        if len(self.costs) == 680:
+        if len(self.costs) == 740:
             log["samples"].pop(320)
             self.size -= self.costs.pop(320)
         cost = charge(0, snapshot)
@@ -226,6 +226,7 @@ def consume(proc, log, start, deadline):
                     if idle() - idle_before < CPUS * (now - idle_start) or available() < 3 * GIB:
                         raise RuntimeError("insufficient idle headroom")
                     command = b"G"
+                    log["release"] = round(now - start, 3)
                     released = True
                 proc.stdin.write(command)
                 proc.stdin.flush()

@@ -22,6 +22,7 @@ defmodule SipperBench.Runner do
           probe: reference() | nil,
           failures: %{atom() => pos_integer()},
           cohorts: %{Trial.window() => Metrics.t()},
+          cohort_lost: %{Trial.window() => non_neg_integer()},
           measured: Metrics.t(),
           all: Metrics.t(),
           peak: non_neg_integer(),
@@ -37,7 +38,7 @@ defmodule SipperBench.Runner do
       peer: peer,
       peer_exit: nil,
       start: start,
-      prefix: "b" <> Base.encode16(:crypto.strong_rand_bytes(6), case: :lower),
+      prefix: Trial.prefix(),
       active: %{},
       slot: 0,
       missed: 0,
@@ -51,6 +52,7 @@ defmodule SipperBench.Runner do
       probe: nil,
       failures: %{},
       cohorts: %{},
+      cohort_lost: %{},
       measured: %{},
       all: %{},
       peak: 0,
@@ -116,7 +118,16 @@ defmodule SipperBench.Runner do
   defp cohort(s, _, _), do: s.cohorts
 
   @spec lost(state(), integer()) :: state()
-  defp lost(s, due), do: if(due >= 60_000, do: %{s | measured_lost: s.measured_lost + 1}, else: s)
+  defp lost(s, due) do
+    next = if due >= 60_000, do: %{s | measured_lost: s.measured_lost + 1}, else: s
+
+    if s.trial.duration == 1800 do
+      key = Trial.window(due, 1800)
+      %{next | cohort_lost: Map.update(s.cohort_lost, key, 1, &(&1 + 1))}
+    else
+      next
+    end
+  end
 
   @spec observe(Metrics.t(), Sample.reading()) :: Metrics.t()
   defp observe(metrics, times) do
@@ -202,6 +213,15 @@ defmodule SipperBench.Runner do
   @spec step(state(), Trial.action()) :: state()
   defp step(s, {:wait, ms}), do: receive_result(s, ms)
 
+  defp step(%{trial: %{duration: 1800}} = s, {:skip, n}) do
+    updated =
+      Enum.reduce(s.slot..(s.slot + n - 1), s, fn slot, acc ->
+        lost(acc, div(slot * 1000, s.trial.rate))
+      end)
+
+    drive(%{updated | slot: s.slot + n, missed: s.missed + n})
+  end
+
   defp step(s, {:skip, n}) do
     measured = min(n, max(0, s.slot + n - 60 * s.trial.rate))
 
@@ -221,7 +241,7 @@ defmodule SipperBench.Runner do
 
   defp step(s, {:send, due}) do
     %{account: account, start: start, trial: t} = s
-    token = "#{s.prefix}-#{s.slot}"
+    token = Trial.token(s.prefix, s.slot)
     expires = start + div((s.slot + 1) * 1000, t.rate)
 
     parent = self()
@@ -403,6 +423,7 @@ defmodule SipperBench.Runner do
       peak: s.peak,
       failures: s.failures,
       windows: s.windows,
+      cohort_lost: s.cohort_lost,
       cohorts: Map.new(s.cohorts, fn {name, metrics} -> {name, Metrics.summary(metrics)} end),
       measured: Metrics.summary(s.measured),
       all: Metrics.summary(s.all),

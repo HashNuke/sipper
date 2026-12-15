@@ -17,10 +17,10 @@ class ResidencyTest(unittest.TestCase):
     def test_require_complete_plateau_and_peer(self):
         def span(value):
             return dict(n=60,min=value,max=value,sum=value*60)
-        stats = {k:span(100) for k in ("calls","dialogs","managed")}
+        stats = {k:span(100) for k in ("calls","dialogs","managed","owner_monitors")}
         for key in ("beam","rss","carriers","container","peer_rss"):
             stats[key] = span(1024)
-        for key in ("transactions","by_ref","acks","late","probe_ms"):
+        for key in ("transactions","by_ref","acks","late","probe_ms","pending","udp_pins","owed_answers","worker_queue","account_queue","endpoint_queue"):
             stats[key] = span(0)
         peer = dict(first_invites=100,success=100,failed=0,retransmissions=0,
                     status=0,service={"count":100,"max":4})
@@ -31,14 +31,62 @@ class ResidencyTest(unittest.TestCase):
         for change in ({"plateau_ms":59999},{"completed":99},{"peer":None},
                        {"peer":peer | {"success":99}},{"accounts":1},
                        {"samples":stats | {"calls":span(99)}},
+                       {"samples":stats | {"pending":span(1)}},
+                       {"samples":stats | {"worker_queue":span(4096)}},
+                       {"samples":stats | {"owner_monitors":span(99)}},
                        {"samples":stats | {"container":span(0)}},
                        {"samples":stats | {"beam":{"n":59}}}):
             self.assertFalse(campaign.plateau(params,row | change))
 
     def test_soak_samples_cover_both_ends_and_check_the_discarded_middle(self):
-        samples = [{"t":n} for n in [*range(320),*range(1470,1830)]]
-        log = {"samples":samples, "seconds":1830,"sampling":dict(count=1830,max_gap=1,min_gap=1)}
+        samples = [{"t":n} for n in [*range(320),*range(1480,1900)]]
+        log = {"samples":samples, "release":6,"seconds":1900,"sampling":dict(count=1900,max_gap=1,min_gap=1)}
         self.assertTrue(campaign.soak_samples(log))
         for change in ({"samples":samples[1:]},{"seconds":1850},
                        {"sampling":dict(count=1829,max_gap=2,min_gap=1)}):
             self.assertFalse(campaign.soak_samples(log | change))
+
+    def test_idle_plateau_and_interrupted_watchdog(self):
+        params,_ = campaign.residency(1,0)
+        stats = {k:dict(n=60,min=0,max=0) for k in
+                 ("calls","dialogs","managed","acks","by_ref","transactions","late","probe_ms",
+                  "owner_monitors","owed_answers","pending","udp_pins","account_queue",
+                  "endpoint_queue","worker_queue")}
+        for key in ("beam","rss","carriers","container"):
+            stats[key] = dict(n=60,min=1,max=1)
+        row = dict(profile="residency",accounts=1,completed=0,peer=None,
+                   plateau_ms=60000,teardown_ms=0,drain_ms=50,retired=True,samples=stats)
+        self.assertTrue(campaign.plateau(params,row))
+        with self.assertRaises(ValueError):
+            campaign.verify_residency({"config":params,"output":[row],"samples":[]})
+
+    def test_soak_reconciles_cohorts_and_distinguishes_loss(self):
+        windows = {key:{"visible":{"n":n},"carriers":{"n":n}} for key,n in
+                   (("first",300),("middle",1200),("last",300))}
+        row = dict(profile="outbound",rate=1,duration=1800,scheduled=1800,started=1800,
+                   completed=1800,connected=1800,admitted=1800,failed_terminal=0,
+                   failures={},missed=0,rejected=0,censored=0,measured_lost=0,cohort_lost={},
+                   retired=True,drain_ms=32001,udp={"udp_errors":0},windows=windows,
+                   peer=dict(first_invites=1800,success=1800,failed=0,retransmissions=0,
+                             status=0,service={"count":1800}),
+                   cohorts={k:{"scheduled":{"count":v["visible"]["n"]}} for k,v in windows.items()})
+        self.assertEqual(campaign.soak_verdict(row),"pass")
+        self.assertEqual(campaign.soak_verdict(row | {"udp":{"udp_errors":1}}),"fail")
+        for change in ({"cohorts":{}},{"censored":1},{"retired":False},{"completed":1799},
+                       {"peer":row["peer"] | {"success":1799}}):
+            self.assertEqual(campaign.soak_verdict(row | change),"inconclusive")
+
+    def test_require_matched_soak_pair_and_retirement(self):
+        from unittest.mock import patch
+        row = dict(profile="idle",rate=38,duration=1800)
+        end = dict.fromkeys(campaign.RETAINED,0)
+        idle = dict(image="a",cid="one",run="one",config=row,stop=None,errors=[],
+                    docker={"ExitCode":0,"OOMKilled":False},output=[dict(retirement=end,carriers=5),row])
+        live = row | {"profile":"outbound"}
+        load = idle | dict(cid="two",run="two",config=live,output=[dict(retirement=end,carriers=7),live])
+        with patch.object(campaign,"verify",return_value="pin"), patch.object(campaign,"soak_verdict",return_value="pass"):
+            self.assertEqual(campaign.soak_pair(idle,load),["one","two"])
+            for changed in ({"cid":"one"},{"image":"b"},{"output":[live]},
+                            {"output":[dict(retirement=end | {"acks":1},carriers=5),live]}):
+                with self.assertRaises(ValueError):
+                    campaign.soak_pair(idle,load | changed)

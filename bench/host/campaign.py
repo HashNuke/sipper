@@ -105,10 +105,10 @@ def healthy(row):
 def soak_samples(log):
     samples = log["samples"]
     stats = log["sampling"]
-    return (len(samples) == 680 and stats["count"] >= 1750
+    return (len(samples) == 740 and stats["count"] >= 1750
             and 0 < stats["min_gap"] <= stats["max_gap"] < 2
-            and samples[0]["t"] <= 8 and samples[319]["t"] >= 300
-            and samples[320]["t"] <= 1500 and samples[-1]["t"] >= 1800
+            and samples[0]["t"] <= 8 and samples[319]["t"] >= log["release"] + 300
+            and samples[320]["t"] <= log["release"] + 1500 and samples[-1]["t"] >= log["release"] + 1800
             and 0 <= log["seconds"] - samples[-1]["t"] <= 3)
 
 
@@ -116,18 +116,19 @@ def verify(log):
     samples = log["samples"]
     gate = log["gate"]
     ready = gate["ready"]
-    if log["config"]["duration"] == 1800:
+    duration = log["config"].get("duration")
+    if duration == 1800:
         gaps_ok = soak_samples(log)
     else:
         gaps_ok = all(0 < b["t"] - a["t"] < 2 for a,b in zip(samples,samples[1:]))
     if (not gate["scenarios"] or not gate["sipp_sha256"] or
             ready != {"cpu_max":"200000 100000","memory_max":"1610612736",
                       "memory_swap_max":"0","pids_max":"256","interfaces":["lo"]} or
-            samples[0]["t"] > 8 or samples[-1]["t"] < 180 or
+            samples[0]["t"] > 8 or samples[-1]["t"] < (180 if duration else 60) or
             log["seconds"] - samples[-1]["t"] > 3 or
             not gaps_ok or
             any(s["events"].get(k,0) for s in samples for k in ("oom","oom_kill","max")) or
-            log["output"][1]["drain_budget"] != DRAIN):
+            (duration and log["output"][1]["drain_budget"] != DRAIN)):
         raise ValueError("incomplete watchdog, isolation or budget evidence")
     return (log["revision"],log["builder"],log["base"],gate,log["flags"],log["versions"],log["cpu_model"],log["kernel"])
 
@@ -287,12 +288,13 @@ def plateau(params, row):
                 or not 60000 <= row["plateau_ms"] < 60500
                 or row["teardown_ms"] + row["drain_ms"] > calls * 100 + 90000):
             return False
-        for key in ("calls","dialogs","managed","acks","by_ref","transactions"):
-            target = calls if key in ("calls","dialogs","managed") else 0
+        for key in ("calls","dialogs","managed","owner_monitors","acks","by_ref","transactions","pending","udp_pins","owed_answers"):
+            target = calls if key in ("calls","dialogs","managed","owner_monitors") else 0
             if stats[key]["min"] != target or stats[key]["max"] != target:
                 return False
         if (any(metric["n"] != 60 for metric in stats.values()) or
                 any(stats[k]["min"] <= 0 for k in ("beam","rss","carriers","container")) or
+                any(stats[k]["max"] >= 4096 for k in ("account_queue","endpoint_queue","worker_queue")) or
                 max(stats["late"]["max"], stats["probe_ms"]["max"]) >= 500):
             return False
         if calls == 0:
@@ -302,3 +304,87 @@ def plateau(params, row):
                 peer["status"] == peer["failed"] == peer["retransmissions"] == 0)
     except (KeyError, TypeError):
         return False
+
+
+def verify_residency(log):
+    try:
+        if (log["errors"] or log["stop"] or log["docker"]["ExitCode"] or
+                log["docker"]["OOMKilled"] or not plateau(log["config"],log["output"][-1])):
+            raise ValueError("incomplete plateau evidence")
+        if log["samples"][-1]["t"] < log["release"] + 60:
+            raise ValueError("incomplete residency coverage")
+        return (log["image"], *verify(log))
+    except (KeyError, IndexError, TypeError) as error:
+        raise ValueError("incomplete residency manifest") from error
+
+
+def comparison(logs):
+    """Include every sample in the supplied, ordered residency comparison."""
+    seen = set()
+    pin = None
+    points = {}
+    for log in logs:
+        actual = verify_residency(log)
+        if (pin and pin != actual) or log["cid"] in seen:
+            raise ValueError("incompatible image, settings or repeated container")
+        pin = actual
+        seen.add(log["cid"])
+        key = log["config"]["accounts"], log["config"]["calls"]
+        points.setdefault(key, []).append(log["run"])
+    for accounts,calls in [(1,n) for n in (100,1,200,10,50)] + [(10,100),(100,100)]:
+        if (accounts,0) not in points or len(points.get((accounts,calls),[])) != 3:
+            raise ValueError(f"missing baseline or repeats for {accounts} accounts, {calls} calls")
+    return points
+
+
+def soak_verdict(row):
+    """Attribute completed and lost calls to their scheduled 5/20/5-minute cohorts."""
+    try:
+        if row["duration"] != 1800 or not row["retired"]:
+            return "inconclusive"
+        idle = row["profile"] == "idle"
+        if not idle and (row["profile"] != "outbound" or not reconciled(row)):
+            return "inconclusive"
+        losses = row["cohort_lost"]
+        for key,seconds in (("first",300),("middle",1200),("last",300)):
+            window = row["windows"][key]
+            if window["visible"]["n"] != seconds or window["carriers"]["n"] != seconds:
+                return "inconclusive"
+            if idle:
+                if window["visible"]["max"] or window["calls"]["max"]:
+                    return "fail"
+            else:
+                count = row["cohorts"].get(key,{}).get("scheduled",{}).get("count",0)
+                if count + losses.get(key,0) != seconds * row["rate"]:
+                    return "inconclusive"
+        lost = row["missed"] + row["rejected"] + sum(row["failures"].values())
+        if sum(losses.values()) != lost:
+            return "inconclusive"
+        if idle and (row["scheduled"] or row["completed"] or row["peer"] is not None):
+            return "inconclusive"
+        if lost or any(row["udp"].values()) or (not idle and row["peer"]["retransmissions"]):
+            return "fail"
+        return "pass"
+    except (KeyError, TypeError):
+        return "inconclusive"
+
+
+RETAINED = ("calls","invitations","bindings","by_ref","transactions","entries","dialogs",
+            "managed","acks","pending","owner_monitors","owed_answers","udp_pins","transfers")
+
+
+def soak_pair(idle, load):
+    if (idle["image"] != load["image"] or idle["cid"] == load["cid"]
+            or idle["run"] == load["run"] or verify(idle) != verify(load)
+            or idle["config"]["rate"] != load["config"]["rate"]):
+        raise ValueError("unmatched soak baseline")
+    for profile, log in [("idle", idle), ("outbound", load)]:
+        row = log["output"][-1]
+        retirement = [r for r in log["output"] if "retirement" in r]
+        if (log["errors"] or log["stop"] or log["docker"]["OOMKilled"] or log["docker"]["ExitCode"]
+                or log["config"] != schedule(profile, row["rate"], 1800)[0] or row["profile"] != profile
+                or len(retirement) != 1 or retirement[0]["carriers"] <= 0
+                or any(retirement[0]["retirement"].get(k) != 0 for k in RETAINED)
+                or soak_verdict(row) != "pass"):
+            raise ValueError(f"incomplete {profile} soak or retained state")
+    return [idle["run"], load["run"]]

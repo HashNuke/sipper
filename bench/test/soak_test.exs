@@ -39,4 +39,12 @@ defmodule SipperBench.SoakTest do
       refute Snapshot.retired?(Map.delete(counts, key))
     end
   end
+
+  test "soak losses remain in their scheduled windows" do
+    state = Trial.new("outbound", 5, 1800) |> Runner.initial(nil, nil, 0)
+    state = Runner.record(state, 299_999, {:error, :expired_slot})
+    state = Runner.record(state, 300_000, {:error, :busy})
+    state = Runner.record(state, 1_500_000, {:failed, :admitted, :setup_timeout})
+    assert %{first: 1, middle: 1, last: 1} = Runner.summary(state, nil, 3000).cohort_lost
+  end
 end

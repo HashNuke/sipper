@@ -183,7 +183,7 @@ class Evidence(unittest.TestCase):
             ring.append(log, {"t":tick})
         ticks = [s["t"] for s in log["samples"]]
         self.assertEqual(ticks[:320],list(range(320)))
-        self.assertEqual(ticks[320:],list(range(1740,2100)))
+        self.assertEqual(ticks[320:],list(range(1680,2100)))
         self.assertEqual(ring.size,sum(watch.charge(0,s) for s in log["samples"]))
 
     def test_disconnect_exits_between_inspection_and_kill(self):

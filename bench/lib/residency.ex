@@ -22,7 +22,11 @@ defmodule SipperBench.Residency do
   @spec ready?(Snapshot.counts(), non_neg_integer()) :: boolean()
   def ready?(counts, total) do
     counts.calls == total and counts.dialogs == total and counts.managed == total and
-      counts.acks == 0 and counts.by_ref == 0 and counts.transactions == 0
+      counts.owner_monitors == total and
+      Enum.all?(
+        [:acks, :by_ref, :transactions, :pending, :owed_answers, :udp_pins],
+        &(counts[&1] == 0)
+      )
   end
 
   @spec hold(pid(), non_neg_integer()) :: :ok
@@ -48,6 +52,7 @@ defmodule SipperBench.Residency do
     tasks = establish(Enum.map(targets, &Map.fetch!(accounts, &1)), start)
     uas = Map.values(accounts)
     settle(uas, total, start + 60_000)
+    discard_output(peer)
     plateau = now()
     IO.puts(JSON.encode!(%{plateau: total, accounts: count, setup_ms: plateau - start}))
 
@@ -73,7 +78,7 @@ defmodule SipperBench.Residency do
     final = Sample.udp()
 
     for key <- [:udp_errors, :no_port, :rcvbuf_errors, :sndbuf_errors] do
-      true = final[key] == before[key]
+      if final[key] != before[key], do: raise("UDP error #{key}")
     end
 
     IO.puts(
@@ -105,6 +110,7 @@ defmodule SipperBench.Residency do
 
   @spec establish([pid()], integer()) :: [Task.t()]
   defp establish(accounts, start) do
+    prefix = Trial.prefix()
     parent = self()
     hold = fn -> hold(parent, 150_000) end
 
@@ -114,7 +120,7 @@ defmodule SipperBench.Residency do
         wait(due)
 
         Task.async(fn ->
-          Owner.call(ua, "resident-#{i}", due, due + 100, hold)
+          Owner.call(ua, Trial.token(prefix, i), due, due + 100, hold)
         end)
       end)
 
@@ -149,13 +155,28 @@ defmodule SipperBench.Residency do
     end
   end
 
+  @spec discard_output(port() | pid() | nil) :: :ok
+  def discard_output(nil), do: :ok
+
+  def discard_output(peer) do
+    receive do
+      {^peer, {:data, _}} -> discard_output(peer)
+    after
+      0 -> :ok
+    end
+  end
+
   @spec sample([pid()], port() | nil, non_neg_integer(), integer(), Sample.rollup()) ::
           Sample.rollup()
   defp sample(accounts, peer, total, due, stats) do
     wait(due)
     start = now()
+    discard_output(peer)
     counts = Snapshot.accounts(accounts)
-    true = ready?(counts, total)
+    unless ready?(counts, total), do: raise("plateau changed #{inspect(counts)}")
+
+    if Enum.any?([:account_queue, :worker_queue, :endpoint_queue], &(counts[&1] >= 4096)),
+      do: raise("queue cap")
 
     reading =
       Sample.runtime(peer)
@@ -163,7 +184,7 @@ defmodule SipperBench.Residency do
       |> Map.put(:container, Sample.container("/sys/fs/cgroup/memory.current"))
 
     elapsed = now() - start
-    true = Sample.valid?(start - due, elapsed)
+    unless Sample.valid?(start - due, elapsed), do: raise("late plateau sample")
     Sample.combine(stats, Map.merge(reading, %{late: start - due, probe_ms: elapsed}))
   end
 

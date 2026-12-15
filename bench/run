@@ -33,8 +33,7 @@ elif args.profile == "residency":
     log = watch.trial(args.image_or_manifest, params, budget)
     if log["errors"] or log["docker"]["OOMKilled"] or log["docker"]["ExitCode"]:
         raise RuntimeError("inspect inconclusive trial")
-    if not campaign.plateau(params, log["output"][-1]):
-        raise RuntimeError("incomplete plateau evidence")
+    campaign.verify_residency(log)
     print(log["run"],log["output"][-1])
 elif args.profile in loads:
     params, budget = campaign.schedule(args.profile, args.rate, args.duration)
@@ -46,6 +45,10 @@ elif args.profile in loads:
     print({k: v for k, v in result.items() if k != "windows"})
     if args.duration == 1800:
         campaign.verify(log)
+        if args.profile in ("idle", "outbound"):
+            status = campaign.soak_verdict(result)
+            if status != "pass":
+                raise RuntimeError(f"soak {status}")
     if args.profile in ["rate_delay", "rate_stall"]:
         campaign.verify(log)
         if not campaign.detected(result):

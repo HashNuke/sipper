@@ -374,6 +374,7 @@ defmodule SipperBench.Smoke do
 
     cond do
       now() > limit ->
+        IO.puts(JSON.encode!(%{retained: counts}))
         raise "retained state #{inspect(counts)}"
 
       counts.transactions > 16_384 ->
