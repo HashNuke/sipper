@@ -30,6 +30,167 @@ defmodule Sipper.Protocol.TrunkTest do
     %{s: s, p: p, port: port, ua: ua, ep: ep}
   end
 
+  test "direct mode rejects a proxy pair even with matching tags", c do
+    first = "<sip:127.0.0.1:#{c.p};r2=on;lr;ftag=caller>"
+    second = "<sip:192.0.2.2;r2=on;lr;ftag=caller>"
+    wire(c, Message.add(invite(c), "Record-Route", first <> ", " <> second))
+    packet(c, 100)
+    packet(c, 403)
+  end
+
+  @tag :default
+  test "a double routing proxy receives both routes in request order on BYE", c do
+    assert {:ok, _} = Sipper.listen(c.ua, self(), peers: [{@ip, c.p}], routing: :loose_proxy)
+    first = "<sip:127.0.0.1:#{c.p};r2=on;lr;ftag=caller>"
+    second = "<sip:192.0.2.2;r2=on;lr;ftag=caller>"
+
+    for {routes, n} <-
+          Enum.with_index([
+            [second, first],
+            [first, first, second],
+            [first, String.replace(second, "caller", "other")],
+            [first, String.replace(second, ";lr", ";lr;maddr=192.0.2.3")],
+            [first, "<sip:192.0.2.2;lr>"]
+          ]) do
+      wire(c, Message.add(invite(c, "bad#{n}"), "Record-Route", Enum.join(routes, ", ")))
+      packet(c, 100)
+      packet(c, 403)
+    end
+
+    req = invite(c) |> Message.add("Record-Route", first) |> Message.add("Record-Route", second)
+    i = admission(c, req)
+    :ok = Sipper.assign(i, self())
+    assert_receive {:sipper_invitation, ^i, :assigned}
+    :ok = Sipper.accept(i, "answer")
+    final = packet(c, 200)
+    assert Message.get_all(final, "Record-Route") == [first, second]
+    wire(c, dialog_request(c, final, "ACK"))
+    assert_receive {:sipper_invitation, ^i, :connected}, 500
+    assert :ok = Sipper.hangup(i)
+    assert {:ok, {@ip, _, raw}} = :gen_udp.recv(c.s, 0, 750)
+    bye = Message.parse!(raw)
+    assert bye.method == "BYE"
+    assert Message.get_all(bye, "Route") == [first, second]
+    wire(c, Message.response(bye, 200, "OK"))
+  end
+
+  @tag :default
+  test "an allowed proxy owns its dialog even when another trusted peer knows the tags", c do
+    {:ok, other} = :gen_udp.open(0, [:binary, ip: @ip, active: false])
+    {:ok, p} = :inet.port(other)
+
+    assert {:ok, _} =
+             Sipper.listen(c.ua, self(), peers: [{@ip, p}, {@ip, c.p}], routing: :loose_proxy)
+
+    route = "<sip:127.0.0.1:#{c.p};lr>"
+
+    req =
+      invite(c)
+      |> Message.add("Via", "SIP/2.0/UDP 192.0.2.1:5060;branch=z9hG4bKorig")
+      |> Message.add("Record-Route", route)
+      |> Message.put("Contact", "<sip:caller@192.0.2.1:5060>")
+
+    i = admission(c, req)
+    wire(%{c | s: other}, method(req, "CANCEL"))
+    assert {:error, :timeout} = :gen_udp.recv(other, 0, 100)
+    :ok = Sipper.assign(i, self())
+    assert_receive {:sipper_invitation, ^i, :assigned}
+    :ok = Sipper.accept(i, "answer")
+    final = packet(c, 200)
+    assert Message.get_all(final, "Record-Route") == [route]
+    assert length(Message.get_all(final, "Via")) == 2
+    ack = dialog_request(c, final, "ACK")
+    wire(%{c | s: other}, ack)
+    assert ^final = packet(c, 200, 1250)
+    refute_received {:sipper_invitation, ^i, :connected}
+    wire(c, ack)
+    assert_receive {:sipper_invitation, ^i, :connected}, 500
+    assert :ok = Sipper.hangup(i)
+    assert {:ok, {@ip, _, raw}} = :gen_udp.recv(c.s, 0, 750)
+    bye = Message.parse!(raw)
+    assert bye.method == "BYE"
+    assert bye.request_uri == "sip:caller@192.0.2.1:5060"
+    assert Message.get_all(bye, "Route") == [route]
+    wire(c, Message.response(bye, 200, "OK"))
+    assert_receive {:sipper_invitation, ^i, {:ended, :local, :bye_confirmed}}, 500
+  end
+
+  @tag :default
+  test "a second loopback address models a remote source and the public Contact", c do
+    ip = {127, 0, 0, 2}
+    {:ok, socket} = :gen_udp.open(0, [:binary, ip: ip, active: false])
+    {:ok, port} = :inet.port(socket)
+
+    {:ok, ua} =
+      Sipper.start_link(account: [aor: "sip:600@127.0.0.1"], advertised: {"192.0.2.10", 5060})
+
+    peer = {ip, port}
+    assert {:error, %Error{kind: :invalid_option}} = Sipper.listen(ua, self(), peer)
+    assert {:ok, target} = Sipper.listen(ua, self(), peers: [peer])
+    remote = %{c | s: socket, p: port, port: target}
+
+    req =
+      invite(remote)
+      |> Message.put("Via", "SIP/2.0/UDP 127.0.0.2:#{port};branch=z9hG4bKremote;rport")
+      |> Message.put("Contact", "<sip:caller@127.0.0.2:#{port}>")
+
+    wire(remote, req)
+    packet(remote, 100)
+    assert_receive {:sipper_incoming, i, %{peer: ^peer}}, 500
+    assert :ok = Sipper.ring(i)
+    assert Message.get(packet(remote, 180), "Contact") == "<sip:192.0.2.10:5060>"
+    assert :ok = Sipper.decline(i, :busy)
+    packet(remote, 486)
+  end
+
+  @tag :default
+  test "remote peers are explicit and a loose route must point back to its source", c do
+    peer = {@ip, c.p}
+
+    for peers <- [[], [peer, peer], [peer, :invalid], [{{0, 0, 0, 0}, 5060}], [{@ip, 0}]] do
+      assert {:error, %Error{kind: :invalid_option}} = Sipper.listen(c.ua, self(), peers: peers)
+    end
+
+    assert {:ok, _} = Sipper.listen(c.ua, self(), peers: [peer], routing: :loose_proxy)
+
+    for {route, n} <-
+          Enum.with_index([
+            "<sip:192.0.2.1:5060;lr>",
+            "<sip:127.0.0.1:#{c.p}>",
+            "<sip:127.0.0.1:#{c.p};lr;maddr=192.0.2.1>"
+          ]) do
+      wire(c, Message.add(invite(c, "route#{n}"), "Record-Route", route))
+      packet(c, 100)
+      packet(c, 403)
+    end
+
+    refute_received {:sipper_incoming, _, _}
+  end
+
+  @tag :default
+  test "a loopback account cannot install a public peer it cannot call back", c do
+    assert {:error, %Error{kind: :invalid_option}} =
+             Sipper.listen(c.ua, self(), peers: [{{203, 0, 113, 5}, 5060}])
+  end
+
+  @tag :default
+  test "a proxy without Record-Route must supply its own Contact", c do
+    peer = {@ip, c.p}
+    assert {:ok, _} = Sipper.listen(c.ua, self(), peers: [peer], routing: :loose_proxy)
+    wire(c, Message.put(invite(c), "Contact", "<sip:caller@192.0.2.1:5060>"))
+    packet(c, 100)
+    packet(c, 400)
+    refute_received {:sipper_incoming, _, _}
+  end
+
+  @tag :default
+  test "split listener options explain how to use the keyword API", c do
+    assert {:error, %Error{kind: :invalid_option, summary: summary}} =
+             Sipper.listen(c.ua, self(), [peers: [{@ip, c.p}]], pending_limit: 2)
+
+    assert summary =~ "one keyword list"
+  end
+
   test "only an unseen eligible attempt dispatches and terminal decisions stay final" do
     assert Trunk.transition(:new, :invite) == :pending
 

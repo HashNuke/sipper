@@ -34,7 +34,13 @@ defmodule Sipper.Integration.AsteriskManagedTest do
     env = env()
     {:ok, inbound} = Sipper.start_link(account: account(env))
     peer = {{127, 0, 0, 1}, String.to_integer(env.port)}
-    assert {:ok, _} = Sipper.listen(inbound, self(), peer, decision_timeout: 1200)
+
+    assert {:ok, _} =
+             Sipper.listen(inbound, self(),
+               peers: [{{127, 0, 0, 2}, 5060}, peer],
+               decision_timeout: 1200
+             )
+
     {:ok, b} = Sipper.register(inbound)
     assert_receive {:sipper_registration, ^b, {:registered, _}}, 5000
     {:ok, outbound} = Sipper.start_link(account: account(env))

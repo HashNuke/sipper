@@ -47,6 +47,10 @@ defmodule Sipper do
              ]}
           | {:session_timer, session_timer()}
   @type listen_option :: {:pending_limit, 1..128} | {:decision_timeout, 1..30_000}
+  @type trunk_option ::
+          listen_option()
+          | {:peers, nonempty_list(Invitation.peer())}
+          | {:routing, :direct | :loose_proxy}
   @type auth_option :: {:auth, :account | :none}
   @type probe_option :: auth_option() | {:timeout_ms, 1..120_000}
   @type register_option ::
@@ -114,7 +118,13 @@ defmodule Sipper do
   end
 
   @doc """
-  Enable incoming INVITEs from one pinned loopback UDP peer.
+  Enable incoming INVITEs from pinned IPv4 UDP peers.
+
+  Use `listen(account, dispatcher, peers: [peer], routing: :loose_proxy)`
+  for a trusted loose router recording one or both interfaces.
+  The default `:direct` requires a matching Contact.
+  The original positional peer form remains loopback-only.
+  Pass all keyword options together in the third argument when using `:peers`.
   Only the account administrator may install a dispatcher. The result
   is the existing UDP port. Set `:pending_limit` to 1..128 (default 16)
   and `:decision_timeout` to 1..30_000 ms (default 15_000).
@@ -125,9 +135,29 @@ defmodule Sipper do
   `:ended` event, cleanup is unconfirmed. An `:admission_unknown` error
   means installation may still succeed.
   """
+  @spec listen(pid(), pid(), Invitation.peer() | [trunk_option()]) ::
+          {:ok, 1..65_535} | {:error, Error.t()}
+  def listen(ua, dispatcher, options) when is_list(options),
+    do: install_listener(ua, dispatcher, options, [])
+
+  def listen(ua, dispatcher, peer), do: listen(ua, dispatcher, peer, [])
+
+  @doc "Enable direct loopback calls from a single peer with listener options."
   @spec listen(pid(), pid(), Invitation.peer(), [listen_option()]) ::
           {:ok, 1..65_535} | {:error, Error.t()}
-  def listen(ua, dispatcher, peer, opts \\ []) when is_pid(ua) do
+  @spec listen(pid(), pid(), [trunk_option()], keyword()) :: {:error, Error.t()}
+  def listen(_ua, _dispatcher, options, _extra) when is_list(options) do
+    {:error,
+     Error.new(:invalid_option, :admit,
+       summary: "pass peers and listener options in one keyword list"
+     )}
+  end
+
+  def listen(ua, dispatcher, peer, opts), do: install_listener(ua, dispatcher, peer, opts)
+
+  @spec install_listener(pid(), pid(), Invitation.peer() | [trunk_option()], [listen_option()]) ::
+          {:ok, 1..65_535} | {:error, Error.t()}
+  defp install_listener(ua, dispatcher, peer, opts) when is_pid(ua) do
     cond do
       node(ua) != node() -> {:error, Error.new(:invalid_option, :admit)}
       Process.alive?(ua) -> GenServer.call(ua, {:listen, dispatcher, peer, opts}, 1000)

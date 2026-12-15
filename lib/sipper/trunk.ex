@@ -1,14 +1,15 @@
 defmodule Sipper.Trunk do
   @moduledoc false
-  alias Sipper.{Address, Dialog, Endpoint, Error, Invitation, Message, OfferAnswer, URI}
+  alias Sipper.{Address, Endpoint, Error, Invitation, Message, OfferAnswer, URI}
   alias Sipper.Transport.UDP
   alias Sipper.TrunkDialog
-  @ip {127, 0, 0, 1}
+  alias Sipper.TrunkRoute
   @type phase :: :new | :pending | :accepted | :ended
   @type event :: :invite | :ring | :accept | :decline | :expire | :cancel
   @type entry :: pending() | accepted() | replay()
   @typep dialog_id :: {binary(), binary(), binary()}
   @type pending :: %{
+          peer: Invitation.peer(),
           handle: Invitation.t(),
           owner: pid(),
           key: term(),
@@ -22,6 +23,7 @@ defmodule Sipper.Trunk do
           phase: :pending
         }
   @type accepted :: %{
+          peer: Invitation.peer(),
           handle: Invitation.t(),
           owner: pid(),
           key: term(),
@@ -35,6 +37,7 @@ defmodule Sipper.Trunk do
           phase: :accepted
         }
   @type replay :: %{
+          peer: Invitation.peer(),
           handle: Invitation.t(),
           owner: pid(),
           key: term(),
@@ -48,7 +51,8 @@ defmodule Sipper.Trunk do
           phase: :replay
         }
   @type t :: %{
-          peer: Invitation.peer(),
+          peers: TrunkRoute.peers(),
+          mode: TrunkRoute.mode(),
           dispatcher: pid() | nil,
           monitor: reference(),
           channel: :atomics.atomics_ref(),
@@ -82,25 +86,33 @@ defmodule Sipper.Trunk do
   def after_ack(false, true), do: :connect
   def after_ack(_, _), do: :bye
 
-  @spec install(Endpoint.state(), pid(), Invitation.peer(), keyword(), :atomics.atomics_ref()) ::
+  @spec install(
+          Endpoint.state(),
+          pid(),
+          Invitation.peer() | [Sipper.trunk_option()],
+          keyword(),
+          :atomics.atomics_ref()
+        ) ::
           {listen_result(), Endpoint.state()}
   def install(
-        %{routing: %{trunk: nil}, transport: :udp, ip: @ip} = state,
+        %{routing: %{trunk: nil}, transport: :udp} = state,
         dispatcher,
-        {@ip, port} = peer,
+        peer,
         opts,
         channel
       )
-      when is_pid(dispatcher) and node(dispatcher) == node() and port in 1..65_535 and
+      when is_pid(dispatcher) and node(dispatcher) == node() and
              is_list(opts) do
-    with true <- Process.alive?(dispatcher) and Keyword.keyword?(opts),
+    with {:ok, peers, mode, opts} <- TrunkRoute.policy(state.ip, peer, opts),
+         true <- Process.alive?(dispatcher) and Keyword.keyword?(opts),
          [] <- Keyword.keys(opts) -- [:pending_limit, :decision_timeout],
          limit when limit in 1..128 <- Keyword.get(opts, :pending_limit, 16),
          timeout when timeout in 1..30_000 <- Keyword.get(opts, :decision_timeout, 15_000) do
       monitor = Process.monitor(dispatcher, tag: :trunk_down)
 
       trunk = %{
-        peer: peer,
+        peers: peers,
+        mode: mode,
         dispatcher: dispatcher,
         monitor: monitor,
         channel: channel,
@@ -124,12 +136,33 @@ defmodule Sipper.Trunk do
     fresh = req.method == "INVITE" and Message.to_tag(req) == nil
     bound = match?({:ok, _, %{trunk_ref: _}}, match)
 
-    pinned =
-      fresh or bound or trunk_cancel?(state, req) or TrunkDialog.match_entry(state, req) != nil
+    entry = TrunkDialog.match_entry(state, req)
+    pinned = fresh or bound or trunk_cancel?(state, req) or entry != nil
+    peer = pinned_source(state, req, match, entry)
+    allowed = peer_allowed?(source in state.routing.trunk.peers, peer, source)
 
-    authorized?(pinned, source == state.routing.trunk.peer) and
+    authorized?(pinned, allowed) and
       valid_delivery?(pinned, req, source, match, state)
   end
+
+  @spec pinned_source(Endpoint.state(), Message.t(), term(), entry() | nil) ::
+          Invitation.peer() | nil
+  defp pinned_source(_, _, _, %{peer: peer}), do: peer
+  defp pinned_source(_, _, {:ok, _, %{source: peer}}, _), do: peer
+
+  defp pinned_source(state, %{method: "CANCEL"} = req, _, _) do
+    case original(state, req) do
+      %{trunk_ref: _, source: peer} -> peer
+      _ -> nil
+    end
+  end
+
+  defp pinned_source(_, _, _, _), do: nil
+
+  @spec peer_allowed?(boolean(), Invitation.peer() | nil, term()) :: boolean()
+  def peer_allowed?(true, nil, _), do: true
+  def peer_allowed?(true, peer, peer), do: true
+  def peer_allowed?(_, _, _), do: false
 
   @spec authorized?(boolean(), boolean()) :: boolean()
   def authorized?(true, same), do: same
@@ -142,7 +175,8 @@ defmodule Sipper.Trunk do
     cancel = cancellation(state, req)
     reserved = cancel == :matched or TrunkDialog.reserved?(state, req)
 
-    safe_via?(req, source) and cancel != :invalid and
+    TrunkRoute.via?(req, state.routing.trunk.mode) and safe_via?(req, source) and
+      cancel != :invalid and
       capacity?(match != :error, reserved, map_size(state.servers) < 512)
   end
 
@@ -224,8 +258,7 @@ defmodule Sipper.Trunk do
 
   @spec safe_via?(Message.t(), Invitation.peer()) :: boolean()
   defp safe_via?(request, {ip, port} = peer) do
-    with [value] <- Message.get_all(request, "Via"),
-         [_] <- Message.split_unquoted(value, ?,),
+    with value when is_binary(value) <- Message.top_via_value(request),
          [_ | params] <- Message.split_unquoted(value, ?;),
          [branch] <-
            Enum.filter(params, &Regex.match?(~r/\A[ \t]*branch(?:[ \t]*=|[ \t]*\z)/i, &1)),
@@ -259,7 +292,7 @@ defmodule Sipper.Trunk do
       merged?(state, key, req) ->
         refuse(state, key, 482)
 
-      rejected = refusal(req, offer, trunk) ->
+      rejected = refusal(req, offer, trunk, record.source) ->
         refuse(state, key, rejected)
 
       true ->
@@ -268,15 +301,15 @@ defmodule Sipper.Trunk do
     end
   end
 
-  @spec refusal(Message.t(), OfferAnswer.description() | nil, t()) :: integer() | nil
-  defp refusal(req, offer, trunk) do
+  @spec refusal(Message.t(), OfferAnswer.description() | nil, t(), Invitation.peer()) ::
+          integer() | nil
+  defp refusal(req, offer, trunk, source) do
     supported = offer != nil and Message.get(req, "Content-Encoding") == nil
     body = body_status(req.body != "", supported, optional?(req))
 
     cond do
-      Message.get(req, "Record-Route") != nil or Message.get(req, "Route") != nil -> 403
+      status = TrunkRoute.refusal(req, source, trunk.mode) -> status
       body != nil -> body
-      not contact?(req, trunk.peer) -> 400
       not available?(trunk) -> 503
       true -> nil
     end
@@ -332,34 +365,6 @@ defmodule Sipper.Trunk do
     end)
   end
 
-  @spec contact?(Message.t(), Invitation.peer()) :: boolean()
-  defp contact?(req, {@ip, port}) do
-    with [c] <- Message.get_all(req, "Contact"),
-         [_] <- Address.split_list(c),
-         target when is_binary(target) <- Dialog.remote_target(req),
-         %URI{
-           scheme: "sip",
-           host: "127.0.0.1",
-           port: ^port,
-           password: nil,
-           headers: [],
-           params: params
-         } <- URI.parse(target) do
-      case params do
-        [] ->
-          true
-
-        [{name, v}] when is_binary(v) ->
-          String.downcase(name) == "transport" and String.downcase(v) == "udp"
-
-        _ ->
-          false
-      end
-    else
-      _ -> false
-    end
-  end
-
   @spec expiry(Message.t(), integer(), pos_integer()) :: {integer(), 480 | 487} | :error
   defp expiry(req, start, timeout) do
     case Message.get_all(req, "Expires") do
@@ -409,6 +414,7 @@ defmodule Sipper.Trunk do
         timer = :erlang.start_timer(deadline, self(), {:invitation, ref}, abs: true)
 
         entry = %{
+          peer: record.source,
           handle: invitation,
           owner: state.routing.trunk.dispatcher,
           key: key,

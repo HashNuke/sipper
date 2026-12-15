@@ -1,0 +1,65 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<!DOCTYPE scenario SYSTEM "sipp.dtd">
+<scenario name="Loose router">
+  <send><![CDATA[
+INVITE sip:600@[remote_ip]:[remote_port] SIP/2.0
+Via: SIP/2.0/UDP [local_ip]:[local_port];branch=z9hG4bK[call_number]invite;rport
+Via: SIP/2.0/UDP 192.0.2.1:5060;branch=z9hG4bKorig[call_number]
+From: <sip:601@[local_ip]>;tag=caller[call_number]
+To: <sip:600@[remote_ip]>
+Call-ID: [call_id]
+CSeq: 2 INVITE
+Record-Route: <sip:[local_ip]:[local_port];lr>
+Contact: <sip:601@192.0.2.1:5060>
+Max-Forwards: 70
+Content-Type: application/sdp
+Content-Length: [len]
+
+v=0
+s=opaque
+]]></send>
+  <recv response="100" timeout="1500"/>
+  <recv response="180" timeout="1500"/>
+  <recv response="200" timeout="1500"/>
+  <send><![CDATA[
+CANCEL sip:600@[remote_ip]:[remote_port] SIP/2.0
+Via: SIP/2.0/UDP [local_ip]:[local_port];branch=z9hG4bK[call_number]invite;rport
+Via: SIP/2.0/UDP 192.0.2.1:5060;branch=z9hG4bKorig[call_number]
+From: <sip:601@[local_ip]>;tag=caller[call_number]
+To: <sip:600@[remote_ip]>
+Call-ID: [call_id]
+CSeq: 2 CANCEL
+Contact: <sip:601@[local_ip]:[local_port]>
+Max-Forwards: 70
+Content-Length: [len]
+
+]]></send>
+  <recv response="200" timeout="1500"/>
+  <send><![CDATA[
+ACK sip:600@[remote_ip]:[remote_port] SIP/2.0
+Via: SIP/2.0/UDP [local_ip]:[local_port];branch=z9hG4bK[call_number]ACK;rport
+Via: SIP/2.0/UDP 192.0.2.1:5060;branch=z9hG4bKorig[call_number]
+From: <sip:601@[local_ip]>;tag=caller[call_number]
+To: <sip:600@[remote_ip]>[peer_tag_param]
+Call-ID: [call_id]
+CSeq: 2 ACK
+Contact: <sip:601@[local_ip]:[local_port]>
+Max-Forwards: 70
+Content-Length: [len]
+
+]]></send>
+  <send><![CDATA[
+BYE sip:600@[remote_ip]:[remote_port] SIP/2.0
+Via: SIP/2.0/UDP [local_ip]:[local_port];branch=z9hG4bK[call_number]BYE;rport
+Via: SIP/2.0/UDP 192.0.2.1:5060;branch=z9hG4bKorig[call_number]
+From: <sip:601@[local_ip]>;tag=caller[call_number]
+To: <sip:600@[remote_ip]>[peer_tag_param]
+Call-ID: [call_id]
+CSeq: 3 BYE
+Contact: <sip:601@[local_ip]:[local_port]>
+Max-Forwards: 70
+Content-Length: [len]
+
+]]></send>
+  <recv response="200" timeout="1500"/>
+</scenario>
