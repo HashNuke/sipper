@@ -32,27 +32,28 @@ Run `mix deps.get` to install it.
 
 ## Try it locally
 
-Start `iex -S mix` and paste this to send a SIP OPTIONS request between
-two local UDP endpoints. No SIP account or Docker required.
+Save this as `probe.exs`. It sends a SIP OPTIONS request between two local
+UDP endpoints. You can run it without a Mix project, SIP account or Docker.
 
 ```elixir
+Mix.install([{:sipper, "~> 0.5.0"}])
+
 alias Sipper.Client
 
 {:ok, peer} = Client.start_link()
 {:ok, caller} = Client.start_link()
+target = "sip:127.0.0.1:#{Client.local_port(peer)}"
 
-try do
-  target = "sip:127.0.0.1:#{Client.local_port(peer)}"
-  {:ok, ref} = Client.options(caller, target)
-  {:ok, response} = Client.await_response(ref)
-  {response.status, response.reason}
-after
-  GenServer.stop(caller)
-  GenServer.stop(peer)
-end
+{:ok, ref} = Client.options(caller, target)
+{:ok, response} = Client.await_response(ref)
+IO.puts("#{response.status} #{response.reason}")
 ```
 
-You should see `{200, "OK"}`. Ready to place a call? Follow the
+```sh
+elixir probe.exs
+```
+
+The script prints `200 OK`. To place a call, follow the
 [Asterisk quick start](docs/asterisk.md).
 
 ## Guides
