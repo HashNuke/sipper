@@ -705,7 +705,7 @@ defmodule Sipper.Protocol.ManagedCallTest do
     peer =
       Peer.start(fn request ->
         if request.method == "INVITE",
-          do: send(parent, {:invite_at, System.monotonic_time(:millisecond)})
+          do: send(parent, {:invite_at, System.monotonic_time()})
 
         handle(request, @offer, :accept)
       end)
@@ -719,14 +719,19 @@ defmodule Sipper.Protocol.ManagedCallTest do
       )
 
     assert {:ok, call} = Sipper.call(ua, "sip:600@127.0.0.1", offer: @offer)
-    monitor = Process.monitor(call.flow)
+    flow = call.flow
+    monitor = Process.monitor(flow)
+    session = :trace.session_create(:retirement, self(), [])
+    on_exit(fn -> :trace.session_destroy(session) end)
+    1 = :trace.process(session, flow, true, [:procs, :monotonic_timestamp])
     assert_receive {:invite_at, invite_at}, 2_000
     assert_receive {:sipper_call, ^call, {:connected, _}}, 2_000
     assert :ok = Sipper.hangup(ua, call)
     assert_receive {:sipper_call, ^call, {:ended, :local, _}}, 2_000
     # Timer M cannot start before the peer sees the INVITE.
     assert_receive {:DOWN, ^monitor, :process, _, :normal}, 2_000
-    assert System.monotonic_time(:millisecond) - invite_at >= 64 * t1
+    assert_receive {:trace_ts, ^flow, :exit, :normal, exited_at}, 500
+    assert System.convert_time_unit(exited_at - invite_at, :native, :millisecond) >= 64 * t1
   end
 
   test "close reports drain_incomplete when an INVITE final never arrives" do

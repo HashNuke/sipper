@@ -27,6 +27,7 @@ defmodule Sipper.Protocol.ReliableProvisionalResponsesTest do
     assert %{method: "CANCEL"} = cancel = packet(ctx)
     wire(ctx, Message.response(prack, 200, "OK"))
     wire(ctx, Message.response(cancel, 200, "OK"))
+    assert_receive {:sipper_call, _, {:ending, {:failed, %{kind: :reliable_required}}}}, 500
 
     wire(
       ctx,
@@ -35,7 +36,6 @@ defmodule Sipper.Protocol.ReliableProvisionalResponsesTest do
     )
 
     assert %{method: "ACK"} = packet(ctx)
-    assert_receive {:sipper_call, _, {:ending, {:failed, %{kind: :reliable_required}}}}, 500
     refute_receive {:sipper_call, _, {:reliable, _, _}}, 50
     assert {:error, :timeout} = :gen_udp.recv(ctx.s, 0, 100)
   end
