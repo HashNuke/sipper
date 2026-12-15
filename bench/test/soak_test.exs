@@ -28,7 +28,7 @@ defmodule SipperBench.SoakTest do
 
     counts =
       Map.new(
-        ~w(calls invitations bindings by_ref transactions entries dialogs managed acks pending owner_monitors owed_answers udp_pins transfers)a,
+        ~w(calls invitations bindings by_ref transactions entries dialogs managed acks ack_groups pending owner_monitors owed_answers udp_pins transfers)a,
         &{&1, 0}
       )
 
