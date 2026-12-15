@@ -705,8 +705,13 @@ defmodule Sipper.Protocol.TrunkTest do
     assert_receive {:sipper_invitation, ^i, {:ending, :remote}}
     assert_receive {:sipper_invitation, ^i, {:ended, :remote, :remote_bye}}
     assert {:error, %Error{kind: :stale_handle}} = Sipper.hangup(i)
-    close = :gen_server.send_request(c.ua, {:close, System.monotonic_time(:millisecond) + 1500})
-    assert ^final = packet(c, 200)
+    # The first retransmission is due after T1. Allow it the existing drain window.
+    drain_ms = 1_500
+
+    close =
+      :gen_server.send_request(c.ua, {:close, System.monotonic_time(:millisecond) + drain_ms})
+
+    assert ^final = packet(c, 200, drain_ms)
     wire(c, dialog_request(c, final, "ACK"))
     assert {:reply, :ok} = :gen_server.receive_response(close, 1000)
     refute_received {:sipper_invitation, ^i, _}
