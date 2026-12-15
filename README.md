@@ -5,16 +5,9 @@
 [![Hex](https://img.shields.io/hexpm/v/sipper.svg)](https://hex.pm/packages/sipper)
 [![CI](https://github.com/HashNuke/sipper/actions/workflows/check.yml/badge.svg)](https://github.com/HashNuke/sipper/actions/workflows/check.yml)
 
-Give Sipper a SIP account and an SDP offer from your media stack.
-Sipper handles authentication, retransmissions and dialog cleanup.
-
-```elixir
-{:ok, call} = Sipper.call(account, "sip:600@127.0.0.1", offer: offer_sdp)
-```
-
-Your Elixir process receives ringing events, the peer’s SDP answer and
-confirmation when the call connects. Use
-`Sipper.hangup(call)` to cancel while ringing or end a connected call.
+Place calls from your Elixir processes and receive call events as messages.
+Sipper handles SIP authentication, retransmissions and dialog cleanup.
+Your application controls the audio and video.
 
 Sipper is pure Elixir with no runtime package dependencies. It supports
 outbound calls over UDP, TCP and TLS. Incoming calls are opt-in for one
@@ -30,31 +23,62 @@ Add Sipper to your Mix dependencies on Elixir 1.19 or later.
 
 Run `mix deps.get` to install it.
 
-## Try it locally
+## Place a call from your app
 
-Save this as `probe.exs`. It sends a SIP OPTIONS request between two local
-UDP endpoints. You can run it without a Mix project, SIP account or Docker.
+Give each call a temporary GenServer. It owns the call after the web request
+returns, forwards events to your media process and handles hangup requests.
+A crash won’t automatically redial.
 
 ```elixir
-Mix.install([{:sipper, "~> 0.5.0"}])
+defmodule MyApp.Call do
+  use GenServer, restart: :temporary
 
-alias Sipper.Client
+  def start_link(args), do: GenServer.start_link(__MODULE__, args)
+  def hangup(pid), do: GenServer.call(pid, :hangup)
 
-{:ok, peer} = Client.start_link()
-{:ok, caller} = Client.start_link()
-target = "sip:127.0.0.1:#{Client.local_port(peer)}"
+  def init({account, destination, offer_sdp, media}) do
+    monitor = Sipper.monitor(account)
 
-{:ok, ref} = Client.options(caller, target)
-{:ok, response} = Client.await_response(ref)
-IO.puts("#{response.status} #{response.reason}")
+    case Sipper.call(account, destination, offer: offer_sdp) do
+      {:ok, call} -> {:ok, %{call: call, media: media, monitor: monitor}}
+      {:error, reason} -> {:stop, reason}
+    end
+  end
+
+  def handle_call(:hangup, _from, state) do
+    {:reply, Sipper.hangup(state.call), state}
+  end
+
+  def handle_info({:sipper_call, call, event}, %{call: call} = state) do
+    send(state.media, {:call, self(), event})
+
+    case event do
+      {:ended, _, _} -> {:stop, :normal, state}
+      _ -> {:noreply, state}
+    end
+  end
+
+  def handle_info({:DOWN, ref, :process, _, _}, %{monitor: ref} = state) do
+    send(state.media, {:call, self(), :account_down})
+    {:stop, :normal, state}
+  end
+end
 ```
 
-```sh
-elixir probe.exs
+With a [managed account PID](docs/managed-calls.md) and a `DynamicSupervisor`
+named `MyApp.Calls`, start a call using the SDP offer from your media process.
+
+```elixir
+args = {account, "sip:600@pbx.example.com", offer_sdp, media_pid}
+{:ok, pid} = DynamicSupervisor.start_child(MyApp.Calls, {MyApp.Call, args})
+
+# When the user clicks Hang up
+MyApp.Call.hangup(pid)
 ```
 
-The script prints `200 OK`. To place a call, follow the
-[Asterisk quick start](docs/asterisk.md).
+The media process receives `{:call, pid, event}`. Keep each SDP answer by
+leg and start audio when `{:connected, leg}` selects the winning leg.
+See [call events and cleanup](docs/managed-calls.md#place-a-call).
 
 ## Guides
 
