@@ -1,0 +1,55 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<!DOCTYPE scenario SYSTEM "sipp.dtd">
+<scenario name="Direct trunk caller">
+  <send><![CDATA[
+INVITE sip:600@[remote_ip]:[remote_port] SIP/2.0
+Via: SIP/2.0/UDP [local_ip]:[local_port];branch=z9hG4bK[call_number]invite;rport
+From: <sip:601@[local_ip]>;tag=[trial]-[call_number]
+To: <sip:600@[remote_ip]>
+Call-ID: [call_id]
+CSeq: 2 INVITE
+Contact: <sip:601@[local_ip]:[local_port]>
+Max-Forwards: 70
+Content-Type: application/sdp
+Content-Length: [len]
+
+v=0
+s=[trial]-[call_number]
+]]></send>
+  <recv response="100" timeout="1500"/>
+  <recv response="180" timeout="1500"/>
+  <recv response="200" timeout="5000">
+    <action>
+      <ereg regexp="tag=([^;[:space:]]+)" search_in="hdr" header="To:" check_it="true" assign_to="1,2"/>
+      <ereg regexp="s=accepted" search_in="msg" check_it="true" assign_to="3"/>
+    </action>
+  </recv>
+  <send><![CDATA[
+ACK sip:600@[remote_ip]:[remote_port] SIP/2.0
+Via: SIP/2.0/UDP [local_ip]:[local_port];branch=z9hG4bK[call_number]ACK;rport
+From: <sip:601@[local_ip]>;tag=[trial]-[call_number]
+To: <sip:600@[remote_ip]>[peer_tag_param]
+Call-ID: [call_id]
+CSeq: 2 ACK
+Contact: <sip:601@[local_ip]:[local_port]>
+Max-Forwards: 70
+Content-Length: [len]
+
+]]></send>
+  <pause milliseconds="2000"/>
+  <send><![CDATA[
+BYE sip:600@[remote_ip]:[remote_port] SIP/2.0
+Via: SIP/2.0/UDP [local_ip]:[local_port];branch=z9hG4bK[call_number]BYE;rport
+From: <sip:601@[local_ip]>;tag=[trial]-[call_number]
+To: <sip:600@[remote_ip]>[peer_tag_param]
+Call-ID: [call_id]
+CSeq: 3 BYE
+Contact: <sip:601@[local_ip]:[local_port]>
+Max-Forwards: 70
+Content-Length: [len]
+
+]]></send>
+  <recv response="200" timeout="1500"/>
+  <nop><action><log message="[trial]-[call_number] [call_id] [$2] [trial]-[call_number]\n"/></action></nop>
+  <Reference variables="1,3"/>
+</scenario>

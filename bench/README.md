@@ -57,3 +57,37 @@ For measurements, keep the completed builder manifest beside the trial
 manifests. The launcher checks its revision, base and committed image ID
 against the trial. A normal build removes the builder on exit. Only use
 recovery if the builder survives an interrupted shell.
+
+## Loopback calls
+
+Run each command separately on an idle host. Each has a 150 s limit.
+The launcher prints the local manifest path even on failure. Investigate
+any error before starting the next trial. Repeat the two ordinary profiles
+from fresh containers with the same image.
+
+```sh
+bench/run smoke "$image"
+bench/run inbound "$image"
+bench/run delay "$image"
+bench/run stall "$image"
+bench/run noack "$image"
+```
+
+The two ordinary profiles schedule 30 calls at one per second. Each
+successful dialog lasts two seconds before the caller hangs up. SIPp
+runs on private UDP port 5068. The outbound peer echoes a unique URI
+token in its tag and opaque answer. The inbound peer includes its token
+in From and the offer. Each temporary owner matches the selected call
+or invitation and terminal event. SIPp records a short identity row
+only after successful signaling. The runner joins those rows to the
+owners, checks unique local correlations and waits for retained state
+to retire before closing. The private files disappear with the container.
+
+The delay control adds 200 ms to three outbound answers. The stall
+control pauses after the first of six scheduled starts and must lose
+two slots. The missing ACK control expects one accepted invitation,
+repeated successes on the wire, zero connections, an ACK timeout
+and confirmed BYE cleanup. A detected stall or absent ACK must report
+`clean=false` even though the control itself succeeds. Timings use local
+monotonic milliseconds. Null percentiles indicate too few observations.
+These small samples check the harness and cannot establish capacity.
