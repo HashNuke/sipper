@@ -18,6 +18,18 @@ class Preflight(unittest.TestCase):
     def tearDown(self):
         self.assertEqual(watch.docker("ps", "-aq", "--filter=label=" + watch.LABEL), "")
 
+    def test_queue_stop(self):
+        run = uuid.uuid4()
+        with patch.object(watch.uuid,"uuid4",return_value=run), self.assertRaises(RuntimeError):
+            watch.trial(IMAGE, {"profile":"queue_fault"}, 30)
+        log = json.loads((watch.RESULTS / (run.hex + ".json")).read_text())
+        self.assertNotEqual(log["docker"]["ExitCode"],0)
+        self.assertFalse(log["docker"]["OOMKilled"])
+        self.assertTrue(log["stop"])
+        row = log["output"][-1]["queue_cap"]
+        self.assertEqual(row["threshold"],4096)
+        self.assertGreaterEqual(row["queued"],4096)
+
     def test_idle(self):
         log = watch.trial(IMAGE, {"profile": "preflight"}, 30)
         self.assertEqual(log["docker"]["ExitCode"], 0)

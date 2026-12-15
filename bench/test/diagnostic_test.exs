@@ -28,7 +28,13 @@ defmodule SipperBench.DiagnosticTest do
 
     assert [%{function: "SipperBench.Diagnostic.invoke/1", calls: 100, microseconds: us}] = totals
     assert us >= 0
-    assert :erlang.trace_info(mfa, :call_time) == {:call_time, false}
+    assert :trace.session_info(mfa) == []
+  end
+
+  test "the pinned production targets all exist and accept profiling" do
+    rows = Diagnostic.profile_targets(fn -> :ok end)
+    assert length(rows) == 4
+    assert Enum.all?(rows, &(&1.calls == 0))
   end
 
   test "a bounded scan finds the largest mailboxes without reading their content" do
@@ -48,18 +54,27 @@ defmodule SipperBench.DiagnosticTest do
   end
 
   test "the benchmark process exits if a mailbox crosses the safety cap" do
-    parent = self()
+    output =
+      ExUnit.CaptureIO.capture_io(fn ->
+        parent = self()
 
-    {pid, ref} =
-      spawn_monitor(fn ->
-        SipperBench.guard_queues(fn ->
-          send(parent, :ready)
-          Process.sleep(:infinity)
-        end)
+        {pid, ref} =
+          spawn_monitor(fn ->
+            SipperBench.guard_queues(fn ->
+              send(parent, :ready)
+              Process.sleep(:infinity)
+            end)
+          end)
+
+        assert_receive :ready
+        for _ <- 1..4100, do: send(pid, :sample)
+        assert_receive {:DOWN, ^ref, :process, ^pid, :queue_cap}, 2_000
       end)
 
-    assert_receive :ready
-    for _ <- 1..4100, do: send(pid, :sample)
-    assert_receive {:DOWN, ^ref, :process, ^pid, :queue_cap}, 2_000
+    assert %{"queue_cap" => %{"threshold" => 4096, "queued" => n, "initial" => name}} =
+             JSON.decode!(output)
+
+    assert n >= 4096
+    assert is_binary(name)
   end
 end

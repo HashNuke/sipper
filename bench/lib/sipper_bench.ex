@@ -28,8 +28,16 @@ defmodule SipperBench do
     guard =
       spawn_link(fn ->
         receive do
-          {:monitor, _, :long_message_queue, true} -> exit(:queue_cap)
-          :stop -> :ok
+          {:monitor, pid, :long_message_queue, true} ->
+            row =
+              SipperBench.Diagnostic.mailbox(pid) ||
+                %{process: inspect(pid), queued: nil, initial: nil}
+
+            IO.puts(JSON.encode!(%{queue_cap: Map.put(row, :threshold, 4096)}))
+            exit(:queue_cap)
+
+          :stop ->
+            :ok
         end
       end)
 
@@ -63,6 +71,11 @@ defmodule SipperBench do
 
       profile when profile in ["smoke", "inbound", "delay", "noack", "stall"] ->
         SipperBench.Smoke.run(profile)
+
+      "queue_fault" ->
+        for _ <- 1..4100, do: send(self(), :sample)
+        Process.sleep(2_000)
+        raise "queue monitor did not abort"
 
       "fixtures" ->
         IO.puts(JSON.encode!(%{fixtures: SipperBench.Diagnostic.fixtures(10_000)}))

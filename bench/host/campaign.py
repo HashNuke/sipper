@@ -454,8 +454,69 @@ def instrumentation_bound(plain, timed):
                for metric in (throughput,latency))
 
 
+DIAGNOSTIC_MODES = ("plain", "timed", "timed", "plain", "plain", "timed")
+HOTSPOTS = {"Sipper.Endpoint.purge_invite_acks/2", "Sipper.Endpoint.retain_ack_routes/3",
+            "Sipper.Endpoint.retire_dialogs/3", "Sipper.Account.retire_monitored_call/4"}
+
+
+def valid_probe(probe):
+    def counter(value):
+        return type(value) is int and value >= 0
+    try:
+        counts = probe["hotspots"]
+        boxes = probe["mailboxes"]
+        return (counter(probe["scans"]) and 180 <= probe["scans"] <= 300
+                and len(counts) == len(HOTSPOTS) and {x["function"] for x in counts} == HOTSPOTS
+                and all(counter(x["calls"]) and counter(x["microseconds"]) for x in counts)
+                and any(x["calls"] for x in counts)
+                and isinstance(boxes, list) and len(boxes) <= 5
+                and all(isinstance(x["initial"],str) and counter(x["queued"])
+                        and 0 < x["queued"] < 4096 for x in boxes))
+    except (KeyError,TypeError):
+        return False
+
+
+def diagnostic_inventory(reports, image, rate, next_mode=None):
+    """Only compare a complete, qualified series on a dedicated measurement image."""
+    ordered = sorted((x for x in reports if x.get("image") == image and x.get("status") != "built"),
+                     key=lambda x: x["created_ns"])
+    controls = [x for x in ordered if x["config"]["profile"] in ("driver","peer","outbound")
+                and x["config"].get("duration") == 180]
+    logs = [x for x in ordered if x["config"]["profile"] == "diagnostic"]
+    if len(controls) != 2:
+        raise ValueError("require one driver and one peer headroom control")
+    earlier = [x for x in ordered if x["created_ns"] < controls[0]["created_ns"]]
+    qualifications(inventory(earlier,image,[]),image)
+    series = controls + logs
+    if (any(len({x[k] for x in series}) != len(series) for k in ("cid","run","created_ns"))
+            or series != sorted(series,key=lambda x: x["created_ns"])):
+        raise ValueError("controls must precede all diagnostics in separate containers")
+    pin = None
+    for log in series:
+        if (log["stop"] or log["errors"] or log.get("cleanup_error") or not log.get("docker")
+                or log["docker"]["ExitCode"] or log["docker"]["OOMKilled"]):
+            raise ValueError(f"interrupted series at {log['run']}: {log['stop'] or 'inspect manifest'}")
+        actual = verify(log)
+        if pin is not None and actual != pin:
+            raise ValueError("unmatched control or diagnostic pin")
+        pin = actual
+    for log, profile in zip(controls, ("driver","peer")):
+        row = log["output"][-1]
+        if (log["config"] != schedule(profile,rate,180)[0] or row["profile"] != profile
+                or row["rate"] != rate or row["duration"] != 180 or not healthy(row)):
+            raise ValueError("insufficient driver or peer headroom")
+    modes = [x["config"]["mode"] for x in logs]
+    if next_mode is not None:
+        modes.append(next_mode)
+    if (tuple(modes) != DIAGNOSTIC_MODES[:len(modes)] or
+            (next_mode is None and len(modes) != len(DIAGNOSTIC_MODES)) or
+            any(x["config"] != diagnostic(x["config"]["mode"],rate)[0] for x in logs)):
+        raise ValueError("require complete ordered matched diagnostics")
+    return logs
+
+
 def diagnostic_pairs(logs):
-    modes = ("plain", "timed", "timed", "plain", "plain", "timed")
+    modes = DIAGNOSTIC_MODES
     if len(logs) != len(modes) or any(len({log[k] for log in logs}) != len(logs)
                                      for k in ("cid", "run", "created_ns")):
         raise ValueError("six independent trials required")
@@ -466,6 +527,7 @@ def diagnostic_pairs(logs):
     rate = first["config"]["rate"]
     rows = {"plain": [], "timed": []}
     probes = []
+    verdicts = []
     for mode, log in zip(modes, logs):
         if (log["config"] != diagnostic(mode, rate)[0] or log["image"] != first["image"]
                 or log["stop"] or log["errors"] or log["docker"]["ExitCode"]
@@ -474,15 +536,41 @@ def diagnostic_pairs(logs):
         output = log["output"]
         if mode == "timed":
             probe = output[-1]
-            if (not probe.get("scans") or not probe.get("hotspots")
-                    or not any(x["calls"] for x in probe["hotspots"])
-                    or len(probe["mailboxes"]) > 5):
+            if not valid_probe(probe):
                 raise ValueError("missing probe data")
             probes.append(probe)
             output = output[:-1]
         row = output[-1]
-        if row["rate"] != rate or row["profile"] != "outbound" or verdict(row) != "pass":
+        if row["rate"] != rate or row["profile"] != "outbound" or verdict(row) == "inconclusive":
             raise ValueError("inconclusive workload")
+        verdicts.append(verdict(row))
         rows[mode].append(row)
-    return dict(image=first["image"], rate=rate, probes=probes,
+    return dict(image=first["image"], rate=rate, probes=probes, verdicts=verdicts,
                 instrumentation_bound=instrumentation_bound(**rows))
+
+
+def fixture_gate(reports, image):
+    latest = {}
+    for log in sorted((x for x in reports if x.get("image") == image and x.get("status") != "built"),
+                      key=lambda x:x["created_ns"]):
+        latest[log["config"]["profile"]] = log
+    qualifications(latest.values(),image)
+    return latest["rate_stall"]
+
+
+def verify_fixtures(log, reference):
+    try:
+        samples = log["samples"]
+        results = log["output"][-1]["fixtures"]
+        if (log["config"] != {"profile":"fixtures"} or log["errors"] or log["stop"]
+                or log["docker"]["ExitCode"] or log["docker"]["OOMKilled"]
+                or log.get("cleanup_error") or len(samples) < 5
+                or samples[0]["t"] > 8 or log["seconds"] - samples[-1]["t"] > 3
+                or any(not 0 < b["t"] - a["t"] < 2 for a,b in zip(samples,samples[1:]))
+                or any(log[k] != reference[k] for k in ("image","revision","builder","base","gate","flags","versions","cpu_model","kernel"))
+                or set(results) != {"parse","encode","uri","address","transaction","dialog","digest","offer_answer"}
+                or any(x["iterations"] != 10000 or x["traced_calls"] != 10000 or
+                       min(x["elapsed_ns"],x["reductions"],x["allocated_words"]) <= 0 for x in results.values())):
+            raise ValueError("incomplete or unmatched fixture result")
+    except (KeyError,TypeError,IndexError) as exc:
+        raise ValueError("missing fixture evidence") from exc

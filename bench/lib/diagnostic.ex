@@ -47,7 +47,7 @@ defmodule SipperBench.Diagnostic do
 
       "timed" ->
         scanner = Task.async(fn -> scan([], 0) end)
-        timings = profile(@targets, work)
+        timings = profile_targets(work)
         send(scanner.pid, :stop)
         {rows, count} = Task.await(scanner)
         IO.puts(JSON.encode!(%{hotspots: timings, mailboxes: rows, scans: count}))
@@ -154,6 +154,9 @@ defmodule SipperBench.Diagnostic do
     end
   end
 
+  @spec profile_targets((-> :ok)) :: [timing()]
+  def profile_targets(work), do: profile(@targets, work)
+
   @spec profile([mfa()], (-> :ok)) :: [timing()]
   def profile(targets, work) do
     session = :trace.session_create(:hotspots, self(), [])
@@ -186,20 +189,36 @@ defmodule SipperBench.Diagnostic do
     )
   end
 
-  @type mailbox :: %{initial: binary(), queued: non_neg_integer()}
+  @type mailbox :: %{
+          initial: binary(),
+          queued: non_neg_integer(),
+          process: binary(),
+          at_ms: integer()
+        }
+  @spec mailbox(pid()) :: mailbox() | nil
+  def mailbox(pid) do
+    case Process.info(pid, [:message_queue_len, :initial_call]) do
+      [message_queue_len: n, initial_call: {mod, name, arity}] ->
+        %{
+          initial: "#{inspect(mod)}.#{name}/#{arity}",
+          queued: n,
+          process: inspect(pid),
+          at_ms: System.monotonic_time(:millisecond)
+        }
+
+      _ ->
+        nil
+    end
+  end
+
   @spec mailboxes() :: [mailbox()]
   def mailboxes do
-    Process.list()
-    |> Stream.flat_map(fn pid ->
-      case Process.info(pid, [:message_queue_len, :initial_call]) do
-        [message_queue_len: n, initial_call: {mod, name, arity}] when n > 0 ->
-          [%{initial: "#{inspect(mod)}.#{name}/#{arity}", queued: n}]
-
-        _ ->
-          []
+    Enum.reduce(Process.list(), [], fn pid, rows ->
+      case mailbox(pid) do
+        %{queued: n} = row when n > 0 -> top([row | rows])
+        _ -> rows
       end
     end)
-    |> Enum.reduce([], fn row, rows -> top([row | rows]) end)
   end
 
   @spec top([mailbox()]) :: [mailbox()]

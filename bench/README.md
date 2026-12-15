@@ -269,6 +269,11 @@ an OTP long message queue monitor at 4,096 messages. Threshold notification
 is asynchronous, so a queue can briefly exceed the threshold before abort.
 The release owns the isolated VM for the duration of a trial.
 
+Qualify the image before running fixtures. Complete residency and soak
+before adding diagnostic controls to that image. Run `bench/run driver
+IMAGE --rate 88 --duration 180` and the corresponding `peer` control
+once each, in that order, before the matched diagnostic series.
+
 Run `bench/run fixtures IMAGE` to measure 10,000 iterations per fixed
 operation. The allocation pass runs separately from clock and reduction
 measurements. For a matched signaling comparison, run
@@ -280,6 +285,7 @@ observed mailbox samples. Initial calls can be generic OTP entry points.
 
 Run `bench/report --diagnostic FILE ...` in creation order. Keep the
 watchdog enabled on both sides. Report failed and interrupted trials
-separately. If median completion rate or median p95 scheduled latency
+separately. A reconciled failure stays in the comparison. An interruption
+invalidates the series. If median completion rate or median p95 scheduled latency
 moves by more than 5%, exclude the instrumented measurements from the
 baseline. These probes cannot establish an independent Sipper ceiling.

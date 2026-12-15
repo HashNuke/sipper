@@ -35,18 +35,24 @@ if args.profile == "recover":
     watch.recover(Path(args.image_or_manifest))
 elif args.profile in ("fixtures","diagnostic"):
     if args.profile == "fixtures":
+        reference = campaign.fixture_gate([json.loads(p.read_text()) for p in watch.RESULTS.glob("*.json")],
+                                          args.image_or_manifest)
         params, budget = {"profile":"fixtures"},60
     else:
         params, budget = campaign.diagnostic(args.mode,args.rate)
+        reports = [json.loads(p.read_text()) for p in watch.RESULTS.glob("*.json")]
+        campaign.diagnostic_inventory(reports,args.image_or_manifest,args.rate,next_mode=args.mode)
     print(params,"seconds maximum",budget,flush=True)
     log = watch.trial(args.image_or_manifest, params, budget)
     if log["stop"] or log["errors"] or log["docker"]["OOMKilled"] or log["docker"]["ExitCode"]:
         raise RuntimeError("inspect inconclusive diagnostic")
+    if args.profile == "fixtures":
+        campaign.verify_fixtures(log, reference)
     if args.profile == "diagnostic":
         campaign.verify(log)
         row = log["output"][-2 if args.mode=="timed" else -1]
         print("combined verdict",campaign.verdict(row))
-        if campaign.verdict(row) != "pass":
+        if campaign.verdict(row) == "inconclusive":
             raise RuntimeError("inspect diagnostic trial")
     print(log["run"],log["output"][-1] if args.profile=="fixtures" or args.mode=="timed" else row["measured"])
 elif args.profile == "residency":
