@@ -1,0 +1,27 @@
+#!/usr/bin/env bash
+# Compile in a separate, offline, disposable container. Only the release runs in trials.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+base=${1:?pass the immutable ID printed by bench/pack}
+[[ $base =~ ^sha256:[0-9a-f]{64}$ ]]
+PYTHONPATH=bench/host python3 -c "from guard import exclusive; lock=exclusive(); lock.__enter__()"
+exec 9</run/lock/sipper-bench.lock || exit 1
+flock -n 9
+[[ $(docker context inspect --format '{{.Endpoints.docker.Host}}') == unix:///var/run/docker.sock ]]
+[[ -z ${DOCKER_HOST:-} && -z $(docker ps -aq --filter label=sipper.bench.run) ]]
+awk '/MemAvailable/ {exit ($2 < 3145728)}' /proc/meminfo
+revision=$(git rev-parse HEAD)
+if [[ -n $(git status --porcelain -- lib mix.exs mix.lock bench) ]]; then
+  [[ ${2:-} == --dev ]] || { echo 'Commit benchmark changes first.' >&2; exit 1; }
+  revision=development
+fi
+cid=$(docker create --pull=never --memory=1g --memory-swap=1g --cpus=1 --pids-limit=256 \
+  --network=none --cap-drop=ALL --security-opt=no-new-privileges \
+  --label "sipper.bench.revision=$revision" --env MIX_BUILD_ROOT=/build --env MIX_ENV=prod --env ERL_FLAGS='+S 1:1' \
+  "$base" sh -ec 'cd /src/bench && mix release --path /release --overwrite')
+trap 'docker rm -f "$cid" >/dev/null' EXIT
+tar --exclude=__pycache__ --exclude=_build --exclude=results --exclude=deps \
+  --transform='s,^,src/,' -cf - lib mix.exs mix.lock .tool-versions bench | docker cp - "$cid":/
+timeout 150 docker start -a "$cid" >&2
+[[ $(docker inspect --format '{{.State.ExitCode}}' "$cid") == 0 ]]
+docker commit "$cid"

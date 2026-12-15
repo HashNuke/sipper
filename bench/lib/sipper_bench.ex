@@ -1,0 +1,28 @@
+defmodule SipperBench do
+  @moduledoc false
+
+  @type runtime :: %{
+          schedulers: pos_integer(),
+          dirty_cpu: pos_integer(),
+          dirty_io: pos_integer(),
+          otp: binary(),
+          elixir: binary()
+        }
+
+  @spec runtime() :: runtime()
+  def runtime do
+    %{
+      schedulers: System.schedulers_online(),
+      dirty_cpu: :erlang.system_info(:dirty_cpu_schedulers_online),
+      dirty_io: :erlang.system_info(:dirty_io_schedulers),
+      otp: System.otp_release(),
+      elixir: System.version()
+    }
+  end
+
+  @spec run() :: :ok
+  def run do
+    %{schedulers: 1, dirty_cpu: 1, dirty_io: 1} = runtime()
+    IO.puts(JSON.encode!(runtime()))
+  end
+end

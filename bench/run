@@ -1,0 +1,25 @@
+#!/usr/bin/env python3
+"""Run the offline Sipper benchmark. See bench/README.md."""
+import argparse
+from pathlib import Path
+import signal
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parent / "host"))
+import watch
+
+
+def interrupt(_signal, _frame):
+    raise KeyboardInterrupt()
+
+
+signal.signal(signal.SIGTERM, interrupt)
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument("profile", choices=["preflight", "recover"])
+parser.add_argument("image_or_manifest")
+args = parser.parse_args()
+if args.profile == "recover":
+    watch.recover(Path(args.image_or_manifest))
+else:
+    print("Preflight only, 30 seconds maximum", flush=True)
+    print(watch.trial(args.image_or_manifest, {"profile": "preflight"}, 30)["gate"])
