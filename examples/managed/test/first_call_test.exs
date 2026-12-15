@@ -1,6 +1,7 @@
 defmodule TrunkExample.FirstCallTest do
   use ExUnit.Case, async: false
   alias TrunkExample.Lab
+  alias TrunkExample.Owner, as: CallOwner
 
   @moduletag :asterisk
 
@@ -22,6 +23,27 @@ defmodule TrunkExample.FirstCallTest do
     after
       assert :ok = Sipper.close(account, 40_000)
       assert_receive {:DOWN, ^monitor, :process, ^account, :normal}, 2000
+    end
+  end
+
+  test "a supervised call reports the selected answer and exits after confirmed hangup" do
+    account = start_supervised!({Sipper, admin: self(), account: Lab.account()})
+    supervisor = start_supervised!({DynamicSupervisor, strategy: :one_for_one})
+
+    try do
+      {:ok, owner} = CallOwner.start_call(supervisor, account, Lab.target(), Lab.offer())
+      down = Process.monitor(owner)
+      assert_receive {:trunk, ref, {:prepared, ^owner}}, 1000
+      assert_receive {:trunk, ^ref, {:description, leg, _, {"application/sdp", bytes}}}, 5000
+      assert byte_size(bytes) > 0
+      assert_receive {:trunk, ^ref, {:connected, ^leg, {"application/sdp", ^bytes}}}, 5000
+      assert :ok = CallOwner.hangup(owner)
+      assert_receive {:trunk, ^ref, {:release, :local}}, 2000
+      assert_receive {:trunk, ^ref, {:settled, :local, {:bye, :confirmed, _}}}, 5000
+      assert_receive {:DOWN, ^down, :process, ^owner, :normal}, 1000
+      refute_received {:trunk, ^ref, _}
+    after
+      assert :ok = Sipper.close(account, 40_000)
     end
   end
 

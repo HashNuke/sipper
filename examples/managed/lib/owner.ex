@@ -40,6 +40,21 @@ defmodule TrunkExample.Owner do
          }
   @typep result :: {:noreply, state()} | {:stop, :normal, state()}
 
+  @doc """
+  Starts one temporary outbound owner on behalf of the calling controller.
+
+  A successful start only confirms the worker exists. Match its PID in the
+  prepared report, then use that reference to follow admission and cleanup.
+  """
+  @spec start_call(Supervisor.supervisor(), pid(), binary(), binary()) ::
+          {:ok, pid()} | {:error, term()}
+  def start_call(supervisor, account, target, offer) when is_pid(account) do
+    DynamicSupervisor.start_child(
+      supervisor,
+      {__MODULE__, {account, self(), {:outbound, target, offer}}}
+    )
+  end
+
   @spec start_link(args()) :: GenServer.on_start()
   def start_link(args), do: GenServer.start_link(__MODULE__, args)
 

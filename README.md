@@ -25,60 +25,23 @@ Run `mix deps.get` to install it.
 
 ## Place a call from your app
 
-Give each call a temporary GenServer. It owns the call after the web request
-returns, forwards events to your media process and handles hangup requests.
-A crash won’t automatically redial.
+If your app already has a process for each voice session, place the call
+there. Pass a [managed account PID](docs/managed-calls.md#configure-your-application)
+and the SDP offer from your media stack.
 
 ```elixir
-defmodule MyApp.Call do
-  use GenServer, restart: :temporary
+{:ok, call} = Sipper.call(account, "sip:600@pbx.example.com", offer: offer_sdp)
 
-  def start_link(args), do: GenServer.start_link(__MODULE__, args)
-  def hangup(pid), do: GenServer.call(pid, :hangup)
-
-  def init({account, destination, offer_sdp, media}) do
-    monitor = Sipper.monitor(account)
-
-    case Sipper.call(account, destination, offer: offer_sdp) do
-      {:ok, call} -> {:ok, %{call: call, media: media, monitor: monitor}}
-      {:error, reason} -> {:stop, reason}
-    end
-  end
-
-  def handle_call(:hangup, _from, state) do
-    {:reply, Sipper.hangup(state.call), state}
-  end
-
-  def handle_info({:sipper_call, call, event}, %{call: call} = state) do
-    send(state.media, {:call, self(), event})
-
-    case event do
-      {:ended, _, _} -> {:stop, :normal, state}
-      _ -> {:noreply, state}
-    end
-  end
-
-  def handle_info({:DOWN, ref, :process, _, _}, %{monitor: ref} = state) do
-    send(state.media, {:call, self(), :account_down})
-    {:stop, :normal, state}
-  end
-end
+# Later, when the user clicks Hang up
+Sipper.hangup(call)
 ```
 
-With a [managed account PID](docs/managed-calls.md) and a `DynamicSupervisor`
-named `MyApp.Calls`, start a call using the SDP offer from your media process.
+That process owns the call and receives `{:sipper_call, call, event}` messages.
+Keep each SDP answer by leg and start audio when `{:connected, leg}` selects
+one. See [call events and cleanup](docs/managed-calls.md#place-a-call).
 
-```elixir
-args = {account, "sip:600@pbx.example.com", offer_sdp, media_pid}
-{:ok, pid} = DynamicSupervisor.start_child(MyApp.Calls, {MyApp.Call, args})
-
-# When the user clicks Hang up
-MyApp.Call.hangup(pid)
-```
-
-The media process receives `{:call, pid, event}`. Keep each SDP answer by
-leg and start audio when `{:connected, leg}` selects the winning leg.
-See [call events and cleanup](docs/managed-calls.md#place-a-call).
+Starting from a web request? [Supervise the call](docs/managed-calls.md#supervise-a-call)
+so it survives the response.
 
 ## Guides
 
