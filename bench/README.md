@@ -35,7 +35,11 @@ before starting the release and exits if the host disappears. The gate
 waits for the final sample before exiting. Keep the host idle. A shared
 CPU quota and memory limit reduce host impact but do not reserve resources.
 
-The launcher writes a JSON manifest under `bench/results/`. After an
+The launcher writes a JSON manifest under `bench/results/`. When the
+idle check runs, the manifest and compact report record `headroom`.
+Divide `idle_seconds` by `elapsed` for spare CPU equivalents and
+compare `available` (bytes) with 3 GiB. These are the readings used
+to decide whether to release traffic, including on refusal. After an
 interruption wait for lease expiry. Run `bench/run recover PATH_TO_MANIFEST`
 to inspect and remove a stopped orphan with a matching ID and label.
 Never automatically retry a stopped run. No host ports, source mounts,

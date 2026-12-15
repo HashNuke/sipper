@@ -53,6 +53,18 @@ def idle():
     return int(Path("/proc/stat").read_text().splitlines()[0].split()[4]) / os.sysconf("SC_CLK_TCK")
 
 
+def check_headroom(log: dict, idle_start: float, idle_before: float) -> float:
+    """Preserve the exact decision inputs even when the gate refuses traffic."""
+    memory = available()
+    spare = idle() - idle_before
+    now = clock()
+    elapsed = now - idle_start
+    log["headroom"] = dict(elapsed=elapsed, idle_seconds=spare, available=memory)
+    if spare < CPUS * elapsed or memory < 3 * GIB:
+        raise RuntimeError("insufficient idle headroom")
+    return now
+
+
 def counters(path):
     return {k: int(v) for k, v in (line.split() for line in path.read_text().splitlines())}
 
@@ -223,8 +235,14 @@ def consume(proc, log, start, deadline):
             if now - last >= 0.35:
                 command = b"."
                 if event_file and not released and len(log["samples"]) >= 5 and now - idle_start >= 5:
-                    if idle() - idle_before < CPUS * (now - idle_start) or available() < 3 * GIB:
-                        raise RuntimeError("insufficient idle headroom")
+                    now = check_headroom(log, idle_start, idle_before)
+                    retained = charge(retained, log["headroom"])
+                    if retained + ring.size > 1 << 20:
+                        raise RuntimeError("report overflow")
+                    if now - pulse >= 2:
+                        raise RuntimeError("heartbeat")
+                    if now >= deadline:
+                        raise TimeoutError("trial deadline")
                     command = b"G"
                     log["release"] = round(now - start, 3)
                     released = True

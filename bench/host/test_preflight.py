@@ -93,6 +93,12 @@ class Preflight(unittest.TestCase):
                     watch.trial(IMAGE, {"profile": "preflight"}, 30)
 
     def test_idle_limit(self):
-        with patch.object(watch, "idle", return_value=0):
+        run = uuid.uuid4()
+        with patch.object(watch.uuid, "uuid4", return_value=run), patch.object(watch, "idle", return_value=0):
             with self.assertRaisesRegex(RuntimeError, "idle headroom"):
                 watch.trial(IMAGE, {"profile": "preflight"}, 30)
+        log = json.loads((watch.RESULTS / (run.hex + ".json")).read_text())
+        self.assertNotIn("release", log)
+        self.assertEqual(log["headroom"]["idle_seconds"], 0)
+        self.assertGreaterEqual(log["headroom"]["elapsed"], 5)
+        self.assertGreater(log["headroom"]["available"], 0)

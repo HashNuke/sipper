@@ -16,3 +16,8 @@ class Report(unittest.TestCase):
         self.assertEqual(report["window"]["n"],3)
         self.assertEqual(report["window"]["cpu_delta"]["throttled_usec"],6)
         self.assertEqual(report["window"]["max_gap"],1)
+
+    def test_refused_preflight_records_gate_inputs(self):
+        values = dict(elapsed=6.0, idle_seconds=11.0, available=4 << 30)
+        log = dict(headroom=values, samples=[], output=[], errors=[], stop="insufficient idle headroom")
+        self.assertEqual(compact(log)["headroom"], values)

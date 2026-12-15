@@ -207,3 +207,25 @@ class Evidence(unittest.TestCase):
             if tick != 501:
                 ring.append(log, {"t":tick})
         self.assertEqual(log["sampling"],{"count":1799,"max_gap":2,"min_gap":1})
+
+
+class Headroom(unittest.TestCase):
+    def test_require_both_thresholds_over_actual_interval(self):
+        minimum = 3 * watch.GIB
+        for elapsed, idle, available, accepted in [
+            (5, 10, minimum, True),
+            (5, 10, minimum - 1, False),
+            (6, 11, minimum, False),
+            (6, 12, minimum, True),
+        ]:
+            log = {}
+            with self.subTest(elapsed=elapsed, idle=idle, available=available), \
+                    patch.object(watch, "available", return_value=available), \
+                    patch.object(watch, "idle", return_value=100 + idle), \
+                    patch.object(watch, "clock", return_value=20 + elapsed):
+                if accepted:
+                    self.assertEqual(watch.check_headroom(log, 20, 100), 20 + elapsed)
+                else:
+                    with self.assertRaisesRegex(RuntimeError, "insufficient idle headroom"):
+                        watch.check_headroom(log, 20, 100)
+                self.assertEqual(log["headroom"], dict(elapsed=elapsed, idle_seconds=idle, available=available))
