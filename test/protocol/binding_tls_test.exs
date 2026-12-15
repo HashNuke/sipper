@@ -3,6 +3,7 @@ defmodule Sipper.Protocol.BindingTLSTest do
   alias Sipper.{BindingGrant, Credential, Error, Message}
   alias Sipper.Test.TLSPeer
   @host "voice.example.test"
+  @challenge ~s(Digest realm="lab",nonce="n",algorithm=MD5)
   @advertised {"ua.example.test", 5091}
 
   setup_all do
@@ -283,15 +284,16 @@ defmodule Sipper.Protocol.BindingTLSTest do
       assert header =~ "nc=0000000#{n}"
       assert header =~ "cnonce="
       # The fixture reuses one nonce throughout the binding.
-      challenge = %Sipper.Digest{realm: "lab", nonce: "n", algorithm: "MD5", qop: ["auth"]}
+      assert %Sipper.Digest{qop: []} = challenge = Sipper.Digest.parse_challenge(@challenge)
 
-      assert Sipper.Digest.verify(
-               header,
-               %{username: "600", password: "fixture", realm: "lab"},
-               "REGISTER",
-               signed.request_uri,
-               challenge: challenge
-             )
+      assert true ==
+               Sipper.Digest.verify(
+                 header,
+                 %{username: "600", password: "fixture", realm: "lab"},
+                 "REGISTER",
+                 signed.request_uri,
+                 challenge: challenge
+               )
     end
 
     assert :ok = Sipper.close(ua)
@@ -411,18 +413,174 @@ defmodule Sipper.Protocol.BindingTLSTest do
     end
   end
 
+  for origin <- [:local, :remote] do
+    @tag origin: origin
+    test "an active binding admits calls with #{origin} release on its authenticated TLS connection",
+         ctx do
+      {:ok, ua} = Sipper.start_link(account: ctx.config, advertised: @advertised)
+      peer = {{127, 0, 0, 1}, ctx.peer.port}
+      assert {:error, %Error{}} = Sipper.listen(ua, self(), peers: [peer])
+      {:ok, b} = Sipper.register(ua)
+      assert_receive {:sipper_registration, ^b, {:registered, _}}, 1500
+
+      assert {:error, %Error{}} =
+               Sipper.listen(ua, self(), peers: [peer], binding: %{b | ref: make_ref()})
+
+      assert {:error, %Error{}} =
+               Sipper.listen(ua, self(), peers: [{{127, 0, 0, 2}, 5061}], binding: b)
+
+      assert {:ok, port} = Sipper.listen(ua, self(), peers: [peer], binding: b)
+      assert port in 1..65_535
+      assert :ok = Sipper.refresh(b)
+      assert_receive {:sipper_registration, ^b, {:refreshed, _}}, 1000
+
+      invite = inbound(ctx.peer, "first")
+      :ok = TLSPeer.respond(ctx.peer, invite)
+
+      assert_receive {:sipper_incoming, i,
+                      %{
+                        transport: :tls,
+                        peer: ^peer,
+                        verified_identity: @host,
+                        reported_to: "<sip:1234@voice.example.test>"
+                      }},
+                     1000
+
+      assert :ok = Sipper.assign(i, self())
+      assert :ok = Sipper.accept(i, "answer")
+      assert_receive {:wire, %{status: 200} = final}, 1000
+      assert Message.get(final, "Contact") == "<sip:ua.example.test:5091>"
+
+      ack =
+        %{invite | method: "ACK"}
+        |> Message.put("CSeq", "1 ACK")
+        |> Message.put("Via", "SIP/2.0/TLS 127.0.0.1:#{ctx.peer.port};branch=z9hG4bKack")
+        |> Message.put("To", Message.get(final, "To"))
+        |> Message.set_body("")
+
+      :ok = TLSPeer.respond(ctx.peer, ack)
+      assert_receive {:sipper_invitation, ^i, :connected}, 1000
+      assert :ok = Sipper.unregister(b)
+      assert_receive {:sipper_registration, ^b, {:ended, :removed}}, 1000
+      :ok = TLSPeer.respond(ctx.peer, inbound(ctx.peer, "late"))
+
+      if ctx.origin == :local do
+        assert :ok = Sipper.hangup(i)
+        assert_receive {:wire, %{method: "BYE"}}, 1000
+        assert_receive {:sipper_invitation, ^i, {:ended, :local, :bye_confirmed}}, 1000
+      else
+        bye =
+          %{ack | method: "BYE"}
+          |> Message.put("CSeq", "2 BYE")
+          |> Message.put("Via", "SIP/2.0/TLS 127.0.0.1:#{ctx.peer.port};branch=z9hG4bKbye")
+
+        :ok = TLSPeer.respond(ctx.peer, bye)
+        assert_receive {:wire, %{status: 200} = reply}, 1000
+        assert Message.cseq(reply) == {2, "BYE"}
+        assert_receive {:sipper_invitation, ^i, {:ended, :remote, :remote_bye}}, 1000
+      end
+
+      refute_receive {:sipper_incoming, _, _}
+      assert TLSPeer.connections(ctx.peer) == 1
+      :ok = Sipper.close(ua)
+    end
+  end
+
+  test "a registered proxy must record its authenticated TLS hop first", ctx do
+    {:ok, ua} = Sipper.start_link(account: ctx.config, advertised: @advertised)
+    peer = {{127, 0, 0, 1}, ctx.peer.port}
+    {:ok, b} = Sipper.register(ua)
+    assert_receive {:sipper_registration, ^b, {:registered, _}}, 1500
+    assert {:ok, _} = Sipper.listen(ua, self(), peers: [peer], binding: b, routing: :loose_proxy)
+    first = "<sip:127.0.0.1:#{ctx.peer.port};transport=tls;lr;r2=on;ftag=caller>"
+    second = "<sip:192.0.2.1;lr;r2=on;ftag=caller>"
+
+    for {outer, id} <- [
+          {String.replace(first, "tls", "udp"), "clear"},
+          {second, "unlisted"},
+          {first, "valid"}
+        ] do
+      invite =
+        inbound(ctx.peer, id)
+        |> Message.put("Contact", "<sip:caller@192.0.2.1>")
+        |> Message.add("Record-Route", outer)
+        |> Message.add("Record-Route", second)
+
+      :ok = TLSPeer.respond(ctx.peer, invite)
+
+      if id == "valid" do
+        assert_receive {:sipper_incoming, i, _}, 750
+        assert :ok = Sipper.ring(i)
+        assert_receive {:wire, %{status: 180} = ringing}, 750
+        assert Message.get_all(ringing, "Record-Route") == [first, second]
+        assert :ok = Sipper.decline(i, :busy)
+      else
+        assert_receive {:wire, %{status: 403}}, 750
+      end
+    end
+
+    :ok = Sipper.close(ua)
+  end
+
+  test "TLS direct contacts default to 5061 and cannot select UDP", ctx do
+    peer = {{127, 0, 0, 1}, 5061}
+    invite = inbound(ctx.peer, "direct") |> Message.put("Contact", "<sip:caller@127.0.0.1>")
+    assert is_nil(Sipper.TrunkRoute.refusal(invite, peer, :direct, :tls))
+    assert 400 == Sipper.TrunkRoute.refusal(invite, {elem(peer, 0), 5060}, :direct, :tls)
+    clear = Message.put(invite, "Contact", "<sip:caller@127.0.0.1:5061;transport=udp>")
+    assert 400 == Sipper.TrunkRoute.refusal(clear, peer, :direct, :tls)
+  end
+
+  @tag hold_removal: true
+  test "new INVITEs stop before the registrar confirms removal", ctx do
+    {:ok, ua} = Sipper.start_link(account: ctx.config, advertised: @advertised)
+    {:ok, b} = Sipper.register(ua)
+    assert_receive {:sipper_registration, ^b, {:registered, _}}, 1500
+    assert_receive {:wire, %{method: "REGISTER"}}
+
+    assert {:ok, _} =
+             Sipper.listen(ua, self(), peers: [{{127, 0, 0, 1}, ctx.peer.port}], binding: b)
+
+    assert :ok = Sipper.unregister(b)
+    assert_receive {:wire, %{method: "REGISTER"} = removal}, 1000
+    :ok = TLSPeer.respond(ctx.peer, inbound(ctx.peer, "during"))
+    :ok = TLSPeer.respond(ctx.peer, respond(removal, %{}))
+    assert_receive {:sipper_registration, ^b, {:ended, :removed}}, 1000
+    refute_receive {:sipper_incoming, _, _}
+    refute_receive {:wire, _}
+    :ok = Sipper.close(ua)
+  end
+
+  @spec inbound(TLSPeer.t(), binary()) :: Message.t()
+  defp inbound(peer, id) do
+    Message.request("INVITE", "sip:600@ua.example.test:5091;transport=tls")
+    |> Message.add("Via", "SIP/2.0/TLS 127.0.0.1:#{peer.port};branch=z9hG4bK#{id}")
+    |> Message.add("From", "<sip:caller@example.test>;tag=caller")
+    |> Message.add("To", "<sip:1234@voice.example.test>")
+    |> Message.add("Call-ID", id)
+    |> Message.add("Max-Forwards", "70")
+    |> Message.add("CSeq", "1 INVITE")
+    |> Message.add("Contact", "<sip:caller@127.0.0.1:#{peer.port};transport=tls>")
+    |> Message.set_body("offer", "application/sdp")
+  end
+
   @spec respond(Message.t(), map()) :: Message.t() | nil
+  defp respond(%{status: status}, _) when is_integer(status), do: nil
   defp respond(%{method: method}, _) when method in ["INVITE", "ACK"], do: nil
   defp respond(%{method: "BYE"} = req, _), do: Message.response(req, 200, "OK")
 
   defp respond(req, %{legacy_digest: true} = ctx) do
     if is_nil(Message.get(req, "Authorization")) do
       Message.response(req, 401, "Unauthorized", [
-        {"WWW-Authenticate", ~s(Digest realm="lab",nonce="n",algorithm=MD5)}
+        {"WWW-Authenticate", @challenge}
       ])
     else
       respond(req, Map.delete(ctx, :legacy_digest))
     end
+  end
+
+  defp respond(req, %{hold_removal: true} = ctx) do
+    if Message.get(req, "Expires") != "0", do: respond(req, Map.delete(ctx, :hold_removal))
   end
 
   defp respond(req, ctx) do

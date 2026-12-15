@@ -49,6 +49,7 @@ defmodule Sipper do
   @type listen_option :: {:pending_limit, 1..128} | {:decision_timeout, 1..30_000}
   @type trunk_option ::
           listen_option()
+          | {:binding, Binding.t()}
           | {:peers, nonempty_list(Invitation.peer())}
           | {:routing, :direct | :loose_proxy}
   @type auth_option :: {:auth, :account | :none}
@@ -118,7 +119,12 @@ defmodule Sipper do
   end
 
   @doc """
-  Enable incoming INVITEs from pinned IPv4 UDP peers.
+  Enable incoming INVITEs from pinned IPv4 peers.
+
+  For TLS, pass `binding: binding` alongside `:peers` after receiving
+  `:registered`. Only the verified connection carrying the current grant
+  may start a call. Removing the binding stops new admissions. Existing
+  dialogs stay on their original stream. This opens no listening socket.
 
   Use `listen(account, dispatcher, peers: [peer], routing: :loose_proxy)`
   for a trusted loose router recording one or both interfaces.
@@ -126,7 +132,7 @@ defmodule Sipper do
   The original positional peer form remains loopback-only.
   Pass all keyword options together in the third argument when using `:peers`.
   Only the account administrator may install a dispatcher. The result
-  is the existing UDP port. Set `:pending_limit` to 1..128 (default 16)
+  is the local port at installation. Set `:pending_limit` to 1..128 (default 16)
   and `:decision_timeout` to 1..30_000 ms (default 15_000).
 
   The dispatcher receives `{:sipper_incoming, invitation, admission}`.

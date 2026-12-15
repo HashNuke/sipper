@@ -4,6 +4,35 @@ defmodule Sipper.Laws.TrunkTest do
   alias Sipper.{Trunk, TrunkRoute}
 
   laws "initial INVITE decisions" do
+    # The stream owner validates the actual socket and expiry before admission.
+    law(registered_or_pinned(listed, pinned, registered),
+      requires:
+        listed in [true, false] and pinned in [true, false] and registered in [true, false],
+      ensures:
+        Trunk.stream_allowed?(listed, pinned, registered) == (listed and (pinned or registered)),
+      proof: ~LEAN"""
+      simp [«registered_or_pinned:requires/3», Lynx.Term.true] at requires
+      by_cases l : listed = Lynx.Term.atom "true" <;>
+        by_cases p : pinned = Lynx.Term.atom "true" <;>
+        by_cases r : registered = Lynx.Term.atom "true" <;>
+        simp_all [«registered_or_pinned:ensures/3», Elixir.Sipper.Trunk.«stream_allowed?/3»,
+          Lynx.Term.true] <;> rfl
+      """
+    )
+
+    law(default_port(transport),
+      requires: transport in [:udp, :tls],
+      ensures: TrunkRoute.default_port(transport) == if(transport == :tls, do: 5061, else: 5060),
+      proof: ~LEAN"""
+      simp [«default_port:requires/1», Lynx.Term.true] at requires
+      by_cases t : transport = Lynx.Term.atom "udp"
+      · subst transport
+        rfl
+      · simp_all
+        rfl
+      """
+    )
+
     # Listing is determined by the UDP source allowlist. Once established,
     # even a listed source must match the peer pinned on the invitation.
     law(wrong_dialog_peer(listed),

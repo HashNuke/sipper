@@ -917,6 +917,23 @@ defmodule Sipper.Account do
     end
   end
 
+  @typep listener_peer :: Sipper.Invitation.peer() | [Sipper.trunk_option()]
+  @spec listener_binding(t(), listener_peer()) :: {listener_peer(), Sipper.Trunk.lease()} | :error
+  defp listener_binding(%{transport: :udp}, peer), do: {peer, nil}
+
+  defp listener_binding(%{transport: :tls} = state, opts) when is_list(opts) do
+    with true <- Keyword.keyword?(opts),
+         [%Binding{ref: ref} = binding] <- Keyword.get_values(opts, :binding),
+         %{binding: ^binding, phase: :active, ingress: table, stop_ref: stop}
+         when is_reference(table) <- state.bindings[ref] do
+      {Keyword.delete(opts, :binding), {table, stop}}
+    else
+      _ -> :error
+    end
+  end
+
+  defp listener_binding(_, _), do: :error
+
   @impl true
   @spec handle_call(term(), GenServer.from(), t()) ::
           {:reply, term(), t()} | {:noreply, t()}
@@ -924,6 +941,8 @@ defmodule Sipper.Account do
     do: {:reply, {:error, Error.new(:not_owner, :admit)}, state}
 
   def handle_call({:listen, dispatcher, peer, opts}, from, state) do
+    listener = listener_binding(state, peer)
+
     cond do
       state.closing != false ->
         {:reply, {:error, Error.new(:closing, :admit)}, state}
@@ -931,15 +950,19 @@ defmodule Sipper.Account do
       state.bind.trunk_channel != nil ->
         {:reply, {:error, Error.new(:busy, :admit)}, state}
 
-      state.transport != :udp or state.routing != :direct or state.outbound != nil ->
+      listener == :error or state.routing != :direct or state.outbound != nil ->
         {:reply, {:error, Error.new(:unsupported, :admit)}, state}
 
       true ->
+        {peer, lease} = listener
         channel = :atomics.new(1, [])
 
         # Keep the account responsive to close while the endpoint is busy.
         request =
-          :gen_server.send_request(state.endpoint, {:listen, dispatcher, peer, opts, channel})
+          :gen_server.send_request(
+            state.endpoint,
+            {:listen, dispatcher, peer, opts, channel, lease}
+          )
 
         bind = %{state.bind | trunk_channel: channel, listener_request: {request, from}}
         {:noreply, %{state | bind: bind}}
@@ -3458,6 +3481,9 @@ defmodule Sipper.Account do
 
   defp relay_binding(state, %{phase: :removing}, _), do: state
 
+  defp relay_binding(state, record, {:ingress, table}),
+    do: put_in(state.bindings[record.binding.ref].ingress, table)
+
   # Serialize renewal with route selection. Keep the published grant usable
   # until its replacement is available. Loss has its own immediate guard.
   defp relay_binding(state, record, {:routes, routes}) do
@@ -3727,6 +3753,7 @@ defmodule Sipper.Account do
           stop_ref: config.stop_ref,
           timer: nil,
           routes: [],
+          ingress: nil,
           phase: :registering,
           refresh: config.refresh
         }

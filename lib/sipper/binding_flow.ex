@@ -127,7 +127,10 @@ defmodule Sipper.BindingFlow do
       struct(
         __MODULE__,
         config
-        |> Map.put(:identities, if(config.outbound, do: :ets.new(:identities, [:protected])))
+        |> Map.put(
+          :identities,
+          if(config.outbound || config.transport == :tls, do: :ets.new(:identities, [:protected]))
+        )
         |> Map.put(:account_monitor, Process.monitor(config.binding.account))
         |> Map.put(:endpoint_monitor, Process.monitor(config.endpoint))
       )
@@ -1580,6 +1583,15 @@ defmodule Sipper.BindingFlow do
   end
 
   @spec publish_routes(t()) :: t()
+  defp publish_routes(
+         %{outbound: nil, transport: :tls, flows: [%{state: :registered} = flow]} = state
+       ) do
+    unless stopped?(state),
+      do: :ets.insert(state.identities, {:ingress, flow.socket, flow.expires_at})
+
+    emit(state, {:ingress, state.identities})
+  end
+
   defp publish_routes(%{outbound: nil} = state), do: state
 
   defp publish_routes(state) do

@@ -4,12 +4,14 @@ defmodule Sipper.Trunk do
   alias Sipper.Transport.UDP
   alias Sipper.TrunkDialog
   alias Sipper.TrunkRoute
+  @type source :: Invitation.peer() | {:tls, :ssl.sslsocket()}
+  @type lease :: {:ets.tid(), :atomics.atomics_ref()} | nil
   @type phase :: :new | :pending | :accepted | :ended
   @type event :: :invite | :ring | :accept | :decline | :expire | :cancel
   @type entry :: pending() | accepted() | replay()
   @typep dialog_id :: {binary(), binary(), binary()}
   @type pending :: %{
-          peer: Invitation.peer(),
+          peer: source(),
           handle: Invitation.t(),
           owner: pid(),
           key: term(),
@@ -23,7 +25,7 @@ defmodule Sipper.Trunk do
           phase: :pending
         }
   @type accepted :: %{
-          peer: Invitation.peer(),
+          peer: source(),
           handle: Invitation.t(),
           owner: pid(),
           key: term(),
@@ -37,7 +39,7 @@ defmodule Sipper.Trunk do
           phase: :accepted
         }
   @type replay :: %{
-          peer: Invitation.peer(),
+          peer: source(),
           handle: Invitation.t(),
           owner: pid(),
           key: term(),
@@ -51,6 +53,7 @@ defmodule Sipper.Trunk do
           phase: :replay
         }
   @type t :: %{
+          lease: lease(),
           peers: TrunkRoute.peers(),
           mode: TrunkRoute.mode(),
           dispatcher: pid() | nil,
@@ -91,19 +94,22 @@ defmodule Sipper.Trunk do
           pid(),
           Invitation.peer() | [Sipper.trunk_option()],
           keyword(),
-          :atomics.atomics_ref()
+          :atomics.atomics_ref(),
+          lease()
         ) ::
           {listen_result(), Endpoint.state()}
   def install(
-        %{routing: %{trunk: nil}, transport: :udp} = state,
+        %{routing: %{trunk: nil}} = state,
         dispatcher,
         peer,
         opts,
-        channel
+        channel,
+        lease
       )
       when is_pid(dispatcher) and node(dispatcher) == node() and
              is_list(opts) do
     with {:ok, peers, mode, opts} <- TrunkRoute.policy(state.ip, peer, opts),
+         {:ok, port} <- listener_port(state, lease, peers),
          true <- Process.alive?(dispatcher) and Keyword.keyword?(opts),
          [] <- Keyword.keys(opts) -- [:pending_limit, :decision_timeout],
          limit when limit in 1..128 <- Keyword.get(opts, :pending_limit, 16),
@@ -111,6 +117,7 @@ defmodule Sipper.Trunk do
       monitor = Process.monitor(dispatcher, tag: :trunk_down)
 
       trunk = %{
+        lease: lease,
         peers: peers,
         mode: mode,
         dispatcher: dispatcher,
@@ -121,13 +128,65 @@ defmodule Sipper.Trunk do
         entries: %{}
       }
 
-      {{:ok, state.port}, put_in(state.routing.trunk, trunk)}
+      {{:ok, port}, put_in(state.routing.trunk, trunk)}
     else
       _ -> {{:error, Error.new(:invalid_option, :admit)}, state}
     end
   end
 
-  def install(state, _, _, _, _), do: {{:error, Error.new(:invalid_option, :admit)}, state}
+  def install(state, _, _, _, _, _), do: {{:error, Error.new(:invalid_option, :admit)}, state}
+
+  @spec listener_port(Endpoint.state(), lease(), TrunkRoute.peers()) :: {:ok, 1..65_535} | :error
+  defp listener_port(%{transport: :udp} = state, nil, _), do: {:ok, state.port}
+
+  defp listener_port(%{transport: :tls} = state, lease, peers) do
+    with {:ok, socket} <- registered_stream(lease),
+         {peer, _} <- Endpoint.trunk_stream(state, socket),
+         true <- peer in peers,
+         {:ok, {_, port}} <- :ssl.sockname(socket) do
+      {:ok, port}
+    else
+      _ -> :error
+    end
+  end
+
+  defp listener_port(_, _, _), do: :error
+
+  @spec registered_stream(lease()) :: {:ok, :ssl.sslsocket()} | :error
+  defp registered_stream(nil), do: :error
+
+  defp registered_stream({table, stop}) do
+    with [{:ingress, socket, deadline}] <- :ets.lookup(table, :ingress),
+         true <- is_integer(deadline) and now() < deadline and :atomics.get(stop, 1) == 0 do
+      {:ok, socket}
+    else
+      _ -> :error
+    end
+  rescue
+    ArgumentError -> :error
+  end
+
+  @spec stream_allowed?(boolean(), boolean(), boolean()) :: boolean()
+  def stream_allowed?(true, true, _), do: true
+  def stream_allowed?(true, _, true), do: true
+  def stream_allowed?(_, _, _), do: false
+
+  @spec allowed?(Endpoint.state(), source() | nil, term()) :: boolean()
+  defp allowed?(state, pinned, {:tls, socket} = source) do
+    trunk = state.routing.trunk
+
+    case Endpoint.trunk_stream(state, socket) do
+      {peer, _} ->
+        listed = peer_allowed?(peer in trunk.peers, pinned, source)
+        stream_allowed?(listed, pinned != nil, registered_stream(trunk.lease) == {:ok, socket})
+
+      nil ->
+        false
+    end
+  end
+
+  defp allowed?(state, pinned, source),
+    do: peer_allowed?(source in state.routing.trunk.peers, pinned, source)
 
   @spec permits?(Endpoint.state(), Message.t(), term(), term()) :: boolean()
   def permits?(%{routing: %{trunk: nil}}, _, _, _), do: true
@@ -139,14 +198,14 @@ defmodule Sipper.Trunk do
     entry = TrunkDialog.match_entry(state, req)
     pinned = fresh or bound or trunk_cancel?(state, req) or entry != nil
     peer = pinned_source(state, req, match, entry)
-    allowed = peer_allowed?(source in state.routing.trunk.peers, peer, source)
+    allowed = allowed?(state, peer, source)
 
     authorized?(pinned, allowed) and
       valid_delivery?(pinned, req, source, match, state)
   end
 
   @spec pinned_source(Endpoint.state(), Message.t(), term(), entry() | nil) ::
-          Invitation.peer() | nil
+          source() | nil
   defp pinned_source(_, _, _, %{peer: peer}), do: peer
   defp pinned_source(_, _, {:ok, _, %{source: peer}}, _), do: peer
 
@@ -159,7 +218,7 @@ defmodule Sipper.Trunk do
 
   defp pinned_source(_, _, _, _), do: nil
 
-  @spec peer_allowed?(boolean(), Invitation.peer() | nil, term()) :: boolean()
+  @spec peer_allowed?(boolean(), source() | nil, term()) :: boolean()
   def peer_allowed?(true, nil, _), do: true
   def peer_allowed?(true, peer, peer), do: true
   def peer_allowed?(_, _, _), do: false
@@ -256,8 +315,8 @@ defmodule Sipper.Trunk do
 
   defp trunk_cancel?(_, _), do: false
 
-  @spec safe_via?(Message.t(), Invitation.peer()) :: boolean()
-  defp safe_via?(request, {ip, port} = peer) do
+  @spec safe_via?(Message.t(), source()) :: boolean()
+  defp safe_via?(request, peer) do
     with value when is_binary(value) <- Message.top_via_value(request),
          [_ | params] <- Message.split_unquoted(value, ?;),
          [branch] <-
@@ -267,15 +326,30 @@ defmodule Sipper.Trunk do
              ~r/\A[ \t]*(?i:branch)[ \t]*=[ \t]*z9hG4bK[a-zA-Z0-9.!%*_+'~\x60-]+[ \t]*\z/,
              branch
            ),
-         %{transport: "UDP"} <- Message.parse_via(Message.top_via_value(request)) do
-      response =
-        UDP.add_received_rport(Message.response(request, 100, "Trying"), request, ip, port)
-
-      UDP.response_destination(response, peer) == {:ok, peer}
+         %{transport: transport} <- Message.parse_via(value) do
+      return_path?(request, peer, transport)
     else
       _ -> false
     end
   end
+
+  @spec return_path?(Message.t(), source(), binary()) :: boolean()
+  defp return_path?(_, {:tls, _}, "TLS"), do: true
+  defp return_path?(_, {:tls, _}, _), do: false
+
+  defp return_path?(request, {ip, port} = peer, "UDP") do
+    response =
+      UDP.add_received_rport(Message.response(request, 100, "Trying"), request, ip, port)
+
+    UDP.response_destination(response, peer) == {:ok, peer}
+  end
+
+  defp return_path?(_, _, _), do: false
+
+  @typep origin :: {Invitation.peer(), binary() | nil}
+  @spec origin(Endpoint.state(), source()) :: origin() | nil
+  defp origin(state, {:tls, socket}), do: Endpoint.trunk_stream(state, socket)
+  defp origin(_, peer), do: {peer, nil}
 
   @spec invite(Endpoint.state(), term(), Message.t()) :: Endpoint.state()
   def invite(state, key, req) do
@@ -284,31 +358,36 @@ defmodule Sipper.Trunk do
     offer = OfferAnswer.description(req)
     sequence = Endpoint.remote_sequence(req)
     expires = expiry(req, record.started_at, trunk.timeout)
+    sender = origin(state, record.source)
 
     cond do
+      is_nil(sender) ->
+        refuse(state, key, 503)
+
       sequence == :error or not valid?(req) or expires == :error ->
         refuse(state, key, 400)
 
       merged?(state, key, req) ->
         refuse(state, key, 482)
 
-      rejected = refusal(req, offer, trunk, record.source) ->
+      rejected =
+          refusal(req, offer, trunk, elem(sender, 0), state.transport) ->
         refuse(state, key, rejected)
 
       true ->
         {:ok, number} = sequence
-        dispatch(state, key, req, offer, expires, number)
+        dispatch(state, key, req, offer, expires, number, sender)
     end
   end
 
-  @spec refusal(Message.t(), OfferAnswer.description() | nil, t(), Invitation.peer()) ::
+  @spec refusal(Message.t(), OfferAnswer.description() | nil, t(), Invitation.peer(), :udp | :tls) ::
           integer() | nil
-  defp refusal(req, offer, trunk, source) do
+  defp refusal(req, offer, trunk, source, transport) do
     supported = offer != nil and Message.get(req, "Content-Encoding") == nil
     body = body_status(req.body != "", supported, optional?(req))
 
     cond do
-      status = TrunkRoute.refusal(req, source, trunk.mode) -> status
+      status = TrunkRoute.refusal(req, source, trunk.mode, transport) -> status
       body != nil -> body
       not available?(trunk) -> 503
       true -> nil
@@ -393,10 +472,11 @@ defmodule Sipper.Trunk do
           Message.t(),
           {binary(), binary()},
           {integer(), 480 | 487},
-          non_neg_integer()
+          non_neg_integer(),
+          origin()
         ) ::
           Endpoint.state()
-  defp dispatch(state, key, req, offer, {deadline, status}, number) do
+  defp dispatch(state, key, req, offer, {deadline, status}, number, {peer, identity}) do
     record = state.servers[key]
     phase = Map.get(record, :phase, :new)
 
@@ -432,9 +512,10 @@ defmodule Sipper.Trunk do
           attempt: ref,
           target: req.request_uri,
           reported_from: Message.get(req, "From"),
-          peer: record.source,
-          transport: :udp,
-          verified_identity: nil,
+          reported_to: Message.get(req, "To"),
+          peer: peer,
+          transport: state.transport,
+          verified_identity: identity,
           offer: offer,
           deadline: deadline
         }

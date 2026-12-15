@@ -74,3 +74,46 @@ Both forms use the account's advertised address in response Contacts when set.
 An initial Route, an unsupported route set or a valued `;lr=on`
 return 403. Without Record-Route, a different Contact address or port
 returns 400. The only supported Contact URI parameter is `;transport=udp`.
+
+## Calls on a registered TLS connection
+
+Use a direct TLS account with an advertised address. Register it and wait
+for the matching grant before installing the dispatcher.
+
+```elixir
+{:ok, binding} = Sipper.register(account, refresh: :auto)
+receive do
+  {:sipper_registration, ^binding, {:registered, _}} ->
+    Sipper.listen(account, self(), binding: binding, peers: [{{192, 0, 2, 10}, 5061}])
+  {:sipper_registration, ^binding, {:ended, reason}} ->
+    {:error, reason}
+after
+  10_000 ->
+    Sipper.unregister(binding)
+    {:error, :timeout}
+end
+```
+
+The registrar must deliver INVITEs over the same verified TLS connection.
+The local port returned at installation can change on reconnect. Sipper
+opens no new server socket. Expiry or removal stops new calls. A successful
+refresh updates the admitted connection. An existing dialog stays on its
+original stream, even for BYE. Restart the account to install a new binding
+after removal. This profile excludes RFC 5626 Outbound and SIPS URIs.
+
+The admission includes the TLS server name in `:verified_identity` and
+the network endpoint in `:peer`. Treat `:reported_from` and `:reported_to`
+as peer assertions. Check the target against your own application records.
+For direct delivery use a SIP Contact with the matching IPv4 address and
+port (default 5061). Loose routing uses the same IPv4 and tag checks as
+above. The first hop must match the TLS peer. Sipper tolerates a legacy
+TLS transport marker from that peer and never generates one in its Contact.
+An inner route with absent or UDP transport is carried back to the proxy.
+Sipper sends no traffic to that inner address. Media encryption and
+authorization of callers belong to your application.
+
+The provider must also reuse that stream for ACK and remote BYE, including
+when there is no Record-Route. Requests arriving on a replacement stream
+cannot take over the dialog. If the original stream has closed, a local
+hangup ends with unconfirmed cleanup. A fresh INVITE arriving after removal
+is silently discarded.

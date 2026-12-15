@@ -4,6 +4,8 @@
 
 ### Added
 
+- Admit incoming calls on an active TLS registration with `Sipper.listen/3` and `:binding`. Admissions report `:reported_to`, `:transport` and `:verified_identity`.
+
 - Opt in to legacy MD5 Digest for a direct, verified TLS account with `profile: :tls_legacy_digest`. The standard profile still requires SHA.
 
 - Resolve managed Digest passwords from an application store with `Sipper.CredentialResolver`.

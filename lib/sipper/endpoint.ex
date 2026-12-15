@@ -643,11 +643,11 @@ defmodule Sipper.Endpoint do
   @impl true
   @spec handle_call(term(), GenServer.from(), t()) :: {:reply, term(), t()} | {:noreply, t()}
   def handle_call(
-        {:listen, dispatcher, peer, opts, channel},
+        {:listen, dispatcher, peer, opts, channel, lease},
         {account, _},
         %{handler: {:managed, account}} = state
       ) do
-    {result, state} = Sipper.Trunk.install(state, dispatcher, peer, opts, channel)
+    {result, state} = Sipper.Trunk.install(state, dispatcher, peer, opts, channel, lease)
     {:reply, result, state}
   end
 
@@ -3398,7 +3398,7 @@ defmodule Sipper.Endpoint do
     with :ok <- write_request(state, record, message, socket) do
       {seq, _} = Message.cseq(message)
 
-      if record.outbound_binding? and record.connection != nil do
+      if registration_stream?(state.transport, record) do
         send(record.pid, {:sipper, record.ref, {:register_stream, record.connection}})
       end
 
@@ -3413,6 +3413,12 @@ defmodule Sipper.Endpoint do
   @spec claim_registration(reference() | nil) :: boolean()
   defp claim_registration(nil), do: true
   defp claim_registration(gate), do: :atomics.compare_exchange(gate, 1, 0, 1) == :ok
+
+  @spec registration_stream?(:udp | :tls | :tcp, map()) :: boolean()
+  defp registration_stream?(_, %{connection: nil}), do: false
+  defp registration_stream?(_, %{outbound_binding?: true}), do: true
+  defp registration_stream?(:tls, record), do: is_reference(record.registration_guard)
+  defp registration_stream?(_, _), do: false
 
   @spec registration_open?(map(), :new | :retransmit) :: boolean()
   defp registration_open?(record, kind \\ :new)
@@ -6613,13 +6619,38 @@ defmodule Sipper.Endpoint do
   def bye_status(true, _), do: 400
 
   @doc false
-  @spec trunk_bye(t(), Message.t(), Sipper.Invitation.peer()) ::
+  @spec trunk_stream(state(), :ssl.sslsocket()) :: {Sipper.Invitation.peer(), binary()} | nil
+  def trunk_stream(state, socket) do
+    Enum.find_value(state.conns, fn
+      {{peer, {reference, _}}, ^socket} when is_binary(reference) -> {peer, reference}
+      _ -> nil
+    end)
+  end
+
+  @doc false
+  @spec trunk_bye(t(), Message.t(), Sipper.Trunk.source()) ::
           {{:ok, reference()} | {:error, term()}, t()}
+  def trunk_bye(state, request, {:tls, socket}) do
+    case trunk_stream(state, socket) do
+      {peer, reference} ->
+        do_request_message(
+          state,
+          request,
+          [trunk_bye: true, tls_reference: reference, stream_ready: true],
+          self(),
+          peer
+        )
+
+      nil ->
+        {{:error, :no_connection}, state}
+    end
+  end
+
   def trunk_bye(state, request, peer),
     do: do_request_message(state, request, [trunk_bye: true], self(), peer)
 
   @doc false
-  @spec repeat_trunk(t(), Message.t(), Sipper.Invitation.peer()) :: :ok | {:error, term()}
+  @spec repeat_trunk(t(), Message.t(), Sipper.Trunk.source()) :: :ok | {:error, term()}
   def repeat_trunk(state, response, peer), do: send_response(state, peer, response)
 
   @doc false
@@ -6647,7 +6678,7 @@ defmodule Sipper.Endpoint do
 
     response = if body, do: Message.set_body(response, body, "application/sdp"), else: response
 
-    if body && not fits_transport?(:udp, IO.iodata_length(Message.encode(response))) do
+    if body && not fits_transport?(state.transport, IO.iodata_length(Message.encode(response))) do
       {{:error, Sipper.Error.new(:limit, :invite)}, state}
     else
       commit_trunk_response(state, key, r, response)

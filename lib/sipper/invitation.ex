@@ -12,10 +12,11 @@ defmodule Sipper.Invitation do
   @type admission :: %{
           attempt: reference(),
           target: binary(),
+          reported_to: binary(),
           reported_from: binary(),
           peer: peer(),
-          transport: :udp,
-          verified_identity: nil,
+          transport: :udp | :tls,
+          verified_identity: binary() | nil,
           offer: {binary(), binary()},
           deadline: integer()
         }

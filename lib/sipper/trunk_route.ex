@@ -55,27 +55,28 @@ defmodule Sipper.TrunkRoute do
     request |> Message.get_all("Record-Route") |> Enum.flat_map(&Address.split_list/1)
   end
 
-  @spec refusal(Message.t(), Invitation.peer(), mode()) :: 400 | 403 | nil
-  def refusal(request, peer, mode) do
+  @spec refusal(Message.t(), Invitation.peer(), mode(), :udp | :tls) :: 400 | 403 | nil
+  def refusal(request, peer, mode, transport) do
     routes = routes(request)
 
     cond do
       Message.get(request, "Route") != nil -> 403
-      not permitted?(routes, mode, peer, Message.from_tag(request)) -> 403
-      not contact?(request, peer, routes != []) -> 400
+      not permitted?(routes, mode, peer, Message.from_tag(request), transport) -> 403
+      not contact?(request, peer, routes != [], transport) -> 400
       true -> nil
     end
   end
 
-  @spec permitted?([binary()], mode(), Invitation.peer(), binary() | nil) :: boolean()
-  defp permitted?([], _, _, _), do: true
+  @spec permitted?([binary()], mode(), Invitation.peer(), binary() | nil, :udp | :tls) ::
+          boolean()
+  defp permitted?([], _, _, _, _), do: true
 
-  defp permitted?([route], mode, peer, _) when byte_size(route) <= 512 do
+  defp permitted?([route], mode, peer, _, transport) when byte_size(route) <= 512 do
     with %Address{} = address <- Address.parse(route),
          %URI{scheme: "sip", password: nil, headers: [], params: params} = uri <-
            URI.parse(Address.uri_string(address)) do
-      route_allowed?(mode, Enum.member?(params, {"lr", nil}), matches?(uri, peer)) and
-        udp?(List.delete(params, {"lr", nil}))
+      route_allowed?(mode, Enum.member?(params, {"lr", nil}), matches?(uri, peer, transport)) and
+        transport?(List.delete(params, {"lr", nil}), transport)
     else
       _ -> false
     end
@@ -84,17 +85,19 @@ defmodule Sipper.TrunkRoute do
   # RFC 5658 §5. A proxy may record both interfaces. Only the first
   # URI is the next hop, the second is carried unchanged back to it.
   # The r2 and ftag markers are proxy conventions specific to this profile.
-  defp permitted?([outer, inner], mode, peer, tag) when is_binary(tag) and tag != "" do
+  defp permitted?([outer, inner], mode, peer, tag, transport) when is_binary(tag) and tag != "" do
     with %URI{} = first <- double_route(outer),
          %URI{} = second <- double_route(inner) do
-      valid = paired_tags?(tag, route_tag(first.params), route_tag(second.params))
-      route_allowed?(mode, valid, matches?(first, peer))
+      valid =
+        paired_tags?(tag, route_tag(first.params, transport), route_tag(second.params, :udp))
+
+      route_allowed?(mode, valid, matches?(first, peer, transport))
     else
       _ -> false
     end
   end
 
-  defp permitted?(_, _, _, _), do: false
+  defp permitted?(_, _, _, _, _), do: false
 
   @spec paired_tags?(binary(), binary() | nil, binary() | nil) :: boolean()
   def paired_tags?(tag, tag, tag), do: true
@@ -116,12 +119,12 @@ defmodule Sipper.TrunkRoute do
 
   defp double_route(_), do: nil
 
-  @spec route_tag([{binary(), binary() | nil}]) :: binary() | nil
-  defp route_tag(params) do
+  @spec route_tag([{binary(), binary() | nil}], :udp | :tls) :: binary() | nil
+  defp route_tag(params, expected) do
     {markers, transport} =
       Enum.split_with(params, fn {name, _} -> name in ["lr", "r2", "ftag"] end)
 
-    with true <- udp?(transport),
+    with true <- transport?(transport, expected),
          [{"ftag", tag}, {"lr", nil}, {"r2", "on"}] <- Enum.sort(markers) do
       tag
     else
@@ -129,22 +132,38 @@ defmodule Sipper.TrunkRoute do
     end
   end
 
-  @spec contact?(Message.t(), Invitation.peer(), boolean()) :: boolean()
-  defp contact?(req, peer, routed?) do
+  @spec contact?(Message.t(), Invitation.peer(), boolean(), :udp | :tls) :: boolean()
+  defp contact?(req, peer, routed?, transport) do
     with [c] <- Message.get_all(req, "Contact"),
          [_] <- Address.split_list(c),
          target when is_binary(target) <- Dialog.remote_target(req),
          %URI{scheme: "sip", password: nil, headers: [], params: params} = uri <-
            URI.parse(target) do
-      udp?(params) and contact_allowed?(routed?, matches?(uri, peer))
+      transport?(params, transport) and
+        contact_allowed?(routed?, matches?(uri, peer, transport))
     else
       _ -> false
     end
   end
 
-  @spec matches?(URI.t(), Invitation.peer()) :: boolean()
-  defp matches?(uri, {ip, port}),
-    do: uri.host == List.to_string(:inet.ntoa(ip)) and (uri.port || 5060) == port
+  # RFC 3261 §19.1.2. The pinned transport determines the default port.
+  @spec default_port(:tls | :udp) :: 5061 | 5060
+  def default_port(:tls), do: 5061
+  def default_port(:udp), do: 5060
+
+  @spec matches?(URI.t(), Invitation.peer(), :udp | :tls) :: boolean()
+  defp matches?(uri, {ip, port}, transport),
+    do:
+      uri.host == List.to_string(:inet.ntoa(ip)) and (uri.port || default_port(transport)) == port
+
+  @spec transport?([{binary(), binary() | nil}], :udp | :tls) :: boolean()
+  defp transport?([], :tls), do: true
+  defp transport?(params, :udp), do: udp?(params)
+
+  defp transport?([{"transport", value}], :tls) when is_binary(value),
+    do: String.downcase(value, :ascii) == "tls"
+
+  defp transport?(_, :tls), do: false
 
   @spec udp?([{binary(), binary() | nil}]) :: boolean()
   defp udp?([]), do: true
