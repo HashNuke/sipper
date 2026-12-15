@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### Added
+
+- Use `Sipper.Call.message()` to type managed call messages.
+- Start a temporary call owner with `TrunkExample.Owner.start_call/4` in
+  the standalone example and follow its lifecycle against Asterisk.
+
 ### Changed
 
 - Find call setup, registration, Asterisk examples and protocol support in

@@ -1,8 +1,8 @@
 # A supervised call owner
 
 Run `scripts/asterisk example-test test/first_call_test.exs` from the repository
-root with the shared Asterisk lab running for a managed call and manual
-registration. The runner leases a loopback account. The default tests
+root with the shared Asterisk lab running for direct and supervised calls
+and manual registration. The runner leases a loopback account. The default tests
 use independent peers and exclude Asterisk.
 
 This small Mix project depends on the checkout by path. Run its scripted
@@ -19,24 +19,37 @@ fixtures. Supply your own session descriptions for real applications.
 
 ## Outbound
 
-Run the following in a long-lived application process. It is the account
-administrator and receives the owner's messages. The target and local
-offer come from the application.
+The modules in this project are application examples. They ship in the
+repository, outside the Hex package. `CallOwner` below is a local alias.
+
+Run this setup once in a long-lived controller. The controller administers
+the account and receives reports. A web request can ask it to dial and
+then return. If the request itself starts the owner, the owner will stop
+when the request process exits.
 
 ```elixir
+alias TrunkExample.Owner, as: CallOwner
+
 {:ok, supervisor} = DynamicSupervisor.start_link(strategy: :one_for_one)
 {:ok, account} = DynamicSupervisor.start_child(supervisor,
   {Sipper, admin: self(), account: [aor: "sip:600@127.0.0.1"]})
-{:ok, owner} = DynamicSupervisor.start_child(supervisor,
-  {TrunkExample.Owner, {account, self(), {:outbound, target, offer}}})
 ```
 
-The owner reports `{:trunk, ref, {:prepared, owner}}` before submitting. Use
-`Sipper.call(account, target, offer: offer)` when the ordinary one-second
-admission wait is sufficient. The example uses an attempt because it
-needs correlation before the reply and a one-second limit through
-first-write authorization. Its owner is also the only process permitted
-to withdraw it.
+For each dial request, pass a destination SIP URI and the application's
+SDP offer. This shows a successful child start. Handle supervisor errors
+such as `{:error, :max_children}` before allocating any further resources.
+
+```elixir
+{:ok, owner} = CallOwner.start_call(supervisor, account, target, offer_sdp)
+worker_monitor = Process.monitor(owner)
+```
+
+Starting a child only gives you a PID. Match it in
+`{:trunk, ref, {:prepared, owner}}` and keep the reference alongside the
+PID and monitor. The child submits one attempt from `handle_continue/2`
+with a one-second budget for admission and first-write authorization.
+Successful admission gives the child a call handle. Wait for the connected
+report before starting media.
 
 - Local rejection or proven withdrawal settles with `:no_request`.
 - After possible submission, `:uncertain` means keep listening. Cancellation
@@ -45,13 +58,28 @@ to withdraw it.
   under that leg. Two 183 responses can describe different forks.
   A final response can confirm the preview without another copy.
   Use only the leg selected by `{:connected, leg, description}`.
-- Call `TrunkExample.Owner.hangup(owner)` while ringing to cancel or after
+- Call `CallOwner.hangup(owner)` while ringing to cancel or after
   connection to end the dialog. A successful command admits the request.
   The terminal event reports how cleanup finished.
 
 All events are wrapped in `{:trunk, ref, event}`. The example maps 486
 to `:busy`, 603 to `:declined`, 408 and setup or ringing expiry to
 `:timeout`, and cancellation before connection to `:cancelled`.
+
+Only the controller that started the worker can request hangup. The worker
+calls `Sipper.withdraw/1` while it still holds an uncertain attempt and
+`Sipper.hangup/1` once it has the call. A queued command waits for submission
+to return. `:stale_handle` indicates a retired worker. On uncertain delivery,
+keep listening instead of replaying the command.
+
+If the worker dies before settlement, use its `:DOWN` as a local fallback,
+release outstanding resources once and mark cleanup unconfirmed. Retire
+the reference and ignore duplicates. After settlement, flush the monitor
+with `Process.demonitor(worker_monitor, [:flush])`. If the controller dies,
+the temporary worker stops and Sipper handles owner loss without redialing.
+
+See the [supervised Asterisk call](test/first_call_test.exs) and
+[loopback scenarios](test/trunk_owner_test.exs) for executable examples.
 
 ## Incoming
 

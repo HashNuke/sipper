@@ -11,10 +11,12 @@ bin/setup-tests --asterisk
 scripts/asterisk example-test test/first_call_test.exs
 ```
 
-Expect **two passing tests**. The first calls extension 600 at
+Expect **three passing tests**. The first calls extension 600 at
 `127.0.0.1:15060` without registering, receives an SDP answer and hangs up.
-The second registers, refreshes and removes a binding, then checks that
-a replacement account cannot reuse the old handle.
+The supervised example calls the same extension through a temporary
+[call owner](managed-calls.md#supervise-a-call) and checks that the worker
+exits after a confirmed BYE. The registration example refreshes and removes
+a binding, then checks that a replacement account cannot reuse the old handle.
 
 ## Follow the call
 
@@ -51,5 +53,5 @@ answering leg. When a peer forks a call, keep each answer by leg and
 give your media stack the answer for the selected leg.
 
 See [managed calls](managed-calls.md) for the application configuration
-and [registration](registration.md) for the second test. If you started a
+and [registration](registration.md) for the binding test. If you started a
 private fixture, run `scripts/asterisk stop` when you finish.
