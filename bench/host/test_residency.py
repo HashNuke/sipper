@@ -136,3 +136,35 @@ class ResidencyTest(unittest.TestCase):
                   patch.object(sys,"argv",[script,*args]),
                   self.assertRaisesRegex(ValueError,"missing same-image")):
                 runpy.run_path(script,run_name="__main__")
+
+    def test_replay_uses_qualification_before_the_phase_even_after_diagnostic_controls(self):
+        import json
+        import runpy
+        import sys
+        import watch
+        from unittest.mock import patch
+        from tempfile import TemporaryDirectory
+        from pathlib import Path
+        script = str(watch.ROOT / "bench/report")
+        for phase in ("residency","soak"):
+            with TemporaryDirectory() as root:
+                reports = [dict(config={"profile":p,"duration":180},image="a",
+                                run=p,created_ns=n,stop=None,errors=[])
+                           for n,p in enumerate(("preflight","idle","outbound","driver","peer","smoke"))]
+                for log in reports[1:3]:
+                    if phase == "residency":
+                        log["config"] = campaign.residency(1,0)[0]
+                    else:
+                        log["config"].update(duration=1800,rate=47)
+                files = [Path(root)/f"{i}.json" for i in range(len(reports))]
+                for path, log in zip(files,reports):
+                    path.write_text(json.dumps(log))
+                with (patch.object(watch,"RESULTS",Path(root)),
+                      patch.object(campaign,"qualifications") as qualify,
+                      patch.object(campaign,"formal_inventory",return_value=reports[1:3]) as inventory,
+                      patch.object(campaign,"soak_pair",return_value=[]),
+                      patch.object(campaign,"comparison",return_value={}),
+                      patch.object(sys,"argv",[script,"--"+phase,*map(str,files[1:3])])):
+                    runpy.run_path(script,run_name="__main__")
+                    qualify.assert_called_once_with([reports[0]],"a")
+                    self.assertCountEqual(inventory.call_args.args[0],reports)

@@ -289,3 +289,19 @@ separately. A reconciled failure stays in the comparison. An interruption
 invalidates the series. If median completion rate or median p95 scheduled latency
 moves by more than 5%, exclude the instrumented measurements from the
 baseline. These probes cannot establish an independent Sipper ceiling.
+
+The example 88 starts/s and provisional 47 starts/s soak target come
+from earlier measurements on `b9fcbe7`, which passed at 94 starts/s.
+They are inputs for a new experiment. Requalify each new image. Report
+its results separately from historical rates.
+
+Print each batch schedule and deadline before launching. Budget the
+two diagnostic headroom controls separately, up to 610 seconds with a
+cooldown. Run fixtures separately. Split the six matched diagnostic
+trials into two explicit batches of three (plain/timed/timed followed
+by plain/plain/timed), each bounded at 915 seconds including cooldowns.
+Check the recorded output and scan coverage between runs. Keep the
+whole inventory on one image. To replay earlier residency or soak
+results after diagnostics, keep the full archive in `bench/results`.
+The reporter checks qualification before the first supplied trial
+and checks all attempts for the selected phase.

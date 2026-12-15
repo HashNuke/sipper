@@ -28,7 +28,9 @@ if args.residency or args.soak:
     logs = [json.loads(p.read_text()) for p in args.files]
     reports = [json.loads(p.read_text()) for p in watch.RESULTS.glob("*.json")]
     image = logs[0]["image"]
-    campaign.qualifications(campaign.inventory(reports,image,[]),image)
+    prior = [r for r in reports if r.get("image") == image and r.get("status") != "built"
+             and r["created_ns"] < logs[0]["created_ns"]]
+    campaign.qualifications(campaign.inventory(prior,image,[]),image)
     accepted = campaign.formal_inventory(reports,logs,"residency" if args.residency else "soak")
     for log in logs:
         if log not in accepted:
