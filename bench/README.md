@@ -129,14 +129,16 @@ as if it had passed. The latest qualification of each kind must pass.
 The launcher checks the supplied manifests against every 180 s load
 trial for this image in creation order. After inspecting an interruption,
 include its path and pass `--inconclusive RUN_ID` at the end of each
-resume command. This cannot exclude a measured failure. Keep the
-original results directory intact. A watchdog or cleanup failure
-invalidates a trial even after a summary appears. List every interruption
-in the report. Allow at most one acknowledged
-inconclusive trial per load profile and rate across all causes, including
-diagnostics and unhealthy controls. A second ends that search. An owner
-timeout without confirmed terminal evidence is censored. An incomplete
-inventory blocks replay for that image. The container gate also checks CPU affinity before traffic.
+resume command. Keep the original results directory intact. A watchdog
+stop, cleanup failure or diagnostic invalidates the run even if its final
+row shows a failed point. You can exclude that run once. A valid,
+uninterrupted measured failure must stay in the search. List every
+excluded run in the report with its reason and final row, or state that
+no row was produced. Allow at most one acknowledged inconclusive trial
+per load profile and rate across all causes, including unhealthy controls.
+A second ends that search. An owner timeout without confirmed terminal
+evidence is censored. An incomplete inventory blocks replay for that
+image. The container gate also checks CPU affinity before traffic.
 
 Rates bisect the interval between a demonstrated pass and the lowest
 failure, starting with 101 as the exclusive upper sentinel. The search
