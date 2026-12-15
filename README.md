@@ -14,7 +14,7 @@ outbound calls over UDP, TCP and TLS. Opt in to [incoming calls](docs/incoming-c
 from trusted UDP peers or over a registered TLS connection.
 
 In the [UDP loopback benchmark](#udp-loopback-benchmark), Sipper completed
-all 16,920 outbound calls per trial at **94 starts per second**.
+all 15,120 outbound calls per trial at **84 starts per second**.
 
 ## Install
 
@@ -57,24 +57,32 @@ selects one. The worker stops when the call ends or the session exits.
 
 ## UDP loopback benchmark
 
-[Sipper at `b9fcbe7`](https://github.com/HashNuke/sipper/blob/b9fcbe701196d9b785c263601d8a064359dbca1a/bench/README.md#fixed-rate-trials)
-and SIPp shared a Docker container limited to 2 CPUs and 1.5 GiB. Each rate
-ran three times with 180 seconds of scheduled starts and a two-second hold.
-All calls completed. The workload covered SIP signaling only.
+[Sipper at `f80c708`](https://github.com/HashNuke/sipper/blob/f80c708e5ac6475591144f3ba797de8b6deb9abf/bench/README.md#fixed-rate-trials)
+and SIPp shared a Docker container with 2 CPUs, 2 BEAM schedulers and
+1.5 GiB of memory. Each passing rate completed three 180-second trials
+of outbound SIP signaling with a two-second hold and no media.
 
 | Starts/s | Completed per trial | Start to connection p99 | Peak in flight | Peak container memory |
 | ---: | ---: | ---: | ---: | ---: |
-| 1 | 180 | — | 3 | 68.4 MiB |
-| 51 | 9,180 | 16 ms | 105 | 241.7 MiB |
-| 76 | 13,680 | 21–22 ms | 156 | 326.5 MiB |
-| 88 | 15,840 | 24–25 ms | 181 | 390.2 MiB |
-| 94 | 16,920 | 27–29 ms | 196 | 403.1 MiB |
+| 1 | 180 | — | 3 | 69.8 MiB |
+| 51 | 9,180 | 22 ms | 105 | 235.3 MiB |
+| 76 | 13,680 | 28–29 ms | 157 | 329.8 MiB |
+| 82 | 14,760 | 31–32 ms | 170 | 358.6 MiB |
+| 83 | 14,940 | 32–33 ms | 172 | 356.4 MiB |
+| 84 | 15,120 | 31–33 ms | 175 | 354.7 MiB |
 
-The p99 column shows the range across trials from scheduled start to
-connection after a 60-second warmup. At 1 start/s there were too few
-samples for p99. Peaks include setup and teardown. Host pressure stopped
-both driver checks at 97 starts/s. No Sipper trial ran at that rate,
-so the upper limit remains unknown.
+The p99 range measures scheduled start to connection after a 60-second
+warmup. At 1 start/s there were too few samples for p99. Peaks include
+setup and teardown. At both 85 and 88 starts/s, one trial missed a
+warmup start. That ruled out both rates under the zero-miss criterion.
+The result describes this shared setup. An [earlier run at `b9fcbe7`](https://github.com/HashNuke/sipper/tree/b9fcbe701196d9b785c263601d8a064359dbca1a/bench)
+passed at 94 starts/s on a different revision. The two searches used
+different builds and were not a matched comparison.
+
+At 51 starts/s, indexing cached ACKs by INVITE reduced median BEAM CPU
+ticks by 11.3% across three matched trials per build compared with
+[the baseline](https://github.com/HashNuke/sipper/commit/8bc9a780ca262ac646b93c745ea4f8f49b38a49c).
+Median p99 stayed at 22 ms. Both builds completed all 27,540 calls each.
 
 In a separate [30-minute soak at `e632b95`](https://github.com/HashNuke/sipper/blob/e632b955f884c3b0888e34c413ade42b571bef11/bench/README.md#soak)
 under the same limits, all 84,600 calls completed at 47 starts/s. The

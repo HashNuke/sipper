@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+
+- Expire cached ACKs by INVITE so Timer M no longer scans ACKs for unrelated calls.
+
 ## 0.7.0 - 2026-12-15
 
 ### Added

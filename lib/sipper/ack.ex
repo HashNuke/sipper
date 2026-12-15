@@ -12,6 +12,8 @@ defmodule Sipper.Ack do
 
   @type identity :: %{via: binary(), cseq: integer(), branch: binary()}
   @type key :: {binary() | nil, binary() | nil, binary() | nil, integer() | nil}
+  @type invite_key :: {binary() | nil, integer() | nil}
+  @type index :: %{optional(invite_key()) => %{optional(key()) => true}}
   @type pending :: {:pending, pos_integer()} | nil
 
   @doc false
@@ -142,6 +144,11 @@ defmodule Sipper.Ack do
     {Message.call_id(response), Message.from_tag(response), Message.to_tag(response),
      elem(Message.cseq(response), 0)}
   end
+
+  # RFC 6026 §7.2. All forks share one INVITE retirement window.
+  @doc false
+  @spec invite_key(key()) :: invite_key()
+  def invite_key({id, _local, _remote, number}), do: {id, number}
 
   @doc "Returns the cached ACK and destination for a response, if any."
   @spec cached(map(), Sipper.Message.t()) ::
