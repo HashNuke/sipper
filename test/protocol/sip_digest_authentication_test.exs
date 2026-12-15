@@ -187,61 +187,59 @@ defmodule Sipper.Protocol.SIPDigestAuthenticationTest do
 
   test "a challenged INVITE keeps its Completed transaction for duplicate 401 ACK replay" do
     challenge = challenge("lab", "nonce-invite")
-    {:ok, agent} = Agent.start_link(fn -> nil end)
-    {:ok, port_agent} = Agent.start_link(fn -> 0 end)
-
-    peer =
-      TestLoopbackPeer.start(fn request ->
-        case {request.method, Message.get(request, "Authorization")} do
-          {"INVITE", nil} ->
-            response = challenge_response(request, 401, "WWW-Authenticate", challenge)
-            Agent.update(agent, fn _ -> response end)
-            response
-
-          {"INVITE", value} ->
-            if Digest.verify(value, @origin, "INVITE", request.request_uri, challenge: challenge) do
-              Message.response(request, 200, "OK", [
-                {"Contact", "<sip:600@127.0.0.1:#{Agent.get(port_agent, & &1)}>"}
-              ])
-              |> Message.put("To", "<sip:600@127.0.0.1>;tag=peer")
-            else
-              challenge_response(request, 401, "WWW-Authenticate", challenge)
-            end
-
-          _ ->
-            nil
-        end
-      end)
-
-    Agent.update(port_agent, fn _ -> peer.port end)
-    {:ok, client} = Client.start_link(ip: {127, 0, 0, 1})
+    ip = {127, 0, 0, 1}
+    {:ok, peer} = :gen_udp.open(0, [:binary, active: false, ip: ip])
+    {:ok, port} = :inet.port(peer)
+    {:ok, client} = Client.start_link(ip: ip)
 
     {:ok, ref} =
-      Client.invite(client, "sip:600@127.0.0.1:#{peer.port}",
+      Client.invite(client, "sip:600@127.0.0.1:#{port}",
         from_uri: "sip:origin@127.0.0.1",
         credentials: [@origin]
       )
 
+    assert {:ok, {^ip, source, initial}} = :gen_udp.recv(peer, 0, 2_000)
+    assert %Message{method: "INVITE"} = first = Message.parse!(initial, framing: :datagram)
+    refute Message.get(first, "Authorization")
+    old_401 = challenge_response(first, 401, "WWW-Authenticate", challenge) |> Message.encode()
+    :ok = :gen_udp.send(peer, ip, source, old_401)
+    first_ack = receive_ack(peer, source, initial)
+    assert Message.top_via_branch(first_ack) == Message.top_via_branch(first)
+
+    assert {:ok, {^ip, ^source, retry}} = :gen_udp.recv(peer, 0, 2_000)
+    assert %Message{method: "INVITE"} = second = Message.parse!(retry, framing: :datagram)
+    assert authenticated?(second, challenge, @origin, "Authorization")
+    refute Message.top_via_branch(second) == Message.top_via_branch(first)
+
+    success =
+      Message.response(second, 200, "OK", [{"Contact", "<sip:600@127.0.0.1:#{port}>"}])
+      |> Message.put("To", "<sip:600@127.0.0.1>;tag=peer")
+
+    :ok = :gen_udp.send(peer, ip, source, Message.encode(success))
     assert {:ok, %{status: 200} = response} = Client.await(ref, 2_000)
     assert {:ok, %{ack: _ack}} = Client.ack(client, ref, response)
+    success_ack = receive_ack(peer, source, retry)
+    refute Message.top_via_branch(success_ack) == Message.top_via_branch(first_ack)
 
-    first_ack =
-      TestLoopbackPeer.requests(peer)
-      |> Enum.filter(&(&1.method == "ACK"))
-      |> hd()
+    :ok = :gen_udp.send(peer, ip, source, old_401)
+    assert {:ok, {^ip, ^source, replay}} = :gen_udp.recv(peer, 0, 2_000)
+    assert Message.parse!(replay, framing: :datagram) == first_ack
+    assert {:error, :timeout} = :gen_udp.recv(peer, 0, 200)
+  end
 
-    old_401 = Agent.get(agent, & &1)
-    :ok = TestLoopbackPeer.send_message(peer, old_401)
-    Process.sleep(200)
+  # Timer A may repeat this exact INVITE before the final reaches the client.
+  # Stop tolerating repeats as soon as its ACK arrives.
+  @spec receive_ack(:gen_udp.socket(), :inet.port_number(), binary(), integer()) :: Message.t()
+  defp receive_ack(peer, source, invite, deadline \\ System.monotonic_time(:millisecond) + 2_000) do
+    remaining = deadline - System.monotonic_time(:millisecond)
+    assert remaining > 0
+    assert {:ok, {{127, 0, 0, 1}, ^source, bytes}} = :gen_udp.recv(peer, 0, remaining)
 
-    requests = TestLoopbackPeer.requests(peer)
-    assert Enum.count(requests, &(&1.method == "INVITE")) == 2
-
-    acks = Enum.filter(requests, &(&1.method == "ACK"))
-    assert length(acks) == 3
-
-    assert Enum.count(acks, &(Message.top_via_branch(&1) == Message.top_via_branch(first_ack))) ==
-             2
+    if bytes == invite do
+      receive_ack(peer, source, invite, deadline)
+    else
+      assert %Message{method: "ACK"} = Message.parse!(bytes, framing: :datagram)
+    end
   end
 
   test "a 200 listing only an unrelated contact does not create a binding" do
