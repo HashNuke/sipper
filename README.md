@@ -10,8 +10,8 @@ Sipper handles SIP authentication, retransmissions and dialog cleanup.
 Your application controls the audio and video.
 
 Sipper is pure Elixir with no runtime package dependencies. It supports
-outbound calls over UDP, TCP and TLS. Incoming calls are opt-in for one
-loopback UDP peer.
+outbound calls over UDP, TCP and TLS. Opt in to [incoming calls](docs/incoming-calls.md)
+from trusted UDP peers or over a registered TLS connection.
 
 In the [UDP loopback benchmark](#udp-loopback-benchmark), Sipper completed
 all 16,920 outbound calls per trial at **94 starts per second**.
@@ -21,7 +21,7 @@ all 16,920 outbound calls per trial at **94 starts per second**.
 Add Sipper to your Mix dependencies on Elixir 1.19 or later.
 
 ```elixir
-{:sipper, "~> 0.6.1"}
+{:sipper, "~> 0.7.0"}
 ```
 
 Run `mix deps.get` to install it.

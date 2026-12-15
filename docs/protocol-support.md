@@ -4,7 +4,7 @@
 | --- | --- |
 | OPTIONS and call control | Probe a service, place a call, cancel while ringing or hang up. Each operation has an owner. Forked calls select one leg and retire the others with the required ACK and BYE. |
 | Bounded submission | [Prepare an attempt](managed-calls.md#handle-timeouts-and-termination) to correlate events before submission and bound first-write authorization. |
-| Incoming INVITE | [Opt in](incoming-calls.md) for one direct loopback UDP peer. Disabled by default (405). |
+| Incoming INVITE | [Opt in](incoming-calls.md) for a direct loopback peer, [trusted IPv4 UDP peers](incoming-calls.md#trusted-udp-peers) or an [active TLS registration](incoming-calls.md#calls-on-a-registered-tls-connection). Disabled by default (405). |
 | Registration | REGISTER with manual or automatic refresh, grant expiry and explicit removal. Configure a registrar separately from the account identity. Sipper rejects malformed registrar settings at startup. |
 | SIP Digest | Scope credentials by service, realm and origin or proxy. The holder consults an application resolver or environment variable when signing. SHA-256 and SHA-512-256 families are enabled by default. Direct TLS accounts can opt in to MD5 with `profile: :tls_legacy_digest`. The loopback lab enables MD5 explicitly with `profile: :loopback_lab`. |
 | Transactions and transport | UDP with retransmission and `rport`, TCP and TLS streams. Handle timeouts, late responses, retransmitted finals and CANCEL crossing a successful INVITE. |
