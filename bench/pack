@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 cd "$(dirname "$0")/.."
+source bench/host/local.sh
 nice -n 15 python3 bench/host/pack.py | docker import \
   --change 'ENV PATH=/elixir/bin:/otp/bin:/bin:/usr/bin HOME=/tmp MIX_HOME=/mix LANG=C.UTF-8' \
   --change 'WORKDIR /tmp' -

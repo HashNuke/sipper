@@ -1,4 +1,5 @@
 """Inside the container. Traffic stays disabled until the host grants a lease."""
+import hashlib
 import json
 import os
 import select
@@ -25,7 +26,12 @@ def check():
         raise ValueError("unconfined environment")
     if os.environ.get("ERL_FLAGS") != FLAGS:
         raise ValueError("bad schedulers")
-    report(ready=settings, peer=sp.run(["sipp", "-v"], capture_output=True,
+    version = Path("/otp/releases/28/OTP_VERSION").read_text().strip()
+    if f"erlang {version}" not in Path("/src/.tool-versions").read_text().splitlines():
+        raise ValueError("toolchain mismatch")
+    hashes = {p.name: hashlib.sha256(p.read_bytes()).hexdigest()
+              for p in Path("/src/bench/scenarios").glob("*.xml")}
+    report(ready=settings, otp=version, scenarios=hashes, peer=sp.run(["sipp", "-v"], capture_output=True,
                                       text=True, timeout=1).stdout.strip().splitlines()[0])
 
 

@@ -23,6 +23,13 @@ defmodule SipperBench do
   @spec run() :: :ok
   def run do
     %{schedulers: 1, dirty_cpu: 1, dirty_io: 1} = runtime()
+
+    true =
+      String.contains?(
+        File.read!("/src/.tool-versions"),
+        "elixir #{System.version()}-otp-#{System.otp_release()}"
+      )
+
     IO.puts(JSON.encode!(runtime()))
   end
 end

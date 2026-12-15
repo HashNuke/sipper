@@ -16,12 +16,15 @@ DOCKER = ["docker", "--host=unix:///var/run/docker.sock"]
 clock = time.monotonic
 
 
-def docker(*args):
-    return sp.check_output([*DOCKER, *args], text=True, timeout=5).strip()
+def docker(*args, deadline=None):
+    budget = 5 if deadline is None else min(5, deadline - clock())
+    if budget <= 0:
+        raise TimeoutError("cleanup deadline")
+    return sp.check_output([*DOCKER, *args], text=True, timeout=budget).strip()
 
 
-def inspect(cid):
-    return json.loads(docker("inspect", "--type=container", cid))[0]
+def inspect(cid, deadline=None):
+    return json.loads(docker("inspect", "--type=container", cid, deadline=deadline))[0]
 
 
 def check_host():
@@ -177,14 +180,46 @@ def consume(proc, log, start, deadline):
             event_file.close()
 
 
-def remove(cid, run):
-    state = inspect(cid)
-    verify_identity(state, cid, run)
-    if state["State"]["Running"]:
-        docker("kill", cid)
-        state = inspect(cid)
-    docker("rm", cid)
-    return {k: state["State"][k] for k in ("ExitCode", "OOMKilled", "Error")}
+def save(file, log):
+    encoded = json.dumps(log, separators=(",", ":"), ensure_ascii=True)
+    overflow = len(encoded) > 1024 * 1024
+    if overflow:
+        log.update(stop=log["stop"] or "report overflow", samples=[], output=[])
+        encoded = json.dumps(log)
+    tmp = file.with_suffix(".writing")
+    with tmp.open("w") as stream:
+        stream.write(encoded)
+        stream.flush()
+        os.fsync(stream.fileno())
+    tmp.replace(file)
+    if overflow:
+        raise RuntimeError("report overflow")
+
+
+def remove(cid, run, deadline=None, file=None, log=None):
+    info = inspect(cid, deadline)
+    verify_identity(info, cid, run)
+    if info["State"]["Running"]:
+        docker("kill", cid, deadline=deadline)
+        info = inspect(cid, deadline)
+    status = {k: info["State"][k] for k in ("ExitCode", "OOMKilled", "Error")}
+    if file:
+        log["docker"] = status
+        save(file, log)
+    docker("rm", cid, deadline=deadline)
+    return status
+
+
+def provenance(info, image, profile):
+    revision = info["Config"]["Labels"]["sipper.bench.revision"]
+    if info["Image"] != image:
+        raise ValueError("unexpected image")
+    if profile != "preflight":
+        head = sp.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
+        dirty = sp.check_output(["git", "status", "--porcelain"], cwd=ROOT)
+        if revision != head or dirty:
+            raise ValueError("measurement requires clean matching revision")
+    return revision
 
 
 def trial(image, params, budget=300):
@@ -196,15 +231,18 @@ def trial(image, params, budget=300):
     with exclusive():
         check_host()
         start = clock()
-        cid = create(image, run, params)
-        log = dict(cid=cid, run=run, image=image, config=params, output=[], errors=[],
-                   samples=[], peak=0, stop=None)
+        log = dict(cid=None, run=run, image=image, config=params, output=[], errors=[],
+                   samples=[], peak=0, stop=None,
+                   cpu_model=re.search(r"model name\s+: (.+)", Path("/proc/cpuinfo").read_text())[1],
+                   versions=(ROOT / ".tool-versions").read_text(), flags=FLAGS)
         proc = None
+        save(file, log)
         try:
-            file.write_text(json.dumps(log))
+            cid = log["cid"] = create(image, run, params)
+            save(file, log)
             info = inspect(cid)
             isolation(info, cid, run)
-            log["revision"] = info["Config"]["Labels"]["sipper.bench.revision"]
+            log["revision"] = provenance(info, image, params["profile"])
             proc = sp.Popen([*DOCKER, "start", "-ai", cid], stdin=sp.PIPE,
                             stdout=sp.PIPE, stderr=sp.STDOUT)
             consume(proc, log, start, start + budget - 10)
@@ -212,25 +250,31 @@ def trial(image, params, budget=300):
             log["stop"] = str(error) or type(error).__name__
             raise
         finally:
-            if proc and proc.poll() is None:
+            deadline = clock() + 5
+            if proc:
                 try:
                     proc.stdin.close()
-                    proc.wait(timeout=1)
-                except (BrokenPipeError, sp.TimeoutExpired):
+                except BrokenPipeError:
                     pass
-            log["docker"] = remove(cid, run)
-            if proc:
-                proc.stdout.close()
-                proc.stdin.close()
-                proc.wait(timeout=2)
             log["seconds"] = round(clock() - start, 3)
-            encoded = json.dumps(log, separators=(",", ":"))
-            if len(encoded.encode()) > 1024 * 1024:
-                log.update(stop="report overflow", samples=[], output=[])
-                file.write_text(json.dumps(log))
-                raise RuntimeError("report overflow")
-            file.write_text(encoded)
-            print(file, flush=True)
+            try:
+                save(file, log)
+                if log["cid"]:
+                    remove(log["cid"], run, deadline, file, log)
+            except Exception as error:
+                log["cleanup_error"] = str(error)
+                failed = log["stop"] is not None
+                log["stop"] = log["stop"] or "cleanup failed"
+                save(file, log)
+                if not failed:
+                    raise
+            finally:
+                if proc:
+                    proc.stdout.close()
+                    if proc.poll() is None:
+                        proc.terminate()
+                    proc.wait(timeout=2)
+                print(file, flush=True)
         return log
 
 
@@ -239,8 +283,14 @@ def recover(file):
         log = json.loads(file.read_text())
         if file.resolve() != RESULTS / (log["run"] + ".json"):
             raise ValueError("unrecognized manifest")
-        if inspect(log["cid"])["State"]["Running"]:
+        if not log["cid"]:
+            found = docker("ps", "-aq", "--no-trunc", "--filter=label=" + LABEL + "=" + log["run"])
+            if not re.fullmatch("[a-f0-9]{64}", found):
+                raise ValueError("no unique matching orphan")
+            log["cid"] = found
+        info = inspect(log["cid"])
+        verify_identity(info, log["cid"], log["run"])
+        if info["State"]["Running"]:
             raise RuntimeError("wait for the orphan lease to expire")
-        log["docker"] = remove(log["cid"], log["run"])
-        log["stop"] = "orphan"
-        file.write_text(json.dumps(log))
+        log["stop"] = log["stop"] or "orphan"
+        remove(log["cid"], log["run"], clock() + 5, file, log)
