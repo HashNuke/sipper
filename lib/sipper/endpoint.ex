@@ -49,6 +49,7 @@ defmodule Sipper.Endpoint do
            pings: Sipper.StreamProbe.t(),
            probes: Sipper.UdpProbe.t(),
            udp_dialogs: Sipper.UdpDialogs.t(),
+           ack_keys: Sipper.Ack.index(),
            tcp_switch: boolean(),
            resolver: Sipper.Discovery.resolver() | nil,
            jobs: %{
@@ -62,6 +63,7 @@ defmodule Sipper.Endpoint do
   @typedoc false
   @type state :: %__MODULE__{
           servers: map(),
+          acks: %{optional(Sipper.Ack.key()) => {Message.t(), Sipper.AckFields.destination()}},
           t1: pos_integer(),
           t2: pos_integer(),
           managed_dialogs: %{optional(dialog_id()) => managed_dialog()},
@@ -78,6 +80,7 @@ defmodule Sipper.Endpoint do
               pings: %{},
               probes: %{},
               udp_dialogs: %{},
+              ack_keys: %{},
               tcp_switch: false,
               resolver: nil,
               jobs: %{},
@@ -466,6 +469,16 @@ defmodule Sipper.Endpoint do
     end
   end
 
+  @spec initial_routing(keyword()) :: routing()
+  defp initial_routing(opts) do
+    %{
+      __MODULE__.__struct__().routing
+      | refer_channel: opts[:refer_channel],
+        resolver: opts[:dialog_resolver],
+        tcp_switch: Keyword.get(opts, :tcp_switch, false)
+    }
+  end
+
   @spec start_tls(:inet.ip_address(), :inet.port_number(), keyword()) ::
           {:ok, t()} | {:stop, term()}
   defp start_tls(ip, port, opts) do
@@ -575,20 +588,7 @@ defmodule Sipper.Endpoint do
           t1: Keyword.get(opts, :t1, 500),
           t2: Keyword.get(opts, :t2, 4_000),
           t4: Keyword.get(opts, :t4, 5_000),
-          routing: %{
-            trunk: nil,
-            refer_replays: %{},
-            refer_channel: opts[:refer_channel],
-            notifiers: %{},
-            subscriptions: %{},
-            pings: %{},
-            probes: %{},
-            udp_dialogs: %{},
-            resolver: opts[:dialog_resolver],
-            jobs: %{},
-            answer: nil,
-            tcp_switch: Keyword.get(opts, :tcp_switch, false)
-          }
+          routing: initial_routing(opts)
         }
 
         {:ok, state}
@@ -617,20 +617,7 @@ defmodule Sipper.Endpoint do
           t1: Keyword.get(opts, :t1, 500),
           t2: Keyword.get(opts, :t2, 4_000),
           t4: Keyword.get(opts, :t4, 5_000),
-          routing: %{
-            trunk: nil,
-            refer_replays: %{},
-            refer_channel: opts[:refer_channel],
-            notifiers: %{},
-            subscriptions: %{},
-            pings: %{},
-            probes: %{},
-            udp_dialogs: %{},
-            resolver: opts[:dialog_resolver],
-            jobs: %{},
-            answer: nil,
-            tcp_switch: Keyword.get(opts, :tcp_switch, false)
-          }
+          routing: initial_routing(opts)
         }
 
         {:ok, state}
@@ -2724,13 +2711,13 @@ defmodule Sipper.Endpoint do
           Sipper.AckFields.destination(),
           Sipper.Message.t(),
           Sipper.Dialog.t(),
-          term()
+          Sipper.Ack.key()
         ) ::
           {{:ok, map()} | {:error, term()}, t()}
   defp send_built_ack(state, destination, ack, dialog, key) do
     case send_datagram(state, destination, ack) do
       :ok ->
-        state = put_in(state.acks[key], {ack, destination})
+        state = cache_ack(state, key, {ack, destination})
 
         {{:ok, %{dialog: dialog, ack: ack}}, state}
 
@@ -4415,7 +4402,7 @@ defmodule Sipper.Endpoint do
       apply_client_effects(state, {record.tx.branch, "INVITE"}, record, [])
     else
       {state, record} = finish_replay(state, record, key)
-      state = %{state | acks: Map.delete(state.acks, key)}
+      state = forget_ack(state, key)
 
       if map_size(record.deferred_acks) == 0 do
         clear_answers(state, record.ref)
@@ -5229,21 +5216,44 @@ defmodule Sipper.Endpoint do
     end
   end
 
+  # Replay uses the full dialog key. Retirement uses only Call-ID and
+  # INVITE CSeq so unrelated calls do not pay for each other's ACKs.
+  @spec cache_ack(t(), Sipper.Ack.key(), {Message.t(), Sipper.AckFields.destination()}) :: t()
+  defp cache_ack(state, key, value) do
+    group = Sipper.Ack.invite_key(key)
+    keys = Map.update(state.routing.ack_keys, group, %{key => true}, &Map.put(&1, key, true))
+    %{state | acks: Map.put(state.acks, key, value), routing: %{state.routing | ack_keys: keys}}
+  end
+
+  @spec forget_ack(t(), Sipper.Ack.key()) :: t()
+  defp forget_ack(state, key) do
+    group = Sipper.Ack.invite_key(key)
+    remaining = state.routing.ack_keys |> Map.fetch!(group) |> Map.delete(key)
+
+    keys =
+      if map_size(remaining) == 0,
+        do: Map.delete(state.routing.ack_keys, group),
+        else: Map.put(state.routing.ack_keys, group, remaining)
+
+    %{state | acks: Map.delete(state.acks, key), routing: %{state.routing | ack_keys: keys}}
+  end
+
   @spec purge_invite_acks(t(), map()) :: t()
   defp purge_invite_acks(state, %{tx: %Transaction{kind: :client_invite}} = record) do
     state = preserve_answers(state, record)
     call_id = Message.call_id(record.request)
     cseq = elem(Message.cseq(record.request) || {nil, nil}, 0)
 
-    acks =
-      state.acks
-      |> Enum.reject(fn {{ack_call_id, _from, _to, ack_cseq}, _value} ->
-        ack_call_id == call_id and ack_cseq == cseq
-      end)
-      |> Map.new()
+    {expired, keys} = Map.pop(state.routing.ack_keys, {call_id, cseq}, %{})
+    acks = Map.drop(state.acks, Map.keys(expired))
 
     pending = get_in(state.owed_answers, [record.ref, :deferred_acks]) || %{}
-    retire_dialogs(%{state | acks: acks}, record.tx.branch, pending)
+
+    retire_dialogs(
+      %{state | acks: acks, routing: %{state.routing | ack_keys: keys}},
+      record.tx.branch,
+      pending
+    )
   end
 
   defp purge_invite_acks(state, _record), do: state

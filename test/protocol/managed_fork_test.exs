@@ -1659,6 +1659,9 @@ defmodule Sipper.Protocol.ManagedForkTest do
     assert_receive {:sipper_call, ^call, {:connected, "a"}}, 1_000
     endpoint = :sys.get_state(ua).endpoint
     key = {Message.top_via_branch(invite), "INVITE"}
+    ack_key = {id, _, _, n} = Sipper.Ack.key(first)
+    index = %{{id, n} => %{ack_key => true}}
+    assert :sys.get_state(endpoint).routing.ack_keys == index
     timer = :sys.get_state(endpoint).transactions[key].timer_refs.m
     :ok = :sys.suspend(call.flow)
 
@@ -1670,9 +1673,11 @@ defmodule Sipper.Protocol.ManagedForkTest do
     end
 
     assert :sys.get_state(endpoint).transactions[key].timer_refs.m == timer
+    assert :sys.get_state(endpoint).routing.ack_keys == index
     assert_quiet(peer)
     send(endpoint, {:timer, key, :m})
     assert :sys.get_state(endpoint).acks == %{}
+    assert :sys.get_state(endpoint).routing.ack_keys == %{}
     send_packet(peer, first)
     send_packet(peer, success(peer, invite, "expired"))
     assert_quiet(peer)

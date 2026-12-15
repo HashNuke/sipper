@@ -649,9 +649,12 @@ defmodule Sipper.Integration.AsteriskManagedTest do
             :sys.get_state(endpoint).transactions,
           do: key
 
+    index = :sys.get_state(endpoint).routing.ack_keys
+    assert map_size(index) == 1
     assert [key] = windows
     refute_receive {:DOWN, ^monitor, :process, _, _}, 100
     send(endpoint, {:timer, key, :m})
+    assert :sys.get_state(endpoint).routing.ack_keys == %{}
     assert_receive {:DOWN, ^monitor, :process, _, :normal}, 1_000
     assert :ok = Sipper.close(ua)
   end
