@@ -136,3 +136,25 @@ class Evidence(unittest.TestCase):
             remove.assert_called_once()
         file, = self.root.glob("*.json")
         self.assertLessEqual(file.stat().st_size, 1 << 20)
+
+    def test_build_record(self):
+        path = self.root / "builder-a.json"
+        path.write_text(json.dumps(dict(cid=CID,run="builder-a",revision="rev",base=IMAGE)))
+        info = {"Id": CID, "Config": {"Labels": {watch.LABEL:"builder-a"}}}
+        with patch.object(watch, "inspect", return_value=info):
+            watch.built(CID, IMAGE)
+        self.assertEqual(json.loads(path.read_text())["image"], IMAGE)
+        self.assertEqual(watch.build_record(IMAGE, "rev", IMAGE), "builder-a")
+        with self.assertRaises(ValueError):
+            watch.build_record(IMAGE, "other", IMAGE)
+
+    def test_oversized_failure(self):
+        file = self.root / "run.json"
+        with self.assertRaises(RuntimeError):
+            watch.save(file, dict(stop="z" * 1100000, docker={"Error":"z"*1100000}))
+        self.assertLessEqual(file.stat().st_size, 1 << 20)
+
+    def test_stream_bound(self):
+        with self.assertRaisesRegex(RuntimeError, "report overflow"):
+            watch.charge(999999, "😀" * 5000)
+        self.assertEqual(watch.charge(42, "ok"), 47)

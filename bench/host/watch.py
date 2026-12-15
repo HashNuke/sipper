@@ -87,11 +87,18 @@ def create(image, run, params):
     return docker("create", "--pull=never", "--init", "-i", "--name=sipper-bench-" + run,
                   "--label", LABEL + "=" + run, "--memory=1g", "--memory-swap=1g",
                   "--cpus=1", "--pids-limit=256", "--network=none", "--read-only",
-                  "--tmpfs=/tmp:rw,noexec,nosuid,size=32m", "--workdir=/tmp",
+                  "--tmpfs=/tmp:rw,noexec,nosuid,size=32m,mode=1777", "--workdir=/tmp",
                   "--cap-drop=ALL", "--security-opt=no-new-privileges", "--user=10001:10001",
                   "--log-driver=none", "-e", "ERL_CRASH_DUMP_BYTES=0", "-e", "ERL_FLAGS=" + FLAGS,
                   "-e", "BENCH_CONFIG=" + json.dumps(params), image,
                   "/usr/bin/python3", "-B", "/src/bench/host/gate.py")
+
+
+def charge(size, message):
+    size += len(json.dumps(message, separators=(",", ":"))) + 1
+    if size > 1 << 20:
+        raise RuntimeError("report overflow")
+    return size
 
 
 def consume(proc, log, start, deadline):
@@ -104,6 +111,8 @@ def consume(proc, log, start, deadline):
     finished = False
     next_sample = start
     size = 0
+    retained = charge(0, log)
+    costs = []
     poll = select.poll()
     poll.register(proc.stdout, select.POLLIN)
     try:
@@ -134,6 +143,9 @@ def consume(proc, log, start, deadline):
                     if "pulse" in msg:
                         pulse = clock()
                     elif "ready" in msg and event_file is None:
+                        if pulse is None:
+                            raise RuntimeError("no initial pulse")
+                        retained = charge(retained, msg)
                         log["gate"] = msg
                         pid = inspect(log["cid"])["State"]["Pid"]
                         root = Path("/sys/fs/cgroup") / Path(f"/proc/{pid}/cgroup").read_text().strip().split("::")[1].lstrip("/")
@@ -157,8 +169,7 @@ def consume(proc, log, start, deadline):
                     else:
                         raise ValueError("unrecognized gate event")
                     if "result" in msg or "diagnostic" in msg:
-                        if len(json.dumps(log, separators=(",", ":"))) > 1024 * 1024:
-                            raise RuntimeError("report overflow")
+                        retained = charge(retained, msg.get("result", msg.get("diagnostic")))
             now = clock()
             if not event_file and not finished and now - start > 8:
                 raise TimeoutError("startup")
@@ -169,6 +180,12 @@ def consume(proc, log, start, deadline):
                 snapshot["t"] = round(now - start, 3)
                 if len(log["samples"]) >= 360:
                     log["samples"].pop(0)
+                    retained -= costs.pop(0)
+                cost = charge(0, snapshot)
+                costs.append(cost)
+                retained += cost
+                if retained > 1 << 20:
+                    raise RuntimeError("report overflow")
                 log["samples"].append(snapshot)
                 log["peak"] = max(log["peak"], snapshot["peak"])
                 reason = stop(*(snapshot[k] for k in ("available", "pressure", "memory", "tasks", "events")), now - pulse)
@@ -204,10 +221,17 @@ def save(file, log):
     overflow = len(encoded) > 1024 * 1024
     if overflow:
         log.update(stop=log["stop"] or "report overflow", samples=[], output=[], errors=[])
-        if len(json.dumps(log)) > 1024 * 1024:
+        for key in ("stop", "cleanup_error"):
+            if key in log:
+                log[key] = log[key][:400]
+        if "docker" in log:
+            log["docker"]["Error"] = log["docker"]["Error"][:400]
+        if len(json.dumps(log)) > 1 << 20:
             for field in ("gate", "config"):
                 log.pop(field, None)
         encoded = json.dumps(log)
+    if len(encoded) > 1 << 20:
+        raise RuntimeError("report overflow")
     tmp = file.with_suffix(".writing")
     with tmp.open("w") as stream:
         stream.write(encoded)
@@ -246,11 +270,11 @@ def provenance(info, image, profile):
     return revision
 
 
-def close_process(proc):
+def close_process(proc, deadline):
     proc.stdout.close()
     if proc.poll() is None:
         proc.terminate()
-    proc.wait(timeout=2)
+    proc.wait(timeout=max(0, deadline - clock()))
 
 
 def builder(base, revision):
@@ -260,7 +284,7 @@ def builder(base, revision):
     log = dict(cid=None, run=run, base=base, revision=revision, stop=None)
     save(file, log)
     print(file, file=sys.stderr, flush=True)
-    log["cid"] = docker("create", "--pull=never", "--memory=1g", "--memory-swap=1g",
+    log["cid"] = docker("create", "--init", "--pull=never", "--memory=1g", "--memory-swap=1g",
                         "--cpus=1", "--pids-limit=256", "--network=none", "--cap-drop=ALL",
                         "--security-opt=no-new-privileges", "--label", LABEL + "=" + run,
                         "--label", "sipper.bench.base=" + base, "--label", "sipper.bench.revision=" + revision,
@@ -268,6 +292,27 @@ def builder(base, revision):
                         base, "sh", "-ec", "cd /src/bench && mix release --path /release --overwrite")
     save(file, log)
     return log["cid"]
+
+
+def built(cid, image):
+    info = inspect(cid)
+    run = info["Config"]["Labels"][LABEL]
+    if not re.fullmatch("builder-[0-9a-f]+", run) or not re.fullmatch("sha256:[0-9a-f]{64}", image):
+        raise ValueError("invalid builder")
+    file = RESULTS / (run + ".json")
+    log = json.loads(file.read_text())
+    verify_identity(info, log["cid"], log["run"])
+    log.update(image=image, status="built")
+    save(file, log)
+
+
+def build_record(image, revision, base):
+    for file in RESULTS.glob("builder-*.json"):
+        log = json.loads(file.read_text())
+        if (log.get("status") == "built" and log.get("image") == image and
+                log["revision"] == revision and log["base"] == base):
+            return log["run"]
+    raise ValueError("no matching build record")
 
 
 def trial(image, params, budget=300):
@@ -293,6 +338,8 @@ def trial(image, params, budget=300):
             isolation(info, cid, run)
             log["revision"] = provenance(info, image, params["profile"])
             log["base"] = info["Config"]["Labels"]["sipper.bench.base"]
+            if params["profile"] != "preflight":
+                log["builder"] = build_record(image, log["revision"], log["base"])
             proc = sp.Popen([*DOCKER, "start", "-ai", cid], stdin=sp.PIPE,
                             stdout=sp.PIPE, stderr=sp.STDOUT)
             consume(proc, log, start, start + budget - 10)
@@ -309,7 +356,7 @@ def trial(image, params, budget=300):
                 lambda: proc.stdin.close() if proc else None,
                 lambda: save(file, log),
                 lambda: remove(log["cid"], run, deadline, file, log) if log["cid"] else None,
-                lambda: close_process(proc) if proc else None,
+                lambda: close_process(proc, deadline) if proc else None,
             ]:
                 try:
                     action()

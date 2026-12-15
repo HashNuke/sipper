@@ -52,3 +52,8 @@ The builder prints a separate recovery manifest on stderr before
 creation. If interrupted, let compilation finish and use the same
 recovery command for a stopped builder. The gate checks live interfaces
 inside the container. Host checks use Docker network settings.
+
+For measurements, keep the completed builder manifest beside the trial
+manifests. The launcher checks its revision, base and committed image ID
+against the trial. A normal build removes the builder on exit. Only use
+recovery if the builder survives an interrupted shell.

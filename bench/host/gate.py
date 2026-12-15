@@ -24,6 +24,8 @@ def check():
     limits(**settings)
     if os.getuid() != 10001 or not os.statvfs("/").f_flag & os.ST_RDONLY:
         raise ValueError("unconfined environment")
+    if not os.access("/tmp", os.W_OK):
+        raise ValueError("unwritable scratch space")
     if os.environ.get("ERL_FLAGS") != FLAGS:
         raise ValueError("bad schedulers")
     version = Path("/otp/releases/28/OTP_VERSION").read_text().strip()
