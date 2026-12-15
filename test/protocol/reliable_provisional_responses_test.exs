@@ -24,8 +24,17 @@ defmodule Sipper.Protocol.ReliableProvisionalResponsesTest do
     for _ <- 1..2, do: wire(ctx, ctx.rel)
     assert %{method: "PRACK", body: ""} = prack = packet(ctx)
     assert Message.get_all(prack, "RAck") == ["7 1 INVITE"]
-    assert %{method: "CANCEL"} = packet(ctx)
+    assert %{method: "CANCEL"} = cancel = packet(ctx)
     wire(ctx, Message.response(prack, 200, "OK"))
+    wire(ctx, Message.response(cancel, 200, "OK"))
+
+    wire(
+      ctx,
+      Message.response(ctx.inv, 487, "Request Terminated")
+      |> Message.put_first("To", Message.get(ctx.rel, "To"))
+    )
+
+    assert %{method: "ACK"} = packet(ctx)
     assert_receive {:sipper_call, _, {:ending, {:failed, %{kind: :reliable_required}}}}, 500
     refute_receive {:sipper_call, _, {:reliable, _, _}}, 50
     assert {:error, :timeout} = :gen_udp.recv(ctx.s, 0, 100)

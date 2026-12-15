@@ -38,7 +38,7 @@ defmodule Sipper.TestLoopbackPeer do
   @spec start(handler() | {module(), term()}, keyword()) :: t()
   def start(handler, opts \\ []) do
     ip = Keyword.get(opts, :ip, {127, 0, 0, 1})
-    {:ok, socket} = :gen_udp.open(0, [:binary, active: false, ip: ip, reuseaddr: true])
+    {:ok, socket} = :gen_udp.open(0, [:binary, active: false, ip: ip])
     {:ok, port} = :inet.port(socket)
     owner = self()
     pid = spawn_link(fn -> loop(socket, handler, owner, []) end)
