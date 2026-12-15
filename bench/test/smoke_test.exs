@@ -5,7 +5,7 @@ defmodule SipperBench.SmokeTest do
 
   test "reconciles opaque tokens with one dialog each in either order" do
     rows = ["ba-1 call1 from1 ba-1\n", "ba-0 call2 from2 ba-0\n"]
-    assert Peer.join(rows, ["ba-0", "ba-1"]) == :ok
+    assert Peer.join(rows, ["ba-0", "ba-1"], :inbound) == :ok
 
     for invalid <- [
           [],
@@ -15,17 +15,19 @@ defmodule SipperBench.SmokeTest do
           [hd(rows), "ba-0 call1 from1 ba-1"],
           [hd(rows), "bb-0 call2 from2 bb-0"]
         ] do
-      assert Peer.join(invalid, ["ba-0", "ba-1"]) == :mismatch
+      assert Peer.join(invalid, ["ba-0", "ba-1"], :inbound) == :mismatch
     end
   end
 
   test "reports cumulative peer counts at shutdown" do
-    csv = "SuccessfulCall(C);FailedCall(C);Retransmissions(C);\n0;1;2;\n3;1;4;\n"
-    assert Peer.stats(csv) == %{success: 3, failed: 1, retransmissions: 4}
+    csv =
+      "IncomingCall(C);OutgoingCall(C);SuccessfulCall(C);FailedCall(C);Retransmissions(C);\n0;1;0;1;2;\n0;4;3;1;4;\n"
+
+    assert Peer.stats(csv) == %{first_invites: 4, success: 3, failed: 1, retransmissions: 4}
   end
 
   test "reject stalled or incomplete smoke even with a successful peer exit" do
-    counts = %{success: 30, failed: 0, retransmissions: 0}
+    counts = %{first_invites: 30, success: 30, failed: 0, retransmissions: 0}
     assert SipperBench.Smoke.clean?(30, 30, counts, 0)
     refute SipperBench.Smoke.clean?(30, 28, counts, 2)
     refute SipperBench.Smoke.clean?(30, 30, %{counts | failed: 1}, 0)
@@ -58,7 +60,47 @@ defmodule SipperBench.SmokeTest do
   end
 
   test "outbound ACK and BYE must carry both original tags" do
-    assert :ok = Peer.join(["b1-0 id caller b1-0 caller b1-0 caller b1-0"], ["b1-0"])
-    assert :mismatch = Peer.join(["b1-0 id caller b1-0 caller b1-0 caller wrong"], ["b1-0"])
+    assert :ok = Peer.join(["b1-0 id caller b1-0 caller b1-0 caller b1-0"], ["b1-0"], :outbound)
+
+    assert :mismatch =
+             Peer.join(["b1-0 id caller b1-0 caller b1-0 caller wrong"], ["b1-0"], :outbound)
+  end
+
+  test "reject truncated outbound evidence" do
+    assert :mismatch = Peer.join(["b1-0 id caller b1-0"], ["b1-0"], :outbound)
+  end
+
+  test "reject a late or bunched SIPp schedule from the peer's clock" do
+    assert {:ok, _} = Peer.pacing([1000, 2002, 3000])
+    assert :error = Peer.pacing([1000, 3005, 3006])
+    assert :error = Peer.pacing([1000, 2000, 2001])
+    assert :error = Peer.pacing([2200, 3200, 4200])
+  end
+
+  test "an owner must check expiry after spawn before calling" do
+    assert_raise RuntimeError, "expired submission", fn ->
+      SipperBench.Smoke.outbound(self(), "b1-0", System.monotonic_time(:millisecond) - 1001)
+    end
+  end
+
+  test "a retransmitted Call-ID cannot become a second successful dialog" do
+    assert :mismatch =
+             Peer.join(["b-1 same tx1 b-1", "b-2 same tx2 b-2"], ["b-1", "b-2"], :inbound)
+  end
+
+  test "first INVITE counts come from independent cumulative counters" do
+    assert %{first_invites: 3} =
+             Peer.stats(
+               "IncomingCall(C);OutgoingCall(C);SuccessfulCall(C);FailedCall(C);Retransmissions(C);\n3;0;2;1;2;\n"
+             )
+  end
+
+  test "emit measured evidence before rejecting an incomplete control" do
+    out =
+      ExUnit.CaptureIO.capture_io(fn ->
+        assert_raise RuntimeError, fn -> SipperBench.Smoke.report(%{completed: 2}, false) end
+      end)
+
+    assert JSON.decode!(out) == %{"completed" => 2}
   end
 end

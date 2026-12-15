@@ -33,7 +33,9 @@ defmodule SipperBench.Snapshot do
     receive do
       {^ref, result} -> result
     after
-      1000 -> raise "missing sample"
+      1000 ->
+        :sys.remove(pid, ref, 1000)
+        raise "missing sample"
     end
   end
 

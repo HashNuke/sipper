@@ -1,18 +1,28 @@
 defmodule SipperBench.Peer do
   @moduledoc false
   @type counts :: %{
+          first_invites: non_neg_integer(),
           success: non_neg_integer(),
           failed: non_neg_integer(),
           retransmissions: non_neg_integer()
         }
 
-  @spec join([binary()], [binary()]) :: :ok | :mismatch
-  def join(rows, tokens) do
+  @type direction :: :outbound | :inbound
+  @type evidence :: %{
+          first_invites: non_neg_integer(),
+          success: non_neg_integer(),
+          failed: non_neg_integer(),
+          retransmissions: non_neg_integer(),
+          repeated_200: non_neg_integer(),
+          peer_timings: map()
+        }
+  @spec join([binary()], [binary()], direction()) :: :ok | :mismatch
+  def join(rows, tokens, direction) do
     dialogs =
       for row <- rows,
-          [token, id, from, to] <- [tags(String.split(row))],
+          [token, id, _tag, to] <- [tags(String.split(row), direction)],
           token == to,
-          do: {token, {id, from, to}}
+          do: {token, id}
 
     {matched, ids} = Enum.unzip(dialogs)
 
@@ -20,9 +30,53 @@ defmodule SipperBench.Peer do
          Enum.uniq(ids) == ids and Enum.uniq(tokens) == tokens, do: :ok, else: :mismatch
   end
 
-  @spec tags([binary()]) :: [binary()]
-  defp tags([token, id, from, to, from, to, from, to]), do: [token, id, from, to]
-  defp tags(row), do: row
+  @spec tags([binary()], direction()) :: [binary()]
+  defp tags([token, id, from, to, from, to, from, to], :outbound), do: [token, id, from, to]
+  defp tags([_, _, _, _] = row, :inbound), do: row
+  defp tags(_, _), do: []
+
+  @spec pacing([integer()]) :: {:ok, non_neg_integer()} | :error
+  def pacing([first | _] = starts) when first in 0..1500 do
+    drift =
+      starts
+      |> Enum.with_index()
+      |> Enum.map(fn {t, i} -> abs(t - first - i * 1000) end)
+      |> Enum.max()
+
+    if drift <= 100, do: {:ok, drift}, else: :error
+  end
+
+  def pacing(_), do: :error
+
+  @spec timed([binary()], [binary()], direction()) :: {[binary()], map()}
+  defp timed(rows, _, :outbound), do: {rows, %{}}
+
+  defp timed(rows, tokens, :inbound) do
+    {starts, dialogs} = Enum.split_with(rows, &String.starts_with?(&1, "start "))
+
+    {attempts, ticks} =
+      Enum.map(starts, fn row ->
+        ["start", token, clock] = String.split(row)
+        {token, String.to_integer(clock)}
+      end)
+      |> Enum.unzip()
+
+    true = Enum.sort(attempts) == Enum.sort(tokens)
+    {:ok, drift} = pacing(ticks)
+    times = Map.new(Enum.zip(attempts, ticks))
+
+    {records, h} =
+      Enum.map_reduce(dialogs, %{}, fn row, acc ->
+        [token, id, tag, local, finish] = String.split(row)
+        duration = String.to_integer(finish) - Map.fetch!(times, token)
+        true = duration >= 0
+
+        {Enum.join([token, id, tag, local], " "),
+         SipperBench.Metrics.record(acc, :setup, duration)}
+      end)
+
+    {records, %{max_drift: drift, first: hd(ticks), setup: SipperBench.Metrics.summary(h).setup}}
+  end
 
   @spec stats(binary()) :: counts()
   def stats(csv) do
@@ -30,6 +84,9 @@ defmodule SipperBench.Peer do
     fields = Map.new(Enum.zip(String.split(header, ";"), String.split(List.last(data), ";")))
 
     %{
+      first_invites:
+        String.to_integer(Map.fetch!(fields, "IncomingCall(C)")) +
+          String.to_integer(Map.fetch!(fields, "OutgoingCall(C)")),
       success: String.to_integer(Map.fetch!(fields, "SuccessfulCall(C)")),
       failed: String.to_integer(Map.fetch!(fields, "FailedCall(C)")),
       retransmissions: String.to_integer(Map.fetch!(fields, "Retransmissions(C)"))
@@ -62,7 +119,7 @@ defmodule SipperBench.Peer do
         "-timer_resol",
         "1",
         "-timeout",
-        "270s",
+        "95s",
         "-timeout_error"
       ] ++ extra
 
@@ -102,22 +159,26 @@ defmodule SipperBench.Peer do
     {length(repeats), rows}
   end
 
-  @spec finish(port(), [binary()]) :: map()
-  def finish(port, tokens) do
+  @spec finish(port(), [binary()], direction()) :: evidence()
+  def finish(port, tokens, direction) do
     receive do
       {^port, {:data, _}} ->
-        finish(port, tokens)
+        finish(port, tokens, direction)
 
       {^port, {:exit_status, 0}} ->
+        counts = stats(File.read!("/tmp/stats"))
+        IO.puts(JSON.encode!(%{peer_totals: counts}))
         {n, rows} = records(File.read!("/tmp/dialogs"))
 
-        if join(rows, tokens) != :ok,
+        {rows, timings} = timed(rows, tokens, direction)
+
+        if join(rows, tokens, direction) != :ok,
           do:
             raise(
               "dialog mismatch rows=#{length(rows)} widths=#{inspect(Enum.map(Enum.take(rows, 3), &length(String.split(&1))))} repeats=#{n}"
             )
 
-        Map.put(stats(File.read!("/tmp/stats")), :repeated_200, n)
+        Map.merge(counts, %{repeated_200: n, peer_timings: timings})
 
       {^port, {:exit_status, status}} ->
         raise("SIPp failed #{status}")

@@ -6,6 +6,9 @@ defmodule SipperBench.Smoke do
   @typep state :: %{
            account: pid(),
            profile: binary(),
+           started: non_neg_integer(),
+           admitted: non_neg_integer(),
+           connected: non_neg_integer(),
            total: pos_integer(),
            start: integer(),
            prefix: binary(),
@@ -41,6 +44,9 @@ defmodule SipperBench.Smoke do
 
     initial = %{
       profile: profile,
+      started: 0,
+      admitted: 0,
+      connected: 0,
       total: total,
       account: account,
       start: now(),
@@ -51,42 +57,12 @@ defmodule SipperBench.Smoke do
       missed: 0
     }
 
-    {peer, state} =
-      case profile do
-        outbound when outbound in ["smoke", "delay", "stall"] ->
-          delay = if profile == "delay", do: "200", else: "0"
-          peer = Peer.start("outbound", expected, ["-key", "delay", delay])
-          {peer, drive(%{initial | start: now()})}
-
-        inbound when inbound in ["inbound", "noack"] ->
-          {:ok, target} =
-            Sipper.listen(account, self(), {{127, 0, 0, 1}, 5068}, decision_timeout: 1200)
-
-          peer =
-            Peer.start(
-              profile,
-              total,
-              if(profile == "noack", do: ["-nr"], else: []) ++
-                [
-                  "-key",
-                  "trial",
-                  prefix,
-                  "-r",
-                  "1",
-                  "-rp",
-                  "1000",
-                  "127.0.0.1:#{target}"
-                ]
-            )
-
-          {peer, drive(%{initial | slot: total, start: now()}, :inbound)}
-      end
+    {peer, state} = launch(initial, expected)
 
     drained = now()
-    counts = Peer.finish(peer, Enum.map(state.results, &elem(&1, 0)))
-    ^expected = counts.success
-    0 = counts.failed
-    ^expected = state.results |> Enum.map(&elem(&1, 1)) |> Enum.uniq() |> length()
+    direction = if profile in ["inbound", "noack"], do: :inbound, else: :outbound
+    counts = Peer.finish(peer, Enum.map(state.results, &elem(&1, 0)), direction)
+    unique = state.results |> Enum.map(&elem(&1, 1)) |> Enum.uniq() |> length()
 
     metrics =
       Enum.reduce(state.results, %{}, fn {_, _, times}, acc ->
@@ -94,29 +70,89 @@ defmodule SipperBench.Smoke do
       end)
 
     summary = Metrics.summary(metrics)
-    connected = length(state.results) - (get_in(summary, [:ack_timeout, :count]) || 0)
-    clean = clean?(total, connected, counts, state.missed)
-    detected = detected?(profile, total, connected, state.missed, summary)
-    true = if profile in ["smoke", "inbound"], do: clean, else: detected
-    true = profile != "noack" or counts.repeated_200 > 0
+    missed = if direction == :inbound, do: total - counts.first_invites, else: state.missed
+    clean = clean?(total, state.connected, counts, missed)
+    detected = detected?(profile, total, state.connected, missed, summary)
 
-    IO.puts(
-      JSON.encode!(%{
-        peer: counts,
-        scheduled: total,
-        admitted: length(state.results),
-        connected: connected,
-        clean: clean,
-        fault_detected: detected,
-        completed: length(state.results),
-        missed: state.missed,
-        timings: summary
-      })
-    )
+    evidence = %{
+      peer: counts,
+      scheduled: total,
+      started: state.started,
+      admitted: state.admitted,
+      connected: state.connected,
+      completed: length(state.results),
+      unique: unique,
+      missed: missed,
+      clean: clean,
+      fault_detected: detected,
+      timings: summary
+    }
+
+    report(evidence, valid?(profile, evidence, expected))
 
     drain(account, drained + 45_000)
     :ok = Sipper.close(account, 5000)
-    IO.puts(JSON.encode!(%{drain: now() - drained, retired: true}))
+    IO.puts(JSON.encode!(%{retirement_and_close_ms: now() - drained, retired: true}))
+  end
+
+  @spec report(map(), boolean()) :: :ok
+  def report(evidence, valid) do
+    IO.puts(JSON.encode!(evidence))
+    unless valid, do: raise("incomplete smoke evidence")
+    :ok
+  end
+
+  @spec valid?(binary(), map(), pos_integer()) :: boolean()
+  defp valid?(profile, e, n) do
+    totals = [e.peer.first_invites, e.peer.success, e.started, e.admitted, e.completed, e.unique]
+    Enum.all?(totals, &(&1 == n)) and e.peer.failed == 0 and outcome?(profile, e)
+  end
+
+  @spec outcome?(binary(), map()) :: boolean()
+  defp outcome?("noack", e), do: e.fault_detected and e.peer.repeated_200 > 0
+  defp outcome?(p, e) when p in ["delay", "stall"], do: e.fault_detected
+  defp outcome?(_, e), do: e.clean
+
+  @spec stage(state(), :started | :admitted | :connected) :: state()
+  defp stage(s, k) do
+    next = Map.update!(s, k, &(&1 + 1))
+    IO.puts(JSON.encode!(%{progress: Map.take(next, [:started, :admitted, :connected])}))
+    next
+  end
+
+  @spec launch(state(), pos_integer()) :: {port(), state()}
+  defp launch(initial, expected) do
+    %{account: account, profile: profile, prefix: prefix, total: total} = initial
+
+    case profile do
+      outbound when outbound in ["smoke", "delay", "stall"] ->
+        delay = if profile == "delay", do: "200", else: "0"
+        peer = Peer.start("outbound", expected, ["-key", "delay", delay])
+        {peer, drive(%{initial | start: now()})}
+
+      inbound when inbound in ["inbound", "noack"] ->
+        {:ok, target} =
+          Sipper.listen(account, self(), {{127, 0, 0, 1}, 5068}, decision_timeout: 1200)
+
+        peer =
+          Peer.start(
+            profile,
+            total,
+            if(profile == "noack", do: ["-nr"], else: []) ++
+              [
+                "-key",
+                "trial",
+                prefix,
+                "-r",
+                "1",
+                "-rp",
+                "1000",
+                "127.0.0.1:#{target}"
+              ]
+          )
+
+        {peer, drive(%{initial | slot: total, start: now()}, :inbound)}
+    end
   end
 
   @spec incoming(binary(), binary(), binary()) :: {:ok, binary()} | :error
@@ -165,7 +201,8 @@ defmodule SipperBench.Smoke do
         token = "#{s.prefix}-#{s.slot}"
         account = s.account
         due = s.start + target
-        {_, ref} = spawn_monitor(fn -> exit({:result, outbound(account, token, due)}) end)
+        parent = self()
+        {_, ref} = spawn_monitor(fn -> exit({:result, outbound(account, token, due, parent)}) end)
         if s.profile == "stall" and s.slot == 0, do: Process.sleep(3100)
         drive(%{s | slot: s.slot + 1, active: MapSet.put(s.active, ref)})
     end
@@ -174,6 +211,9 @@ defmodule SipperBench.Smoke do
   @spec collect(state(), pos_integer(), :outbound | :inbound) :: state()
   defp collect(s, delay, direction \\ :outbound) do
     receive do
+      {:stage, k} ->
+        drive(stage(s, k), direction)
+
       {:sipper_incoming, i, %{offer: {"application/sdp", body}, reported_from: from}}
       when direction == :inbound ->
         delivered = now()
@@ -181,15 +221,18 @@ defmodule SipperBench.Smoke do
         {:ok, token} = incoming(s.prefix, body, from)
         :ok = Sipper.ring(i)
         profile = s.profile
+        parent = self()
+        s = stage(s, :started)
 
         {owner, ref} =
-          spawn_monitor(fn -> exit({:result, inbound(i, token, delivered, profile)}) end)
+          spawn_monitor(fn -> exit({:result, inbound(i, token, delivered, profile, parent)}) end)
 
         :ok = Sipper.assign(i, owner)
         drive(%{s | active: MapSet.put(s.active, ref)}, direction)
 
       {:DOWN, ref, :process, _, {:result, result}} ->
         true = MapSet.member?(s.active, ref)
+        IO.puts(JSON.encode!(%{completed_so_far: length(s.results) + 1}))
 
         drive(
           %{s | active: MapSet.delete(s.active, ref), results: [result | s.results]},
@@ -203,8 +246,8 @@ defmodule SipperBench.Smoke do
     end
   end
 
-  @spec inbound(Sipper.Invitation.t(), binary(), integer(), binary()) :: result()
-  defp inbound(i, token, delivered, profile) do
+  @spec inbound(Sipper.Invitation.t(), binary(), integer(), binary(), pid()) :: result()
+  defp inbound(i, token, delivered, profile, parent) do
     receive do
       {:sipper_invitation, ^i, :assigned} -> :ok
     after
@@ -219,11 +262,12 @@ defmodule SipperBench.Smoke do
       1500 -> raise "acceptance timeout"
     end
 
-    settle(i, token, delivered, profile)
+    send(parent, {:stage, :admitted})
+    settle(i, token, delivered, profile, parent)
   end
 
-  @spec settle(Sipper.Invitation.t(), binary(), integer(), binary()) :: result()
-  defp settle(i, token, delivered, "noack") do
+  @spec settle(Sipper.Invitation.t(), binary(), integer(), binary(), pid()) :: result()
+  defp settle(i, token, delivered, "noack", _parent) do
     receive do
       {:sipper_invitation, ^i, {:ending, :ack_timeout}} -> :ok
       {:sipper_invitation, ^i, _} -> raise "unexpected connection"
@@ -241,7 +285,7 @@ defmodule SipperBench.Smoke do
     {token, Sipper.correlation(i), %{ack_timeout: now() - delivered}}
   end
 
-  defp settle(i, token, delivered, "inbound") do
+  defp settle(i, token, delivered, "inbound", parent) do
     receive do
       {:sipper_invitation, ^i, :connected} -> :ok
     after
@@ -249,6 +293,7 @@ defmodule SipperBench.Smoke do
     end
 
     connected = now()
+    send(parent, {:stage, :connected})
 
     receive do
       {:sipper_invitation, ^i, {:ended, :remote, :remote_bye}} -> :ok
@@ -259,9 +304,11 @@ defmodule SipperBench.Smoke do
     {token, Sipper.correlation(i), %{delivery_to_connected: connected - delivered}}
   end
 
-  @spec outbound(pid(), binary(), integer()) :: result()
-  defp outbound(account, token, due) do
+  @spec outbound(pid(), binary(), integer(), pid() | nil) :: result()
+  def outbound(account, token, due, parent \\ nil) do
+    if parent, do: send(parent, {:stage, :started})
     start = now()
+    if start >= due + 1000, do: raise("expired submission")
 
     {:ok, call} =
       Sipper.call(account, "sip:#{token}@127.0.0.1:5068",
@@ -270,6 +317,7 @@ defmodule SipperBench.Smoke do
       )
 
     admitted = now()
+    if parent, do: send(parent, {:stage, :admitted})
     answer = "v=0\r\ns=#{token}\r\n"
 
     receive do
@@ -286,6 +334,7 @@ defmodule SipperBench.Smoke do
     end
 
     connected = now()
+    if parent, do: send(parent, {:stage, :connected})
     Process.sleep(2000)
     hangup = now()
     :ok = Sipper.hangup(call)

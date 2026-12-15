@@ -15,14 +15,15 @@ def interrupt(_signal, _frame):
 
 signal.signal(signal.SIGTERM, interrupt)
 parser = argparse.ArgumentParser(description=__doc__)
-parser.add_argument("profile", choices=["preflight", "recover", "smoke", "inbound","delay","noack","stall"])
+slots = {"smoke": 30, "inbound": 30, "delay": 3, "noack": 1, "stall": 6}
+parser.add_argument("profile", choices=["preflight", "recover", *slots])
 parser.add_argument("image_or_manifest")
 args = parser.parse_args()
 if args.profile == "recover":
     watch.recover(Path(args.image_or_manifest))
-elif args.profile in ("smoke","inbound","delay","noack","stall"):
-    print(args.profile, {"stall":6,"noack":1,"delay":3}.get(args.profile,30), "slots at 1/s, 150 seconds maximum", flush=True)
-    print(watch.trial(args.image_or_manifest, {"profile": args.profile}, 150)["output"])
+elif args.profile in slots:
+    print(args.profile, slots[args.profile], "slots at 1/s, 150 seconds maximum", flush=True)
+    print(watch.trial(args.image_or_manifest, {"profile": args.profile}, 150)["output"][-2:])
 else:
     print("Preflight only, 30 seconds maximum", flush=True)
     print(watch.trial(args.image_or_manifest, {"profile": "preflight"}, 30)["gate"])
