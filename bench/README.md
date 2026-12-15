@@ -47,3 +47,8 @@ and the gate terminates the workload. Emergency shutdown can interrupt
 dialogs. The host has a single five-second cleanup budget. If the daemon
 is unavailable, keep the manifest and recover after it returns. A stopped
 trial is never a capacity measurement.
+
+The builder prints a separate recovery manifest on stderr before
+creation. If interrupted, let compilation finish and use the same
+recovery command for a stopped builder. The gate checks live interfaces
+inside the container. Host checks use Docker network settings.

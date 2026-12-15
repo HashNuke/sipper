@@ -64,7 +64,7 @@ class Evidence(unittest.TestCase):
 
     def test_pack_lock(self):
         with watch.exclusive():
-            result = sp.run(["bench/pack"], cwd=watch.ROOT, env={"PATH":"/bin:/usr/bin", "DOCKER_HOST":"unix:///nonexistent"},
+            result = sp.run(["bench/pack"], cwd=watch.ROOT, env={"PATH":"/bin:/usr/bin"},
                             capture_output=True, timeout=5)
         self.assertNotEqual(result.returncode, 0)
         self.assertNotIn(b"docker daemon", result.stderr.lower())
@@ -83,3 +83,56 @@ class Evidence(unittest.TestCase):
         with patch.object(gate, "report") as send:
             gate.forward(b'{"done":0,"pulse":true}')
             send.assert_called_once_with(result={"done": 0, "pulse": True})
+
+    def test_reverse_lock(self):
+        with sp.Popen(["bash", "-ec", "source bench/host/local.sh; echo ready; read -r line"],
+                      cwd=watch.ROOT, stdin=sp.PIPE, stdout=sp.PIPE) as proc:
+            try:
+                self.assertEqual(proc.stdout.readline(), b"ready\n")
+                with self.assertRaises(BlockingIOError), watch.exclusive():
+                    pass
+            finally:
+                proc.communicate(b"exit\n", timeout=5)
+
+    def test_builder(self):
+        def create(*args):
+            file, = self.root.glob("*.json")
+            self.assertIn(watch.LABEL + "=" + json.loads(file.read_text())["run"], args)
+            return CID
+
+        with patch.object(watch, "docker", create):
+            watch.builder(IMAGE, "development")
+        file, = self.root.glob("*.json")
+        self.assertEqual(json.loads(file.read_text())["cid"], CID)
+
+    def test_clean_measurement(self):
+        sp.run(["git", "init", "-q", self.root], check=True)
+        (self.root / "bench").mkdir()
+        (self.root / "bench/.gitignore").write_bytes((watch.ROOT / "bench/.gitignore").read_bytes())
+        def git(*args):
+            return sp.check_output(["git", *args], cwd=self.root, text=True).strip()
+        git("add", "bench")
+        git("-c", "user.name=test", "-c", "user.email=test@example.org", "commit", "-qm", "test")
+        for path in ["results/run.json", "host/__pycache__/guard.pyc"]:
+            file = self.root / "bench" / path
+            file.parent.mkdir(parents=True)
+            file.touch()
+        head = git("rev-parse", "HEAD")
+        info = {"Image": IMAGE, "Config": {"Labels": {"sipper.bench.revision": head}}}
+        with patch.object(watch, "ROOT", self.root):
+            self.assertEqual(watch.provenance(info, IMAGE, "smoke"), head)
+
+    def test_overflow(self):
+        def overflow(proc, log, *_):
+            log["errors"].append("x" * (1 << 20))
+        with (patch.object(watch, "create", return_value=CID),
+              patch.object(watch, "inspect", return_value={"Config":{"Labels":{"sipper.bench.base":IMAGE}}}),
+              patch.object(watch, "isolation"), patch.object(watch, "provenance"),
+              patch.object(watch.sp, "Popen"), patch.object(watch, "consume", overflow),
+              patch.object(watch, "remove") as remove):
+            watch.provenance.return_value = "development"
+            with self.assertRaisesRegex(RuntimeError, "report overflow"):
+                watch.trial(IMAGE, {"profile": "preflight"})
+            remove.assert_called_once()
+        file, = self.root.glob("*.json")
+        self.assertLessEqual(file.stat().st_size, 1 << 20)

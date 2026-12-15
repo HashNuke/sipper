@@ -6,14 +6,11 @@ base=${1:?pass the immutable ID printed by bench/pack}
 [[ $base =~ ^sha256:[0-9a-f]{64}$ ]]
 source bench/host/local.sh
 revision=$(git rev-parse HEAD)
-if [[ -n $(git status --porcelain -- lib mix.exs mix.lock .tool-versions bench) ]]; then
+if [[ -n $(git status --porcelain) ]]; then
   [[ ${2:-} == --dev ]] || { echo 'Commit benchmark changes first.' >&2; exit 1; }
   revision=development
 fi
-cid=$(docker create --pull=never --memory=1g --memory-swap=1g --cpus=1 --pids-limit=256 \
-  --network=none --cap-drop=ALL --security-opt=no-new-privileges \
-  --label "sipper.bench.run=builder-$(cat /proc/sys/kernel/random/uuid)" --label "sipper.bench.base=$base" --label "sipper.bench.revision=$revision" --env MIX_BUILD_ROOT=/build --env MIX_ENV=prod --env ERL_FLAGS='+S 1:1' \
-  "$base" sh -ec 'cd /src/bench && mix release --path /release --overwrite')
+cid=$(PYTHONPATH=bench/host python3 -c 'import sys, watch; print(watch.builder(*sys.argv[1:]))' "$base" "$revision")
 trap 'docker rm -f "$cid" >/dev/null' EXIT
 if [[ "$revision" != development ]]; then
   git archive --prefix=src/ "$revision" lib mix.exs mix.lock .tool-versions bench | docker cp - "$cid":/
@@ -23,4 +20,4 @@ else
 fi
 timeout 150 docker start -a "$cid" >&2
 [[ $(docker inspect --format '{{.State.ExitCode}}' "$cid") == 0 ]]
-docker commit "$cid"
+docker commit --change 'LABEL sipper.bench.run=""' "$cid"

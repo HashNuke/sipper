@@ -6,6 +6,7 @@ import re
 import select
 import subprocess as sp
 import time
+import sys
 import uuid
 from pathlib import Path
 
@@ -155,6 +156,9 @@ def consume(proc, log, start, deadline):
                         log["errors"].append(msg["diagnostic"])
                     else:
                         raise ValueError("unrecognized gate event")
+                    if "result" in msg or "diagnostic" in msg:
+                        if len(json.dumps(log, separators=(",", ":"))) > 1024 * 1024:
+                            raise RuntimeError("report overflow")
             now = clock()
             if not event_file and not finished and now - start > 8:
                 raise TimeoutError("startup")
@@ -199,7 +203,10 @@ def save(file, log):
     encoded = json.dumps(log, separators=(",", ":"), ensure_ascii=True)
     overflow = len(encoded) > 1024 * 1024
     if overflow:
-        log.update(stop=log["stop"] or "report overflow", samples=[], output=[])
+        log.update(stop=log["stop"] or "report overflow", samples=[], output=[], errors=[])
+        if len(json.dumps(log)) > 1024 * 1024:
+            for field in ("gate", "config"):
+                log.pop(field, None)
         encoded = json.dumps(log)
     tmp = file.with_suffix(".writing")
     with tmp.open("w") as stream:
@@ -218,10 +225,12 @@ def remove(cid, run, deadline=None, file=None, log=None):
         docker("kill", cid, deadline=deadline)
         info = inspect(cid, deadline)
     status = {k: info["State"][k] for k in ("ExitCode", "OOMKilled", "Error")}
-    if file:
-        log["docker"] = status
-        save(file, log)
-    docker("rm", cid, deadline=deadline)
+    try:
+        if file:
+            log["docker"] = status
+            save(file, log)
+    finally:
+        docker("rm", cid, deadline=deadline)
     return status
 
 
@@ -235,6 +244,30 @@ def provenance(info, image, profile):
         if revision != head or dirty:
             raise ValueError("measurement requires clean matching revision")
     return revision
+
+
+def close_process(proc):
+    proc.stdout.close()
+    if proc.poll() is None:
+        proc.terminate()
+    proc.wait(timeout=2)
+
+
+def builder(base, revision):
+    run = "builder-" + uuid.uuid4().hex
+    RESULTS.mkdir(exist_ok=True)
+    file = RESULTS / (run + ".json")
+    log = dict(cid=None, run=run, base=base, revision=revision, stop=None)
+    save(file, log)
+    print(file, file=sys.stderr, flush=True)
+    log["cid"] = docker("create", "--pull=never", "--memory=1g", "--memory-swap=1g",
+                        "--cpus=1", "--pids-limit=256", "--network=none", "--cap-drop=ALL",
+                        "--security-opt=no-new-privileges", "--label", LABEL + "=" + run,
+                        "--label", "sipper.bench.base=" + base, "--label", "sipper.bench.revision=" + revision,
+                        "--env", "MIX_BUILD_ROOT=/build", "--env", "MIX_ENV=prod", "--env", "ERL_FLAGS=+S 1:1",
+                        base, "sh", "-ec", "cd /src/bench && mix release --path /release --overwrite")
+    save(file, log)
+    return log["cid"]
 
 
 def trial(image, params, budget=300):
@@ -251,6 +284,7 @@ def trial(image, params, budget=300):
                    kernel=platform.release(), cpu_model=re.search(r"model name\s+: (.+)", Path("/proc/cpuinfo").read_text())[1],
                    versions=(ROOT / ".tool-versions").read_text(), flags=FLAGS)
         proc = None
+        original = None
         save(file, log)
         try:
             cid = log["cid"] = create(image, run, params)
@@ -263,34 +297,32 @@ def trial(image, params, budget=300):
                             stdout=sp.PIPE, stderr=sp.STDOUT)
             consume(proc, log, start, start + budget - 10)
         except BaseException as error:
+            original = error
             log["stop"] = str(error) or type(error).__name__
             raise
         finally:
             deadline = clock() + 5
-            if proc:
-                try:
-                    proc.stdin.close()
-                except BrokenPipeError:
-                    pass
+
             log["seconds"] = round(clock() - start, 3)
-            try:
-                save(file, log)
-                if log["cid"]:
-                    remove(log["cid"], run, deadline, file, log)
-            except Exception as error:
-                log["cleanup_error"] = str(error)
-                failed = log["stop"] is not None
-                log["stop"] = log["stop"] or "cleanup failed"
-                save(file, log)
-                if not failed:
-                    raise
-            finally:
-                if proc:
-                    proc.stdout.close()
-                    if proc.poll() is None:
-                        proc.terminate()
-                    proc.wait(timeout=2)
-                print(file, flush=True)
+            failure = original
+            for action in [
+                lambda: proc.stdin.close() if proc else None,
+                lambda: save(file, log),
+                lambda: remove(log["cid"], run, deadline, file, log) if log["cid"] else None,
+                lambda: close_process(proc) if proc else None,
+            ]:
+                try:
+                    action()
+                except Exception as error:
+                    failure = failure or error
+                    log["stop"] = log["stop"] or str(error) or type(error).__name__
+                    log.setdefault("cleanup_error", str(error)[:400])
+            print(file, flush=True)
+            if failure and not original:
+                try:
+                    save(file, log)
+                finally:
+                    raise failure
         return log
 
 
