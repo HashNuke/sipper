@@ -127,7 +127,9 @@ options = [
 ### Handle timeouts and termination
 
 `Sipper.call/3` waits up to one second for admission. Setup and ringing
-have separate deadlines.
+have separate deadlines. When `Sipper.call/3` or `Sipper.submit_call/4`
+returns `{:error, %Sipper.Error{} = error}`, check `error.kind` for
+`:withdrawn` or `:admission_unknown`.
 
 | Outcome | What the owner should do |
 | --- | --- |
@@ -136,7 +138,7 @@ have separate deadlines.
 | `:admission_unknown` | Never redial automatically. Match late events using `Sipper.correlation(call) == error.correlation`. Wait for termination or account loss. |
 | `{:ending, cause}` | Release application resources once, including on remote hangup. |
 | `{:ended, cause, cleanup}` | Record the cleanup outcome. |
-| Account `:DOWN` before termination | Treat cleanup as unconfirmed. Monitor the new PID after restart. |
+| Account `:DOWN` before termination | Release resources if `:ending` never arrived. Treat cleanup as unconfirmed and monitor the new PID after restart. |
 
 To correlate events before submission, prepare a one-use attempt in the
 call owner. Here `target` is the destination SIP URI and `offer` contains
@@ -150,9 +152,10 @@ result = Sipper.submit_call(attempt, target, [offer: offer], 1000)
 ```
 
 Only the creator can submit or withdraw. It can call `Sipper.withdraw(attempt)`
-before submission or after submission returns. A synchronous timeout attempts
-withdrawal. After authorization, withdrawal requests cancellation and reports
-uncertainty. See the [supervised owner](https://github.com/HashNuke/sipper/blob/main/examples/managed/README.md)
+before submission or after submission returns. Explicit withdrawal returns
+the atom `:withdrawn` if no write can occur. After authorization it requests
+cancellation and returns an `:admission_unknown` error. A synchronous
+submission timeout attempts withdrawal automatically. See the [supervised owner](https://github.com/HashNuke/sipper/blob/main/examples/managed/README.md)
 for handling late events and retaining incomplete cleanup references.
 
 ## Receive calls on the same account
