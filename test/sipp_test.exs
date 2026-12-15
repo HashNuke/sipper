@@ -57,6 +57,32 @@ defmodule Sipper.SIPp.RaceTest do
     :ok = Sipper.close(ua)
   end
 
+  @tag :trunk_answer
+  test "SIPp acts as a pinned loose router across CANCEL, ACK and BYE" do
+    port = free_port()
+    {:ok, ua} = Sipper.start_link(account: [aor: "sip:600@127.0.0.1"])
+
+    {:ok, target} =
+      Sipper.listen(ua, self(),
+        peers: [{{127, 0, 0, 1}, port}],
+        routing: :loose_proxy,
+        decision_timeout: 1200
+      )
+
+    peer = start_sipp("uac_trunk_proxy.xml", port, ["127.0.0.1:#{target}"])
+    assert_receive {:sipper_incoming, i, _}, 1500
+    assert :ok = Sipper.ring(i)
+    assert :ok = Sipper.assign(i, self())
+    assert_receive {:sipper_invitation, ^i, :assigned}
+    assert :ok = Sipper.accept(i, @accepted_offer)
+    assert_receive {:sipper_invitation, ^i, :accepted}, 2000
+    assert_receive {:sipper_invitation, ^i, :connected}, 2000
+    assert_receive {:sipper_invitation, ^i, {:ended, :remote, :remote_bye}}, 2000
+    assert {0, _} = wait_sipp(peer, 2500)
+    refute_received {:sipper_incoming, _, _}
+    :ok = Sipper.close(ua)
+  end
+
   @tag :trunk_cancel
   test "SIPp probes, originates and cancels one ringing invitation" do
     port = free_port()

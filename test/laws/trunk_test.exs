@@ -1,9 +1,68 @@
 defmodule Sipper.Laws.TrunkTest do
   use ExUnit.Case, async: true
   use Lynx.Case
-  alias Sipper.Trunk
+  alias Sipper.{Trunk, TrunkRoute}
 
   laws "initial INVITE decisions" do
+    # Listing is determined by the UDP source allowlist. Once established,
+    # even a listed source must match the peer pinned on the invitation.
+    law(wrong_dialog_peer(listed),
+      requires: listed in [true, false],
+      ensures:
+        Trunk.peer_allowed?(listed, {{127, 0, 0, 1}, 5060}, {{127, 0, 0, 1}, 5061}) == false,
+      proof: ~LEAN"""
+      simp [«wrong_dialog_peer:requires/1», Lynx.Term.true] at requires
+      simp [«wrong_dialog_peer:ensures/1», Elixir.Sipper.Trunk.«peer_allowed?/3», Erlang.erlang.«=:=/2»]
+      split <;> simp_all <;> rfl
+      """
+    )
+
+    law(unlisted_peer(peer),
+      ensures: Trunk.peer_allowed?(false, nil, peer) == false,
+      proof: ~LEAN"""
+      simp [«unlisted_peer:ensures/1», Elixir.Sipper.Trunk.«peer_allowed?/3»]
+      """
+    )
+
+    law(permitted_peer(peer),
+      ensures: Trunk.peer_allowed?(true, nil, peer) == true,
+      proof: ~LEAN"""
+      simp [«permitted_peer:ensures/1», Elixir.Sipper.Trunk.«peer_allowed?/3»]
+      """
+    )
+
+    law(direct_rejects_proxy(matching),
+      requires: matching in [true, false],
+      ensures: TrunkRoute.route_allowed?(:direct, true, matching) == false,
+      proof: ~LEAN"""
+      simp [«direct_rejects_proxy:ensures/1», Elixir.Sipper.TrunkRoute.«route_allowed?/3»]
+      """
+    )
+
+    law(proxy_needs_matching_source(loose),
+      requires: loose in [true, false],
+      ensures: TrunkRoute.route_allowed?(:loose_proxy, loose, false) == false,
+      proof: ~LEAN"""
+      simp [«proxy_needs_matching_source:ensures/1», Elixir.Sipper.TrunkRoute.«route_allowed?/3»]
+      """
+    )
+
+    law(unrouted_contact(matches),
+      requires: matches in [true, false],
+      ensures: TrunkRoute.contact_allowed?(false, matches) == matches,
+      proof: ~LEAN"""
+      simp [«unrouted_contact:ensures/1», Elixir.Sipper.TrunkRoute.«contact_allowed?/2»]
+      """
+    )
+
+    law(direct_via_count(count),
+      requires: is_integer(count) and count >= 0,
+      ensures: TrunkRoute.via_count?(:direct, count) == (count === 1),
+      proof: ~LEAN"""
+      simp [«direct_via_count:ensures/1», Elixir.Sipper.TrunkRoute.«via_count?/2», Erlang.erlang.«=:=/2»]
+      """
+    )
+
     law(reserve_cancel(room),
       requires: room in [true, false],
       ensures: Trunk.capacity?(false, true, room) == true,

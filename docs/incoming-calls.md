@@ -14,7 +14,7 @@ peer_address = {{127, 0, 0, 1}, 15060}
 
 The peer sends an INVITE to the existing `local_port` with an SDP offer
 and a direct Contact matching the pinned peer. The reported From header
-is unverified. This profile excludes proxies and public carrier traffic.
+is unverified. This positional loopback profile excludes proxies and public carrier traffic.
 
 1. The dispatcher receives `{:sipper_incoming, invitation, admission}`.
    It can ring with `Sipper.ring(invitation)` or decline with
@@ -30,3 +30,38 @@ is unverified. This profile excludes proxies and public carrier traffic.
 Use `Sipper.answer(call, exchange, body)` for a pending SDP exchange on
 a call. See the [incoming dispatcher example](https://github.com/HashNuke/sipper/blob/main/examples/managed/README.md#incoming)
 for assignment and cleanup.
+
+## Trusted UDP peers
+
+Use the keyword form to accept traffic from up to 64 distinct IPv4
+addresses and ports. Bind the account to a reachable interface. If the
+public address differs, set `:advertised` on account startup to the
+signaling host and port that should appear in Contact.
+
+```elixir
+peers = [{{192, 0, 2, 10}, 5060}, {{192, 0, 2, 11}, 5060}]
+{:ok, port} = Sipper.listen(account, self(), peers: peers, routing: :loose_proxy)
+```
+
+The example addresses are reserved for documentation. Replace them with
+the exact sources allowed on your network. UDP source matching provides
+no cryptographic authentication. Restrict traffic at the network boundary
+and keep treating the caller's From as unverified.
+
+The default `:direct` mode requires a direct Contact and one Via. In
+`:loose_proxy` mode the INVITE can have up to eight Vias and one loose
+Record-Route pointing back to the sending address and port. Use a SIP
+URI with `;lr` and optional `;transport=udp`. Preloaded Route, strict
+routes and other next hops are refused. The Contact can identify a
+different remote target behind the router. Each dialog stays on its
+original peer, including ACK, CANCEL, BYE and response retries. A second
+listed peer cannot take over an active dialog.
+
+
+A wildcard bind requires an advertised address. A loopback bind can only
+reach other loopback peers. Keep all listener options in one keyword list.
+Both forms use the account's advertised address in response Contacts when set.
+
+An initial Route, multiple Record-Route entries or a valued `;lr=on`
+return 403. Without Record-Route, a different Contact address or port
+returns 400. The only supported Contact URI parameter is `;transport=udp`.

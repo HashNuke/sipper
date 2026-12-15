@@ -6607,13 +6607,14 @@ defmodule Sipper.Endpoint do
   def bye_status(true, _), do: 400
 
   @doc false
-  @spec trunk_bye(t(), Message.t()) :: {{:ok, reference()} | {:error, term()}, t()}
-  def trunk_bye(state, request),
-    do: do_request_message(state, request, [trunk_bye: true], self(), state.routing.trunk.peer)
+  @spec trunk_bye(t(), Message.t(), Sipper.Invitation.peer()) ::
+          {{:ok, reference()} | {:error, term()}, t()}
+  def trunk_bye(state, request, peer),
+    do: do_request_message(state, request, [trunk_bye: true], self(), peer)
 
   @doc false
-  @spec repeat_trunk(t(), Message.t()) :: :ok | {:error, term()}
-  def repeat_trunk(state, response), do: send_response(state, state.routing.trunk.peer, response)
+  @spec repeat_trunk(t(), Message.t(), Sipper.Invitation.peer()) :: :ok | {:error, term()}
+  def repeat_trunk(state, response, peer), do: send_response(state, peer, response)
 
   @doc false
   @spec trunk_response(t(), term(), integer(), binary() | nil) ::
@@ -6628,7 +6629,7 @@ defmodule Sipper.Endpoint do
           [{"Accept", accept}, {"Accept-Encoding", "identity"}]
 
         code when code == 180 or is_binary(body) ->
-          [{"Contact", "<sip:127.0.0.1:#{state.port}>"}]
+          trunk_dialog_headers(state, r.request)
 
         _ ->
           []
@@ -6645,6 +6646,13 @@ defmodule Sipper.Endpoint do
     else
       commit_trunk_response(state, key, r, response)
     end
+  end
+
+  # RFC 3261 §12.1.1 preserves the original Record-Route field values in order.
+  @spec trunk_dialog_headers(t(), Message.t()) :: [Message.header()]
+  defp trunk_dialog_headers(state, request) do
+    routes = for value <- Message.get_all(request, "Record-Route"), do: {"Record-Route", value}
+    [{"Contact", "<sip:#{advertised_host(state)}:#{advertised_port(state)}>"} | routes]
   end
 
   @spec commit_trunk_response(t(), term(), map(), Message.t()) ::

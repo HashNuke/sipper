@@ -31,6 +31,7 @@ defmodule Sipper.TrunkDialog do
           local_uri: Address.uri_string(Address.parse(Message.get(record.request, "To"))),
           remote_uri: Address.uri_string(Address.parse(Message.get(record.request, "From"))),
           remote_target: Dialog.remote_target(record.request),
+          route_set: Sipper.TrunkRoute.routes(record.request),
           invite_cseq: n,
           state: :confirmed
         }
@@ -88,7 +89,7 @@ defmodule Sipper.TrunkDialog do
     if now() >= entry.life.until do
       settle_ack(state, entry, false)
     else
-      Endpoint.repeat_trunk(state, entry.life.final)
+      Endpoint.repeat_trunk(state, entry.life.final, entry.peer)
       schedule(state, put_in(entry.life.interval, min(2 * entry.life.interval, state.t2)))
     end
   end
@@ -193,7 +194,7 @@ defmodule Sipper.TrunkDialog do
   defp send_bye(state, entry) do
     msg = Dialog.request(entry.life.dialog, "BYE")
 
-    case Endpoint.trunk_bye(state, msg) do
+    case Endpoint.trunk_bye(state, msg, entry.peer) do
       {{:ok, ref}, state} -> store(state, put_in(entry.life.bye, ref))
       {{:error, _}, state} -> finish(state, entry, entry.life.ending, :unconfirmed)
     end
