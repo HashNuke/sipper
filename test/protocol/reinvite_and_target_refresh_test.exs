@@ -527,8 +527,7 @@ defmodule Sipper.Protocol.ReinviteAndTargetRefreshTest do
           do: Message.put_first(ack, "Via", Message.get(incoming(ctx, 1, "INVITE"), "Via")),
           else: ack
 
-      reply(ctx.peer, ctx.port, ack)
-      Process.sleep(40)
+      acknowledge(ctx, ack)
       assert {:ok, _} = Sipper.reoffer(call, "later")
       {inv, _, _} = recv(ctx.peer, "INVITE")
       reply(ctx.peer, ctx.port, Message.response(inv, 488, "Rejected"))
@@ -722,8 +721,7 @@ defmodule Sipper.Protocol.ReinviteAndTargetRefreshTest do
       end
 
       ack = Message.put_first(incoming(ctx, 1, "ACK"), "Via", Message.get(inv, "Via"))
-      reply(ctx.peer, ctx.port, ack)
-      Process.sleep(40)
+      acknowledge(ctx, ack)
       assert {:ok, _} = Sipper.reoffer(call, "next")
       {sent, _, _} = recv(ctx.peer, "INVITE")
       assert Message.cseq(sent) == {2, "INVITE"}
@@ -920,6 +918,22 @@ defmodule Sipper.Protocol.ReinviteAndTargetRefreshTest do
     assert {:ok, {@ip, port, raw}} = :gen_udp.recv(peer, 0, 1000)
     assert %Message{method: ^method} = message = Message.parse!(raw)
     {message, port, raw}
+  end
+
+  @spec acknowledge(map(), Message.t()) :: :ok
+  defp acknowledge(ctx, ack) do
+    flow = ctx.call.flow
+    [key] = Map.keys(:sys.get_state(flow).deadlines.server_windows)
+    session = :trace.session_create(:reinvite_ack, self(), [])
+
+    try do
+      assert 1 = :trace.process(session, flow, true, [:receive])
+      reply(ctx.peer, ctx.port, ack)
+      assert_receive {:trace, ^flow, :receive, {:server_complete, ^key, false}}, 1_000
+      :ok
+    after
+      :trace.session_destroy(session)
+    end
   end
 
   @spec reply(:gen_udp.socket(), :inet.port_number(), Message.t()) :: :ok
