@@ -10,6 +10,25 @@ defmodule Sipper.Integration.AsteriskManagedTest do
   alias Sipper.Call
 
   @moduletag :asterisk
+
+  @behaviour Sipper.CredentialResolver
+  @impl true
+  @spec fetch_password(binary()) :: {:ok, binary()} | :error
+  def fetch_password("leased"), do: System.fetch_env("SIPPER_ASTERISK_PASSWORD")
+
+  test "an application resolver authenticates registration and removal" do
+    config = account(env())
+    [credential] = Keyword.fetch!(config, :credentials)
+    managed = %{credential | source: {:resolver, __MODULE__, "leased"}}
+    assert Sipper.Credential.valid?(managed)
+    {:ok, ua} = Sipper.start_link(account: Keyword.put(config, :credentials, [managed]))
+    {:ok, binding} = Sipper.register(ua)
+    assert_receive {:sipper_registration, ^binding, {:registered, _}}, 5000
+    assert :ok = Sipper.unregister(binding)
+    assert_receive {:sipper_registration, ^binding, {:ended, :removed}}, 5000
+    assert :ok = Sipper.close(ua)
+  end
+
   @tag :trunk_submit
   test "withdrawal after 601 rings cancels the admitted attempt" do
     env = env()

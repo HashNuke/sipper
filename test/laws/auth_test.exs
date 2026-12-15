@@ -7,6 +7,14 @@ defmodule Sipper.Laws.AuthTest do
   # A validated service and a scope/realm pair identify at most one account
   # credential. A selected address, endpoint or operation never changes it.
   laws "managed nonce identity" do
+    law(expired_resolution(open),
+      requires: is_boolean(open),
+      ensures: Sipper.CredentialHolder.resolved_in_time?(false, open) == false,
+      proof: ~LEAN"""
+      simp [«expired_resolution:ensures/1», Elixir.Sipper.CredentialHolder.«resolved_in_time?/2»]
+      """
+    )
+
     law(edge_registration(edge, default),
       ensures: Sipper.CredentialHolder.proxy_service(true, edge, default) === edge,
       proof: ~LEAN"""

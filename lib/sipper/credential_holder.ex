@@ -5,8 +5,35 @@ defmodule Sipper.CredentialHolder do
 
   alias Sipper.{Account, Auth, Credential, Message}
 
+  # Leave time to sign and deliver the reply within the caller's deadline.
+  @sign_margin_ms 25
   @type t :: pid()
   @type edges :: %{optional({pid(), pos_integer()}) => Credential.service_key()}
+
+  @type key :: {Credential.service_key(), Auth.scope(), binary(), binary()}
+  @typep state :: %{
+           owner: pid(),
+           monitor: reference(),
+           endpoints: [pid()],
+           proxy: Credential.service_key() | nil,
+           edges: edges(),
+           credentials: [Credential.t()],
+           counts: %{optional(key()) => pos_integer()}
+         }
+  @typep resolved :: %{
+           scope: Credential.scope(),
+           realm: binary(),
+           username: binary(),
+           service: binary(),
+           password: binary()
+         }
+  @typep progress :: %{
+           required(:credentials) => [Credential.t()],
+           required(:profile) => Auth.profile(),
+           required(:signed) => %{optional(Auth.scope()) => Sipper.Digest.t()},
+           required(:counts) => Auth.counts(),
+           optional(atom()) => term()
+         }
 
   @spec start_link([Credential.t()]) :: GenServer.on_start()
   def start_link(credentials),
@@ -24,13 +51,11 @@ defmodule Sipper.CredentialHolder do
     GenServer.start(__MODULE__, {self(), credentials, endpoints, proxy, edges})
   end
 
-  @type key :: {Credential.service_key(), Auth.scope(), binary(), binary()}
-
   @doc false
   @spec nonce_key(Credential.service_key(), {Auth.scope(), binary(), binary()}) :: key()
   def nonce_key(service, {scope, realm, nonce}), do: {service, scope, realm, nonce}
 
-  @spec sign_request(pid(), Message.t(), Message.t(), map(), binary(), integer() | nil) ::
+  @spec sign_request(t(), Message.t(), Message.t(), progress(), binary(), integer() | nil) ::
           Auth.retry_result()
   def sign_request(holder, request, response, progress, branch, deadline) do
     now = System.monotonic_time(:millisecond)
@@ -46,7 +71,7 @@ defmodule Sipper.CredentialHolder do
     :exit, _ -> {:error, :auth_unavailable}
   end
 
-  @spec credentials(t()) :: {:ok, [map()]} | {:error, :auth_unavailable}
+  @spec credentials(t()) :: {:error, :auth_unavailable}
   def credentials(holder) when is_pid(holder) do
     GenServer.call(holder, :credentials, 1_000)
   catch
@@ -55,8 +80,10 @@ defmodule Sipper.CredentialHolder do
 
   @impl true
   @spec init({pid(), [Credential.t()], [pid()], Credential.service_key() | nil, edges()}) ::
-          {:ok, map()}
+          {:ok, state()}
   def init({owner, credentials, endpoints, proxy, edges}) do
+    Process.flag(:sensitive, true)
+
     {:ok,
      %{
        owner: owner,
@@ -70,14 +97,14 @@ defmodule Sipper.CredentialHolder do
   end
 
   @impl true
-  @spec handle_info(term(), map()) :: {:stop, :normal, map()} | {:noreply, map()}
+  @spec handle_info(term(), state()) :: {:stop, :normal, state()} | {:noreply, state()}
   def handle_info({:DOWN, ref, :process, _, _}, %{monitor: ref} = state),
     do: {:stop, :normal, state}
 
   def handle_info(_event, state), do: {:noreply, state}
 
   @impl true
-  @spec handle_call(term(), GenServer.from(), map()) :: {:reply, term(), map()}
+  @spec handle_call(term(), GenServer.from(), state()) :: {:reply, term(), state()}
   def handle_call(
         {:sign, %Message{method: method} = request, response, progress, branch, deadline},
         {pid, _},
@@ -91,7 +118,7 @@ defmodule Sipper.CredentialHolder do
       proxy =
         proxy_service(method == "REGISTER" and id != nil, state.edges[{pid, id}], state.proxy)
 
-      sign(request, response, progress, branch, state, proxy)
+      sign(request, response, progress, branch, state, proxy, deadline)
     else
       {:reply, {:error, :auth_unavailable}, state}
     end
@@ -99,7 +126,7 @@ defmodule Sipper.CredentialHolder do
 
   def handle_call(_request, _from, state), do: {:reply, {:error, :auth_unavailable}, state}
 
-  @spec signing_open?(binary(), map()) :: boolean()
+  @spec signing_open?(binary(), progress()) :: boolean()
   defp signing_open?("REGISTER", %{registration_guard: guard, removal: removal})
        when is_reference(guard) do
     live =
@@ -148,9 +175,17 @@ defmodule Sipper.CredentialHolder do
 
   # The entire read, signed increment and publication is one GenServer call.
   # Select by the logical service, never a resolved endpoint or SRV port.
-  @spec sign(Message.t(), Message.t(), map(), binary(), map(), Credential.service_key() | nil) ::
-          {:reply, Auth.retry_result(), map()}
-  defp sign(request, response, progress, branch, state, proxy) do
+  @spec sign(
+          Message.t(),
+          Message.t(),
+          progress(),
+          binary(),
+          state(),
+          Credential.service_key() | nil,
+          integer()
+        ) ::
+          {:reply, Auth.retry_result(), state()}
+  defp sign(request, response, progress, branch, state, proxy, deadline) do
     services = %{origin: Account.service_key(request.request_uri), proxy: proxy}
 
     eligible =
@@ -169,10 +204,16 @@ defmodule Sipper.CredentialHolder do
 
     with {:ok, selected} <-
            Auth.preferred(Auth.permitted(response, scope, progress.profile), realms),
-         {:ok, credentials} <- resolve(needed(eligible, scope, selected, progress.signed)),
+         {:ok, credentials} <-
+           resolve(needed(eligible, scope, selected, progress.signed), deadline - @sign_margin_ms),
+         true <-
+           resolved_in_time?(
+             Sipper.Endpoint.write_open?(System.monotonic_time(:millisecond), deadline),
+             signing_open?(request.method, progress) and Process.alive?(state.owner)
+           ),
          {:ok, signed, updated, challenge} <-
            Auth.checked_retry(request, response, credentials, progress, counts, branch) do
-      active = Map.put(progress.signed, Auth.scope(response.status), challenge)
+      active = Map.put(progress.signed, scope, challenge)
       keys = Enum.map(active, fn {role, current} -> {role, current.realm, current.nonce} end)
       used = Map.take(updated, keys)
 
@@ -183,20 +224,22 @@ defmodule Sipper.CredentialHolder do
 
       {:reply, {:ok, signed, used, challenge}, %{state | counts: committed}}
     else
+      false -> {:reply, {:error, :auth_unavailable}, state}
       {:error, _} = failure -> {:reply, failure, state}
     end
   end
 
   # Look up only the presented challenges and the prior signatures that
   # must be renewed. Work per retry is independent of historical nonces.
-  @spec scoped_counts(%{optional(key()) => pos_integer()}, map(), map(), Message.t()) ::
+  @spec scoped_counts(%{optional(key()) => pos_integer()}, map(), progress(), Message.t()) ::
           Auth.counts()
   defp scoped_counts(counts, services, progress, response) do
     scope = Auth.scope(response.status)
     offered = Enum.map(Auth.challenges(response, scope), &{scope, &1})
 
-    Enum.reduce(offered ++ Map.to_list(progress.signed), progress.counts, fn {role, challenge},
-                                                                             acc ->
+    challenges = offered ++ Map.to_list(progress.signed)
+
+    Enum.reduce(challenges, progress.counts, fn {role, challenge}, acc ->
       key = {role, challenge.realm, challenge.nonce}
 
       case Map.fetch(counts, nonce_key(services[role], key)) do
@@ -210,10 +253,10 @@ defmodule Sipper.CredentialHolder do
   @spec format_status(map()) :: map()
   def format_status(status), do: Sipper.Status.redact(status)
 
-  @spec resolve([Credential.t()]) :: {:ok, [map()]} | {:error, :auth_unavailable}
-  defp resolve(credentials) do
+  @spec resolve([Credential.t()], integer()) :: {:ok, [resolved()]} | {:error, :auth_unavailable}
+  defp resolve(credentials, deadline) do
     Enum.reduce_while(credentials, {:ok, []}, fn credential, {:ok, acc} ->
-      case System.fetch_env(variable(credential.source)) do
+      case Sipper.CredentialResolver.fetch(credential.source, deadline) do
         {:ok, password} when password != "" ->
           map = %{
             scope: credential.scope,
@@ -235,10 +278,12 @@ defmodule Sipper.CredentialHolder do
     end
   end
 
-  @spec variable({:env, binary()}) :: binary()
-  defp variable({:env, variable}), do: variable
+  @doc false
+  @spec resolved_in_time?(boolean(), boolean()) :: boolean()
+  def resolved_in_time?(false, _), do: false
+  def resolved_in_time?(true, open), do: open
 
   @impl true
-  @spec handle_cast(term(), map()) :: {:stop, :unexpected_cast, map()}
+  @spec handle_cast(term(), state()) :: {:stop, :unexpected_cast, state()}
   def handle_cast(_, state), do: {:stop, :unexpected_cast, state}
 end

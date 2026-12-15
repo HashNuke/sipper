@@ -21,9 +21,9 @@ defmodule Sipper.Protocol.BindingAuthTest do
       Credential.new!(
         scope: :origin,
         realm: "lab",
-        username: "600",
+        username: ctx[:username] || "600",
         service: service,
-        source: {:env, var}
+        source: ctx[:source] || {:env, var}
       )
 
     proxy = %{origin | scope: :proxy, username: "edge"}
@@ -39,6 +39,96 @@ defmodule Sipper.Protocol.BindingAuthTest do
     {:ok, b} = Sipper.register(ua, auth: ctx[:auth] || :account)
     assert_receive {:request, req}, 500
     %{peer: peer, ua: ua, b: b, req: req, var: var}
+  end
+
+  test "credential locators reject malformed names and hide application metadata" do
+    opts = [
+      scope: :origin,
+      realm: "private-realm",
+      username: "private-user",
+      service: "sip:private-domain.test"
+    ]
+
+    for key <- [:username, :realm], bad <- ["a\r\nb", <<"name", 0>>, <<255>>] do
+      input =
+        opts |> Keyword.put(:source, {:resolver, __MODULE__, "active"}) |> Keyword.put(key, bad)
+
+      assert {:error, :invalid_credential} = Credential.new(input)
+    end
+
+    for source <- [
+          {:env, ""},
+          {:resolver, __MODULE__, ""},
+          {:resolver, MissingResolver, "id"},
+          {:env, "NAME=VALUE"},
+          {:env, <<"name", 0>>},
+          {:resolver, String, "id"}
+        ] do
+      assert {:error, :invalid_credential} = Credential.new(Keyword.put(opts, :source, source))
+    end
+
+    refute inspect(
+             Credential.new!(Keyword.put(opts, :source, {:resolver, __MODULE__, "private-id"}))
+           ) =~ "private"
+  end
+
+  @behaviour Sipper.CredentialResolver
+  @impl true
+  @spec fetch_password(binary()) :: {:ok, binary() | :invalid} | :error
+  def fetch_password("crash"), do: raise("private-resolver-failure")
+  def fetch_password("invalid"), do: {:ok, :invalid}
+  def fetch_password("missing"), do: :error
+  def fetch_password("empty"), do: {:ok, ""}
+
+  def fetch_password("blocked") do
+    send(__MODULE__, {:resolver, self()})
+
+    receive do
+      :resume -> :error
+    end
+  end
+
+  def fetch_password("active"), do: {:ok, "fixture"}
+
+  @tag username: ~S(a"b)
+  test "Digest quotes an embedded double quote in the managed username", ctx do
+    challenge(ctx, ctx.req, 401, false)
+    assert_receive {:request, signed}, 500
+    assert Message.get(signed, "Authorization") =~ ~S(username="a\"b")
+  end
+
+  @tag source: {:resolver, __MODULE__, "active"}
+  test "a resolver signs a matching registration challenge", ctx do
+    challenge(ctx, ctx.req, 401, false)
+    assert_receive {:request, signed}, 500
+    assert Message.get(signed, "Authorization") =~ ~s(username="600")
+    grant(ctx, signed)
+    assert_receive {:sipper_registration, _, {:registered, _}}, 500
+  end
+
+  for key <- ~w(crash empty missing blocked invalid) do
+    @tag source: {:resolver, __MODULE__, key}, key: key
+    test "resolver fails closed for #{key}", ctx do
+      log =
+        ExUnit.CaptureLog.capture_log(fn ->
+          Process.register(self(), __MODULE__)
+          challenge(ctx, ctx.req, 401, false)
+
+          if ctx.key == "blocked" do
+            assert_receive {:resolver, pid}, 500
+            monitor = Process.monitor(pid)
+            assert_receive {:DOWN, ^monitor, :process, ^pid, :killed}, 1400
+          end
+
+          assert_receive {:sipper_registration, _,
+                          {:ended, {:failed, %Error{kind: :auth_unavailable}}}},
+                         1600
+
+          refute_receive {:request, _}, 80
+        end)
+
+      refute log =~ "private-resolver-failure"
+    end
   end
 
   for {auth, kind} <- [account: :auth_scope, none: :auth_required] do

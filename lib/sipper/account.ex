@@ -723,8 +723,7 @@ defmodule Sipper.Account do
     if valid? and length(keys) == length(Enum.uniq(keys)) do
       {:ok, credentials}
     else
-      {:error,
-       Error.new(:invalid_option, :admit, summary: "managed credentials require an env locator")}
+      {:error, Error.new(:invalid_option, :admit, summary: "invalid managed credentials")}
     end
   end
 
