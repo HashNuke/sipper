@@ -7,6 +7,9 @@ defmodule Sipper do
   monitor the account, own their calls and receive typed events from a single
   sender. Applications provide and interpret all SDP bytes and keep media
   processing outside Sipper.
+
+  For supervised outbound calls, use `Sipper.CallOwner.start_call/4` from
+  a long-lived controller. Use `call/3` for direct ownership.
   """
 
   alias Sipper.{Account, Attempt, Binding, Call, Error, Invitation, Probe}

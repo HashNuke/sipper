@@ -1,7 +1,7 @@
 defmodule TrunkExample.FirstCallTest do
   use ExUnit.Case, async: false
   alias TrunkExample.Lab
-  alias TrunkExample.Owner, as: CallOwner
+  alias Sipper.CallOwner
 
   @moduletag :asterisk
 
@@ -33,15 +33,21 @@ defmodule TrunkExample.FirstCallTest do
     try do
       {:ok, owner} = CallOwner.start_call(supervisor, account, Lab.target(), Lab.offer())
       down = Process.monitor(owner)
-      assert_receive {:trunk, ref, {:prepared, ^owner}}, 1000
-      assert_receive {:trunk, ^ref, {:description, leg, _, {"application/sdp", bytes}}}, 5000
+      assert_receive {:sipper_call_owner, ^owner, {:prepared, ref}}, 1000
+      assert is_reference(ref)
+
+      assert_receive {:sipper_call_owner, ^owner,
+                      {:answer, leg, _, _, {"application/sdp", bytes}}},
+                     5000
+
       assert byte_size(bytes) > 0
-      assert_receive {:trunk, ^ref, {:connected, ^leg, {"application/sdp", ^bytes}}}, 5000
+      assert_receive {:sipper_call_owner, ^owner, {:connected, ^leg}}, 5000
       assert :ok = CallOwner.hangup(owner)
-      assert_receive {:trunk, ^ref, {:release, :local}}, 2000
-      assert_receive {:trunk, ^ref, {:settled, :local, {:bye, :confirmed, _}}}, 5000
+      assert_receive {:sipper_call_owner, ^owner, {:ending, :local}}, 2000
+      assert_receive {:sipper_call_owner, ^owner, {:ended, :local, {:bye, :confirmed, _}}}, 5000
       assert_receive {:DOWN, ^down, :process, ^owner, :normal}, 1000
-      refute_received {:trunk, ^ref, _}
+      refute_received {:sipper_call_owner, ^owner, {:ending, _}}
+      refute_received {:sipper_call_owner, ^owner, {:ended, _, _}}
     after
       assert :ok = Sipper.close(account, 40_000)
     end

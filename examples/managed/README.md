@@ -13,14 +13,19 @@ cd examples/managed
 mix test test/trunk_owner_test.exs
 ```
 
+The [live call](test/first_call_test.exs) uses the public
+[`Sipper.CallOwner`](../../docs/managed-calls.md#supervise-a-call) for outbound calls.
+The scripted tests below demonstrate a custom owner for applications that
+also need incoming assignment and domain-specific outcomes.
+
 [TrunkExample.Owner](lib/owner.ex) is a temporary child. Start a new owner
 for each call. A crash must never redial the target. The tests use opaque
 fixtures. Supply your own session descriptions for real applications.
 
-## Outbound
+## Custom outbound owner
 
 The modules in this project are application examples. They ship in the
-repository, outside the Hex package. `CallOwner` below is a local alias.
+repository, outside the Hex package.
 
 Run this setup once in a long-lived controller. The controller administers
 the account and receives reports. A web request can ask it to dial and
@@ -28,7 +33,7 @@ then return. If the request itself starts the owner, the owner will stop
 when the request process exits.
 
 ```elixir
-alias TrunkExample.Owner, as: CallOwner
+alias TrunkExample.Owner
 
 {:ok, supervisor} = DynamicSupervisor.start_link(strategy: :one_for_one)
 {:ok, account} = DynamicSupervisor.start_child(supervisor,
@@ -40,7 +45,7 @@ SDP offer. This shows a successful child start. Handle supervisor errors
 such as `{:error, :max_children}` before allocating any further resources.
 
 ```elixir
-{:ok, owner} = CallOwner.start_call(supervisor, account, target, offer_sdp)
+{:ok, owner} = Owner.start_call(supervisor, account, target, offer_sdp)
 worker_monitor = Process.monitor(owner)
 ```
 
@@ -58,7 +63,7 @@ report before starting media.
   under that leg. Two 183 responses can describe different forks.
   A final response can confirm the preview without another copy.
   Use only the leg selected by `{:connected, leg, description}`.
-- Call `CallOwner.hangup(owner)` while ringing to cancel or after
+- Call `Owner.hangup(owner)` while ringing to cancel or after
   connection to end the dialog. A successful command admits the request.
   The terminal event reports how cleanup finished.
 
