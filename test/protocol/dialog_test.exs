@@ -267,6 +267,7 @@ defmodule Sipper.Protocol.DialogTest do
              Client.ack(client, ref, response, body: String.duplicate("a", 66_000))
 
     state = :sys.get_state(client)
+    assert state.routing.ack_keys == %{}
     assert state.acks == %{}
     assert state.dialogs == %{}
 

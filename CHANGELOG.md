@@ -18,6 +18,10 @@
 
 - Configure incoming IPv4 UDP peers with `Sipper.listen/3`. A trusted loose router can record one or both interfaces while each dialog stays bound to the peer that sent its INVITE.
 
+### Changed
+
+- Expire cached ACKs by INVITE so Timer M no longer scans ACKs for unrelated calls.
+
 ## 0.6.1 - 2026-12-15
 
 ### Fixed
