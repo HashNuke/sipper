@@ -67,6 +67,32 @@ defmodule Sipper.TrunkRoute do
     end
   end
 
+  # RFC 3261 §§12.1.2 and 12.2.1.1, RFC 5658 §5. Only the
+  # first interface is dialled. The other addresses are opaque to us.
+  @spec proxy_dialog?(Dialog.t(), Invitation.peer()) :: boolean()
+  def proxy_dialog?(%Dialog{secure: false, route_set: [_, _] = routes} = dialog, peer) do
+    with target when is_binary(target) <- dialog.remote_target,
+         %URI{
+           scheme: "sip",
+           password: nil,
+           headers: [],
+           port: port,
+           params: [{"transport", "udp"}]
+         } = uri
+         when port in 1..65_535 <- URI.parse(target),
+         {:ok, _} <- :inet.parse_ipv4strict_address(String.to_charlist(uri.host)) do
+      permitted?(routes, :loose_proxy, peer, dialog.local_tag, :tls)
+    else
+      _ -> false
+    end
+  end
+
+  def proxy_dialog?(_, _), do: false
+
+  @spec dialog_allowed?(boolean(), boolean()) :: boolean()
+  def dialog_allowed?(true, true), do: true
+  def dialog_allowed?(_, _), do: false
+
   @spec permitted?([binary()], mode(), Invitation.peer(), binary() | nil, :udp | :tls) ::
           boolean()
   defp permitted?([], _, _, _, _), do: true
@@ -97,7 +123,34 @@ defmodule Sipper.TrunkRoute do
     end
   end
 
+  defp permitted?([outer, inner, last], :loose_proxy, peer, tag, :tls) do
+    paired = permitted?([outer, inner], :loose_proxy, peer, tag, :tls)
+    tail_allowed?(paired, loose_tail?(double_route(last)))
+  end
+
   defp permitted?(_, _, _, _, _), do: false
+
+  @spec tail_allowed?(boolean(), boolean()) :: boolean()
+  def tail_allowed?(true, true), do: true
+  def tail_allowed?(_, _), do: false
+
+  # RFC 3261 §12.1.1. This route only travels back to the verified first
+  # hop. Do not interpret a proxy's opaque parameter as a new destination.
+  @spec loose_tail?(URI.t() | nil) :: boolean()
+  defp loose_tail?(%URI{port: port, params: params})
+       when port in 1..65_535 and length(params) == 2 do
+    case List.delete(params, {"lr", nil}) do
+      [{name, value}] when is_binary(value) and byte_size(value) <= 256 ->
+        String.downcase(name, :ascii) not in ~w(lr transport maddr ttl user method r2 ftag) and
+          Regex.match?(~r/\A[A-Za-z0-9._-]{1,48}\z/, name) and
+          Regex.match?(~r/\A(?:[A-Za-z0-9._~+-]|%[0-9a-fA-F]{2})+\z/, value)
+
+      _ ->
+        false
+    end
+  end
+
+  defp loose_tail?(_), do: false
 
   @spec paired_tags?(binary(), binary() | nil, binary() | nil) :: boolean()
   def paired_tags?(tag, tag, tag), do: true

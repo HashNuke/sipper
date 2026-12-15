@@ -1,8 +1,9 @@
 defmodule Sipper.SecureRoute do
   @moduledoc false
-  alias Sipper.{Address, Credential, Dialog, Discovery, Message, URI}
+  alias Sipper.{Address, Credential, Dialog, Discovery, Message, TrunkRoute, URI}
 
   @type policy :: %{
+          optional(:dialog_routing) => :standard | :pinned_proxy,
           optional(:resolver) => Discovery.resolver() | nil,
           origin: URI.t(),
           proxy: URI.t() | nil,
@@ -147,6 +148,36 @@ defmodule Sipper.SecureRoute do
   @spec plan(Dialog.t(), policy() | nil, boolean()) ::
           {:ok, Dialog.t(), keyword()} | {:error, :secure_route_required}
   def plan(dialog, nil, _), do: {:ok, dialog, []}
+
+  def plan(
+        dialog,
+        %{
+          dialog_routing: :pinned_proxy,
+          origin: origin,
+          proxy: %URI{scheme: "sip"} = proxy,
+          socket: {{_, _, _, _}, _} = peer
+        },
+        _
+      ) do
+    with true <-
+           TrunkRoute.dialog_allowed?(
+             service(origin) == service(proxy),
+             TrunkRoute.proxy_dialog?(dialog, peer)
+           ),
+         {:ok, host} when is_binary(host) <- Credential.normalize_host(proxy.host) do
+      {:ok, dialog,
+       [
+         tls_reference: host,
+         destination: peer,
+         service: proxy,
+         dialog_proxy: URI.to_string(proxy)
+       ]}
+    else
+      _ -> {:error, :secure_route_required}
+    end
+  end
+
+  def plan(_, %{dialog_routing: :pinned_proxy}, _), do: {:error, :secure_route_required}
 
   def plan(dialog, policy, authorized) do
     secure = policy.origin.scheme == "sips" or dialog.secure

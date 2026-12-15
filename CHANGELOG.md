@@ -4,6 +4,10 @@
 
 ### Added
 
+- Return paired Record-Route entries to a fixed, named TLS proxy with the account option `dialog_routing: :pinned_proxy`.
+
+- Support a legacy REGISTER Contact on direct TLS with `contact_profile: :legacy_tls` and a loose IPv4 tail behind a verified TLS proxy pair.
+
 - Set an authorized E.164 `:calling_number` on a direct TLS account independently of its registration identity.
 
 - Admit incoming calls on an active TLS registration with `Sipper.listen/3` and `:binding`. Admissions report `:reported_to`, `:transport` and `:verified_identity`.

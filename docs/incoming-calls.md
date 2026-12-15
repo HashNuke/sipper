@@ -107,7 +107,9 @@ as peer assertions. Check the target against your own application records.
 For direct delivery use a SIP Contact with the matching IPv4 address and
 port (default 5061). Loose routing uses the same IPv4 and tag checks as
 above. The first hop must match the TLS peer. Sipper tolerates a legacy
-TLS transport marker from that peer and never generates one in its Contact.
+TLS transport marker from that peer. The default Contact omits it.
+With `routing: :loose_proxy`, a matched pair may have a third loose IPv4 route with an explicit port
+and one opaque parameter on TLS.
 An inner route with absent or UDP transport is carried back to the proxy.
 Sipper sends no traffic to that inner address. Media encryption and
 authorization of callers belong to your application.
@@ -117,3 +119,12 @@ when there is no Record-Route. Requests arriving on a replacement stream
 cannot take over the dialog. If the original stream has closed, a local
 hangup ends with unconfirmed cleanup. A fresh INVITE arriving after removal
 is silently discarded.
+
+### Compatibility with legacy registrars
+
+Use `Sipper.register(ua, contact_profile: :legacy_tls)` only for a registrar
+that accepts registration but fails to deliver calls over that TLS connection
+without `;transport=tls` on the Contact. This explicit exception to RFC 5630
+§5.1.1.1 applies to any direct TLS account using a SIP URI without Outbound.
+It covers REGISTER, refresh and removal only. Dialog Contacts stay unchanged.
+Remove the option once a registration with the default Contact receives an INVITE over the same TLS stream.

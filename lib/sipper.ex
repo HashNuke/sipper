@@ -35,6 +35,7 @@ defmodule Sipper do
   @type account_option ::
           {:aor | :registrar | :outbound_proxy, binary()}
           | {:calling_number, binary()}
+          | {:dialog_routing, :pinned_proxy}
           | {:credentials, [Sipper.Credential.t()]}
           | {:profile, Sipper.Auth.managed_profile()}
           | {:outbound, outbound()}
@@ -59,6 +60,7 @@ defmodule Sipper do
           auth_option()
           | {:expires, 1..4_294_967_295}
           | {:refresh, :auto | :manual}
+          | {:contact_profile, :legacy_tls}
           | {:registrar, binary()}
           | {:outbound, outbound()}
   @type call_option ::

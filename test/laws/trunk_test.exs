@@ -33,6 +33,25 @@ defmodule Sipper.Laws.TrunkTest do
       """
     )
 
+    law(verified_tail(p, t),
+      requires: p in [true, false] and t in [true, false],
+      ensures: TrunkRoute.tail_allowed?(p, t) == (p and t),
+      proof: ~LEAN"""
+      simp [«verified_tail:requires/2», Lynx.Term.true] at requires
+      by_cases paired : p = Lynx.Term.atom "true" <;>
+        by_cases valid : t = Lynx.Term.atom "true" <;>
+        simp_all [«verified_tail:ensures/2», Elixir.Sipper.TrunkRoute.«tail_allowed?/2»,
+          Lynx.Term.true] <;> rfl
+      """
+    )
+
+    law(unpinned_dialog(matches),
+      ensures: TrunkRoute.dialog_allowed?(false, matches) == false,
+      proof: ~LEAN"""
+      simp [«unpinned_dialog:ensures/1», Elixir.Sipper.TrunkRoute.«dialog_allowed?/2»]
+      """
+    )
+
     # Listing is determined by the UDP source allowlist. Once established,
     # even a listed source must match the peer pinned on the invitation.
     law(wrong_dialog_peer(listed),

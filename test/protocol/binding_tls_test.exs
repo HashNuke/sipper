@@ -413,6 +413,170 @@ defmodule Sipper.Protocol.BindingTLSTest do
     end
   end
 
+  # Sanitized 2026-12-15 European carrier response. The UDP address
+  # belongs to the provider's far interface, never the TLS client.
+  test "an authenticated proxy dialog returns both routes over the pinned TLS hop", ctx do
+    config = tls_digest_account(ctx)
+    [origin] = config[:credentials]
+
+    config =
+      Keyword.merge(config,
+        credentials: [origin, %{origin | scope: :proxy}],
+        outbound_proxy: "sip:voice.example.test",
+        dialog_routing: :pinned_proxy
+      )
+
+    {:ok, ua} = Sipper.start_link(account: config, advertised: @advertised)
+    {:ok, call} = Sipper.call(ua, "sip:601@voice.example.test", offer: "local", auth: :account)
+    assert_receive {:wire, %{method: "INVITE"} = inv}, 1500
+
+    challenge =
+      Message.response(inv, 407, "Proxy Authentication Required", [
+        {"Proxy-Authenticate", ~s(Digest realm="lab",nonce="n",algorithm=SHA-256,qop="auth")}
+      ])
+      |> Message.put_first("To", Message.get(inv, "To") <> ";tag=proxy")
+
+    :ok = TLSPeer.respond(ctx.peer, challenge)
+    assert_receive {:wire, %{method: "ACK"}}, 750
+    assert_receive {:wire, %{method: "INVITE"} = signed}, 750
+    assert Message.get(signed, "Proxy-Authorization")
+    refute Message.get(signed, "Authorization")
+    tag = Message.from_tag(signed)
+    first = "<sip:127.0.0.1:#{ctx.peer.port};transport=tls;r2=on;lr;ftag=#{tag}>"
+    second = "<sip:192.0.2.1;r2=on;lr;ftag=#{tag}>"
+    {:ok, sink} = :gen_udp.open(0, [:binary, ip: {127, 0, 0, 1}, active: true])
+    {:ok, port} = :inet.port(sink)
+    target = "sip:callee@127.0.0.1:#{port};transport=udp"
+
+    answer =
+      Message.response(signed, 200, "OK", [
+        {"Contact", "<#{target}>"},
+        {"Record-Route", second},
+        {"Record-Route", first}
+      ])
+      |> Message.put_first("To", Message.get(signed, "To") <> ";tag=remote")
+      |> Message.set_body("answer", "application/sdp")
+
+    :ok = TLSPeer.respond(ctx.peer, answer)
+    assert_receive {:wire, %{method: "ACK", request_uri: ^target} = ack}, 750
+    assert Message.get_all(ack, "Route") == [first, second]
+    assert Message.get(ack, "Proxy-Authorization") == Message.get(signed, "Proxy-Authorization")
+    assert_receive {:sipper_call, ^call, {:connected, _}}, 750
+    assert :ok = Sipper.hangup(call)
+    assert_receive {:wire, %{method: "BYE", request_uri: ^target} = bye}, 750
+    assert Message.get_all(bye, "Route") == [first, second]
+    assert_receive {:sipper_call, ^call, {:ended, :local, {:bye, :confirmed, _}}}, 750
+    refute_receive {:udp, ^sink, _, _, _}
+    :gen_udp.close(sink)
+    assert TLSPeer.connections(ctx.peer) == 1
+    :ok = Sipper.TestInviteTimers.expire_accepted(ua)
+    assert :ok = Sipper.close(ua)
+  end
+
+  test "double routing requires the exact TLS socket, tag, origin and an explicit policy" do
+    uri = Sipper.URI.parse("sip:voice.example.test")
+
+    policy = %{
+      origin: uri,
+      proxy: uri,
+      socket: {{127, 0, 0, 1}, 5061},
+      dialog_routing: :pinned_proxy
+    }
+
+    first = "<sip:127.0.0.1:5061;transport=tls;r2=on;lr;ftag=client>"
+    inner = "<sip:192.0.2.1;r2=on;lr;ftag=client>"
+
+    dialog = %Sipper.Dialog{
+      local_tag: "client",
+      route_set: [first, inner],
+      remote_target: "sip:callee@192.0.2.2:5080;transport=udp"
+    }
+
+    assert {:ok, ^dialog, opts} = Sipper.SecureRoute.plan(dialog, policy, true)
+    assert opts[:tls_reference] == @host
+    assert opts[:destination] == policy.socket
+
+    for other <- [
+          Map.delete(policy, :dialog_routing),
+          %{policy | socket: nil},
+          %{policy | socket: {{127, 0, 0, 2}, 5061}},
+          %{policy | proxy: nil},
+          %{policy | origin: Sipper.URI.parse("sip:other.test")}
+        ] do
+      assert {:error, :secure_route_required} = Sipper.SecureRoute.plan(dialog, other, true)
+    end
+
+    for other <- [
+          %{dialog | local_tag: "other"},
+          %{dialog | secure: true},
+          %{dialog | route_set: [first, String.replace(inner, "client", "other")]},
+          %{dialog | route_set: [String.replace(first, "tls", "udp"), inner]},
+          %{dialog | remote_target: "sip:user:password@192.0.2.1:5080;transport=udp"},
+          %{dialog | remote_target: "sip:192.0.2.1:5080;transport=udp;maddr=192.0.2.2"}
+        ] do
+      assert {:error, :secure_route_required} = Sipper.SecureRoute.plan(other, policy, true)
+    end
+  end
+
+  test "pinned proxy routing requires a named service and fixed direct TLS", ctx do
+    proxy = [outbound_proxy: "sip:voice.example.test", dialog_routing: :pinned_proxy]
+    config = Keyword.merge(ctx.config, proxy)
+
+    for invalid <- [
+          Keyword.delete(config, :next_hop),
+          Keyword.delete(config, :outbound_proxy),
+          Keyword.put(config, :outbound_proxy, "sip:127.0.0.1"),
+          Keyword.merge(
+            [aor: "sip:600@voice.example.test", next_hop: {{127, 0, 0, 1}, 5060}],
+            proxy
+          )
+        ] do
+      assert {:error, %Error{kind: :invalid_option}} =
+               Sipper.start_link(account: invalid, advertised: @advertised)
+    end
+  end
+
+  test "a legacy REGISTER marker cannot be used with SIPS or Outbound", ctx do
+    policy = [
+      instance: "urn:uuid:0b7c9f5e-1a2b-4c3d-8e9f-0123456789ab",
+      mode: :required,
+      flows: [{1, "sips:voice.example.test:#{ctx.peer.port}"}]
+    ]
+
+    for extra <- [[registrar: "sips:voice.example.test"], [outbound: policy]] do
+      {:ok, ua} =
+        Sipper.start_link(account: Keyword.merge(ctx.config, extra), advertised: @advertised)
+
+      assert {:error, %Error{kind: :invalid_option}} =
+               Sipper.register(ua, contact_profile: :legacy_tls)
+
+      :ok = Sipper.close(ua)
+    end
+  end
+
+  test "legacy TLS Contact is explicit and scoped to direct SIP registrations", ctx do
+    {:ok, ua} = Sipper.start_link(account: ctx.config, advertised: @advertised)
+    assert {:error, %Error{kind: :invalid_option}} = Sipper.register(ua, contact_profile: nil)
+    assert {:ok, b} = Sipper.register(ua, contact_profile: :legacy_tls)
+    assert_receive {:sipper_registration, ^b, {:registered, _}}, 1500
+    assert :ok = Sipper.refresh(b)
+    assert_receive {:sipper_registration, ^b, {:refreshed, _}}, 1000
+    assert :ok = Sipper.unregister(b)
+    assert_receive {:sipper_registration, ^b, {:ended, :removed}}, 1000
+
+    for request <- TLSPeer.requests(ctx.peer) do
+      assert Message.get(request, "Contact") =~ "<sip:600@ua.example.test:5091;transport=tls>"
+    end
+
+    :ok = Sipper.close(ua)
+    {:ok, clear} = Sipper.start_link(account: [aor: "sip:600@voice.example.test"])
+
+    assert {:error, %Error{kind: :invalid_option}} =
+             Sipper.register(clear, contact_profile: :legacy_tls)
+
+    :ok = Sipper.close(clear)
+  end
+
   test "a TLS trunk uses its assigned calling number only for INVITE From", ctx do
     config = Keyword.put(ctx.config, :calling_number, "+15550001000")
     assert {:ok, ua} = Sipper.start_link(account: config, advertised: @advertised)
@@ -420,6 +584,7 @@ defmodule Sipper.Protocol.BindingTLSTest do
     assert_receive {:sipper_registration, ^b, {:registered, _}}, 1500
     assert_receive {:wire, %{method: "REGISTER"} = register}
     assert Message.get(register, "From") =~ "<sip:600@voice.example.test>"
+    refute Message.get(register, "Contact") =~ "transport=tls"
 
     assert {:error, %Error{kind: :invalid_option}} =
              Sipper.call(ua, "sip:601@voice.example.test",
@@ -465,14 +630,15 @@ defmodule Sipper.Protocol.BindingTLSTest do
     assert TLSPeer.connections(ctx.peer) == 0
   end
 
-  for origin <- [:local, :remote] do
-    @tag origin: origin
-    test "an active binding admits calls with #{origin} release on its authenticated TLS connection",
+  for origin <- [:local, :remote], profile <- [:standard, :legacy_tls] do
+    @tag origin: origin, contact_profile: profile
+    test "an active #{profile} binding admits calls with #{origin} release on its authenticated TLS connection",
          ctx do
       {:ok, ua} = Sipper.start_link(account: ctx.config, advertised: @advertised)
       peer = {{127, 0, 0, 1}, ctx.peer.port}
       assert {:error, %Error{}} = Sipper.listen(ua, self(), peers: [peer])
-      {:ok, b} = Sipper.register(ua)
+      opts = if ctx.contact_profile == :legacy_tls, do: [contact_profile: :legacy_tls], else: []
+      {:ok, b} = Sipper.register(ua, opts)
       assert_receive {:sipper_registration, ^b, {:registered, _}}, 1500
 
       assert {:error, %Error{}} =
@@ -481,12 +647,27 @@ defmodule Sipper.Protocol.BindingTLSTest do
       assert {:error, %Error{}} =
                Sipper.listen(ua, self(), peers: [{{127, 0, 0, 2}, 5061}], binding: b)
 
-      assert {:ok, port} = Sipper.listen(ua, self(), peers: [peer], binding: b)
+      assert {:ok, port} =
+               Sipper.listen(ua, self(), peers: [peer], binding: b, routing: :loose_proxy)
+
       assert port in 1..65_535
       assert :ok = Sipper.refresh(b)
       assert_receive {:sipper_registration, ^b, {:refreshed, _}}, 1000
 
-      invite = inbound(ctx.peer, "first")
+      routes =
+        if ctx.contact_profile == :legacy_tls do
+          [
+            "<sip:127.0.0.1:#{ctx.peer.port};transport=tls;r2=on;lr;ftag=caller>",
+            "<sip:192.0.2.1;r2=on;lr;ftag=caller>",
+            "<sip:192.0.2.2:5080;lr;opaque=value>"
+          ]
+        else
+          []
+        end
+
+      invite =
+        Enum.reduce(routes, inbound(ctx.peer, "first"), &Message.add(&2, "Record-Route", &1))
+
       :ok = TLSPeer.respond(ctx.peer, invite)
 
       assert_receive {:sipper_incoming, i,
@@ -518,7 +699,8 @@ defmodule Sipper.Protocol.BindingTLSTest do
 
       if ctx.origin == :local do
         assert :ok = Sipper.hangup(i)
-        assert_receive {:wire, %{method: "BYE"}}, 1000
+        assert_receive {:wire, %{method: "BYE"} = local_bye}, 1000
+        assert Message.get_all(local_bye, "Route") == routes
         assert_receive {:sipper_invitation, ^i, {:ended, :local, :bye_confirmed}}, 1000
       else
         bye =
@@ -572,6 +754,61 @@ defmodule Sipper.Protocol.BindingTLSTest do
     end
 
     :ok = Sipper.close(ua)
+  end
+
+  # Sanitized European carrier route set, 2026-12-15. Opaque routing
+  # parameters are returned to the pinned proxy and never dialled.
+  test "a TLS proxy pair may be followed by one loose internal IPv4 route", ctx do
+    peer = {{127, 0, 0, 1}, ctx.peer.port}
+    first = "<sip:127.0.0.1:#{ctx.peer.port};transport=tls;r2=on;lr;ftag=caller>"
+    inner = "<sip:192.0.2.1;r2=on;lr;ftag=caller>"
+    last = "<sip:192.0.2.2:5080;lr;opaque=value>"
+
+    base =
+      inbound(ctx.peer, "pair")
+      |> Message.put("Contact", "<sip:callee@192.0.2.3:5080>")
+      |> Message.add("Record-Route", first)
+      |> Message.add("Record-Route", inner)
+
+    valid = Message.add(base, "Record-Route", last)
+    assert is_nil(Sipper.TrunkRoute.refusal(valid, peer, :loose_proxy, :tls))
+
+    bad = Message.put(valid, "From", "<sip:caller@example.test>;tag=other")
+    assert Sipper.TrunkRoute.refusal(bad, peer, :loose_proxy, :tls) == 403
+    reordered = Message.add(base, "Record-Route", "<sip:192.0.2.2:5080;opaque=value;lr>")
+    assert is_nil(Sipper.TrunkRoute.refusal(reordered, peer, :loose_proxy, :tls))
+
+    assert 403 == Sipper.TrunkRoute.refusal(valid, peer, :direct, :tls)
+    assert 403 == Sipper.TrunkRoute.refusal(valid, peer, :loose_proxy, :udp)
+
+    for extra <- [
+          last <> ";x=y",
+          "<sip:user@192.0.2.2:5080;lr;opaque=value>",
+          "<sip:192.0.2.2:5080;lr;lr>",
+          "<sip:192.0.2.2:5080;lr;r2=on>",
+          "<sip:192.0.2.2:5080;lr;ftag=caller>",
+          "<sip:192.0.2.2:5080;lr;opaque=bad%>",
+          "<sip:192.0.2.2:5080>",
+          "<sip:192.0.2.2;lr;opaque=value>",
+          "<sip:other.test:5080;lr;opaque=value>",
+          "<sip:[::1]:5080;lr;opaque=value>",
+          "<sips:192.0.2.2:5080;lr;opaque=value>",
+          "<sip:192.0.2.2:5080;opaque=value>",
+          "<sip:192.0.2.2:5080;lr;opaque=value;extra=1>",
+          "<sip:192.0.2.2:5080;lr;TRANSPORT=udp>",
+          "<sip:192.0.2.2:5080;lr;maddr=192.0.2.5>",
+          "<sip:192.0.2.2:5080;lr;transport=udp>",
+          "<sip:user@192.0.2.2;lr>",
+          last <> "," <> last
+        ] do
+      assert 403 ==
+               Sipper.TrunkRoute.refusal(
+                 Message.add(base, "Record-Route", extra),
+                 peer,
+                 :loose_proxy,
+                 :tls
+               )
+    end
   end
 
   test "TLS direct contacts default to 5061 and cannot select UDP", ctx do

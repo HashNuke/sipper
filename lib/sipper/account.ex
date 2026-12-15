@@ -161,7 +161,7 @@ defmodule Sipper.Account do
   def start_supervised(start), do: start.()
 
   @startup_keys ~w(name admin observer refer_owner ip port advertised)a
-  @account_keys ~w(aor calling_number credentials registrar profile outbound outbound_proxy transport next_hop tls routing session_timer)a
+  @account_keys ~w(aor calling_number dialog_routing credentials registrar profile outbound outbound_proxy transport next_hop tls routing session_timer)a
 
   @spec startup_config(keyword(), Discovery.resolver(), :public | :internal) ::
           {:ok, map()} | {:error, Error.t()}
@@ -449,6 +449,8 @@ defmodule Sipper.Account do
          {:ok, call_from} <- validate_calling_number(account, aor, uri, transport, routing),
          {:ok, next_hop} <- validate_next_hop(account),
          {:ok, outbound_proxy} <- validate_outbound_proxy(account),
+         {:ok, dialog_routing} <-
+           dialog_routing(account, transport, routing, next_hop, outbound_proxy),
          {:ok, credentials} <- validate_credentials(account),
          {:ok, tls} <- validate_tls_profile(account, transport, mode),
          :ok <- validate_discovery(account, routing, next_hop) do
@@ -463,6 +465,7 @@ defmodule Sipper.Account do
            observer: observer,
            profile: profile,
            call_from: call_from,
+           dialog_routing: dialog_routing,
            refer_owner: refer_owner,
            trunk_channel: nil,
            invitations: %{},
@@ -581,6 +584,35 @@ defmodule Sipper.Account do
     else
       :error -> :ok
       _ -> {:error, Error.new(:invalid_option, :admit)}
+    end
+  end
+
+  # RFC 3261 §12.2.1.1 and RFC 5658 §5. Preserve the route pair
+  # while pinning the first interface to a named TLS proxy.
+  @spec dialog_routing(keyword(), transport(), routing(), term(), URI.t() | nil) ::
+          {:ok, :standard | :pinned_proxy} | {:error, Error.t()}
+  defp dialog_routing(account, transport, routing, socket, proxy) do
+    case {Keyword.fetch(account, :dialog_routing), transport, routing, socket, proxy} do
+      {:error, _, _, _, _} ->
+        {:ok, :standard}
+
+      {{:ok, :pinned_proxy}, :tls, :direct, {{_, _, _, _}, _},
+       %URI{scheme: "sip", params: [], user: nil}} ->
+        if is_nil(URI.ip(proxy)),
+          do: {:ok, :pinned_proxy},
+          else:
+            {:error,
+             Error.new(:invalid_option, :admit,
+               summary:
+                 "pinned proxy routing requires direct TLS, a named proxy and a fixed IPv4 peer"
+             )}
+
+      _ ->
+        {:error,
+         Error.new(:invalid_option, :admit,
+           summary:
+             "pinned proxy routing requires direct TLS, a named proxy and a fixed IPv4 peer"
+         )}
     end
   end
 
@@ -3190,6 +3222,7 @@ defmodule Sipper.Account do
 
       policy = %{
         origin: target,
+        dialog_routing: state.bind.dialog_routing,
         proxy: state.outbound_proxy,
         socket: state.next_hop,
         resolver: state.resolver
@@ -3322,6 +3355,19 @@ defmodule Sipper.Account do
       do: filter_credentials(state.credentials, uri, state)
   end
 
+  # A proxy can legitimately route to a different origin behind it.
+  # Only proxy credentials may accompany these dialogs, never origin auth.
+  @spec call_credentials(binary(), keyword(), t()) :: [Credential.t()] | nil
+  defp call_credentials(uri, opts, state) do
+    case {state.bind.dialog_routing, managed_credentials(uri, opts, state)} do
+      {:pinned_proxy, entries} when is_list(entries) ->
+        Enum.filter(entries, &(&1.scope == :proxy))
+
+      {_, entries} ->
+        entries
+    end
+  end
+
   @spec call_identity(Attempt.submission() | nil) :: {Attempt.t() | nil, reference(), reference()}
   defp call_identity(nil), do: {nil, make_ref(), :atomics.new(1, [])}
   defp call_identity({a, _}), do: {a, Attempt.correlation(a), Attempt.stop_ref(a)}
@@ -3353,7 +3399,7 @@ defmodule Sipper.Account do
             if(state.outbound_proxy, do: URI.to_string(state.outbound_proxy), else: uri)
           )
         )
-        |> Keyword.put(:credentials, managed_credentials(uri, opts, state))
+        |> Keyword.put(:credentials, call_credentials(uri, opts, state))
         |> Keyword.put(:credential_holder, unless(opts[:auth] == :none, do: state.holder))
         |> Keyword.put(:from_uri, state.bind.call_from)
         |> Keyword.put_new(:user, state.user)
@@ -3598,10 +3644,13 @@ defmodule Sipper.Account do
 
   @spec binding_options(keyword(), binary()) :: :ok | {:error, Error.t()}
   defp binding_options(opts, registrar) do
-    allowed = [:registrar, :outbound, :auth, :expires, :refresh]
+    allowed = [:registrar, :outbound, :auth, :expires, :refresh, :contact_profile]
 
     cond do
       not Keyword.keyword?(opts) or Keyword.keys(opts) -- allowed != [] ->
+        {:error, Error.new(:invalid_option, :admit)}
+
+      Keyword.fetch(opts, :contact_profile) not in [:error, {:ok, :legacy_tls}] ->
         {:error, Error.new(:invalid_option, :admit)}
 
       Keyword.get(opts, :registrar, registrar) != registrar ->
@@ -3632,7 +3681,7 @@ defmodule Sipper.Account do
          {:ok, uri} <- parse_registrar(registrar),
          {:ok, opts} <- registration_reference(registrar, outbound, opts, state),
          :ok <- registration_security(uri, state, outbound),
-         {:ok, opts} <- registration_identity(state, uri, opts),
+         {:ok, opts} <- registration_identity(state, uri, opts, outbound),
          {:ok, destinations} <- registration_hops(state, uri, outbound) do
       if map_size(state.bindings) == 0 do
         start_binding(
@@ -3658,8 +3707,9 @@ defmodule Sipper.Account do
     bind_reference(edge, opts, state)
   end
 
-  @spec registration_identity(t(), URI.t(), keyword()) :: {:ok, keyword()} | {:error, Error.t()}
-  defp registration_identity(state, service, opts) do
+  @spec registration_identity(t(), URI.t(), keyword(), keyword() | nil) ::
+          {:ok, keyword()} | {:error, Error.t()}
+  defp registration_identity(state, service, opts, outbound) do
     aor = URI.parse(state.aor)
     reachable = state.transport != :tls or state.bind.advertised != nil
 
@@ -3670,13 +3720,39 @@ defmodule Sipper.Account do
          ) do
       scheme when scheme in [:sip, :sips] ->
         identity = URI.to_string(%{aor | scheme: Atom.to_string(scheme)})
-        contact = registration_contact(state, Atom.to_string(scheme))
-        {:ok, Keyword.merge(opts, binding_aor: identity, binding_contact: contact)}
+        {profile, opts} = Keyword.pop(opts, :contact_profile)
+
+        with {:ok, params} <- contact_parameters(profile, state, outbound, scheme) do
+          contact = registration_contact(state, Atom.to_string(scheme), params)
+          {:ok, Keyword.merge(opts, binding_aor: identity, binding_contact: contact)}
+        end
 
       kind ->
         {:error, Error.new(kind, :admit)}
     end
   end
+
+  # RFC 5630 §5.1.1.1 forbids generating this marker. Remove this
+  # REGISTER-only exception when affected registrars route ordinary
+  # SIP Contacts over the registering TLS connection.
+  @spec contact_parameters(nil | :legacy_tls, t(), keyword() | nil, :sip | :sips) ::
+          {:ok, [{binary(), binary()}]} | {:error, Error.t()}
+  defp contact_parameters(nil, _, _, _), do: {:ok, []}
+
+  defp contact_parameters(:legacy_tls, state, outbound, scheme) do
+    direct = state.routing == :direct and is_nil(outbound) and state.bind.advertised != nil
+
+    if legacy_contact_allowed?(state.transport, direct, scheme == :sip) do
+      {:ok, [{"transport", "tls"}]}
+    else
+      {:error, Error.new(:invalid_option, :admit)}
+    end
+  end
+
+  @doc false
+  @spec legacy_contact_allowed?(transport(), boolean(), boolean()) :: boolean()
+  def legacy_contact_allowed?(:tls, true, true), do: true
+  def legacy_contact_allowed?(_, _, _), do: false
 
   @spec edge_endpoints(t(), keyword()) :: %{pos_integer() => {pid(), binary()}}
   defp edge_endpoints(state, opts) do
@@ -3704,12 +3780,12 @@ defmodule Sipper.Account do
     end
   end
 
-  @spec registration_contact(t(), binary()) :: binary()
-  defp registration_contact(%{bind: %{advertised: {host, port}}} = state, scheme) do
-    URI.to_string(%URI{scheme: scheme, user: state.user, host: host, port: port})
+  @spec registration_contact(t(), binary(), [{binary(), binary()}]) :: binary()
+  defp registration_contact(%{bind: %{advertised: {host, port}}} = state, scheme, params) do
+    URI.to_string(%URI{scheme: scheme, user: state.user, host: host, port: port, params: params})
   end
 
-  defp registration_contact(state, _), do: state.bind.local_contact
+  defp registration_contact(state, _, []), do: state.bind.local_contact
 
   @spec registration_credentials(binary(), keyword(), t(), keyword() | nil) ::
           [Credential.t()] | nil

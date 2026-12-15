@@ -5,6 +5,21 @@ defmodule Sipper.Laws.AccountTest do
   alias Sipper.Account
   alias Sipper.Credential
 
+  laws "Registration Contact compatibility" do
+    law(only_on_tls(t, direct, sip),
+      requires: direct in [true, false] and sip in [true, false],
+      ensures: Account.legacy_contact_allowed?(t, direct, sip) == (t === :tls and direct and sip),
+      proof: ~LEAN"""
+      simp [«only_on_tls:requires/3», Lynx.Term.true] at requires
+      by_cases transport : t = Lynx.Term.atom "tls" <;>
+        by_cases d : direct = Lynx.Term.atom "true" <;>
+        by_cases s : sip = Lynx.Term.atom "true" <;>
+        simp_all [«only_on_tls:ensures/3», Elixir.Sipper.Account.«legacy_contact_allowed?/3»,
+          Erlang.erlang.«=:=/2», Lynx.Term.true] <;> rfl
+      """
+    )
+  end
+
   laws "Calling number admission" do
     law(only_direct_tls(transport, routing, valid),
       requires: valid in [true, false],

@@ -771,7 +771,7 @@ defmodule Sipper.Endpoint do
          {:ok, dialog, route} <-
            SecureRoute.resolve(dialog, opts[:tls_route], false, opts[:commit_before]),
          opts = Keyword.merge(opts, route),
-         next = Dialog.routing(dialog).destination,
+         next = route[:dialog_proxy] || Dialog.routing(dialog).destination,
          opts = pin_dialog(opts, next, opts[:authorized_hop], opts[:tls_route]),
          {:ok, destination} <- destination(state, next, opts) do
       opts = cleanup_options(opts, dialog, next, destination)
@@ -2697,7 +2697,7 @@ defmodule Sipper.Endpoint do
   @spec route_ack(t(), Message.t(), Dialog.t(), keyword(), Sipper.Ack.key()) ::
           {{:ok, map()} | {:error, term()}, t()}
   defp route_ack(state, ack, dialog, opts, key) do
-    route_target = Dialog.routing(dialog).destination
+    route_target = opts[:dialog_proxy] || Dialog.routing(dialog).destination
 
     with {:ok, destination} <- destination(state, route_target, opts),
          {:ok, state} <- ensure_transport(state, destination, opts) do
