@@ -22,7 +22,7 @@ defmodule SipperBench do
 
   @spec run() :: :ok
   def run do
-    %{schedulers: 1, dirty_cpu: 1, dirty_io: 1} = runtime()
+    %{schedulers: 2, dirty_cpu: 1, dirty_io: 1} = runtime()
 
     true =
       String.contains?(

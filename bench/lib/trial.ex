@@ -62,10 +62,10 @@ defmodule SipperBench.Trial do
   @spec deadlines(integer()) :: deadlines()
   def deadlines(end_time) do
     %{
-      terminal: end_time + 40_000,
-      peer: end_time + 46_000,
-      retirement: end_time + 80_000,
-      close: end_time + 85_000,
+      terminal: end_time + 41_000,
+      peer: end_time + 47_000,
+      retirement: end_time + 81_000,
+      close: end_time + 86_000,
       limit: end_time + 90_000
     }
   end

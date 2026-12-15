@@ -10,7 +10,7 @@ import sys
 import uuid
 from pathlib import Path
 
-from guard import limits, LABEL, FLAGS, GIB, exclusive, stop, verify_identity
+from guard import limits, LABEL, FLAGS, GIB, CPUS, MEMORY, exclusive, stop, verify_identity
 
 ROOT = Path(__file__).resolve().parents[2]
 RESULTS = ROOT / "bench/results"
@@ -33,7 +33,7 @@ def inspect(cid, deadline=None):
 def check_host():
     if os.getenv("DOCKER_HOST") or os.getenv("DOCKER_CONTEXT"):
         raise ValueError("use the local default daemon")
-    if os.cpu_count() < 2 or available() < 3 * GIB or pressure() > 1:
+    if len(os.sched_getaffinity(0)) < 4 or available() < 3 * GIB or pressure() > 1:
         raise ValueError("insufficient host headroom")
     if docker("info", "--format={{.CgroupVersion}}") != "2":
         raise ValueError("requires cgroups v2")
@@ -76,7 +76,7 @@ def sample(root):
 def isolation(info, cid, run):
     verify_identity(info, cid, run)
     h = info["HostConfig"]
-    required = dict(Memory=GIB, MemorySwap=GIB, NanoCpus=10**9, PidsLimit=256,
+    required = dict(Memory=MEMORY, MemorySwap=MEMORY, NanoCpus=CPUS*10**9, PidsLimit=256,
                     NetworkMode="none", ReadonlyRootfs=True, Privileged=False,
                     Tmpfs={"/tmp": SCRATCH}, Init=True, SecurityOpt=["no-new-privileges"])
     if (any(h[k] != v for k, v in required.items()) or h.get("PortBindings") or
@@ -87,8 +87,8 @@ def isolation(info, cid, run):
 
 def create(image, run, params):
     return docker("create", "--pull=never", "--init", "-i", "--name=sipper-bench-" + run,
-                  "--label", LABEL + "=" + run, "--memory=1g", "--memory-swap=1g",
-                  "--cpus=1", "--pids-limit=256", "--network=none", "--read-only",
+                  "--label", LABEL + "=" + run, "--memory=1536m", "--memory-swap=1536m",
+                  "--cpus=2", "--pids-limit=256", "--network=none", "--read-only",
                   "--tmpfs=/tmp:" + SCRATCH, "--workdir=/tmp",
                   "--cap-drop=ALL", "--security-opt=no-new-privileges", "--user=10001:10001",
                   "--log-driver=none", "-e", "ERL_CRASH_DUMP_BYTES=0", "-e", "ERL_FLAGS=" + FLAGS,
@@ -217,7 +217,7 @@ def consume(proc, log, start, deadline):
             if now - last >= 0.35:
                 command = b"."
                 if event_file and not released and len(log["samples"]) >= 5 and now - idle_start >= 5:
-                    if idle() - idle_before < now - idle_start or available() < 3 * GIB:
+                    if idle() - idle_before < CPUS * (now - idle_start) or available() < 3 * GIB:
                         raise RuntimeError("insufficient idle headroom")
                     command = b"G"
                     released = True
@@ -260,8 +260,17 @@ def remove(cid, run, deadline=None, file=None, log=None):
     info = inspect(cid, deadline)
     verify_identity(info, cid, run)
     if info["State"]["Running"]:
-        docker("kill", cid, deadline=deadline)
-        info = inspect(cid, deadline)
+        try:
+            docker("kill", cid, deadline=deadline)
+        except sp.CalledProcessError:
+            # The gate can exit on stdin EOF after the first inspection.
+            info = inspect(cid, deadline)
+            verify_identity(info, cid, run)
+            if info["State"]["Running"]:
+                raise
+        else:
+            info = inspect(cid, deadline)
+            verify_identity(info, cid, run)
     status = {k: info["State"][k] for k in ("ExitCode", "OOMKilled", "Error")}
     try:
         if file:
@@ -302,11 +311,11 @@ def builder(base, revision):
     log = dict(cid=None, run=run, base=base, revision=revision, stop=None)
     save(file, log)
     print(file, file=sys.stderr, flush=True)
-    log["cid"] = docker("create", "--init", "--pull=never", "--memory=1g", "--memory-swap=1g",
-                        "--cpus=1", "--pids-limit=256", "--network=none", "--cap-drop=ALL",
+    log["cid"] = docker("create", "--init", "--pull=never", "--memory=1536m", "--memory-swap=1536m",
+                        "--cpus=2", "--pids-limit=256", "--network=none", "--cap-drop=ALL",
                         "--security-opt=no-new-privileges", "--label", LABEL + "=" + run,
                         "--label", "sipper.bench.base=" + base, "--label", "sipper.bench.revision=" + revision,
-                        "--env", "MIX_BUILD_ROOT=/build", "--env", "MIX_ENV=prod", "--env", "ERL_FLAGS=+S 1:1",
+                        "--env", "MIX_BUILD_ROOT=/build", "--env", "MIX_ENV=prod", "--env", "ERL_FLAGS=+S 2:2",
                         base, "sh", "-ec", "cd /src/bench && mix release --path /release --overwrite")
     save(file, log)
     return log["cid"]
@@ -342,7 +351,7 @@ def trial(image, params, budget=300):
     with exclusive():
         check_host()
         start = clock()
-        log = dict(cid=None, run=run, image=image, config=params, output=[], errors=[],
+        log = dict(cid=None, run=run, created_ns=time.time_ns(), image=image, config=params, output=[], errors=[],
                    samples=[], peak=0, stop=None,
                    kernel=platform.release(), cpu_model=re.search(r"model name\s+: (.+)", Path("/proc/cpuinfo").read_text())[1],
                    versions=(ROOT / ".tool-versions").read_text(), flags=FLAGS)

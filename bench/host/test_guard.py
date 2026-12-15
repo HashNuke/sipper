@@ -6,8 +6,8 @@ from pathlib import Path
 
 class GuardTest(unittest.TestCase):
     def test_isolation(self):
-        values = dict(memory_max="1073741824", memory_swap_max="0",
-                      cpu_max="100000 100000", pids_max="256", interfaces=["lo"])
+        values = dict(memory_max="1610612736", memory_swap_max="0",
+                      cpu_max="200000 100000", pids_max="256", interfaces=["lo"])
         limits(**values)
         for key in values:
             with self.subTest(key=key), self.assertRaises(ValueError):
@@ -15,7 +15,7 @@ class GuardTest(unittest.TestCase):
 
     def test_abort(self):
         self.assertIsNone(stop(4 << 30, 0, 0, 0, {}, 0))
-        for key, value in enumerate([1024, 2, 1 << 30, 231, {"max": 1}, 2]):
+        for key, value in enumerate([1024, 2, 1536 << 20, 231, {"max": 1}, 2]):
             args = [4 << 30, 0, 0, 0, {}, 0]
             args[key] = value
             self.assertTrue(stop(*args))
@@ -46,3 +46,11 @@ class GuardTest(unittest.TestCase):
         for points in [{1: "abort"}, {1: "pass", 100: "inconclusive"}, {10: "fail", 20: "pass"}]:
             with self.assertRaises(ValueError):
                 binary_point(points)
+
+    def test_frozen_profile(self):
+        for mem, quota in [(1 << 30, 200000), (1536 << 20, 100000), (1536 << 20,300000)]:
+            with self.assertRaises(ValueError):
+                limits(str(mem), "0", f"{quota} 100000", "256", ["lo"])
+        cutoff = ((1536 << 20) * 9 + 9) // 10
+        self.assertIsNone(stop(4 << 30,0,cutoff-1,0,{},0))
+        self.assertEqual(stop(4 << 30,0,cutoff,0,{},0), "container memory")

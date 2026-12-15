@@ -19,12 +19,13 @@ def interrupt(_signal, _frame):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("image")
+    parser.add_argument("--inconclusive", action="append", default=[], metavar="RUN_ID")
     parser.add_argument("reports", nargs="*", type=Path)
     args = parser.parse_args()
     reports = (json.loads(p.read_text()) for p in watch.RESULTS.glob("*.json"))
-    print("Qualification runs",campaign.qualifications(reports,args.image),flush=True)
     logs = [json.loads(p.read_text()) for p in args.reports]
-    history, controls = campaign.validated_history(logs, args.image)
+    print("Qualification runs", campaign.qualifications(campaign.inventory(reports,args.image,logs),args.image),flush=True)
+    history, controls = campaign.resume(logs, args.image, args.inconclusive)
     rate = campaign.next_rate(history)
     if rate is None:
         print("Finished", history)
@@ -37,7 +38,7 @@ def main():
         params,budget = campaign.schedule(profile,rate,180)
         log = watch.trial(args.image,params,budget)
         try:
-            history,_ = campaign.validated_history([*logs,log],args.image)
+            history,_ = campaign.resume([*logs,log],args.image,args.inconclusive)
         except ValueError:
             print("Inconclusive",log["run"],"previously accepted",[r["run"] for r in logs])
             raise

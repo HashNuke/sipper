@@ -72,8 +72,8 @@ class CampaignTest(unittest.TestCase):
         sample["measured"]["scheduled"]["max"]=10
         def log(profile, run):
             from campaign import DRAIN
-            gate = dict(scenarios={"rate":"a"},sipp_sha256="b",ready={"cpu_max":"100000 100000",
-                        "memory_max":"1073741824","memory_swap_max":"0","pids_max":"256","interfaces":["lo"]})
+            gate = dict(scenarios={"rate":"a"},sipp_sha256="b",ready={"cpu_max":"200000 100000",
+                        "memory_max":"1610612736","memory_swap_max":"0","pids_max":"256","interfaces":["lo"]})
             return dict(run=run, image="same", revision="same", stop=None, errors=[],
                         config={"profile":profile,"duration":180,"rate":1},
                         docker={"ExitCode":0,"OOMKilled":False},
@@ -82,7 +82,17 @@ class CampaignTest(unittest.TestCase):
                         output=[{},{"drain_budget":DRAIN},sample | {"profile":profile}])
         logs = [log("driver","a"),log("peer","b"),log("outbound","c")]
         self.assertEqual(validated_history(logs,"same")[0],{1:["pass"]})
-        for bad in [logs[1:],logs + [logs[-1]], logs + [log("outbound","d") | {"image":"other"}],
+        from campaign import resume
+        abort = log("driver","z") | {"stop":"interference"}
+        with self.assertRaises(ValueError):
+            resume([abort,*logs],"same",[])
+        self.assertEqual(resume([abort,*logs],"same",["z"])[0],{1:["pass"]})
+        failure = log("outbound","d")
+        failure["output"][-1]["measured"] = {"scheduled":{"count":120,"over500":120}}
+        with self.assertRaises(ValueError):
+            resume([*logs,failure],"same",["d"])
+        self.assertEqual(resume([*logs,failure],"same",[])[0],{1:["pass","fail"]})
+        for bad in [logs+[log("rate_delay","z")],logs[1:],logs + [logs[-1]], logs + [log("outbound","d") | {"image":"other"}],
                     logs + [log("outbound","d") | {"stop":"OOM"}]]:
             with self.assertRaises(ValueError):
                 validated_history(bad,"same")
@@ -139,4 +149,19 @@ class CampaignTest(unittest.TestCase):
 
     def test_control_sequential_budget(self):
         from campaign import DRAIN
-        self.assertEqual(list(DRAIN.values()), [40000,46000,80000,85000,90000])
+        self.assertEqual(list(DRAIN.values()), [41000,47000,81000,86000,90000])
+
+    def test_latest_qualification_and_complete_ordered_history(self):
+        from campaign import inventory
+        def run(profile, n):
+            return dict(image="pin", run=str(n), created_ns=n,
+                        config=dict(profile=profile, duration=180))
+        old = run("smoke",1)
+        stopped = run("smoke",2) | {"stop":"interference"}
+        load = run("outbound",3)
+        later = run("outbound",4)
+        reports = [later,stopped,old,load,run("driver",5) | {"image":"other"}]
+        self.assertEqual(inventory(reports,"pin",[load,later]),[stopped])
+        for bad in ([later],[load],[later,load],[load,load],[]):
+            with self.assertRaises(ValueError):
+                inventory(reports,"pin",bad)

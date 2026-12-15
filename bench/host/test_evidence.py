@@ -70,8 +70,8 @@ class Evidence(unittest.TestCase):
         self.assertNotIn(b"docker daemon", result.stderr.lower())
 
     def test_host_gate_reads_cgroup(self):
-        for name, value in [("memory.max", 1073741824), ("memory.swap.max", 0),
-                            ("cpu.max", "100000 100000"), ("pids.max", 256)]:
+        for name, value in [("memory.max", 1610612736), ("memory.swap.max", 0),
+                            ("cpu.max", "200000 100000"), ("pids.max", 256)]:
             (self.root / name).write_text(str(value))
         watch.host_limits(self.root)
         (self.root / "pids.max").write_text("max")
@@ -168,7 +168,7 @@ class Evidence(unittest.TestCase):
         proc.kill.assert_called_once()
 
     def test_tmpfs(self):
-        config = dict(Memory=watch.GIB, MemorySwap=watch.GIB, NanoCpus=10**9, PidsLimit=256,
+        config = dict(Memory=1610612736, MemorySwap=1610612736, NanoCpus=2*10**9, PidsLimit=256,
                       NetworkMode="none", ReadonlyRootfs=True, Privileged=False, CapDrop=["ALL"],
                       LogConfig={"Type":"none"}, Tmpfs={}, SecurityOpt=["no-new-privileges"], Init=True)
         info = {"Id": CID, "Config":{"User":"10001:10001","Labels":{watch.LABEL:"run"}},
@@ -185,3 +185,17 @@ class Evidence(unittest.TestCase):
         self.assertEqual(ticks[:320],list(range(320)))
         self.assertEqual(ticks[320:],list(range(1740,2100)))
         self.assertEqual(ring.size,sum(watch.charge(0,s) for s in log["samples"]))
+
+    def test_disconnect_exits_between_inspection_and_kill(self):
+        running = {"Id": CID, "Config":{"Labels":{watch.LABEL:"run"}}, "State":{"Running":True}}
+        exited = running | {"State":{"Running":False,"ExitCode":70,"OOMKilled":False,"Error":""}}
+        error = sp.CalledProcessError(1, ["docker","kill"])
+        with (patch.object(watch,"inspect",side_effect=[running,exited]),
+              patch.object(watch,"docker",side_effect=[error,CID]) as command):
+            self.assertEqual(watch.remove(CID,"run")["ExitCode"],70)
+            self.assertEqual(command.call_args.args,("rm",CID))
+        with (patch.object(watch,"inspect",return_value=running),
+              patch.object(watch,"docker",side_effect=error) as command):
+            with self.assertRaises(sp.CalledProcessError):
+                watch.remove(CID,"run")
+            command.assert_called_once()

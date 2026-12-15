@@ -47,11 +47,25 @@ defmodule SipperBench.Sample do
     )
   end
 
+  @spec scheduler_totals([{pos_integer(), non_neg_integer(), non_neg_integer()}], pos_integer()) ::
+          {non_neg_integer(), non_neg_integer()}
+  def scheduler_totals(rows, count) do
+    normal = Enum.filter(rows, fn {id, _, _} -> id <= count end)
+
+    if Enum.sort(Enum.map(normal, &elem(&1, 0))) != Enum.to_list(1..count),
+      do: raise(ArgumentError, "incomplete scheduler sample")
+
+    Enum.reduce(normal, {0, 0}, fn {_, busy, total}, {b, t} -> {b + busy, t + total} end)
+  end
+
   @spec runtime(port() | nil) :: reading()
   def runtime(peer) do
     {gc, words, _} = :erlang.statistics(:garbage_collection)
     {reductions, _} = :erlang.statistics(:reductions)
-    [{_, busy, total} | _] = Enum.sort(:erlang.statistics(:scheduler_wall_time))
+
+    {busy, total} =
+      scheduler_totals(:erlang.statistics(:scheduler_wall_time), System.schedulers_online())
+
     {rss, cpu} = process("self")
     memory = :erlang.memory()
 

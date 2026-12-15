@@ -127,10 +127,10 @@ defmodule SipperBench.RateTest do
 
   test "deadline includes sequential peer exit, retirement and close" do
     assert Trial.deadlines(100) == %{
-             terminal: 40_100,
-             peer: 46_100,
-             retirement: 80_100,
-             close: 85_100,
+             terminal: 41_100,
+             peer: 47_100,
+             retirement: 81_100,
+             close: 86_100,
              limit: 90_100
            }
   end
@@ -169,5 +169,25 @@ defmodule SipperBench.RateTest do
     assert SipperBench.Sample.valid?(10, 400)
     refute SipperBench.Sample.valid?(500, 0)
     refute SipperBench.Sample.valid?(1, 1000)
+  end
+
+  test "include both normal schedulers and exclude dirty schedulers" do
+    assert Sample.scheduler_totals([{3, 500, 700}, {2, 20, 100}, {1, 80, 110}], 2) == {100, 210}
+    assert_raise ArgumentError, fn -> Sample.scheduler_totals([{1, 30, 50}], 2) end
+  end
+
+  test "failure volume cannot exhaust the output budget" do
+    alias SipperBench.Runner
+    state = Runner.initial(Trial.new("outbound", 100, 180), nil, nil, 0)
+
+    output =
+      ExUnit.CaptureIO.capture_io(fn ->
+        result =
+          Enum.reduce(1..100, state, fn _, s -> Runner.record(s, 61_000, {:error, :busy}) end)
+
+        assert result.failures == %{busy: 100}
+      end)
+
+    assert length(String.split(output, "\n", trim: true)) <= 10
   end
 end

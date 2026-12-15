@@ -21,7 +21,7 @@ class Preflight(unittest.TestCase):
     def test_idle(self):
         log = watch.trial(IMAGE, {"profile": "preflight"}, 30)
         self.assertEqual(log["docker"]["ExitCode"], 0)
-        self.assertEqual(log["output"][-1]["schedulers"], 1)
+        self.assertEqual(log["output"][-1]["schedulers"], 2)
         self.assertGreaterEqual(len(log["samples"]), 5)
 
     def test_stop(self):
@@ -73,7 +73,7 @@ class Preflight(unittest.TestCase):
 
     def test_pressure_thresholds(self):
         original = watch.sample
-        for changes, cause in [({"memory": 1 << 30}, "container memory"),
+        for changes, cause in [({"memory": 1536 << 20}, "container memory"),
                                ({"events": {"max": 1}}, "memory event")]:
             with patch.object(watch, "sample", lambda root: original(root) | changes):
                 with self.assertRaisesRegex(RuntimeError, cause):

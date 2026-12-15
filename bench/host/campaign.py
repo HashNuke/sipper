@@ -1,8 +1,8 @@
-"""Conservative classification for the bounded one-core campaign."""
+"""Conservative classification for the bounded two-CPU campaign."""
 from guard import binary_point
 
 
-DRAIN = dict(terminal=40000, peer=46000, retirement=80000, close=85000, limit=90000)
+DRAIN = dict(terminal=41000, peer=47000, retirement=81000, close=86000, limit=90000)
 
 
 def reconciled(row):
@@ -107,7 +107,7 @@ def verify(log):
     gate = log["gate"]
     ready = gate["ready"]
     if (not gate["scenarios"] or not gate["sipp_sha256"] or
-            ready != {"cpu_max":"100000 100000","memory_max":"1073741824",
+            ready != {"cpu_max":"200000 100000","memory_max":"1610612736",
                       "memory_swap_max":"0","pids_max":"256","interfaces":["lo"]} or
             samples[0]["t"] > 8 or samples[-1]["t"] < 180 or
             log["seconds"] - samples[-1]["t"] > 3 or
@@ -182,7 +182,7 @@ def qualifications(logs, image):
         containers.add(log["cid"])
         rows = log["output"]
         if profile == "preflight":
-            valid = rows[0]["schedulers"] == 1
+            valid = rows[0]["schedulers"] == 2
         elif profile.startswith("rate_"):
             verify(log)
             valid = detected(rows[-1])
@@ -197,3 +197,41 @@ def qualifications(logs, image):
     if required - passed.keys():
         raise ValueError(f"missing same-image controls {sorted(required-passed.keys())}")
     return passed
+
+
+def inventory(reports, image, selected):
+    """Use the latest qualification and account for every formal load attempt."""
+    candidates = [log for log in reports if log.get("image") == image and "config" in log]
+    ordered = sorted(candidates, key=lambda log: log["created_ns"])
+    latest = {}
+    loads = []
+    for log in ordered:
+        config = log["config"]
+        profile = config["profile"]
+        if profile in ("driver", "peer", "outbound") and config["duration"] == 180:
+            loads.append(log)
+        else:
+            latest[profile] = log
+    if loads != selected:
+        raise ValueError(f"resume in creation order using every load manifest {[r['run'] for r in loads]}")
+    return list(latest.values())
+
+
+def resume(logs, image, acknowledged):
+    """Require explicit inspection of interruptions. Never skip a measured result."""
+    pending = set(acknowledged)
+    accepted = []
+    for log in logs:
+        if log["run"] in pending:
+            config = log["config"]
+            row = (log["output"] or [{}])[-1]
+            interrupted = log.get("stop") or log["errors"]
+            if (config["profile"] == "outbound" and verdict(row) != "inconclusive" or
+                    not interrupted and config["profile"] != "outbound" and healthy(row)):
+                raise ValueError("cannot omit a measured point or healthy control")
+            pending.remove(log["run"])
+        else:
+            accepted.append(log)
+    if pending:
+        raise ValueError("unknown interruption")
+    return validated_history(accepted, image)

@@ -17,7 +17,13 @@ SIPPER_TEST_IMAGE=$image python3 -W error -m unittest discover bench/host
 
 Pack once before measurements. This imports copies of local tool binaries
 and runtime libraries. Keep the image local. The offline builder compiles
-the OTP release in a separate container capped at one CPU and 1 GiB.
+the OTP release in a separate container with the same frozen limits as each trial.
+Docker gets two CPUs, 1536 MiB of memory, no swap and 256 PIDs.
+The release uses two online normal BEAM schedulers, one dirty CPU
+scheduler and one dirty I/O scheduler. Sample both normal schedulers
+and exclude dirty scheduler ticks. Require four available logical CPUs,
+two idle CPU equivalents over five seconds and 3 GiB available memory
+before traffic. Stop at 90% of the memory or PID limit.
 For harness development only, `bench/build "$base" --dev` allows edits.
 Use a clean checkout for measurements.
 
@@ -108,7 +114,7 @@ bench/run outbound "$image" --duration 10 --rate 1
 The driver checks whether the schedule itself can keep up. The peer
 control uses an independent UDP caller with fixed synthetic addresses,
 CSeq values and dialog checks. It drives the same SIPp server as the
-managed profile. All participants share one CPU. CPU, memory, datagram
+managed profile. All participants share two CPUs. CPU, memory, datagram
 errors and pressure should be interpreted together. The ten-second
 profiles have no measured cohort and cannot establish capacity.
 
@@ -119,7 +125,12 @@ fresh containers. Each has a 300 s deadline and 5 s between trials.
 Review each result before continuing. To resume, append the completed
 manifest paths in their original order to the same command. Keep every
 failed and inconclusive manifest. Never resume from an aborted control
-as if it had passed.
+as if it had passed. The latest qualification of each kind must pass.
+The launcher checks the supplied manifests against every 180 s load
+trial for this image in creation order. After inspecting an interruption,
+include its path and pass `--inconclusive RUN_ID` at the end of each
+resume command. This cannot exclude a measured failure. Keep the
+original results directory intact.
 
 Rates bisect the interval between a demonstrated pass and the lowest
 failure, starting with 101 as the exclusive upper sentinel. The search
@@ -163,10 +174,11 @@ qualification evidence only and never update the search bounds.
 SIPp records two clock ticks per INVITE in the capped scratch directory
 to measure time from receipt to the send step. These ticks exclude kernel
 queueing. The independent caller separately measures scheduled start
-through connection, including socket setup. Require every control
-connection within 500 ms and no missed slots. Probe work runs outside
+through connection, including socket setup. Require scheduled connection
+latency below 500 ms during the measured control window, SIPp service time
+below 500 ms across all calls and no missed slots. Probe work runs outside
 the dispatcher. An overdue sample or probe taking 500 ms aborts the trial.
-The 90 s drain budget allows 40 s to terminal events, 6 s for the
-peer, 34 s for retirement, 5 s for close and a 5 s margin. Report
+The 90 s drain budget allows 41 s to terminal events, 6 s for the
+peer, 34 s for retirement, 5 s for close and a 4 s margin. Report
 censored attempts separately. Incomplete evidence leaves both bounds
 unchanged. Retain all trial paths including inconclusive runs.

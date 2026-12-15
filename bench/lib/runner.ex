@@ -97,7 +97,10 @@ defmodule SipperBench.Runner do
         failures: Map.update(s.failures, kind, 1, &(&1 + 1))
     }
 
-    IO.puts(JSON.encode!(%{failure: kind, stage: stage, status: status, due: due}))
+    if s.failures == %{} do
+      IO.puts(JSON.encode!(%{failure: kind, stage: stage, status: status, due: due}))
+    end
+
     lost(next, due)
   end
 
@@ -199,10 +202,10 @@ defmodule SipperBench.Runner do
     })
   end
 
-  defp step(s, {:reject, n}),
+  defp step(s, {:reject, 1}),
     do:
       drive(
-        lost(%{s | slot: s.slot + n, rejected: s.rejected + n}, div(s.slot * 1000, s.trial.rate))
+        lost(%{s | slot: s.slot + 1, rejected: s.rejected + 1}, div(s.slot * 1000, s.trial.rate))
       )
 
   defp step(s, {:send, due}) do

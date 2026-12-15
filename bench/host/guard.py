@@ -7,12 +7,14 @@ from pathlib import Path
 
 LABEL = "sipper.bench.run"
 GIB = 1 << 30
-FLAGS = "+S 1:1 +SDcpu 1:1 +SDio 1 +sbwt none +sbwtdcpu none +sbwtdio none"
+MEMORY = 1536 << 20
+CPUS = 2
+FLAGS = "+S 2:2 +SDcpu 1:1 +SDio 1 +sbwt none +sbwtdcpu none +sbwtdio none"
 
 
 def limits(memory_max, memory_swap_max, cpu_max, pids_max, interfaces):
     quota, period = map(int, cpu_max.split())
-    if (quota != period or period <= 0 or int(memory_max) != GIB or
+    if (quota != CPUS * period or period <= 0 or int(memory_max) != MEMORY or
             memory_swap_max != "0" or pids_max != "256" or interfaces != ["lo"]):
         raise ValueError("unexpected isolation settings")
 
@@ -21,7 +23,7 @@ def stop(available, pressure, memory, tasks, events, silence):
     for hit, reason in [
         (available < GIB, "host memory"),
         (pressure > 1, "host pressure"),
-        (memory * 10 >= GIB * 9, "container memory"),
+        (memory * 10 >= MEMORY * 9, "container memory"),
         (tasks * 10 >= 256 * 9, "container tasks"),
         (any(events.get(k) for k in ("max", "oom", "oom_kill")), "memory event"),
         (silence >= 2, "heartbeat"),
