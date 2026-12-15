@@ -18,71 +18,39 @@ loopback UDP peer.
 Add Sipper to your Mix dependencies on Elixir 1.19 or later.
 
 ```elixir
-{:sipper, "~> 0.5.0"}
+{:sipper, github: "HashNuke/sipper", tag: "v0.6.0"}
 ```
 
 Run `mix deps.get` to install it.
 
 ## Place a call from your app
 
-If your voice session already owns the call, [dial directly](docs/managed-calls.md#place-a-call).
-For a softphone with several lines, a GenServer per call can forward events
-to the session and handle hangup requests.
+Give each outbound call a temporary worker with `Sipper.CallOwner`.
+This softphone uses a [supervisor named MyApp.Calls](docs/managed-calls.md#supervise-a-call)
+and a [managed account](docs/managed-calls.md#configure-your-application).
 
 ```elixir
 defmodule MyApp.Phone do
-  use GenServer
-
   def dial(account, target, offer_sdp) do
-    GenServer.start_link(__MODULE__, {self(), account, target, offer_sdp})
+    Sipper.CallOwner.start_call(MyApp.Calls, account, target, offer_sdp)
   end
 
-  def hangup(phone), do: GenServer.call(phone, :hangup)
-
-  def init({session, account, target, offer_sdp}) do
-    monitor = Sipper.monitor(account)
-
-    case Sipper.call(account, target, offer: offer_sdp) do
-      {:ok, call} -> {:ok, %{call: call, session: session, monitor: monitor}}
-      {:error, reason} -> {:stop, reason}
-    end
-  end
-
-  def handle_call(:hangup, _from, state) do
-    {:reply, Sipper.hangup(state.call), state}
-  end
-
-  def handle_info({:sipper_call, call, event}, %{call: call} = state) do
-    send(state.session, {:phone, self(), event})
-
-    case event do
-      {:ended, _, _} -> {:stop, :normal, state}
-      _ -> {:noreply, state}
-    end
-  end
-
-  def handle_info({:DOWN, ref, :process, _, _}, %{monitor: ref} = state) do
-    send(state.session, {:phone, self(), :account_down})
-    {:stop, :normal, state}
-  end
+  defdelegate hangup(owner), to: Sipper.CallOwner
 end
 ```
 
-From your voice session, pass a [managed account PID](docs/managed-calls.md#configure-your-application)
-and the SDP offer from your media stack.
+From your voice session, pass the SDP offer from your media stack.
 
 ```elixir
-{:ok, phone} = MyApp.Phone.dial(account, "sip:600@pbx.example.com", offer_sdp)
+{:ok, owner} = MyApp.Phone.dial(account, "sip:600@pbx.example.com", offer_sdp)
 
 # When the user clicks Hang up
-MyApp.Phone.hangup(phone)
+MyApp.Phone.hangup(owner)
 ```
 
-Keep each SDP answer by leg. Start audio when the session receives
-`{:phone, ^phone, {:connected, leg}}` for the selected leg.
-
-See [account loss and admission timeouts](docs/managed-calls.md#handle-timeouts-and-termination)
-or [supervise a call that outlives a web request](docs/managed-calls.md#supervise-a-call).
+The session receives `{:sipper_call_owner, owner, event}` messages.
+Keep each SDP answer by leg and start audio when `{:connected, leg}`
+selects one. The worker stops when the call ends or the session exits.
 
 ## Guides
 

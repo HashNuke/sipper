@@ -50,7 +50,7 @@ bin/setup-tests
 mix hex.publish --dry-run --yes
 mix check
 bin/release
-git push origin v0.5.0
+git push origin v0.6.0
 mix hex.publish
 ```
 

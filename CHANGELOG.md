@@ -1,12 +1,13 @@
 # Changelog
 
-## Unreleased
+## 0.6.0 - 2026-12-15
 
 ### Added
 
 - Use `Sipper.Call.message()` to type managed call messages.
-- Start a temporary call owner with `TrunkExample.Owner.start_call/4` in
-  the standalone example and follow its lifecycle against Asterisk.
+- Start supervised outbound calls with `Sipper.CallOwner.start_call/4`.
+  The calling session receives events and can cancel or hang up with
+  `Sipper.CallOwner.hangup/1`. Each temporary worker owns one call.
 
 ### Changed
 
