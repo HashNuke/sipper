@@ -1539,7 +1539,19 @@ defmodule Sipper.Protocol.TLSTransportIntegrationTest do
       assert Message.to_tag(selected) == "early"
       refute Message.get(selected, "Authorization")
       assert_receive {:sipper_call, ^call, {:ended, :local, {:bye, :confirmed, _}}}, 1000
+      endpoint = :sys.get_state(ctx.ua).endpoint
+      state = :sys.get_state(endpoint)
+      id = Message.call_id(inv)
+      local = Message.from_tag(inv)
+      {number, _} = Message.cseq(inv)
+      forks = for tag <- ["early", "private"], into: %{}, do: {{id, local, tag, number}, true}
+      assert state.routing.ack_keys == %{{id, number} => forks}
+      assert Map.new(state.acks, fn {key, _} -> {key, true} end) == forks
+
       :ok = Sipper.TestInviteTimers.expire_accepted(ctx.ua)
+      expired = :sys.get_state(endpoint)
+      assert expired.acks == %{}
+      assert expired.routing.ack_keys == %{}
       :ok = Sipper.close(ctx.ua)
     end
 
