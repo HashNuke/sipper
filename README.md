@@ -76,6 +76,16 @@ samples for p99. Peaks include setup and teardown. Host pressure stopped
 both driver checks at 97 starts/s. No Sipper trial ran at that rate,
 so the upper limit remains unknown.
 
+In a separate [30-minute soak at `e632b95`](https://github.com/HashNuke/sipper/blob/e632b955f884c3b0888e34c413ade42b571bef11/bench/README.md#soak)
+under the same limits, all 84,600 calls completed at 47 starts/s. The
+container peaked at 227.7 MiB with up to 98 calls in flight. Start-to-connection
+p99 was 16 ms in both the first and last five minutes.
+
+[Single-account memory trials](https://github.com/HashNuke/sipper/blob/e632b955f884c3b0888e34c413ade42b571bef11/bench/README.md#compare-resident-calls)
+on that revision estimated 111 KiB of additional BEAM memory per dialog
+between 1 and 200 held calls. Each level ran three times for 60 seconds
+after setup transactions retired.
+
 ## Guides
 
 - [Managed outbound calls](docs/managed-calls.md)
