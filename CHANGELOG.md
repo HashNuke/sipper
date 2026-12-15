@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.6.1 - 2026-12-15
+
+### Fixed
+
+- Show the Hex dependency in the README and HexDocs installation example.
+- Allow the pre-ACK BYE test to observe retransmission within the drain window.
+
 ## 0.6.0 - 2026-12-15
 
 ### Added
