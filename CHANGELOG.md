@@ -4,6 +4,8 @@
 
 ### Changed
 
+- Find call setup, registration, Asterisk examples and protocol support in
+  focused guides linked from the README and included in HexDocs.
 - Prepare the test dependencies and pinned Lean toolchain with `bin/setup-tests`.
   Add `--asterisk` to start and check the local integration peer.
 

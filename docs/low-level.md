@@ -165,7 +165,7 @@ already drives these for requests submitted through the client.
 
 ## Migrate one new call at a time
 
-Start a [managed account](../README.md) with its own local port. Keep
+Start a [managed account](managed-calls.md) with its own local port. Keep
 the original endpoint and owner alive through existing registrations,
 late responses and dialog cleanup. Use one registration owner per binding.
 Do not pass raw dialogs into managed functions or manually ACK a managed call.
