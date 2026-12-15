@@ -18,7 +18,17 @@ defmodule Sipper.MixProject do
       ],
       docs: [
         main: "readme",
-        extras: ["README.md", "docs/low-level.md", "CHANGELOG.md"],
+        extras: ~w(
+          README.md
+          docs/managed-calls.md
+          docs/incoming-calls.md
+          docs/registration.md
+          docs/asterisk.md
+          docs/protocol-support.md
+          docs/low-level.md
+          docs/development.md
+          CHANGELOG.md
+        ),
         source_ref: "v#{@version}"
       ],
       elixir: "~> 1.19",
