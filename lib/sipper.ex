@@ -191,9 +191,12 @@ defmodule Sipper do
   @doc """
   Starts a managed outbound call with an application-supplied offer.
 
-  Pass a local account PID or registered atom. Events arrive as
-  `{:sipper_call, call, event}` at the calling owner. Admission waits up to
-  one second. See `t:Sipper.Call.event/0` and `t:Sipper.Call.fallback_event/0`.
+  Pass a local account PID or registered atom. The calling process owns
+  the call and receives `t:Sipper.Call.message/0` events. Admission waits up
+  to one second. Wait for `{:connected, leg}` before starting media.
+  A separate responder can receive offers. Fallback requests use
+  `t:Sipper.Call.fallback_event/0`.
+
   A `:withdrawn` error proves no INVITE was authorized.
   With `:admission_unknown` an INVITE may have been sent. Do not retry
   automatically. Use `prepare_call/1` for correlation before submission.

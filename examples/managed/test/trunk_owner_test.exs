@@ -4,11 +4,145 @@ defmodule TrunkExample.OwnerTest do
   alias TrunkExample.{Dispatcher, Owner}
 
   @ip {127, 0, 0, 1}
-  setup do
+  setup ctx do
+    supervisor =
+      start_supervised!(
+        {DynamicSupervisor, strategy: :one_for_one, max_children: ctx[:limit] || 8}
+      )
+
     ua = start_supervised!({Sipper, admin: self(), account: [aor: "sip:600@127.0.0.1"]})
     {:ok, s} = :gen_udp.open(0, [:binary, active: false, ip: @ip])
     {:ok, port} = :inet.port(s)
-    %{ua: ua, s: s, port: port, uri: "sip:601@127.0.0.1:#{port}"}
+    %{supervisor: supervisor, ua: ua, s: s, port: port, uri: "sip:601@127.0.0.1:#{port}"}
+  end
+
+  @tag limit: 1
+  test "a full supervisor refuses the second call before sending", c do
+    {owner, ref, client, invite} = originate(c)
+    reply(c, client, invite, 180, "first", nil)
+    assert {:error, :max_children} = Owner.start_call(c.supervisor, c.ua, c.uri, "second")
+    refute_receive {:trunk, _, {:prepared, _}}, 50
+    assert {:error, :timeout} = :gen_udp.recv(c.s, 0, 100)
+    assert :ok = Owner.hangup(owner)
+    finish_cancel(c, client, invite, "first")
+    assert_receive {:trunk, ^ref, {:settled, :cancelled, :cancelled}}, 1000
+  end
+
+  test "a request exits while its controller retains two independent calls", c do
+    controller = self()
+
+    request =
+      Task.async(fn ->
+        send(controller, {:dial, self(), c.uri})
+
+        receive do
+          :started -> :ok
+        end
+      end)
+
+    request_pid = request.pid
+    request_down = Process.monitor(request_pid)
+    assert_receive {:dial, ^request_pid, target}
+    assert {:ok, first} = Owner.start_call(c.supervisor, c.ua, target, "first")
+    assert_receive {:trunk, first_ref, {:prepared, ^first}}, 500
+    {port, invite} = packet(c)
+    assert invite.body == "first"
+    reply(c, port, invite, 180, "first", nil)
+    send(request_pid, :started)
+    assert :ok = Task.await(request)
+    assert_receive {:DOWN, ^request_down, :process, ^request_pid, :normal}, 500
+    assert Process.alive?(first)
+
+    {second, second_ref, second_port, second_invite} = originate(c)
+    assert first_ref != second_ref
+    assert Message.call_id(invite) != Message.call_id(second_invite)
+
+    assert {:error, %Sipper.Error{kind: :not_owner}} =
+             Task.await(Task.async(fn -> Owner.hangup(first) end))
+
+    reply(c, second_port, second_invite, 486, "second", nil)
+    assert {^second_port, %{method: "ACK"}} = packet(c)
+    assert_receive {:trunk, ^second_ref, {:settled, :busy, :final_acked}}, 500
+    assert Process.alive?(first)
+    assert first != second
+    assert :ok = Owner.hangup(first)
+    finish_cancel(c, port, invite, "first")
+    assert_receive {:trunk, ^first_ref, {:settled, :cancelled, :cancelled}}, 1000
+  end
+
+  for loss <- [:controller, :owner] do
+    @tag loss: loss
+    test "#{loss} loss cancels a ringing call without restarting it", c do
+      parent = self()
+
+      controller =
+        spawn_link(fn ->
+          {:ok, owner} = Owner.start_call(c.supervisor, c.ua, c.uri, "offer")
+          send(parent, {:owner, owner})
+
+          receive do
+            :stop -> :ok
+          end
+        end)
+
+      assert_receive {:owner, owner}, 500
+      down = Process.monitor(owner)
+      {port, invite} = packet(c)
+      reply(c, port, invite, 180, "ring", nil)
+      if c.loss == :controller, do: send(controller, :stop), else: Process.exit(owner, :kill)
+      assert_receive {:DOWN, ^down, :process, ^owner, _}, 1000
+      send(controller, :stop)
+      finish_cancel(c, port, invite, "ring")
+      assert DynamicSupervisor.which_children(c.supervisor) == []
+      assert {:error, :timeout} = :gen_udp.recv(c.s, 0, 150)
+    end
+  end
+
+  test "a lost admission reply retains correlation through cancellation", c do
+    # As in test/protocol/attempt_test.exs, deliver the request but discard its reply.
+    :sys.suspend(c.ua)
+
+    {owner, ref} =
+      try do
+        {:ok, owner} = Owner.start_call(c.supervisor, c.ua, c.uri, "offer")
+        assert_receive {:trunk, ref, {:prepared, ^owner}}, 500
+
+        :sys.replace_state(c.ua, fn state ->
+          receive do
+            {:"$gen_call", from, {:submit_call, _, _, _, _} = request} ->
+              {:reply, {:ok, _}, next} = Sipper.Account.handle_call(request, from, state)
+              next
+          after
+            1500 -> raise "missing submission"
+          end
+        end)
+
+        {owner, ref}
+      after
+        :sys.resume(c.ua)
+      end
+
+    down = Process.monitor(owner)
+    {port, invite} = packet(c)
+    reply(c, port, invite, 180, "late", nil)
+    assert_receive {:trunk, ^ref, :uncertain}, 1800
+    assert_receive {:trunk, ^ref, {:release, :cancelled}}, 500
+    finish_cancel(c, port, invite, "late")
+    assert_receive {:trunk, ^ref, {:settled, :cancelled, :cancelled}}, 1000
+    assert_receive {:DOWN, ^down, :process, ^owner, :normal}, 500
+    refute_received {:trunk, ^ref, _}
+    assert {:error, :timeout} = :gen_udp.recv(c.s, 0, 100)
+  end
+
+  @spec finish_cancel(map(), :inet.port_number(), Message.t(), binary()) :: :ok
+  defp finish_cancel(c, port, invite, leg) do
+    assert {^port, %{method: "CANCEL"} = cancel} = packet(c)
+    assert Message.call_id(cancel) == Message.call_id(invite)
+    reply(c, port, cancel, 200, leg, nil)
+    reply(c, port, invite, 487, leg, nil)
+    assert {^port, %{method: "ACK"} = ack} = packet(c)
+    assert Message.call_id(ack) == Message.call_id(invite)
+    :ok
   end
 
   test "retain previews per fork and release exactly once at hangup", c do
@@ -55,8 +189,24 @@ defmodule TrunkExample.OwnerTest do
     refute_receive {:trunk, ^ref, _}, 100
   end
 
+  test "account loss during BYE settles once without releasing media twice", c do
+    {owner, ref, client, invite} = originate(c)
+    down = Process.monitor(owner)
+    reply(c, client, invite, 200, "a", "answer")
+    assert {^client, %{method: "ACK"}} = packet(c)
+    assert_receive {:trunk, ^ref, {:connected, "a", _}}, 500
+    assert :ok = Owner.hangup(owner)
+    assert_receive {:trunk, ^ref, {:release, :local}}, 500
+    assert {^client, %{method: "BYE"}} = packet(c)
+    Process.exit(c.ua, :kill)
+    assert_receive {:trunk, ^ref, {:settled, :account_lost, :unconfirmed}}, 1000
+    assert_receive {:DOWN, ^down, :process, ^owner, :normal}, 500
+    refute_received {:trunk, ^ref, {:release, _}}
+    refute_received {:trunk, ^ref, {:settled, _, _}}
+  end
+
   test "rejection requires no subsequent call events", c do
-    start_supervised!({Owner, {c.ua, self(), {:outbound, c.uri, ""}}})
+    {:ok, _} = Owner.start_call(c.supervisor, c.ua, c.uri, "")
     assert_receive {:trunk, ref, {:prepared, _}}, 500
     assert_receive {:trunk, ^ref, {:settled, {:failed, _}, :no_request}}, 500
     assert {:error, :timeout} = :gen_udp.recv(c.s, 0, 100)
@@ -104,7 +254,7 @@ defmodule TrunkExample.OwnerTest do
     :sys.suspend(c.ua)
 
     try do
-      start_supervised!({Owner, {c.ua, self(), {:outbound, c.uri, "offer"}}})
+      {:ok, _} = Owner.start_call(c.supervisor, c.ua, c.uri, "offer")
       assert_receive {:trunk, ref, {:prepared, _}}, 500
       assert_receive {:trunk, ^ref, {:settled, :withdrawn, :no_request}}, 1800
     after
@@ -301,7 +451,7 @@ defmodule TrunkExample.OwnerTest do
 
   @spec originate(map()) :: {pid(), reference(), :inet.port_number(), Message.t()}
   defp originate(c) do
-    owner = start_supervised!({Owner, {c.ua, self(), {:outbound, c.uri, "offer"}}})
+    {:ok, owner} = Owner.start_call(c.supervisor, c.ua, c.uri, "offer")
     assert_receive {:trunk, ref, {:prepared, ^owner}}, 1000
     {client, invite} = packet(c)
     assert invite.method == "INVITE"

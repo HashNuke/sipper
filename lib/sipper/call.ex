@@ -51,6 +51,18 @@ defmodule Sipper.Call do
           | {:transfer, Sipper.Transfer.event()}
           | {:ending, cause()}
           | {:ended, cause(), cleanup()}
+
+  @typedoc """
+  A managed call event. The account sends these messages to the owner.
+  When a separate responder is configured, it receives the offers it must
+  answer in this same envelope. Forwarding a message does not grant control.
+  """
+  @type message :: {:sipper_call, t(), event()}
+
+  @typedoc """
+  A fallback request sent as `{:sipper_fallback, call, event}` to the
+  configured fallback process when a decline answer is needed.
+  """
   @type fallback_event ::
           {:decline_needed, leg(), Sipper.Exchange.t(), Sipper.Exchange.description(), integer()}
 

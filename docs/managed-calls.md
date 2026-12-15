@@ -7,7 +7,7 @@ calls at once.
 
 Use `Sipper.start_link(account: options)` from a linked owner, or add
 `{Sipper, admin: admin_pid, account: options}` to your supervision tree.
-Choose a long-lived administrator and a temporary owner for each call.
+Choose a long-lived administrator and an owner that lives for the duration of each call.
 The administrator closes the account. The process that calls
 `Sipper.call/3` receives its events and controls the call.
 
@@ -38,9 +38,18 @@ options = [
 ]
 ```
 
+Start the account in the long-lived administrator and pass its PID to
+your session processes.
+
+```elixir
+{:ok, account} = Sipper.start_link(account: options)
+```
+
 ## Place a call
 
-In the call owner, use the account PID, a destination SIP URI and an SDP
+If your voice session already runs in its own process, it can own the call
+directly. Forwarding a call handle to another process gives it no control.
+In the session, use the account PID, a destination SIP URI and an SDP
 offer from your media stack. For the Asterisk lab, the destination is
 `"sip:600@127.0.0.1:15060"`.
 
@@ -64,6 +73,68 @@ call handle in each message so events from other calls stay separate.
 Use `Sipper.hangup(call)` to cancel while ringing or end a connected
 call. Keep handling events until termination or account loss. The
 administrator can drain the entire account with `Sipper.close(account)`.
+
+If a separate media worker fails and the session can no longer provide media,
+have the owner call `Sipper.media_failed(call)` and wait for cleanup. The
+application decides when to release devices and stop billing. A configured
+responder receives offers in the same `Sipper.Call.message()` envelope.
+A fallback process receives `{:sipper_fallback, call, event}` separately.
+
+## Supervise a call
+
+An HTTP request can finish while the destination is still ringing. If the
+request owns the call, Sipper starts cleanup when that process dies. Send
+the dial request to a long-lived application controller instead.
+
+The [managed example](https://github.com/HashNuke/sipper/blob/main/examples/managed/README.md)
+uses a temporary worker per call. `CallOwner` is a local alias for the
+[example worker](https://github.com/HashNuke/sipper/blob/main/examples/managed/lib/owner.ex)
+in that project. It is outside the Hex package.
+
+```elixir
+alias TrunkExample.Owner, as: CallOwner
+
+# Once, in the controller
+{:ok, supervisor} = DynamicSupervisor.start_link(strategy: :one_for_one, max_children: 20)
+
+# For each request, in that same controller
+{:ok, owner} = CallOwner.start_call(supervisor, account, target, offer_sdp)
+monitor = Process.monitor(owner)
+```
+
+Handle `{:error, :max_children}` by declining the request. No worker started.
+On success, store the PID and monitor. The child prepares one attempt and
+submits it in `handle_continue/2`. Only the child gets the admitted call handle.
+The controller receives these reports.
+
+| Report | Controller action |
+| --- | --- |
+| `{:trunk, ref, {:prepared, ^owner}}` | Associate the reference with the worker and request. |
+| `{:trunk, ref, :uncertain}` | Admission is unknown. Keep the reference for late events and never redial automatically. |
+| `{:trunk, ref, {:connected, leg, description}}` | Start media using the selected leg’s description. This may be a preview confirmed without another SDP body. |
+| `{:trunk, ref, {:release, outcome}}` | Release application resources once. |
+| `{:trunk, ref, {:settled, outcome, cleanup}}` | Record the result once, retire the reference and call `Process.demonitor(monitor, [:flush])`. Local rejection or proven withdrawal yields `:no_request`. |
+
+When the user hangs up, route the command back to the same controller.
+
+```elixir
+CallOwner.hangup(owner)
+```
+
+Only that controller can issue commands. Hangup waits behind an in-flight
+submission. The worker withdraws a pending attempt or hangs up an admitted
+call. Keep listening after acceptance. A `:stale_handle` means the worker is
+gone. If delivery is uncertain, wait for the outcome without retrying.
+
+If the worker goes down before settlement, use its monitor to release any
+remaining resources and record cleanup as unconfirmed. Ignore duplicate
+reports for retired calls. Account loss during a call produces an unconfirmed
+settlement. Use the replacement account PID only for new calls. If the
+controller dies, its temporary workers stop and Sipper handles owner loss.
+A worker crash never automatically redials.
+
+See the [live Asterisk example](https://github.com/HashNuke/sipper/blob/main/examples/managed/test/first_call_test.exs)
+for the full exchange.
 
 ## Handle timeouts and termination
 
