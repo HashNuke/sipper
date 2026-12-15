@@ -5,6 +5,23 @@ defmodule Sipper.Laws.AccountTest do
   alias Sipper.Account
   alias Sipper.Credential
 
+  laws "Calling number admission" do
+    law(only_direct_tls(transport, routing, valid),
+      requires: valid in [true, false],
+      ensures:
+        Account.calling_number_allowed?(transport, routing, valid) ==
+          (transport === :tls and routing === :direct and valid),
+      proof: ~LEAN"""
+      simp [«only_direct_tls:requires/3», Lynx.Term.true] at requires
+      by_cases t : transport = Lynx.Term.atom "tls" <;>
+        by_cases r : routing = Lynx.Term.atom "direct" <;>
+        by_cases v : valid = Lynx.Term.atom "true" <;>
+        simp_all [«only_direct_tls:ensures/3», Elixir.Sipper.Account.«calling_number_allowed?/3»,
+          Erlang.erlang.«=:=/2», Lynx.Term.true] <;> rfl
+      """
+    )
+  end
+
   laws "OPTIONS admission work" do
     law(bracketed_address(reserved),
       ensures: Sipper.Address.form_allowed?(true, reserved) == true,

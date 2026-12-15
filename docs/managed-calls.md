@@ -191,3 +191,18 @@ the atom `:withdrawn` if no write can occur. After authorization it requests
 cancellation and returns an `:admission_unknown` error. A synchronous
 submission timeout attempts withdrawal automatically. See the [supervised owner](https://github.com/HashNuke/sipper/blob/main/examples/managed/README.md)
 for handling late events and retaining incomplete cleanup references.
+
+## Assigned outbound number
+
+A direct TLS account may set `calling_number: "+15550001000"` alongside
+`:aor`. Use a number authorized by the service provider. Sipper checks
+E.164 syntax. The application and carrier authorize use of the number.
+
+For an account with `aor: "sip:login@voice.example.test"`, the initial
+INVITE uses `sip:+15550001000@voice.example.test` in From. Registration,
+Digest credentials and Contact keep the login identity. Omitting the option
+keeps the normal account identity. An individual call cannot override it.
+
+The calling URI uses the account scheme and host without a port, URI
+parameters or a user=phone marker. A named proxy reached by a fixed TLS
+next hop is direct routing. DNS discovery and clear transports are excluded.

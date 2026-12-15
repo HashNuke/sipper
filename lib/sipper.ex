@@ -34,6 +34,7 @@ defmodule Sipper do
         ]
   @type account_option ::
           {:aor | :registrar | :outbound_proxy, binary()}
+          | {:calling_number, binary()}
           | {:credentials, [Sipper.Credential.t()]}
           | {:profile, Sipper.Auth.managed_profile()}
           | {:outbound, outbound()}

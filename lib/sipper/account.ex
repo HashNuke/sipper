@@ -75,6 +75,7 @@ defmodule Sipper.Account do
             retired_failures: [reference()],
             profile: Sipper.Auth.managed_profile(),
             local_contact: binary(),
+            call_from: binary(),
             edge_contacts: %{pid() => binary()},
             stream_tables: %{pid() => :ets.tid() | nil},
             ip: :inet.ip_address(),
@@ -160,7 +161,7 @@ defmodule Sipper.Account do
   def start_supervised(start), do: start.()
 
   @startup_keys ~w(name admin observer refer_owner ip port advertised)a
-  @account_keys ~w(aor credentials registrar profile outbound outbound_proxy transport next_hop tls routing session_timer)a
+  @account_keys ~w(aor calling_number credentials registrar profile outbound outbound_proxy transport next_hop tls routing session_timer)a
 
   @spec startup_config(keyword(), Discovery.resolver(), :public | :internal) ::
           {:ok, map()} | {:error, Error.t()}
@@ -445,6 +446,7 @@ defmodule Sipper.Account do
          {:ok, transport} <- validate_transport(account, uri),
          {:ok, routing} <- validate_routing(account),
          :ok <- validate_digest_transport(profile, transport, routing),
+         {:ok, call_from} <- validate_calling_number(account, aor, uri, transport, routing),
          {:ok, next_hop} <- validate_next_hop(account),
          {:ok, outbound_proxy} <- validate_outbound_proxy(account),
          {:ok, credentials} <- validate_credentials(account),
@@ -460,6 +462,7 @@ defmodule Sipper.Account do
            advertised: advertised,
            observer: observer,
            profile: profile,
+           call_from: call_from,
            refer_owner: refer_owner,
            trunk_channel: nil,
            invitations: %{},
@@ -580,6 +583,34 @@ defmodule Sipper.Account do
       _ -> {:error, Error.new(:invalid_option, :admit)}
     end
   end
+
+  # RFC 3261 §§8.1.1.3, 8.1.1.8 and 10.2. INVITE identity is independent
+  # of the account Contact and the address registered for inbound calls.
+  @spec validate_calling_number(keyword(), binary(), URI.t(), transport(), routing()) ::
+          {:ok, binary()} | {:error, Error.t()}
+  defp validate_calling_number(account, aor, uri, transport, routing) do
+    case Keyword.fetch(account, :calling_number) do
+      :error ->
+        {:ok, aor}
+
+      {:ok, number} ->
+        valid = is_binary(number) and Regex.match?(~r/\A\+[1-9][0-9]{1,14}\z/, number)
+
+        if calling_number_allowed?(transport, routing, valid) do
+          {:ok, URI.to_string(%URI{scheme: uri.scheme, host: uri.host, user: number})}
+        else
+          {:error,
+           Error.new(:invalid_option, :admit,
+             summary: "calling_number requires direct TLS and an E.164 number"
+           )}
+        end
+    end
+  end
+
+  @doc false
+  @spec calling_number_allowed?(transport(), routing(), boolean()) :: boolean()
+  def calling_number_allowed?(:tls, :direct, true), do: true
+  def calling_number_allowed?(_, _, _), do: false
 
   @spec validate_aor(keyword()) :: {:ok, binary(), URI.t()} | {:error, Error.t()}
   defp validate_aor(account) do
@@ -3324,7 +3355,7 @@ defmodule Sipper.Account do
         )
         |> Keyword.put(:credentials, managed_credentials(uri, opts, state))
         |> Keyword.put(:credential_holder, unless(opts[:auth] == :none, do: state.holder))
-        |> Keyword.put_new(:from_uri, state.aor)
+        |> Keyword.put(:from_uri, state.bind.call_from)
         |> Keyword.put_new(:user, state.user)
         |> Keyword.put_new(:contact, state.bind.local_contact)
 

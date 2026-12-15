@@ -413,6 +413,58 @@ defmodule Sipper.Protocol.BindingTLSTest do
     end
   end
 
+  test "a TLS trunk uses its assigned calling number only for INVITE From", ctx do
+    config = Keyword.put(ctx.config, :calling_number, "+15550001000")
+    assert {:ok, ua} = Sipper.start_link(account: config, advertised: @advertised)
+    assert {:ok, b} = Sipper.register(ua)
+    assert_receive {:sipper_registration, ^b, {:registered, _}}, 1500
+    assert_receive {:wire, %{method: "REGISTER"} = register}
+    assert Message.get(register, "From") =~ "<sip:600@voice.example.test>"
+
+    assert {:error, %Error{kind: :invalid_option}} =
+             Sipper.call(ua, "sip:601@voice.example.test",
+               offer: "local",
+               from_uri: "sip:other@voice.example.test"
+             )
+
+    assert {:ok, call} = Sipper.call(ua, "sip:601@voice.example.test", offer: "local")
+    assert_receive {:wire, %{method: "INVITE"} = inv}, 1500
+    assert Message.get(inv, "From") =~ "<sip:+15550001000@voice.example.test>"
+    assert Message.get(inv, "Contact") =~ "<sip:600@ua.example.test:5091>"
+
+    busy =
+      Message.response(inv, 486, "Busy Here")
+      |> Message.put("To", Message.get(inv, "To") <> ";tag=busy")
+
+    :ok = TLSPeer.respond(ctx.peer, busy)
+    assert_receive {:wire, %{method: "ACK"} = ack}, 750
+    assert Message.get(ack, "From") == Message.get(inv, "From")
+    assert_receive {:sipper_call, ^call, {:ended, _, _}}, 750
+    :ok = Sipper.close(ua)
+  end
+
+  test "a calling number cannot supply an arbitrary URI or a cleartext identity", ctx do
+    for value <- [nil, "", "+0", "+123@another.test", "+123\r\nX: bad", "+1234567890123456"] do
+      config = Keyword.put(ctx.config, :calling_number, value)
+
+      assert {:error, %Error{kind: :invalid_option}} =
+               Sipper.start_link(account: config, advertised: @advertised)
+    end
+
+    for opts <- [[transport: :udp], [transport: :tcp], [routing: :rfc3263]] do
+      config = ctx.config |> Keyword.merge(opts) |> Keyword.put(:calling_number, "+15550001000")
+
+      assert {:error,
+              %Error{
+                kind: :invalid_option,
+                summary: "calling_number requires direct TLS and an E.164 number"
+              }} =
+               Sipper.start_link(account: config, advertised: @advertised)
+    end
+
+    assert TLSPeer.connections(ctx.peer) == 0
+  end
+
   for origin <- [:local, :remote] do
     @tag origin: origin
     test "an active binding admits calls with #{origin} release on its authenticated TLS connection",
