@@ -293,6 +293,7 @@ def plateau(params, row):
             if stats[key]["min"] != target or stats[key]["max"] != target:
                 return False
         if (any(metric["n"] != 60 for metric in stats.values()) or
+                any(stats[k]["min"] < 0 for k in ("container_anon","container_file","container_shmem")) or
                 any(stats[k]["min"] <= 0 for k in ("beam","rss","carriers","container")) or
                 any(stats[k]["max"] >= 4096 for k in ("account_queue","endpoint_queue","worker_queue")) or
                 max(stats["late"]["max"], stats["probe_ms"]["max"]) >= 500):
@@ -429,3 +430,59 @@ def formal_inventory(reports, selected, phase):
     if len(accepted) != len(expected):
         raise ValueError("incomplete comparison")
     return accepted
+
+
+def diagnostic(mode, rate):
+    if mode not in ("plain", "timed") or not 1 <= rate <= 100:
+        raise ValueError("use a matched plain or timed trial at 1..100 starts/s")
+    return dict(profile="diagnostic", mode=mode, rate=rate, duration=180), 300
+
+
+def instrumentation_bound(plain, timed):
+    from statistics import median
+    if len(plain) != 3 or len(timed) != 3:
+        raise ValueError("three complete pairs required")
+
+    def throughput(group):
+        return median(row["completed"] / row["duration"] for row in group)
+
+    def latency(group):
+        values = [row["measured"]["scheduled"] for row in group]
+        return median(t["max"] if t["p95"] is None else t["p95"] for t in values)
+
+    return any(abs(metric(timed) - metric(plain)) * 100 > metric(plain) * 5 + 1e-9
+               for metric in (throughput,latency))
+
+
+def diagnostic_pairs(logs):
+    modes = ("plain", "timed", "timed", "plain", "plain", "timed")
+    if len(logs) != len(modes) or any(len({log[k] for log in logs}) != len(logs)
+                                     for k in ("cid", "run", "created_ns")):
+        raise ValueError("six independent trials required")
+    if logs != sorted(logs, key=lambda x: x["created_ns"]):
+        raise ValueError("provide trials in creation order")
+    first = logs[0]
+    pin = verify(first)
+    rate = first["config"]["rate"]
+    rows = {"plain": [], "timed": []}
+    probes = []
+    for mode, log in zip(modes, logs):
+        if (log["config"] != diagnostic(mode, rate)[0] or log["image"] != first["image"]
+                or log["stop"] or log["errors"] or log["docker"]["ExitCode"]
+                or log["docker"]["OOMKilled"] or verify(log) != pin):
+            raise ValueError("unmatched or interrupted diagnostic")
+        output = log["output"]
+        if mode == "timed":
+            probe = output[-1]
+            if (not probe.get("scans") or not probe.get("hotspots")
+                    or not any(x["calls"] for x in probe["hotspots"])
+                    or len(probe["mailboxes"]) > 5):
+                raise ValueError("missing probe data")
+            probes.append(probe)
+            output = output[:-1]
+        row = output[-1]
+        if row["rate"] != rate or row["profile"] != "outbound" or verdict(row) != "pass":
+            raise ValueError("inconclusive workload")
+        rows[mode].append(row)
+    return dict(image=first["image"], rate=rate, probes=probes,
+                instrumentation_bound=instrumentation_bound(**rows))

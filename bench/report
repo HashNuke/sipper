@@ -15,7 +15,12 @@ parser.add_argument("files", nargs="+", type=Path)
 group = parser.add_mutually_exclusive_group()
 group.add_argument("--residency",action="store_true")
 group.add_argument("--soak",action="store_true")
+group.add_argument("--diagnostic",action="store_true")
 args = parser.parse_args()
+if args.diagnostic:
+    logs = [json.loads(p.read_text()) for p in args.files]
+    print(json.dumps(campaign.diagnostic_pairs(logs)))
+    sys.exit(0)
 if args.residency or args.soak:
     logs = [json.loads(p.read_text()) for p in args.files]
     reports = [json.loads(p.read_text()) for p in watch.RESULTS.glob("*.json")]

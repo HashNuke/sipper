@@ -18,7 +18,7 @@ class ResidencyTest(unittest.TestCase):
         def span(value):
             return dict(n=60,min=value,max=value,sum=value*60)
         stats = {k:span(100) for k in ("calls","dialogs","managed","owner_monitors")}
-        for key in ("beam","rss","carriers","container","peer_rss"):
+        for key in ("beam","rss","carriers","container","container_anon","container_file","container_shmem","peer_rss"):
             stats[key] = span(1024)
         for key in ("transactions","by_ref","acks","late","probe_ms","pending","udp_pins","owed_answers","worker_queue","account_queue","endpoint_queue"):
             stats[key] = span(0)
@@ -28,6 +28,9 @@ class ResidencyTest(unittest.TestCase):
                    plateau_ms=60000,teardown_ms=9900,drain_ms=5000,retired=True,samples=stats)
         params,_ = campaign.residency(10,100)
         self.assertTrue(campaign.plateau(params,row))
+        for missing in ("container_anon","container_file","container_shmem"):
+            incomplete = {k:v for k,v in stats.items() if k != missing}
+            self.assertFalse(campaign.plateau(params,row | {"samples":incomplete}))
         for change in ({"plateau_ms":59999},{"completed":99},{"peer":None},
                        {"peer":peer | {"success":99}},{"accounts":1},
                        {"samples":stats | {"calls":span(99)}},
@@ -52,7 +55,7 @@ class ResidencyTest(unittest.TestCase):
                  ("calls","dialogs","managed","acks","by_ref","transactions","late","probe_ms",
                   "owner_monitors","owed_answers","pending","udp_pins","account_queue",
                   "endpoint_queue","worker_queue")}
-        for key in ("beam","rss","carriers","container"):
+        for key in ("beam","rss","carriers","container","container_anon","container_file","container_shmem"):
             stats[key] = dict(n=60,min=1,max=1)
         row = dict(profile="residency",accounts=1,completed=0,peer=None,
                    plateau_ms=60000,teardown_ms=0,drain_ms=50,retired=True,samples=stats)

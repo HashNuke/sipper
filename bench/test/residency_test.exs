@@ -106,7 +106,7 @@ defmodule SipperBench.ResidencyTest do
   test "separate anonymous and file cgroup charges in each plateau sample", %{tmp_dir: dir} do
     path = Path.join(dir, "memory.stat")
     File.write!(path, "anon 10\nfile 50\nshmem 30\nanon_thp 3\n")
-    assert Sample.charges(path) == %{container_anon: 10, container_file: 50}
+    assert Sample.charges(path) == %{container_anon: 10, container_file: 50, container_shmem: 30}
     File.write!(path, "shmem 30\n")
     assert_raise KeyError, fn -> Sample.charges(path) end
   end

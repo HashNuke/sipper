@@ -52,11 +52,15 @@ defmodule SipperBench.Sample do
     stats =
       for line <- File.stream!(path),
           [key, bytes] = String.split(line),
-          key in ["anon", "file"],
+          key in ["anon", "file", "shmem"],
           into: %{},
           do: {key, String.to_integer(bytes)}
 
-    %{container_anon: Map.fetch!(stats, "anon"), container_file: Map.fetch!(stats, "file")}
+    %{
+      container_anon: Map.fetch!(stats, "anon"),
+      container_file: Map.fetch!(stats, "file"),
+      container_shmem: Map.fetch!(stats, "shmem")
+    }
   end
 
   @spec container(Path.t()) :: non_neg_integer()

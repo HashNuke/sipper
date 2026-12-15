@@ -257,3 +257,29 @@ Container memory includes file pages charged to this cgroup. RSS may
 count shared mappings in more than one process. Compare sampled
 anonymous and file charges separately and avoid adding RSS values
 to estimate the container total.
+
+For residency report shared memory separately. The cgroup file charge
+already includes shmem, including SIPp scratch files on tmpfs. Use anonymous
+memory and BEAM deltas for dialog estimates. Do not add shmem to file.
+
+## Diagnostics
+
+Use a separate batch after reproducing a bottleneck. All profiles install
+an OTP long message queue monitor at 4,096 messages. Threshold notification
+is asynchronous, so a queue can briefly exceed the threshold before abort.
+The release owns the isolated VM for the duration of a trial.
+
+Run `bench/run fixtures IMAGE` to measure 10,000 iterations per fixed
+operation. The allocation pass runs separately from clock and reduction
+measurements. For a matched signaling comparison, run
+`bench/run diagnostic IMAGE --rate 88 --mode plain` or switch the mode
+to `timed`. Keep the same rate and image across all six fresh containers.
+Use plain, timed, timed, plain, plain, timed in that order. The timed
+mode records OTP function call counts and time plus the five largest
+observed mailbox samples. Initial calls can be generic OTP entry points.
+
+Run `bench/report --diagnostic FILE ...` in creation order. Keep the
+watchdog enabled on both sides. Report failed and interrupted trials
+separately. If median completion rate or median p95 scheduled latency
+moves by more than 5%, exclude the instrumented measurements from the
+baseline. These probes cannot establish an independent Sipper ceiling.
