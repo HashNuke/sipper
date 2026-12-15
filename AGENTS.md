@@ -27,9 +27,13 @@ integration projects for tests that need a real media pipeline.
 
 ## Development loop
 
-- After major changes, rerun the relevant benchmark and update the
-  one-line result in `README.md`. Link the measured revision and include
-  the workload, duration, peak memory and container limits.
+- After major changes, rerun the relevant benchmark and refresh the
+  summary and table in `README.md`. Link the measured revision and report
+  the workload, trial count and duration, completed calls, start rate,
+  peak calls in flight, whole-container peak memory and resource limits.
+  Use comparable, fully verified trials. Keep the prior result attributed
+  to its revision until a new one qualifies. A passing rate alone does
+  not establish a ceiling.
 
 - Use the versions in `.tool-versions` and `lean-toolchain`. Install Elan and run
   `mix setup`. Keep Lynx and its Lean version in sync.

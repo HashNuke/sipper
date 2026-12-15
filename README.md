@@ -13,9 +13,8 @@ Sipper is pure Elixir with no runtime package dependencies. It supports
 outbound calls over UDP, TCP and TLS. Incoming calls are opt-in for one
 loopback UDP peer.
 
-In a [three-minute signaling benchmark](https://github.com/HashNuke/sipper/blob/b9fcbe701196d9b785c263601d8a064359dbca1a/bench/README.md#fixed-rate-trials),
-Sipper started **94 outbound calls per second**, peaking at 196 calls in flight
-and 403 MiB across Sipper and SIPp in a container limited to 2 CPUs and 1.5 GiB.
+In the [UDP loopback benchmark](#udp-loopback-benchmark), Sipper completed
+all 16,920 outbound calls per trial at **94 starts per second**.
 
 ## Install
 
@@ -55,6 +54,27 @@ MyApp.Phone.hangup(owner)
 The session receives `{:sipper_call_owner, owner, event}` messages.
 Keep each SDP answer by leg and start audio when `{:connected, leg}`
 selects one. The worker stops when the call ends or the session exits.
+
+## UDP loopback benchmark
+
+[Sipper at `b9fcbe7`](https://github.com/HashNuke/sipper/blob/b9fcbe701196d9b785c263601d8a064359dbca1a/bench/README.md#fixed-rate-trials)
+and SIPp shared a Docker container limited to 2 CPUs and 1.5 GiB. Each rate
+ran three times with 180 seconds of scheduled starts and a two-second hold.
+All calls completed. The workload covered SIP signaling only.
+
+| Starts/s | Completed per trial | Start to connection p99 | Peak in flight | Peak container memory |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | 180 | — | 3 | 68.4 MiB |
+| 51 | 9,180 | 16 ms | 105 | 241.7 MiB |
+| 76 | 13,680 | 21–22 ms | 156 | 326.5 MiB |
+| 88 | 15,840 | 24–25 ms | 181 | 390.2 MiB |
+| 94 | 16,920 | 27–29 ms | 196 | 403.1 MiB |
+
+The p99 column shows the range across trials from scheduled start to
+connection after a 60-second warmup. At 1 start/s there were too few
+samples for p99. Peaks include setup and teardown. Host pressure stopped
+both driver checks at 97 starts/s. No Sipper trial ran at that rate,
+so the upper limit remains unknown.
 
 ## Guides
 
