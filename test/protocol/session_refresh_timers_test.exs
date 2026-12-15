@@ -699,21 +699,34 @@ defmodule Sipper.Protocol.SessionRefreshTimersTest do
     {call, inv, src} = established(ctx, [{"Session-Expires", "110;refresher=uas"}])
     assert_receive {:sipper_call, ^call, {:session, :remote, 110, _}}, 500
     req = incoming(ctx, inv, src, 1, [{"Supported", "timer"}, {"Min-SE", "150"}])
-    :sys.suspend(call.flow)
+    endpoint = :sys.get_state(ctx.ua).endpoint
+    flow = call.flow
+    session = :trace.session_create(:grant, self(), [])
+    on_exit(fn -> :trace.session_destroy(session) end)
+    assert 1 = :trace.process(session, endpoint, true, [:send])
+    :sys.suspend(flow)
 
     sent =
       try do
+        before = System.monotonic_time(:millisecond)
         wire(ctx, src, req)
         {response, _} = packet(ctx)
         assert Message.get(response, "Session-Expires") == "150;refresher=uac"
-        System.monotonic_time(:millisecond)
-      after
+
+        # UDP receipt can precede the endpoint recording the successful write.
+        assert_receive {:trace, ^endpoint, :send,
+                        {:timer_granted, "a", {150, :remote}, 150, at, _}, ^flow},
+                       500
+
+        assert at >= before and at <= System.monotonic_time(:millisecond)
         Process.sleep(100)
-        :sys.resume(call.flow)
+        at
+      after
+        :sys.resume(flow)
       end
 
     assert_receive {:sipper_call, ^call, {:session, :remote, 150, expires}}, 500
-    assert expires <= sent + 150_000
+    assert expires == sent + 150_000
     {:ok, _} = Sipper.update(call, "a", offer: :none)
     {next, _} = packet(ctx)
     assert Message.get(next, "Min-SE") == "150"
