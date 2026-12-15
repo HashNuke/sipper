@@ -158,3 +158,20 @@ class Evidence(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "report overflow"):
             watch.charge(999999, "😀" * 5000)
         self.assertEqual(watch.charge(42, "ok"), 47)
+
+    def test_expired_cleanup(self):
+        from unittest.mock import Mock
+        proc = Mock()
+        proc.poll.return_value = None
+        proc.wait.side_effect = [sp.TimeoutExpired("docker",0),-9]
+        watch.close_process(proc, watch.clock())
+        proc.kill.assert_called_once()
+
+    def test_tmpfs(self):
+        config = dict(Memory=watch.GIB, MemorySwap=watch.GIB, NanoCpus=10**9, PidsLimit=256,
+                      NetworkMode="none", ReadonlyRootfs=True, Privileged=False, CapDrop=["ALL"],
+                      LogConfig={"Type":"none"}, Tmpfs={}, SecurityOpt=["no-new-privileges"], Init=True)
+        info = {"Id": CID, "Config":{"User":"10001:10001","Labels":{watch.LABEL:"run"}},
+                "Mounts":[], "HostConfig":config}
+        with self.assertRaises(ValueError):
+            watch.isolation(info,CID,"run")

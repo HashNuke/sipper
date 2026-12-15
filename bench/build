@@ -19,7 +19,9 @@ else
   --transform='s,^,src/,' -cf - lib mix.exs mix.lock .tool-versions bench | docker cp - "$cid":/
 fi
 timeout -k 3 150 docker start -a "$cid" >&2
-[[ $(docker inspect --format '{{.State.ExitCode}}' "$cid") == 0 ]]
+[[ $(docker inspect --format '{{.State.Status}}:{{.State.ExitCode}}' "$cid") == exited:0 ]]
 image=$(docker commit --change 'LABEL sipper.bench.run=""' "$cid")
+labels=$(docker image inspect --format '{{index .Config.Labels "sipper.bench.revision"}} {{index .Config.Labels "sipper.bench.base"}}' "$image")
+[[ $labels == "$revision $base" ]]
 PYTHONPATH=bench/host python3 -c 'import sys, watch; watch.built(*sys.argv[1:])' "$cid" "$image"
 echo "$image"

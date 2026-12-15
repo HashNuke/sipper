@@ -16,6 +16,7 @@ ROOT = Path(__file__).resolve().parents[2]
 RESULTS = ROOT / "bench/results"
 DOCKER = ["docker", "--host=unix:///var/run/docker.sock"]
 clock = time.monotonic
+SCRATCH = "rw,noexec,nosuid,size=32m,mode=1777"
 
 
 def docker(*args, deadline=None):
@@ -76,7 +77,8 @@ def isolation(info, cid, run):
     verify_identity(info, cid, run)
     h = info["HostConfig"]
     required = dict(Memory=GIB, MemorySwap=GIB, NanoCpus=10**9, PidsLimit=256,
-                    NetworkMode="none", ReadonlyRootfs=True, Privileged=False)
+                    NetworkMode="none", ReadonlyRootfs=True, Privileged=False,
+                    Tmpfs={"/tmp": SCRATCH}, Init=True, SecurityOpt=["no-new-privileges"])
     if (any(h[k] != v for k, v in required.items()) or h.get("PortBindings") or
             h.get("Binds") or info["Mounts"] or h["LogConfig"]["Type"] != "none" or
             h["CapDrop"] != ["ALL"] or info["Config"]["User"] != "10001:10001"):
@@ -87,7 +89,7 @@ def create(image, run, params):
     return docker("create", "--pull=never", "--init", "-i", "--name=sipper-bench-" + run,
                   "--label", LABEL + "=" + run, "--memory=1g", "--memory-swap=1g",
                   "--cpus=1", "--pids-limit=256", "--network=none", "--read-only",
-                  "--tmpfs=/tmp:rw,noexec,nosuid,size=32m,mode=1777", "--workdir=/tmp",
+                  "--tmpfs=/tmp:" + SCRATCH, "--workdir=/tmp",
                   "--cap-drop=ALL", "--security-opt=no-new-privileges", "--user=10001:10001",
                   "--log-driver=none", "-e", "ERL_CRASH_DUMP_BYTES=0", "-e", "ERL_FLAGS=" + FLAGS,
                   "-e", "BENCH_CONFIG=" + json.dumps(params), image,
@@ -274,7 +276,11 @@ def close_process(proc, deadline):
     proc.stdout.close()
     if proc.poll() is None:
         proc.terminate()
-    proc.wait(timeout=max(0, deadline - clock()))
+    try:
+        proc.wait(timeout=max(0, deadline - clock()))
+    except sp.TimeoutExpired:
+        proc.kill()
+        proc.wait(timeout=0.25)
 
 
 def builder(base, revision):
