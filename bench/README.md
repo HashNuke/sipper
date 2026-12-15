@@ -34,3 +34,16 @@ interruption wait for lease expiry. Run `bench/run recover PATH_TO_MANIFEST`
 to inspect and remove a stopped orphan with a matching ID and label.
 Never automatically retry a stopped run. No host ports, source mounts,
 external peers, production credentials or RTP are needed.
+
+Preflight accepts a development image. Measurements require an image
+built from the clean current commit. The only Mix dependency is the
+in-tree Sipper path, pinned by that commit. There are no external Mix
+packages to lock for production here. The manifest includes both image
+IDs, tool versions, SIPp checksum, CPU and kernel. The host checks both
+Docker's configuration and the live cgroup.
+
+If pressure crosses a threshold, the launcher closes the lease immediately
+and the gate terminates the workload. Emergency shutdown can interrupt
+dialogs. The host has a single five-second cleanup budget. If the daemon
+is unavailable, keep the manifest and recover after it returns. A stopped
+trial is never a capacity measurement.

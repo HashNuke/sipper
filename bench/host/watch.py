@@ -1,6 +1,7 @@
 """One trial. The local Docker CLI is the only bridge to the traffic namespace."""
 import json
 import os
+import platform
 import re
 import select
 import subprocess as sp
@@ -8,7 +9,7 @@ import time
 import uuid
 from pathlib import Path
 
-from guard import LABEL, FLAGS, GIB, exclusive, stop, verify_identity
+from guard import limits, LABEL, FLAGS, GIB, exclusive, stop, verify_identity
 
 ROOT = Path(__file__).resolve().parents[2]
 RESULTS = ROOT / "bench/results"
@@ -54,6 +55,11 @@ def counters(path):
     return {k: int(v) for k, v in (line.split() for line in path.read_text().splitlines())}
 
 
+def host_limits(root):
+    limits(*( (root / field).read_text().strip() for field in
+              ("memory.max", "memory.swap.max", "cpu.max", "pids.max")), ["lo"])
+
+
 def sample(root):
     stat = counters(root / "memory.stat")
     return dict(memory=int((root / "memory.current").read_text()),
@@ -88,9 +94,9 @@ def create(image, run, params):
 
 
 def consume(proc, log, start, deadline):
-    idle_before = idle()
-    idle_start = clock()
-    last = pulse = clock()
+    idle_start = None
+    last = clock()
+    pulse = None
     event_file = None
     data = b""
     released = False
@@ -132,6 +138,9 @@ def consume(proc, log, start, deadline):
                         root = Path("/sys/fs/cgroup") / Path(f"/proc/{pid}/cgroup").read_text().strip().split("::")[1].lstrip("/")
                         if log["cid"] not in str(root):
                             raise RuntimeError("non-local cgroup")
+                        host_limits(root)
+                        idle_start = clock()
+                        idle_before = idle()
                         event_file = (root / "memory.events").open()
                         event_file.read()
                         poll.register(event_file, select.POLLPRI)
@@ -140,10 +149,16 @@ def consume(proc, log, start, deadline):
                             raise RuntimeError(f"workload exit {msg['done']}")
                         finished = True
                         next_sample = 0
+                    elif "result" in msg:
+                        log["output"].append(msg["result"])
+                    elif "diagnostic" in msg:
+                        log["errors"].append(msg["diagnostic"])
                     else:
-                        log["output"].append(msg)
+                        raise ValueError("unrecognized gate event")
             now = clock()
-            if now - pulse >= 2:
+            if not event_file and not finished and now - start > 8:
+                raise TimeoutError("startup")
+            if pulse is not None and now - pulse >= 2:
                 raise RuntimeError("heartbeat")
             if event_file and now >= next_sample:
                 snapshot = sample(root)
@@ -166,7 +181,7 @@ def consume(proc, log, start, deadline):
                 continue
             if now - last >= 0.35:
                 command = b"."
-                if event_file and not released and now - idle_start >= 5:
+                if event_file and not released and len(log["samples"]) >= 5 and now - idle_start >= 5:
                     if idle() - idle_before < now - idle_start or available() < 3 * GIB:
                         raise RuntimeError("insufficient idle headroom")
                     command = b"G"
@@ -233,7 +248,7 @@ def trial(image, params, budget=300):
         start = clock()
         log = dict(cid=None, run=run, image=image, config=params, output=[], errors=[],
                    samples=[], peak=0, stop=None,
-                   cpu_model=re.search(r"model name\s+: (.+)", Path("/proc/cpuinfo").read_text())[1],
+                   kernel=platform.release(), cpu_model=re.search(r"model name\s+: (.+)", Path("/proc/cpuinfo").read_text())[1],
                    versions=(ROOT / ".tool-versions").read_text(), flags=FLAGS)
         proc = None
         save(file, log)
@@ -243,6 +258,7 @@ def trial(image, params, budget=300):
             info = inspect(cid)
             isolation(info, cid, run)
             log["revision"] = provenance(info, image, params["profile"])
+            log["base"] = info["Config"]["Labels"]["sipper.bench.base"]
             proc = sp.Popen([*DOCKER, "start", "-ai", cid], stdin=sp.PIPE,
                             stdout=sp.PIPE, stderr=sp.STDOUT)
             consume(proc, log, start, start + budget - 10)

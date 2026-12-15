@@ -48,7 +48,10 @@ class Preflight(unittest.TestCase):
         finally:
             child.kill()
             child.wait()
-        time.sleep(3)
+        for _ in range(50):
+            if not watch.inspect(cid)["State"]["Running"]:
+                break
+            time.sleep(0.1)
         self.assertFalse(watch.inspect(cid)["State"]["Running"])
         try:
             watch.recover(file)
@@ -56,3 +59,27 @@ class Preflight(unittest.TestCase):
         finally:
             if watch.docker("ps", "-aq", "--filter=id=" + cid):
                 watch.remove(cid, json.loads(file.read_text())["run"])
+
+    def test_reject_wrong_container_limit(self):
+        original = watch.docker
+
+        def changed(*args, **kwargs):
+            if args[0] == "create":
+                args = ["--pids-limit=255" if a == "--pids-limit=256" else a for a in args]
+            return original(*args, **kwargs)
+
+        with patch.object(watch, "docker", changed), self.assertRaisesRegex(ValueError, "settings"):
+            watch.trial(IMAGE, {"profile": "preflight"}, 30)
+
+    def test_pressure_thresholds(self):
+        original = watch.sample
+        for changes, cause in [({"memory": 1 << 30}, "container memory"),
+                               ({"events": {"max": 1}}, "memory event")]:
+            with patch.object(watch, "sample", lambda root: original(root) | changes):
+                with self.assertRaisesRegex(RuntimeError, cause):
+                    watch.trial(IMAGE, {"profile": "preflight"}, 30)
+
+    def test_idle_limit(self):
+        with patch.object(watch, "idle", return_value=0):
+            with self.assertRaisesRegex(RuntimeError, "idle headroom"):
+                watch.trial(IMAGE, {"profile": "preflight"}, 30)

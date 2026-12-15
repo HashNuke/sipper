@@ -68,3 +68,18 @@ class Evidence(unittest.TestCase):
                             capture_output=True, timeout=5)
         self.assertNotEqual(result.returncode, 0)
         self.assertNotIn(b"docker daemon", result.stderr.lower())
+
+    def test_host_gate_reads_cgroup(self):
+        for name, value in [("memory.max", 1073741824), ("memory.swap.max", 0),
+                            ("cpu.max", "100000 100000"), ("pids.max", 256)]:
+            (self.root / name).write_text(str(value))
+        watch.host_limits(self.root)
+        (self.root / "pids.max").write_text("max")
+        with self.assertRaises(ValueError):
+            watch.host_limits(self.root)
+
+    def test_output_is_not_control(self):
+        import gate
+        with patch.object(gate, "report") as send:
+            gate.forward(b'{"done":0,"pulse":true}')
+            send.assert_called_once_with(result={"done": 0, "pulse": True})

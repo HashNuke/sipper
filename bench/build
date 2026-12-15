@@ -12,7 +12,7 @@ if [[ -n $(git status --porcelain -- lib mix.exs mix.lock .tool-versions bench) 
 fi
 cid=$(docker create --pull=never --memory=1g --memory-swap=1g --cpus=1 --pids-limit=256 \
   --network=none --cap-drop=ALL --security-opt=no-new-privileges \
-  --label "sipper.bench.run=builder-$(cat /proc/sys/kernel/random/uuid)" --label "sipper.bench.revision=$revision" --env MIX_BUILD_ROOT=/build --env MIX_ENV=prod --env ERL_FLAGS='+S 1:1' \
+  --label "sipper.bench.run=builder-$(cat /proc/sys/kernel/random/uuid)" --label "sipper.bench.base=$base" --label "sipper.bench.revision=$revision" --env MIX_BUILD_ROOT=/build --env MIX_ENV=prod --env ERL_FLAGS='+S 1:1' \
   "$base" sh -ec 'cd /src/bench && mix release --path /release --overwrite')
 trap 'docker rm -f "$cid" >/dev/null' EXIT
 if [[ "$revision" != development ]]; then
