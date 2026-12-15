@@ -98,6 +98,15 @@ and confirmed BYE cleanup. A detected stall or absent ACK must report
 monotonic milliseconds. Null percentiles indicate too few observations.
 These small samples check the harness and cannot establish capacity.
 
+SIPp summaries include cumulative failures for unexpected messages,
+receive timeouts and send timeouts. These are detail counters within
+peer failures. Do not add them to the call totals. The managed rate
+owner counts unexpected provisional responses other than 100 as
+censored attempts, since no terminal outcome has been observed.
+An unexpected final error status during setup or BYE, including
+a 481 cleanup, counts as a failed attempt. Both paths use
+`failures.unexpected_response`. Older summaries lack these details.
+
 ## Fixed-rate trials
 
 Build once from a clean checkout and keep the builder record with the

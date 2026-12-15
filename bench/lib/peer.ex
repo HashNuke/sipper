@@ -4,6 +4,9 @@ defmodule SipperBench.Peer do
           first_invites: non_neg_integer(),
           success: non_neg_integer(),
           failed: non_neg_integer(),
+          unexpected_messages: non_neg_integer(),
+          receive_timeouts: non_neg_integer(),
+          send_timeouts: non_neg_integer(),
           retransmissions: non_neg_integer()
         }
 
@@ -12,6 +15,9 @@ defmodule SipperBench.Peer do
           first_invites: non_neg_integer(),
           success: non_neg_integer(),
           failed: non_neg_integer(),
+          unexpected_messages: non_neg_integer(),
+          receive_timeouts: non_neg_integer(),
+          send_timeouts: non_neg_integer(),
           retransmissions: non_neg_integer(),
           repeated_200: non_neg_integer(),
           peer_timings: map()
@@ -105,6 +111,9 @@ defmodule SipperBench.Peer do
           String.to_integer(Map.fetch!(fields, "OutgoingCall(C)")),
       success: String.to_integer(Map.fetch!(fields, "SuccessfulCall(C)")),
       failed: String.to_integer(Map.fetch!(fields, "FailedCall(C)")),
+      unexpected_messages: String.to_integer(Map.fetch!(fields, "FailedUnexpectedMessage(C)")),
+      receive_timeouts: String.to_integer(Map.fetch!(fields, "FailedTimeoutOnRecv(C)")),
+      send_timeouts: String.to_integer(Map.fetch!(fields, "FailedTimeoutOnSend(C)")),
       retransmissions: String.to_integer(Map.fetch!(fields, "Retransmissions(C)"))
     }
   end
@@ -230,6 +239,9 @@ defmodule SipperBench.Peer do
           success: non_neg_integer(),
           failed: non_neg_integer(),
           first_invites: non_neg_integer(),
+          unexpected_messages: non_neg_integer(),
+          receive_timeouts: non_neg_integer(),
+          send_timeouts: non_neg_integer(),
           retransmissions: non_neg_integer(),
           service: map(),
           status: non_neg_integer()

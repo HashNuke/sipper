@@ -3,6 +3,9 @@ defmodule SipperBench.SmokeTest do
 
   alias SipperBench.Peer
 
+  @stats_header "IncomingCall(C);OutgoingCall(C);SuccessfulCall(C);FailedCall(C);Retransmissions(C);" <>
+                  "FailedUnexpectedMessage(C);FailedTimeoutOnRecv(C);FailedTimeoutOnSend(C);"
+
   test "reconciles opaque tokens with one dialog each in either order" do
     rows = ["ba-1 call1 from1 ba-1\n", "ba-0 call2 from2 ba-0\n"]
     assert Peer.join(rows, ["ba-0", "ba-1"], :inbound) == :ok
@@ -21,13 +24,43 @@ defmodule SipperBench.SmokeTest do
 
   test "reports cumulative peer counts at shutdown" do
     csv =
-      "IncomingCall(C);OutgoingCall(C);SuccessfulCall(C);FailedCall(C);Retransmissions(C);\n0;1;0;1;2;\n0;4;3;1;4;\n"
+      "#{@stats_header}\n0;1;0;1;2;0;0;0;\n0;4;3;1;4;0;0;0;\n"
 
-    assert Peer.stats(csv) == %{first_invites: 4, success: 3, failed: 1, retransmissions: 4}
+    assert Peer.stats(csv) == %{
+             first_invites: 4,
+             success: 3,
+             failed: 1,
+             retransmissions: 4,
+             unexpected_messages: 0,
+             receive_timeouts: 0,
+             send_timeouts: 0
+           }
+  end
+
+  test "SIPp unexpected messages and timeouts use cumulative failure counters" do
+    csv = """
+    FailedUnexpectedMessage(P);#{@stats_header}
+    0;9;0;1;8;0;3;2;1;
+    """
+
+    assert %{unexpected_messages: 3, receive_timeouts: 2, send_timeouts: 1} = Peer.stats(csv)
+
+    assert_raise KeyError, fn ->
+      Peer.stats(String.replace(csv, "FailedUnexpectedMessage(C)", "other"))
+    end
   end
 
   test "reject stalled or incomplete smoke even with a successful peer exit" do
-    counts = %{first_invites: 30, success: 30, failed: 0, retransmissions: 0}
+    counts = %{
+      first_invites: 30,
+      success: 30,
+      failed: 0,
+      retransmissions: 0,
+      unexpected_messages: 0,
+      receive_timeouts: 0,
+      send_timeouts: 0
+    }
+
     assert SipperBench.Smoke.clean?(30, 30, counts, 0)
     refute SipperBench.Smoke.clean?(30, 28, counts, 2)
     refute SipperBench.Smoke.clean?(30, 30, %{counts | failed: 1}, 0)
@@ -90,9 +123,7 @@ defmodule SipperBench.SmokeTest do
 
   test "first INVITE counts come from independent cumulative counters" do
     assert %{first_invites: 3} =
-             Peer.stats(
-               "IncomingCall(C);OutgoingCall(C);SuccessfulCall(C);FailedCall(C);Retransmissions(C);\n3;0;2;1;2;\n"
-             )
+             Peer.stats("#{@stats_header}\n3;0;2;1;2;0;0;0;\n")
   end
 
   test "emit measured evidence before rejecting an incomplete control" do

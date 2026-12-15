@@ -43,6 +43,9 @@ defmodule SipperBench.Owner do
       {:sipper_call, ^call, {:progress, _, 100}} ->
         await(call, token, times, schedule, answered)
 
+      {:sipper_call, ^call, {:progress, _, _}} ->
+        {:censored, :admitted, :unexpected_response}
+
       {:sipper_call, ^call, {:answer, ^token, _, :final, {"application/sdp", ^answer}}}
       when not answered ->
         await(call, token, times, schedule, true)
@@ -61,6 +64,10 @@ defmodule SipperBench.Owner do
 
       {:sipper_call, ^call, {:ended, :setup_timeout, _}} ->
         {:failed, :admitted, :setup_timeout}
+
+      {:sipper_call, ^call, {:ended, {:failed, %Sipper.Error{status: status}}, _}}
+      when status in 300..699 ->
+        {:failed, :admitted, :unexpected_response}
 
       {:sipper_call, ^call, {:ended, _, _}} ->
         {:failed, :admitted, :setup_failed}
@@ -98,12 +105,20 @@ defmodule SipperBench.Owner do
             {:ok, Map.put(times, :teardown, ended - hangup)}
 
           true ->
-            {:failed, :connected, :teardown_failed}
+            {:failed, :connected, teardown_failure(cleanup)}
         end
     after
       max(0, deadline - now()) -> {:censored, :connected, :terminal_timeout}
     end
   end
+
+  @spec teardown_failure(Sipper.Call.cleanup()) :: :unexpected_response | :teardown_failed
+  defp teardown_failure({:bye, :gone, _}), do: :unexpected_response
+
+  defp teardown_failure({_, %Sipper.Error{status: status}}) when status in 300..699,
+    do: :unexpected_response
+
+  defp teardown_failure(_), do: :teardown_failed
 
   @spec now() :: integer()
   defp now, do: System.monotonic_time(:millisecond)

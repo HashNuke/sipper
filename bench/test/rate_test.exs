@@ -191,6 +191,57 @@ defmodule SipperBench.RateTest do
     assert length(String.split(output, "\n", trim: true)) <= 10
   end
 
+  for {status, disposition} <- [{180, :censored}, {486, :failed}] do
+    @tag status: status, disposition: disposition
+    test "unexpected #{status} is distinct from a setup timeout", %{
+      status: status,
+      disposition: disposition
+    } do
+      ip = {127, 0, 0, 1}
+      {:ok, socket} = :gen_udp.open(0, [:binary, active: false, ip: ip])
+      {:ok, port} = :inet.port(socket)
+
+      account =
+        start_supervised!(
+          {Sipper, admin: self(), account: [aor: "sip:600@127.0.0.1", next_hop: {ip, port}]}
+        )
+
+      task =
+        Task.async(fn ->
+          due = System.monotonic_time(:millisecond)
+          SipperBench.Owner.call(account, "b1-0", due, due + 2000)
+        end)
+
+      assert {:ok, {^ip, src, bytes}} = :gen_udp.recv(socket, 0, 2000)
+      request = Sipper.Message.parse!(bytes, framing: :datagram)
+      response = Sipper.Message.response(request, status, Sipper.Message.reason_phrase(status))
+      :ok = :gen_udp.send(socket, ip, src, Sipper.Message.encode(response))
+      assert {^disposition, :admitted, :unexpected_response} = Task.await(task, 2000)
+    end
+  end
+
+  test "a non-success BYE result retains the unexpected response category" do
+    call = %Sipper.Call{account: self(), incarnation: make_ref(), ref: make_ref()}
+    send(self(), {:sipper_call, call, {:ended, :local, {:bye, :gone, :unchallenged}}})
+
+    assert {:failed, :connected, :unexpected_response} =
+             SipperBench.Owner.terminal(call, %{}, System.monotonic_time(:millisecond))
+  end
+
+  test "failed BYE separates received SIP errors from transport loss" do
+    call = %Sipper.Call{account: self(), incarnation: make_ref(), ref: make_ref()}
+
+    for {cleanup, expected} <- [
+          {{:failed, Sipper.Error.new(:sip_final, :bye, status: 500)}, :unexpected_response},
+          {{:unconfirmed, Sipper.Error.new(:transport, :bye)}, :teardown_failed}
+        ] do
+      send(self(), {:sipper_call, call, {:ended, :local, cleanup}})
+
+      assert {:failed, :connected, ^expected} =
+               SipperBench.Owner.terminal(call, %{}, System.monotonic_time(:millisecond))
+    end
+  end
+
   test "a terminal already in the mailbox after a slow hangup is censored" do
     alias SipperBench.Owner
     call = %Sipper.Call{account: self(), incarnation: make_ref(), ref: make_ref()}
