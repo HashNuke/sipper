@@ -236,20 +236,30 @@ timing and decoding misses.
 ## Development
 
 Install Erlang and Elixir from `.tool-versions` and [Elan](https://github.com/leanprover/elan).
-Make sure `lake` is on PATH. The project pins Lean in `lean-toolchain`.
+Make sure `elan` and `lake` are on PATH. From the repository root, run
 
 ```sh
-mix local.hex --force
 bin/setup-tests
 mix check
 ```
 
-The first build compiles Lynx's Lean library and may take several minutes.
+The setup script installs Hex if needed, fetches locked dependencies,
+checks Lynx against `lean-toolchain`, installs the pinned Lean toolchain
+and compiles the test dependencies. The first build may take several minutes.
 Run `mix test --only laws` for proofs alone.
+
+For integration tests on Linux with Docker, use `bin/setup-tests --asterisk`
+to prepare the same environment and start the loopback peer. Run
+`scripts/asterisk test` and stop the peer with `scripts/asterisk stop`
+when finished. Leave a shared peer running if others are using it.
+
+Both CI jobs use this script. They share a cache of locked dependencies
+and the compiled Lynx runner. Each run checks Sipper’s proofs afresh.
+The Asterisk job also caches Docker build layers.
 
 ### Lynx on Linux
 
-Run `mix setup` after a fresh checkout or replacing dependencies. It fetches
+The setup script runs `mix setup`. It fetches
 the locked dependencies and applies a one-line change to the downloaded
 Lynx 0.3.0 worker on Linux. The worker uses Lean's `forceExit` after flushing
 its result to avoid a [shutdown deadlock](https://sourceware.org/pipermail/glibc-bugs/2024-June/057253.html)

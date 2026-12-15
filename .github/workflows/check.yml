@@ -1,4 +1,4 @@
-name: Check
+name: CI
 on:
   push:
     branches: ['**']
@@ -6,8 +6,10 @@ on:
   workflow_dispatch:
 permissions:
   contents: read
+
 jobs:
   check:
+    name: Elixir tests, lint and Lean proofs
     runs-on: ubuntu-latest
     steps:
       - &checkout
@@ -22,12 +24,17 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y elan
-          elan toolchain install "$(cat lean-toolchain)"
-      - &install-hex
-        run: mix local.hex --force
-      - &mix-setup
-        run: mix setup
-      - run: mix check
+      - &cache-deps
+        name: Cache Mix dependencies and the Lynx Lean build
+        uses: actions/cache@v6
+        with:
+          # Includes deps/lynx/Lean/.lake. Proof results stay in _build/test/lynx.
+          path: deps
+          key: deps-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('.tool-versions', 'lean-toolchain', 'mix.lock', 'mix.exs', 'bin/setup-tests') }}
+      - name: Prepare test environment
+        run: bin/setup-tests
+      - name: Run formatting, lint, tests and proofs
+        run: mix check
 
   asterisk:
     name: Asterisk integration
@@ -37,11 +44,23 @@ jobs:
       - *checkout
       - *setup-beam
       - *install-elan
-      - *install-hex
-      - *mix-setup
-      - id: start
-        run: scripts/asterisk start
-      - run: scripts/asterisk status
-      - run: scripts/asterisk test
-      - if: always() && steps.start.outcome != 'skipped'
+      - *cache-deps
+      - uses: docker/setup-buildx-action@v4
+      - name: Build Asterisk with cached layers
+        uses: docker/build-push-action@v7
+        with:
+          context: dev/asterisk
+          load: true
+          tags: sipper-asterisk:ci
+          cache-from: type=gha,scope=sipper-asterisk
+          cache-to: type=gha,scope=sipper-asterisk,mode=max
+      - name: Prepare test environment and start Asterisk
+        id: start
+        env:
+          SIPPER_ASTERISK_IMAGE: sipper-asterisk:ci
+        run: bin/setup-tests --asterisk
+      - name: Run Asterisk tests
+        run: scripts/asterisk test
+      - name: Stop Asterisk
+        if: always() && steps.start.outcome != 'skipped'
         run: scripts/asterisk stop

@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+
+- Prepare the test dependencies and pinned Lean toolchain with `bin/setup-tests`.
+  Add `--asterisk` to start and check the local integration peer.
+
 ## 0.5.0 - 2026-12-15
 
 ### Added

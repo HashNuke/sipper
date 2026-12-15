@@ -4,7 +4,7 @@ set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
 state="${XDG_STATE_HOME:-$HOME/.local/state}/sipper/asterisk"
 name=sipper-asterisk
-image=$name:local
+image=${SIPPER_ASTERISK_IMAGE:-$name:local}
 install -d -m 700 "$state"
 
 cli() {
@@ -30,7 +30,9 @@ case ${1:-} in
     if docker container inspect "$name" >/dev/null 2>&1; then
       docker start "$name"
     else
-      docker build -t "$image" "$root/dev/asterisk"
+      if [[ -z "${SIPPER_ASTERISK_IMAGE:-}" ]]; then
+        docker build -t "$image" "$root/dev/asterisk"
+      fi
       if [[ ! -s "$state/accounts.conf" ]]; then
         accounts=$(mktemp "$state/accounts.XXXXXX")
         for slot in {1..16}; do

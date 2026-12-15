@@ -1,4 +1,25 @@
 #!/bin/sh
 set -eu
 cd "$(dirname "$0")/.."
+
+if [ "$#" -gt 1 ] || { [ "$#" -eq 1 ] && [ "$1" != --asterisk ]; }; then
+  echo "Usage: bin/setup-tests [--asterisk]" >&2
+  exit 2
+fi
+
+export MIX_ENV=test
+mix local.hex --if-missing --force
 mix setup
+
+toolchain=$(cat lean-toolchain)
+if [ "$toolchain" != "$(cat deps/lynx/lean-toolchain)" ]; then
+  echo "Update lean-toolchain to match the locked Lynx dependency." >&2
+  exit 1
+fi
+elan toolchain install "$toolchain"
+mix deps.compile
+
+if [ "${1:-}" = --asterisk ]; then
+  scripts/asterisk start
+  scripts/asterisk status
+fi
