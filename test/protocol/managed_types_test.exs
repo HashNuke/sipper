@@ -5,7 +5,7 @@ defmodule Sipper.Protocol.ManagedTypesTest do
     for {module, names} <- [
           {Sipper,
            ~w(account_option start_option call_option listen_option probe_option register_option update_option)a},
-          {Sipper.Call, ~w(event cause cleanup fallback_event)a},
+          {Sipper.Call, ~w(message event cause cleanup fallback_event)a},
           {Sipper.Binding, [:event]},
           {Sipper.Exchange, [:body, :description, :answer]}
         ] do
