@@ -47,6 +47,18 @@ defmodule SipperBench.Sample do
     )
   end
 
+  @spec charges(Path.t()) :: reading()
+  def charges(path) do
+    stats =
+      for line <- File.stream!(path),
+          [key, bytes] = String.split(line),
+          key in ["anon", "file"],
+          into: %{},
+          do: {key, String.to_integer(bytes)}
+
+    %{container_anon: Map.fetch!(stats, "anon"), container_file: Map.fetch!(stats, "file")}
+  end
+
   @spec container(Path.t()) :: non_neg_integer()
   def container(path), do: path |> File.read!() |> String.trim() |> String.to_integer()
 

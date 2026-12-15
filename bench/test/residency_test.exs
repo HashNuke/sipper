@@ -101,4 +101,13 @@ defmodule SipperBench.ResidencyTest do
     assert_received {^peer, {:exit_status, 0}}
     assert_received :unrelated
   end
+
+  @tag :tmp_dir
+  test "separate anonymous and file cgroup charges in each plateau sample", %{tmp_dir: dir} do
+    path = Path.join(dir, "memory.stat")
+    File.write!(path, "anon 10\nfile 50\nshmem 30\nanon_thp 3\n")
+    assert Sample.charges(path) == %{container_anon: 10, container_file: 50}
+    File.write!(path, "shmem 30\n")
+    assert_raise KeyError, fn -> Sample.charges(path) end
+  end
 end

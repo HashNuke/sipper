@@ -90,3 +90,46 @@ class ResidencyTest(unittest.TestCase):
                             {"output":[dict(retirement=end | {"acks":1},carriers=5),live]}):
                 with self.assertRaises(ValueError):
                     campaign.soak_pair(idle,load | changed)
+
+    def test_require_every_attempt_in_the_matrix_including_aborts(self):
+        def log(seq, accounts, calls):
+            params,_ = campaign.residency(accounts,calls)
+            return dict(image="a",run=str(seq),created_ns=seq,config=params,stop=None,errors=[])
+        points = [(a,0) for a in (1,10,100)] + [
+            p for p in ((1,100),(1,1),(1,200),(1,10),(1,50),(10,100),(100,100))
+            for _ in range(3)]
+        logs = [log(i,*p) for i,p in enumerate(points)]
+        self.assertEqual(campaign.formal_inventory(logs[::-1],logs,"residency"),logs)
+        abort = log(-1,1,0) | {"stop":"host pressure"}
+        with self.assertRaises(ValueError):
+            campaign.formal_inventory([abort,*logs],logs,"residency")
+        self.assertEqual(campaign.formal_inventory([abort,*logs],[abort,*logs],"residency"),logs)
+        for bad in (logs[1:],[*logs,log(40,1,0)],logs[::-1],
+                    [*logs[:3],log(3,1,1),*logs[4:]]):
+            with self.assertRaises(ValueError):
+                campaign.formal_inventory(bad,bad,"residency")
+
+    def test_all_soak_attempts_in_order(self):
+        pair = [dict(config={"profile":p,"duration":1800,"rate":47},image="a",
+                     run=p,created_ns=n,stop=None,errors=[]) for n,p in enumerate(("idle","outbound"))]
+        self.assertEqual(campaign.formal_inventory(pair,pair,"soak"),pair)
+        with self.assertRaises(ValueError):
+            campaign.formal_inventory(pair,pair[::-1],"soak")
+        with self.assertRaises(ValueError):
+            campaign.formal_inventory(pair,pair[1:],"soak")
+
+    def test_require_same_image_qualification_before_launch(self):
+        import runpy
+        import sys
+        import watch
+        from unittest.mock import patch
+        from tempfile import TemporaryDirectory
+        from pathlib import Path
+        script = str(watch.ROOT / "bench/run")
+        for args in (["residency","other"],["idle","other","--duration","1800"]):
+            with (TemporaryDirectory() as root,
+                  patch.object(watch,"RESULTS",Path(root)),
+                  patch.object(watch,"trial",side_effect=AssertionError("premature launch")),
+                  patch.object(sys,"argv",[script,*args]),
+                  self.assertRaisesRegex(ValueError,"missing same-image")):
+                runpy.run_path(script,run_name="__main__")

@@ -215,7 +215,7 @@ defmodule SipperBench.Runner do
 
   defp step(%{trial: %{duration: 1800}} = s, {:skip, n}) do
     updated =
-      Enum.reduce(s.slot..(s.slot + n - 1), s, fn slot, acc ->
+      Enum.reduce(s.slot..(s.slot + n - 1)//1, s, fn slot, acc ->
         lost(acc, div(slot * 1000, s.trial.rate))
       end)
 

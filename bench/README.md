@@ -239,3 +239,21 @@ pre-close retirement counts. The ring keeps the first 320 and last 420
 watchdog samples. It tracks gaps across the entire run. Timer checks
 cover the owning transaction, answer, binding and call records. The
 benchmark does not enumerate VM timers.
+
+Run preflight, both smoke directions and the five fault controls on
+the exact image before starting a residency or soak trial. Use a fresh
+measurement image for these phases. Keep the earlier rate discovery
+image separate. Supply all manifests for the selected phase in creation
+order, including any interrupted run. For residency start with the
+1, 10 and 100 account idle trials in order. Then take the three loaded
+repeats together at each point in the stated order. For soak run idle
+before loaded. An interruption permits one explicit repeat at that
+position. Preserve its last row and reason in the report. Record a
+retirement timeout as an unexplained retention finding even though it
+aborts the run. A passing soak checks completeness, losses and cleanup.
+Report latency, backlog and allocator trends separately.
+
+Container memory includes file pages charged to this cgroup. RSS may
+count shared mappings in more than one process. Compare sampled
+anonymous and file charges separately and avoid adding RSS values
+to estimate the container total.

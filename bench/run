@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Run the offline Sipper benchmark. See bench/README.md."""
 import argparse
+import json
 from pathlib import Path
 import signal
 import sys
@@ -25,6 +26,10 @@ parser.add_argument("--accounts", type=int, default=1)
 parser.add_argument("--calls", type=int, default=0)
 parser.add_argument("image_or_manifest")
 args = parser.parse_args()
+if args.profile == "residency" or args.profile in loads and args.duration == 1800:
+    image = args.image_or_manifest
+    reports = (json.loads(p.read_text()) for p in watch.RESULTS.glob("*.json"))
+    print("Qualification runs", campaign.qualifications(campaign.inventory(reports,image,[]),image),flush=True)
 if args.profile == "recover":
     watch.recover(Path(args.image_or_manifest))
 elif args.profile == "residency":

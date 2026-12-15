@@ -181,6 +181,7 @@ defmodule SipperBench.Residency do
     reading =
       Sample.runtime(peer)
       |> Map.merge(counts)
+      |> Map.merge(Sample.charges("/sys/fs/cgroup/memory.stat"))
       |> Map.put(:container, Sample.container("/sys/fs/cgroup/memory.current"))
 
     elapsed = now() - start

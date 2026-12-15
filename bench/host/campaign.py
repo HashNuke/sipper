@@ -388,3 +388,44 @@ def soak_pair(idle, load):
                 or soak_verdict(row) != "pass"):
             raise ValueError(f"incomplete {profile} soak or retained state")
     return [idle["run"], load["run"]]
+
+
+def formal_inventory(reports, selected, phase):
+    """Require the full ordered record, including stops before traffic."""
+    if not selected or phase not in ("residency","soak"):
+        raise ValueError("specify a complete comparison")
+    image = selected[0]["image"]
+    candidates = []
+    for log in reports:
+        if log.get("image") != image or log.get("status") == "built":
+            continue
+        if not log.get("config") or not isinstance(log.get("created_ns"),int):
+            raise ValueError("incomplete trial manifest")
+        config = log["config"]
+        if phase == "residency" and config["profile"] == "residency":
+            candidates.append(log)
+        if phase == "soak" and config.get("duration") == 1800 and config["profile"] in ("outbound","idle"):
+            candidates.append(log)
+    if sorted(candidates,key=lambda log: log["created_ns"]) != selected:
+        raise ValueError("include every attempt in creation order")
+    if phase == "residency":
+        matrix = [(1,n) for n in (100,1,200,10,50)] + [(10,100),(100,100)]
+        points = [(a,0) for a in (1,10,100)] + [p for p in matrix for _ in range(3)]
+        expected = [residency(*point)[0] for point in points]
+    else:
+        expected = [schedule(p,selected[0]["config"]["rate"],1800)[0] for p in ("idle","outbound")]
+    accepted = []
+    skipped = set()
+    for log in selected:
+        index = len(accepted)
+        if index >= len(expected) or expected[index] != log["config"]:
+            raise ValueError("unexpected comparison point or repeat")
+        if log["stop"] or log["errors"]:
+            if index in skipped:
+                raise ValueError("repeated interruption")
+            skipped.add(index)
+        else:
+            accepted.append(log)
+    if len(accepted) != len(expected):
+        raise ValueError("incomplete comparison")
+    return accepted
