@@ -1209,6 +1209,7 @@ defmodule Sipper.Protocol.ManagedByeTest do
       assert Message.to_tag(req) == "b"
       respond(c, req, 200)
       assert_receive {:DOWN, ^watch, _, _, :normal}, 500
+      assert :sys.get_state(ep).routing.ack_keys == %{}
       assert :sys.get_state(ep).acks == %{}
       assert :sys.get_state(ep).transactions[key] == nil
       assert :sys.get_state(ep).owed_answers == %{}
