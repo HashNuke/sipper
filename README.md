@@ -13,6 +13,10 @@ Sipper is pure Elixir with no runtime package dependencies. It supports
 outbound calls over UDP, TCP and TLS. Incoming calls are opt-in for one
 loopback UDP peer.
 
+In a [three-minute signaling benchmark](https://github.com/HashNuke/sipper/blob/b9fcbe701196d9b785c263601d8a064359dbca1a/bench/README.md#fixed-rate-trials),
+Sipper started **94 outbound calls per second**, peaking at 196 calls in flight
+and 403 MiB across Sipper and SIPp in a container limited to 2 CPUs and 1.5 GiB.
+
 ## Install
 
 Add Sipper to your Mix dependencies on Elixir 1.19 or later.
