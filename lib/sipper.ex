@@ -80,7 +80,8 @@ defmodule Sipper do
   The `:account` keyword requires `:aor` and may set `:credentials`,
   `:routing`, `:next_hop` and `:transport`. Pass `:ip`, `:port`, `:observer` and
   `:advertised` at the top level. A wildcard bind requires an advertised
-  host and port. Supply an IPv6 host without brackets. Discovery uses
+  host and port. Each UDP endpoint needs its own local binding. Use port
+  zero for automatic allocation. Supply an IPv6 host without brackets. Discovery uses
   the built-in resolver.
   """
   @spec start_link([start_option()]) :: GenServer.on_start()

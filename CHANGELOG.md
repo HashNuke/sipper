@@ -9,6 +9,12 @@
 - Prepare the test dependencies and pinned Lean toolchain with `bin/setup-tests`.
   Add `--asterisk` to start and check the local integration peer.
 
+### Fixed
+
+- Reject a second UDP endpoint on an occupied local address and port.
+  Managed accounts now return a typed `:unreachable_bind` error when a UDP
+  or TCP bind fails and release any listeners opened during that startup.
+
 ## 0.5.0 - 2026-12-15
 
 ### Added
