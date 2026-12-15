@@ -21,6 +21,7 @@ defmodule SipperBench.Runner do
           failed_terminal: non_neg_integer(),
           probe: reference() | nil,
           failures: %{atom() => pos_integer()},
+          cohorts: %{Trial.window() => Metrics.t()},
           measured: Metrics.t(),
           all: Metrics.t(),
           peak: non_neg_integer(),
@@ -49,6 +50,7 @@ defmodule SipperBench.Runner do
       failed_terminal: 0,
       probe: nil,
       failures: %{},
+      cohorts: %{},
       measured: %{},
       all: %{},
       peak: 0,
@@ -73,6 +75,7 @@ defmodule SipperBench.Runner do
       | completed: s.completed + 1,
         admitted: s.admitted + 1,
         connected: s.connected + 1,
+        cohorts: cohort(s, due, times),
         measured: measured,
         all: observe(s.all, times)
     }
@@ -103,6 +106,14 @@ defmodule SipperBench.Runner do
 
     lost(next, due)
   end
+
+  @spec cohort(state(), non_neg_integer(), Sample.reading()) :: %{Trial.window() => Metrics.t()}
+  defp cohort(%{trial: %{duration: 1800}, cohorts: cohorts}, due, times) do
+    key = Trial.window(due, 1800)
+    Map.put(cohorts, key, observe(Map.get(cohorts, key, %{}), times))
+  end
+
+  defp cohort(s, _, _), do: s.cohorts
 
   @spec lost(state(), integer()) :: state()
   defp lost(s, due), do: if(due >= 60_000, do: %{s | measured_lost: s.measured_lost + 1}, else: s)
@@ -323,6 +334,13 @@ defmodule SipperBench.Runner do
 
     if account do
       Smoke.drain(account, deadlines.retirement)
+
+      if t.duration == 1800 do
+        IO.puts(
+          JSON.encode!(%{retirement: Snapshot.accounts([account]), carriers: Sample.carriers()})
+        )
+      end
+
       remaining = min(5000, deadlines.close - now())
       if remaining <= 0, do: abort(s, "close deadline")
       :ok = Sipper.close(account, remaining)
@@ -385,6 +403,7 @@ defmodule SipperBench.Runner do
       peak: s.peak,
       failures: s.failures,
       windows: s.windows,
+      cohorts: Map.new(s.cohorts, fn {name, metrics} -> {name, Metrics.summary(metrics)} end),
       measured: Metrics.summary(s.measured),
       all: Metrics.summary(s.all),
       peer: counters,

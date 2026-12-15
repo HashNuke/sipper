@@ -191,3 +191,36 @@ peer, 34 s for retirement, 5 s for close and a 4 s margin. The 33 s
 teardown window starts before synchronous hangup. Report
 censored attempts separately. Incomplete evidence leaves both bounds
 unchanged. Retain all trial paths including inconclusive runs.
+
+## Compare resident calls
+
+Use a clean image and preflight it. Each command runs one fresh container
+with a 300 s deadline. For example, collect an idle sample and then hold
+100 established dialogs across ten accounts.
+
+```sh
+bench/run residency "$image" --accounts 10 --calls 0
+bench/run residency "$image" --accounts 10 --calls 100
+```
+
+Collect idle baselines for 1, 10 and 100 accounts. On one account compare
+100, 1, 200, 10 and 50 calls in that order. Then compare 100 calls on
+10 and 100 accounts. Repeat each loaded point three times. Dispatch one
+call every 100 ms and wait until the INVITE transactions and retained ACKs
+expire. Allow 60 s for setup including the 20 s maximum ramp. Sample 60
+times at one-second intervals during a 60 s hold. Pace hangups at the same
+rate and allow the ordinary 90 s drain after the last slot. The longest
+schedule is 260 s including the startup and export allowances. A missed
+slot, unexpected termination or retained setup state invalidates the run.
+Compare each plateau with its own idle baseline. Keep peer RSS separate
+from the BEAM and report current allocator carrier bytes separately from
+live BEAM memory. These measures overlap and must not be added.
+
+## Soak
+
+Use separate 2,100 s trials with `--duration 1800` for `idle` and
+`outbound` at half the highest demonstrated clean integer rate, rounding
+down. If that gives zero, record the missing soak. Compare the first
+and last 300 scheduled seconds, retaining the middle interval separately.
+Use the latency histograms under `cohorts` and runtime statistics under
+`windows`. The retirement snapshot precedes administrative close.

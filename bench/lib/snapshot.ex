@@ -2,6 +2,10 @@ defmodule SipperBench.Snapshot do
   @moduledoc false
   @type counts :: %{atom() => non_neg_integer()}
 
+  @retained ~w(calls invitations bindings by_ref transactions entries dialogs managed acks pending owner_monitors owed_answers udp_pins transfers)a
+  @spec retired?(counts()) :: boolean()
+  def retired?(counts), do: Enum.all?(@retained, &(counts[&1] == 0))
+
   @spec accounts([pid()]) :: counts()
   def accounts(accounts) do
     Enum.reduce(accounts, %{}, fn account, totals ->
@@ -54,6 +58,9 @@ defmodule SipperBench.Snapshot do
     {s.endpoint,
      %{
        calls: map_size(s.calls),
+       pending: map_size(s.pending),
+       transfers: map_size(s.transfers),
+       owner_monitors: map_size(s.monitors),
        worker_queue: worker_queue(s.calls),
        invitations: map_size(s.bind.invitations),
        bindings: map_size(s.bindings),
@@ -73,6 +80,8 @@ defmodule SipperBench.Snapshot do
 
     %{
       by_ref: map_size(s.by_ref),
+      owed_answers: map_size(s.owed_answers),
+      udp_pins: map_size(s.routing.udp_dialogs),
       rcvbuf: buffers[:recbuf],
       sndbuf: buffers[:sndbuf],
       transactions: map_size(s.transactions) + map_size(s.servers),

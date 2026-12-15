@@ -3,7 +3,7 @@
 
 def compact(log):
     fields = ("run", "image", "config", "peak", "kernel", "cpu_model", "versions", "flags",
-              "revision", "base", "builder", "gate", "seconds")
+              "revision", "base", "builder", "gate", "seconds", "sampling")
     report = {k: log[k] for k in fields if k in log}
     docker = log.get("docker", {})
     report.update(exit=docker.get("ExitCode"), oom=docker.get("OOMKilled"),

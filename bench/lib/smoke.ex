@@ -379,20 +379,7 @@ defmodule SipperBench.Smoke do
       counts.transactions > 16_384 ->
         raise "retention cap"
 
-      Enum.all?(
-        [
-          :by_ref,
-          :transactions,
-          :calls,
-          :entries,
-          :invitations,
-          :bindings,
-          :dialogs,
-          :managed,
-          :acks
-        ],
-        &(counts[&1] == 0)
-      ) ->
+      Snapshot.retired?(counts) ->
         :ok
 
       true ->

@@ -47,6 +47,27 @@ defmodule SipperBench.Sample do
     )
   end
 
+  @spec container(Path.t()) :: non_neg_integer()
+  def container(path), do: path |> File.read!() |> String.trim() |> String.to_integer()
+
+  @spec carriers() :: non_neg_integer()
+  def carriers do
+    :erlang.system_info(:alloc_util_allocators)
+    |> Enum.map(fn name -> carrier_size(:erlang.system_info({:allocator_sizes, name})) end)
+    |> Enum.sum()
+  end
+
+  @spec carrier_size(list()) :: non_neg_integer()
+  def carrier_size(instances) do
+    for {:instance, _, pools} <- instances,
+        {kind, stats} <- pools,
+        kind in [:mbcs, :sbcs],
+        {:carriers_size, current, _, _} <- stats,
+        reduce: 0 do
+      acc -> acc + current
+    end
+  end
+
   @spec scheduler_totals([{pos_integer(), non_neg_integer(), non_neg_integer()}], pos_integer()) ::
           {non_neg_integer(), non_neg_integer()}
   def scheduler_totals(rows, count) do
@@ -82,6 +103,7 @@ defmodule SipperBench.Sample do
       binary: memory[:binary],
       ets: memory[:ets],
       process_bytes: memory[:processes],
+      carriers: carriers(),
       beam: memory[:total]
     }
 

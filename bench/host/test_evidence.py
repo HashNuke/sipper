@@ -199,3 +199,11 @@ class Evidence(unittest.TestCase):
             with self.assertRaises(sp.CalledProcessError):
                 watch.remove(CID,"run")
             command.assert_called_once()
+
+    def test_long_trial_keeps_gap_statistics_for_discarded_samples(self):
+        ring = watch.SampleRing()
+        log = {"samples":[]}
+        for tick in range(1800):
+            if tick != 501:
+                ring.append(log, {"t":tick})
+        self.assertEqual(log["sampling"],{"count":1799,"max_gap":2,"min_gap":1})

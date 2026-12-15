@@ -18,13 +18,24 @@ signal.signal(signal.SIGTERM, interrupt)
 parser = argparse.ArgumentParser(description=__doc__)
 slots = {"smoke": 30, "inbound": 30, "delay": 3, "noack": 1, "stall": 6}
 loads = ["rate_stall", "rate_delay", "outbound", "driver", "peer", "idle"]
-parser.add_argument("profile", choices=["preflight", "recover", *slots, *loads])
+parser.add_argument("profile", choices=["preflight", "recover", "residency", *slots, *loads])
 parser.add_argument("--rate", type=int, default=1)
 parser.add_argument("--duration", type=int, default=10)
+parser.add_argument("--accounts", type=int, default=1)
+parser.add_argument("--calls", type=int, default=0)
 parser.add_argument("image_or_manifest")
 args = parser.parse_args()
 if args.profile == "recover":
     watch.recover(Path(args.image_or_manifest))
+elif args.profile == "residency":
+    params, budget = campaign.residency(args.accounts, args.calls)
+    print(params, "seconds maximum", budget, flush=True)
+    log = watch.trial(args.image_or_manifest, params, budget)
+    if log["errors"] or log["docker"]["OOMKilled"] or log["docker"]["ExitCode"]:
+        raise RuntimeError("inspect inconclusive trial")
+    if not campaign.plateau(params, log["output"][-1]):
+        raise RuntimeError("incomplete plateau evidence")
+    print(log["run"],log["output"][-1])
 elif args.profile in loads:
     params, budget = campaign.schedule(args.profile, args.rate, args.duration)
     print(params, "seconds maximum", budget, flush=True)
@@ -33,6 +44,8 @@ elif args.profile in loads:
         raise RuntimeError("inspect inconclusive trial")
     result = log["output"][-1]
     print({k: v for k, v in result.items() if k != "windows"})
+    if args.duration == 1800:
+        campaign.verify(log)
     if args.profile in ["rate_delay", "rate_stall"]:
         campaign.verify(log)
         if not campaign.detected(result):

@@ -110,6 +110,12 @@ class SampleRing:
         self.size = 0
 
     def append(self, log, snapshot):
+        sampling = log.setdefault("sampling", {"count":0})
+        if log["samples"]:
+            gap = round(snapshot["t"] - log["samples"][-1]["t"], 3)
+            sampling["max_gap"] = max(sampling.get("max_gap", gap), gap)
+            sampling["min_gap"] = min(sampling.get("min_gap", gap), gap)
+        sampling["count"] += 1
         if len(self.costs) == 680:
             log["samples"].pop(320)
             self.size -= self.costs.pop(320)

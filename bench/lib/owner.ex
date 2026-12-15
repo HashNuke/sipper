@@ -10,7 +10,13 @@ defmodule SipperBench.Owner do
           | {:failed | :censored, stage(), atom()}
 
   @spec call(pid(), binary(), integer(), integer()) :: result()
-  def call(account, token, due, expires) do
+  def call(account, token, due, expires),
+    do: call(account, token, due, expires, fn -> Process.sleep(2000) end)
+
+  @type hold :: (-> :ok)
+  @type schedule :: {integer(), integer(), hold()}
+  @spec call(pid(), binary(), integer(), integer(), hold()) :: result()
+  def call(account, token, due, expires, hold) do
     uri = "sip:#{token}@127.0.0.1:5068"
     start = now()
 
@@ -18,7 +24,7 @@ defmodule SipperBench.Owner do
       case Sipper.call(account, uri, offer: "v=0\r\ns=offer\r\n", setup_timeout: 5000) do
         {:ok, call} ->
           times = %{lag: start - due, admission: now() - start}
-          await(call, token, times, due, start + 5500, false)
+          await(call, token, times, {due, start + 5500, hold}, false)
 
         {:error, %Sipper.Error{kind: kind}} ->
           {:error, kind}
@@ -28,18 +34,18 @@ defmodule SipperBench.Owner do
     end
   end
 
-  @spec await(Sipper.Call.t(), binary(), Sample.reading(), integer(), integer(), boolean()) ::
+  @spec await(Sipper.Call.t(), binary(), Sample.reading(), schedule(), boolean()) ::
           result()
-  defp await(call, token, times, due, deadline, answered) do
+  defp await(call, token, times, {due, deadline, hold} = schedule, answered) do
     answer = "v=0\r\ns=#{token}\r\n"
 
     receive do
       {:sipper_call, ^call, {:progress, _, 100}} ->
-        await(call, token, times, due, deadline, answered)
+        await(call, token, times, schedule, answered)
 
       {:sipper_call, ^call, {:answer, ^token, _, :final, {"application/sdp", ^answer}}}
       when not answered ->
-        await(call, token, times, due, deadline, true)
+        await(call, token, times, schedule, true)
 
       {:sipper_call, ^call, {:connected, ^token}} when answered ->
         connected = now()
@@ -47,10 +53,11 @@ defmodule SipperBench.Owner do
         timing =
           Map.merge(times, %{scheduled: connected - due, setup: connected - due - times.lag})
 
+        :ok = hold.()
         finish(call, timing)
 
       {:sipper_call, ^call, {:ending, _}} ->
-        await(call, token, times, due, deadline, answered)
+        await(call, token, times, schedule, answered)
 
       {:sipper_call, ^call, {:ended, :setup_timeout, _}} ->
         {:failed, :admitted, :setup_timeout}
@@ -67,7 +74,6 @@ defmodule SipperBench.Owner do
 
   @spec finish(Sipper.Call.t(), Sample.reading()) :: result()
   defp finish(call, times) do
-    Process.sleep(2000)
     hangup = now()
 
     case Sipper.hangup(call) do

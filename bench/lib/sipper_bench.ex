@@ -41,6 +41,9 @@ defmodule SipperBench do
       profile when profile in ["smoke", "inbound", "delay", "noack", "stall"] ->
         SipperBench.Smoke.run(profile)
 
+      "residency" ->
+        SipperBench.Residency.run(config["accounts"], config["calls"])
+
       profile ->
         SipperBench.Trial.new(profile, config["rate"], config["duration"])
         |> SipperBench.Runner.run()

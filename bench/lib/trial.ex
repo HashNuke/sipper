@@ -2,6 +2,10 @@ defmodule SipperBench.Trial do
   @moduledoc false
   @type window :: :warm | :first | :last | :middle | :drain
   @spec window(integer(), pos_integer()) :: window()
+  def window(ms, 1800) when ms < 300_000, do: :first
+  def window(ms, 1800) when ms < 1_500_000, do: :middle
+  def window(ms, 1800) when ms < 1_800_000, do: :last
+
   def window(ms, duration) do
     cond do
       ms >= duration * 1000 -> :drain
