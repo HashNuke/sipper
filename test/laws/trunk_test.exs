@@ -31,6 +31,36 @@ defmodule Sipper.Laws.TrunkTest do
       """
     )
 
+    # The parser supplies an initial nonempty From tag. Neither proxy
+    # interface can substitute another dialog's tag.
+    law(matched_pair(tag),
+      ensures: TrunkRoute.paired_tags?(tag, tag, tag) == true,
+      proof: ~LEAN"""
+      simp [«matched_pair:ensures/1», Elixir.Sipper.TrunkRoute.«paired_tags?/3»]
+      try rfl
+      """
+    )
+
+    law(wrong_outer(tag, outer, inner),
+      requires: outer !== tag,
+      ensures: TrunkRoute.paired_tags?(tag, outer, inner) == false,
+      proof: ~LEAN"""
+      simp [«wrong_outer:requires/3», «wrong_outer:ensures/3», Elixir.Sipper.TrunkRoute.«paired_tags?/3»,
+        Erlang.erlang.«=:=/2», Erlang.erlang.«=/=/2», Erlang.erlang.«and/2», Lynx.Term.true, Lynx.Term.false] at *
+      split <;> simp_all <;> rfl
+      """
+    )
+
+    law(wrong_inner(tag, outer, inner),
+      requires: inner !== tag,
+      ensures: TrunkRoute.paired_tags?(tag, outer, inner) == false,
+      proof: ~LEAN"""
+      simp [«wrong_inner:requires/3», «wrong_inner:ensures/3», Elixir.Sipper.TrunkRoute.«paired_tags?/3»,
+        Erlang.erlang.«=:=/2», Erlang.erlang.«=/=/2», Erlang.erlang.«and/2», Lynx.Term.true, Lynx.Term.false] at *
+      split <;> simp_all <;> rfl
+      """
+    )
+
     law(direct_rejects_proxy(matching),
       requires: matching in [true, false],
       ensures: TrunkRoute.route_allowed?(:direct, true, matching) == false,

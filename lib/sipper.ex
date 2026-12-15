@@ -121,8 +121,9 @@ defmodule Sipper do
   Enable incoming INVITEs from pinned IPv4 UDP peers.
 
   Use `listen(account, dispatcher, peers: [peer], routing: :loose_proxy)`
-  for a trusted loose router. The default `:direct` requires a matching
-  Contact. The original positional peer form remains loopback-only.
+  for a trusted loose router recording one or both interfaces.
+  The default `:direct` requires a matching Contact.
+  The original positional peer form remains loopback-only.
   Pass all keyword options together in the third argument when using `:peers`.
   Only the account administrator may install a dispatcher. The result
   is the existing UDP port. Set `:pending_limit` to 1..128 (default 16)

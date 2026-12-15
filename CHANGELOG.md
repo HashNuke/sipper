@@ -4,7 +4,7 @@
 
 ### Added
 
-- Configure incoming IPv4 UDP peers with `Sipper.listen/3`. Opt into a single loose router while keeping each dialog bound to the peer that sent its INVITE.
+- Configure incoming IPv4 UDP peers with `Sipper.listen/3`. A trusted loose router can record one or both interfaces while each dialog stays bound to the peer that sent its INVITE.
 
 ## 0.6.1 - 2026-12-15
 

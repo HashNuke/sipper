@@ -30,6 +30,50 @@ defmodule Sipper.Protocol.TrunkTest do
     %{s: s, p: p, port: port, ua: ua, ep: ep}
   end
 
+  test "direct mode rejects a proxy pair even with matching tags", c do
+    first = "<sip:127.0.0.1:#{c.p};r2=on;lr;ftag=caller>"
+    second = "<sip:192.0.2.2;r2=on;lr;ftag=caller>"
+    wire(c, Message.add(invite(c), "Record-Route", first <> ", " <> second))
+    packet(c, 100)
+    packet(c, 403)
+  end
+
+  @tag :default
+  test "a double routing proxy receives both routes in request order on BYE", c do
+    assert {:ok, _} = Sipper.listen(c.ua, self(), peers: [{@ip, c.p}], routing: :loose_proxy)
+    first = "<sip:127.0.0.1:#{c.p};r2=on;lr;ftag=caller>"
+    second = "<sip:192.0.2.2;r2=on;lr;ftag=caller>"
+
+    for {routes, n} <-
+          Enum.with_index([
+            [second, first],
+            [first, first, second],
+            [first, String.replace(second, "caller", "other")],
+            [first, String.replace(second, ";lr", ";lr;maddr=192.0.2.3")],
+            [first, "<sip:192.0.2.2;lr>"]
+          ]) do
+      wire(c, Message.add(invite(c, "bad#{n}"), "Record-Route", Enum.join(routes, ", ")))
+      packet(c, 100)
+      packet(c, 403)
+    end
+
+    req = invite(c) |> Message.add("Record-Route", first) |> Message.add("Record-Route", second)
+    i = admission(c, req)
+    :ok = Sipper.assign(i, self())
+    assert_receive {:sipper_invitation, ^i, :assigned}
+    :ok = Sipper.accept(i, "answer")
+    final = packet(c, 200)
+    assert Message.get_all(final, "Record-Route") == [first, second]
+    wire(c, dialog_request(c, final, "ACK"))
+    assert_receive {:sipper_invitation, ^i, :connected}, 500
+    assert :ok = Sipper.hangup(i)
+    assert {:ok, {@ip, _, raw}} = :gen_udp.recv(c.s, 0, 750)
+    bye = Message.parse!(raw)
+    assert bye.method == "BYE"
+    assert Message.get_all(bye, "Route") == [first, second]
+    wire(c, Message.response(bye, 200, "OK"))
+  end
+
   @tag :default
   test "an allowed proxy owns its dialog even when another trusted peer knows the tags", c do
     {:ok, other} = :gen_udp.open(0, [:binary, ip: @ip, active: false])

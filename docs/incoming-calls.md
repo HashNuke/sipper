@@ -51,17 +51,26 @@ and keep treating the caller's From as unverified.
 The default `:direct` mode requires a direct Contact and one Via. In
 `:loose_proxy` mode the INVITE can have up to eight Vias and one loose
 Record-Route pointing back to the sending address and port. Use a SIP
-URI with `;lr` and optional `;transport=udp`. Preloaded Route, strict
-routes and other next hops are refused. The Contact can identify a
+URI with `;lr` and optional `;transport=udp`.
+
+A proxy can also record both its interfaces as described in
+[RFC 5658 §5](https://www.rfc-editor.org/rfc/rfc5658.html#section-5).
+This profile supports a pair of IPv4 SIP routes, each with `;r2=on;lr;ftag=TAG`
+and optional UDP transport. The `r2` and `ftag` markers are proxy conventions.
+They are supported only on a pair. Both tags must match the initial From tag.
+The first route must identify the original peer. Sipper preserves both
+routes in request order and sends BYE to that peer.
+
+Preloaded Route, strict routes and other next hops are refused.
+The Contact can identify a
 different remote target behind the router. Each dialog stays on its
 original peer, including ACK, CANCEL, BYE and response retries. A second
 listed peer cannot take over an active dialog.
-
 
 A wildcard bind requires an advertised address. A loopback bind can only
 reach other loopback peers. Keep all listener options in one keyword list.
 Both forms use the account's advertised address in response Contacts when set.
 
-An initial Route, multiple Record-Route entries or a valued `;lr=on`
+An initial Route, an unsupported route set or a valued `;lr=on`
 return 403. Without Record-Route, a different Contact address or port
 returns 400. The only supported Contact URI parameter is `;transport=udp`.
