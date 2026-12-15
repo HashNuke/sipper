@@ -112,7 +112,17 @@ defmodule SipperBench.Peer do
   @type mode :: :smoke | :sweep | :soak
   @spec args(binary(), pos_integer(), [binary()], mode()) :: [binary()]
   def args(scenario, count, extra, mode) do
-    log = if mode == :smoke, do: ["-trace_logs", "-log_file", "/tmp/dialogs"], else: []
+    log =
+      case {scenario, mode} do
+        {_, :smoke} ->
+          ["-trace_logs", "-log_file", "/tmp/dialogs"]
+
+        {name, _} when name in ["rate", "rate_delay"] ->
+          ["-trace_logs", "-log_file", "/tmp/ticks"]
+
+        _ ->
+          []
+      end
 
     [
       "-sf",
@@ -216,8 +226,16 @@ defmodule SipperBench.Peer do
     end
   end
 
-  @spec totals(port(), boolean()) :: counts()
-  def totals(port, partial) do
+  @type service_counts :: %{
+          success: non_neg_integer(),
+          failed: non_neg_integer(),
+          first_invites: non_neg_integer(),
+          retransmissions: non_neg_integer(),
+          service: map(),
+          status: non_neg_integer()
+        }
+  @spec totals(port(), boolean(), integer()) :: service_counts()
+  def totals(port, partial, deadline) do
     if partial do
       case Port.info(port, :os_pid) do
         {:os_pid, pid} ->
@@ -228,22 +246,54 @@ defmodule SipperBench.Peer do
       end
     end
 
-    await_exit(port)
+    await_exit(port, deadline)
   end
 
-  @spec await_exit(port()) :: counts()
-  defp await_exit(port) do
+  @spec await_exit(port(), integer()) :: service_counts()
+  defp await_exit(port, deadline) do
+    left = deadline - System.monotonic_time(:millisecond)
+    if left <= 0, do: raise("peer timeout")
+
     receive do
       {^port, {:data, _}} ->
-        await_exit(port)
+        await_exit(port, deadline)
 
       {^port, {:exit_status, status}} ->
-        counters = stats(File.read!("/tmp/stats"))
+        csv = File.read!("/tmp/stats")
+        counters = stats(csv)
+
+        if status != 0 do
+          [header | rows] = String.split(csv, "\n", trim: true)
+
+          failed =
+            Enum.zip(String.split(header, ";"), String.split(List.last(rows), ";"))
+            |> Enum.filter(fn {k, v} ->
+              String.starts_with?(k, "Failed") and String.ends_with?(k, "(C)") and v != "0"
+            end)
+
+          IO.puts(JSON.encode!(%{peer_failures: Map.new(failed)}))
+        end
+
         IO.puts(JSON.encode!(%{peer: counters, exit: status}))
-        0 = status
-        counters
+        timings = intervals(File.stream!("/tmp/ticks"))
+        Map.merge(counters, %{service: timings, status: status})
     after
-      6000 -> raise "peer timeout"
+      left -> raise "peer timeout"
     end
+  end
+
+  @spec intervals(Enumerable.t()) :: map()
+  def intervals(lines) do
+    metrics =
+      lines
+      |> Stream.reject(&(String.trim(&1) == ""))
+      |> Enum.reduce(%{}, fn line, acc ->
+        [first, last] = String.split(line)
+        dt = String.to_integer(last) - String.to_integer(first)
+        if dt < 0, do: raise(ArgumentError, "negative peer interval")
+        SipperBench.Metrics.record(acc, :service, dt)
+      end)
+
+    Map.get(SipperBench.Metrics.summary(metrics), :service, %{count: 0})
   end
 end

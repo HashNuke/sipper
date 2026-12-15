@@ -144,3 +144,29 @@ in bytes. CPU ticks come from Linux procfs. Worker queue length samples
 one tracked worker. The watchdog retains the first 320 and last 360
 samples in longer trials. Reports omit local paths and raw diagnostic
 strings. Inspect the original local manifest for failures.
+
+### Evidence required for the search
+
+Run preflight, the five loopback profiles above and both fault trials
+below on the search image. Review failures before continuing. Each fault
+trial runs for 180 s plus retirement, with a 300 s deadline.
+
+```sh
+bench/run rate_stall "$image" --duration 180
+bench/run rate_delay "$image" --duration 180
+```
+
+The stall holds the dispatch loop across two slots while continuing
+to sample. The delay scenario returns 100 Trying before waiting 550 ms
+to send a success. Both must classify as a measured failure. They are
+qualification evidence only and never update the search bounds.
+SIPp records two clock ticks per INVITE in the capped scratch directory
+to measure time from receipt to the send step. These ticks exclude kernel
+queueing. The independent caller separately measures scheduled start
+through connection, including socket setup. Require every control
+connection within 500 ms and no missed slots. Probe work runs outside
+the dispatcher. An overdue sample or probe taking 500 ms aborts the trial.
+The 90 s drain budget allows 40 s to terminal events, 6 s for the
+peer, 34 s for retirement, 5 s for close and a 5 s margin. Report
+censored attempts separately. Incomplete evidence leaves both bounds
+unchanged. Retain all trial paths including inconclusive runs.

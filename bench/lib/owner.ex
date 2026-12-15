@@ -1,0 +1,92 @@
+defmodule SipperBench.Owner do
+  @moduledoc false
+
+  alias SipperBench.Sample
+
+  @type stage :: :submitted | :admitted | :connected
+  @type result ::
+          {:ok, Sample.reading()}
+          | {:error, atom()}
+          | {:failed | :censored, stage(), atom()}
+
+  @spec call(pid(), binary(), integer(), integer()) :: result()
+  def call(account, token, due, expires) do
+    uri = "sip:#{token}@127.0.0.1:5068"
+    start = now()
+
+    if start < expires do
+      case Sipper.call(account, uri, offer: "v=0\r\ns=offer\r\n", setup_timeout: 5000) do
+        {:ok, call} ->
+          times = %{lag: start - due, admission: now() - start}
+          await(call, token, times, due, start + 5500, false)
+
+        {:error, %Sipper.Error{kind: kind}} ->
+          {:error, kind}
+      end
+    else
+      {:error, :expired_slot}
+    end
+  end
+
+  @spec await(Sipper.Call.t(), binary(), Sample.reading(), integer(), integer(), boolean()) ::
+          result()
+  defp await(call, token, times, due, deadline, answered) do
+    answer = "v=0\r\ns=#{token}\r\n"
+
+    receive do
+      {:sipper_call, ^call, {:progress, _, 100}} ->
+        await(call, token, times, due, deadline, answered)
+
+      {:sipper_call, ^call, {:answer, ^token, _, :final, {"application/sdp", ^answer}}}
+      when not answered ->
+        await(call, token, times, due, deadline, true)
+
+      {:sipper_call, ^call, {:connected, ^token}} when answered ->
+        connected = now()
+
+        timing =
+          Map.merge(times, %{scheduled: connected - due, setup: connected - due - times.lag})
+
+        finish(call, timing)
+
+      {:sipper_call, ^call, {:ending, _}} ->
+        await(call, token, times, due, deadline, answered)
+
+      {:sipper_call, ^call, {:ended, :setup_timeout, _}} ->
+        {:failed, :admitted, :setup_timeout}
+
+      {:sipper_call, ^call, {:ended, _, _}} ->
+        {:failed, :admitted, :setup_failed}
+
+      {:sipper_call, ^call, _} ->
+        {:censored, :admitted, :unexpected_event}
+    after
+      max(0, deadline - now()) -> {:censored, :admitted, :missing_setup}
+    end
+  end
+
+  @spec finish(Sipper.Call.t(), Sample.reading()) :: result()
+  defp finish(call, times) do
+    Process.sleep(2000)
+    hangup = now()
+
+    case Sipper.hangup(call) do
+      :ok ->
+        receive do
+          {:sipper_call, ^call, {:ended, :local, {:bye, :confirmed, _}}} ->
+            {:ok, Map.put(times, :teardown, now() - hangup)}
+
+          {:sipper_call, ^call, {:ended, _, _}} ->
+            {:failed, :connected, :teardown_failed}
+        after
+          33_000 -> {:censored, :connected, :terminal_timeout}
+        end
+
+      {:error, _} ->
+        {:censored, :connected, :hangup_error}
+    end
+  end
+
+  @spec now() :: integer()
+  defp now, do: System.monotonic_time(:millisecond)
+end

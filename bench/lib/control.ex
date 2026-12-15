@@ -25,11 +25,11 @@ defmodule SipperBench.Control do
     end
   end
 
-  @spec call(binary(), non_neg_integer()) :: %{atom() => non_neg_integer()}
-  def call(token, hold) do
+  @spec call(binary(), non_neg_integer(), integer()) :: %{atom() => non_neg_integer()}
+  def call(token, hold, due) do
+    start = now()
     {:ok, socket} = :gen_udp.open(0, [:binary, active: false, ip: @ip])
     {:ok, local} = :inet.port(socket)
-    start = now()
     request(socket, token, local, "INVITE")
     expect(socket, token, "1 INVITE")
     request(socket, token, local, "ACK")
@@ -39,7 +39,7 @@ defmodule SipperBench.Control do
     request(socket, token, local, "BYE")
     expect(socket, token, "2 BYE")
     :ok = :gen_udp.close(socket)
-    %{setup: connected - start, teardown: now() - ending}
+    %{scheduled: connected - due, setup: connected - start, teardown: now() - ending}
   end
 
   @spec expect(:gen_udp.socket(), binary(), binary()) :: :ok

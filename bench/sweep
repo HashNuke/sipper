@@ -21,6 +21,8 @@ def main():
     parser.add_argument("image")
     parser.add_argument("reports", nargs="*", type=Path)
     args = parser.parse_args()
+    reports = (json.loads(p.read_text()) for p in watch.RESULTS.glob("*.json"))
+    print("Qualification runs",campaign.qualifications(reports,args.image),flush=True)
     logs = [json.loads(p.read_text()) for p in args.reports]
     history, controls = campaign.validated_history(logs, args.image)
     rate = campaign.next_rate(history)
@@ -34,8 +36,12 @@ def main():
     for profile in profiles:
         params,budget = campaign.schedule(profile,rate,180)
         log = watch.trial(args.image,params,budget)
+        try:
+            history,_ = campaign.validated_history([*logs,log],args.image)
+        except ValueError:
+            print("Inconclusive",log["run"],"previously accepted",[r["run"] for r in logs])
+            raise
         logs.append(log)
-        history,_ = campaign.validated_history(logs,args.image)
         print(profile,"complete",history,flush=True)
         if campaign.next_rate(history) != rate:
             break

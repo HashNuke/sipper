@@ -22,6 +22,9 @@ defmodule SipperBench.Sample do
     end)
   end
 
+  @spec valid?(non_neg_integer(), non_neg_integer()) :: boolean()
+  def valid?(late, probe), do: late < 500 and probe < 500
+
   @spec udp() :: reading()
   def udp do
     [_, values] =

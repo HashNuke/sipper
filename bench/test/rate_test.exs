@@ -113,4 +113,61 @@ defmodule SipperBench.RateTest do
     s = SipperBench.Runner.initial(Trial.new("idle", 1, 10), nil, nil, 100)
     assert s.trial.total == 0
   end
+
+  test "driver preserves stage and timeouts on failed owner exits" do
+    alias SipperBench.Runner
+    s = Runner.initial(Trial.new("outbound", 20, 180), nil, nil, 0)
+    s = Runner.record(s, 61_000, {:censored, :connected, :terminal_timeout})
+    assert s.admitted == 1
+    assert s.connected == 1
+    assert s.censored == 1
+    assert s.measured_lost == 1
+    assert s.failures == %{terminal_timeout: 1}
+  end
+
+  test "deadline includes sequential peer exit, retirement and close" do
+    assert Trial.deadlines(100) == %{
+             terminal: 40_100,
+             peer: 46_100,
+             retirement: 80_100,
+             close: 85_100,
+             limit: 90_100
+           }
+  end
+
+  test "peer timing counts only local receive to success intervals" do
+    assert %{count: 2, max: 5} =
+             SipperBench.Peer.intervals(["1002 1007\r\n", "\r\n", "1008 1011\r\n"])
+
+    assert_raise ArgumentError, fn -> SipperBench.Peer.intervals(["1007 1002"]) end
+  end
+
+  test "a crashed actor is censored without discarding other owners" do
+    alias SipperBench.Runner
+    s = Runner.initial(Trial.new("outbound", 20, 180), nil, nil, 0)
+    s = Runner.record(s, 61_000, {:crash, :owner})
+    assert s.censored == 1
+    assert s.failures == %{owner_crash: 1}
+  end
+
+  test "a confirmed timeout is distinct from uncertain admission" do
+    alias SipperBench.Runner
+    s = Runner.initial(Trial.new("outbound", 20, 180), nil, nil, 0)
+    s = Runner.record(s, 63_000, {:error, :admission_unknown})
+    assert s.censored == 1
+    assert s.admitted == 0
+    assert s.measured_lost == 1
+    assert Runner.record(s, 64_000, {:failed, :admitted, :setup_timeout}).admitted == 1
+  end
+
+  test "control injection is restricted to fixed one-call-per-second runs" do
+    assert Trial.new("rate_stall", 1, 180).total == 180
+    assert_raise ArgumentError, fn -> Trial.new("rate_stall", 51, 180) end
+  end
+
+  test "late probes report interference" do
+    assert SipperBench.Sample.valid?(10, 400)
+    refute SipperBench.Sample.valid?(500, 0)
+    refute SipperBench.Sample.valid?(1, 1000)
+  end
 end

@@ -20,6 +20,9 @@ defmodule SipperBench.Trial do
           cap: pos_integer()
         }
   @spec new(binary(), pos_integer(), pos_integer()) :: t()
+  def new(profile, 1, 180) when profile in ["rate_stall", "rate_delay"],
+    do: %{new("outbound", 1, 180) | profile: profile}
+
   def new(profile, rate, duration)
       when profile in ["outbound", "peer", "driver", "idle"] and rate in 1..100 and
              duration in [10, 180, 1800] do
@@ -48,4 +51,22 @@ defmodule SipperBench.Trial do
   @spec timeout(t()) :: 300 | 2100
   def timeout(%{duration: 1800}), do: 2100
   def timeout(_), do: 300
+
+  @type deadlines :: %{
+          terminal: integer(),
+          peer: integer(),
+          retirement: integer(),
+          close: integer(),
+          limit: integer()
+        }
+  @spec deadlines(integer()) :: deadlines()
+  def deadlines(end_time) do
+    %{
+      terminal: end_time + 40_000,
+      peer: end_time + 46_000,
+      retirement: end_time + 80_000,
+      close: end_time + 85_000,
+      limit: end_time + 90_000
+    }
+  end
 end

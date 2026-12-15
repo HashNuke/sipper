@@ -2,27 +2,51 @@
 from guard import binary_point
 
 
+DRAIN = dict(terminal=40000, peer=46000, retirement=80000, close=85000, limit=90000)
+
+
+def reconciled(row):
+    peer = row["peer"]
+    planned = row["duration"] * row["rate"]
+    lost = row["missed"] + row["rejected"] + sum(row["failures"].values())
+    if (row["scheduled"] != planned or row["completed"] + lost != planned or
+            row["started"] != planned - row["missed"] - row["rejected"] or
+            row["censored"] or row["drain_ms"] > DRAIN["limit"] or
+            not row["started"] >= row["admitted"] >= row["connected"] >= row["completed"] or
+            row["admitted"] != row["completed"] + row["failed_terminal"] or
+            row["measured_lost"] > lost):
+        return False
+    if row["duration"] == 180:
+        for name,n in (("warm",60),("first",30),("middle",60),("last",30)):
+            if row["windows"][name]["visible"]["n"] != n:
+                return False
+        if row["profile"] != "driver":
+            timing = row["measured"]["scheduled"]
+            if timing["count"] + row["measured_lost"] != 120 * row["rate"]:
+                return False
+    if row["profile"] == "driver":
+        return True
+    return (peer["first_invites"] == peer["success"] + peer["failed"] == row["admitted"]
+            and peer["service"]["count"] == peer["first_invites"]
+            and peer["success"] == row["completed"] and peer["failed"] == row["failed_terminal"]
+            and (peer["status"] == 0 or (peer["status"] == 1 and peer["failed"] > 0)))
+
+
 def verdict(row):
     """Call only after confirming independent driver and peer controls."""
-    if row["duration"] != 180 or row["profile"] != "outbound" or not row["retired"]:
+    try:
+        if (row["duration"] != 180 or row["profile"] not in ("outbound","rate_stall","rate_delay")
+                or not row["retired"] or not reconciled(row)):
+            return "inconclusive"
+        first, last = (row["windows"][k]["visible"] for k in ("first", "last"))
+        timing = row["measured"]["scheduled"]
+        if (row["missed"] or row["rejected"] or row["failures"] or any(row["udp"].values())
+                or row["peer"]["retransmissions"] or last["sum"] - first["sum"] > 30
+                or timing["over500"] * 100 > timing["count"]):
+            return "fail"
+        return "pass"
+    except (KeyError,TypeError):
         return "inconclusive"
-    planned = 180 * row["rate"]
-    lost = row["missed"] + row["rejected"] + sum(row["failures"].values())
-    peer = row["peer"]
-    if (row["scheduled"] != planned or row["completed"] + lost != planned or
-            peer["first_invites"] != row["completed"] or peer["success"] != row["completed"] or peer["failed"]):
-        return "inconclusive"
-    first, last = (row["windows"][k]["visible"] for k in ("first", "last"))
-    if first["n"] != 30 or last["n"] != 30:
-        return "inconclusive"
-    if lost or any(row["udp"].values()) or peer["retransmissions"]:
-        return "fail"
-    timing = row["measured"]["scheduled"]
-    if timing["count"] != 120 * row["rate"]:
-        return "inconclusive"
-    if last["sum"] - first["sum"] > 30 or timing["over500"] * 100 > timing["count"]:
-        return "fail"
-    return "pass"
 
 
 def next_rate(history):
@@ -46,13 +70,13 @@ def next_rate(history):
 
 
 def schedule(profile, rate, duration):
-    if profile not in ("outbound", "peer", "driver", "idle") or not 1 <= rate <= 100:
+    fault = profile in ("rate_delay","rate_stall") and rate == 1 and duration == 180
+    if not fault and (profile not in ("outbound", "peer", "driver", "idle") or not 1 <= rate <= 100):
         raise ValueError("unsupported campaign profile")
     if duration not in (10, 180, 1800):
         raise ValueError("unsupported measurement window")
     budget = 2100 if duration == 1800 else 300
-    # Setup, hold, UDP BYE timeout, retirement, close, and 5s margin.
-    drain = 5 + 2 + 32 + 38 + 5 + 5
+    drain = DRAIN["limit"] // 1000
     if 15 + duration + drain + 15 > budget:
         raise ValueError("schedule cannot fit")
     return dict(profile=profile, rate=rate, duration=duration), budget
@@ -60,6 +84,8 @@ def schedule(profile, rate, duration):
 
 def healthy(row):
     if row["profile"] not in ("driver", "peer"):
+        return False
+    if not reconciled(row):
         return False
     lag = row["all"]["lag"]
     n = row["scheduled"]
@@ -70,18 +96,48 @@ def healthy(row):
     if row["profile"] == "driver":
         return True
     peer = row["peer"]
-    return peer["first_invites"] == peer["success"] == n and peer["failed"] == peer["retransmissions"] == 0
+    timing = row["measured" if row["duration"] == 180 else "all"]["scheduled"]
+    return (timing["max"] < 500 and peer["service"]["max"] < 500
+            and peer["first_invites"] == peer["success"] == n
+            and peer["failed"] == peer["retransmissions"] == 0)
+
+
+def verify(log):
+    samples = log["samples"]
+    gate = log["gate"]
+    ready = gate["ready"]
+    if (not gate["scenarios"] or not gate["sipp_sha256"] or
+            ready != {"cpu_max":"100000 100000","memory_max":"1073741824",
+                      "memory_swap_max":"0","pids_max":"256","interfaces":["lo"]} or
+            samples[0]["t"] > 8 or samples[-1]["t"] < 180 or
+            log["seconds"] - samples[-1]["t"] > 3 or
+            any(not 0 < b["t"]-a["t"] < 2 for a,b in zip(samples,samples[1:])) or
+            any(s["events"].get(k,0) for s in samples for k in ("oom","oom_kill","max")) or
+            log["output"][1]["drain_budget"] != DRAIN):
+        raise ValueError("incomplete watchdog, isolation or budget evidence")
+    return (log["revision"],log["builder"],log["base"],gate,log["flags"],log["versions"],log["cpu_model"],log["kernel"])
+
 
 
 def validated_history(logs, image):
     """Replay the chosen reports in order. Never merge across images."""
     history = {}
     seen = set()
+    containers = set()
+    pin = None
     controls = set()
     for log in logs:
         if (log["run"] in seen or log["image"] != image or log["stop"] or log["errors"] or
                 log["docker"]["ExitCode"] or log["docker"]["OOMKilled"]):
             raise ValueError("duplicate, failed or mismatched trial")
+        try:
+            actual = verify(log)
+            if (pin and pin != actual) or log["cid"] in containers:
+                raise ValueError("mismatched pin or reused container")
+            pin = actual
+            containers.add(log["cid"])
+        except (KeyError,IndexError,TypeError) as exc:
+            raise ValueError("missing trial evidence") from exc
         seen.add(log["run"])
         row = log["output"][-1]
         rate, profile = row["rate"], row["profile"]
@@ -100,3 +156,44 @@ def validated_history(logs, image):
         else:
             raise ValueError("missing controls")
     return history, controls
+
+
+def detected(row):
+    if verdict(row) != "fail":
+        return False
+    if row["profile"] == "rate_stall":
+        return row["missed"] == row["measured_lost"] == 2 and row["completed"] == row["scheduled"]-2
+    timing = row["measured"]["scheduled"]
+    return (row["profile"] == "rate_delay" and timing["over500"] == timing["count"]
+            and timing.get("p50",0) >= 500 and row["completed"] == row["scheduled"])
+
+
+def qualifications(logs, image):
+    required = {"preflight", "smoke", "inbound", "stall", "delay", "noack", "rate_stall", "rate_delay"}
+    passed = {}
+    containers = set()
+    for log in logs:
+        profile = log.get("config",{}).get("profile")
+        if profile not in required or log.get("image") != image or log.get("stop"):
+            continue
+        if (log["errors"] or log.get("docker",{}).get("ExitCode") != 0 or log["docker"]["OOMKilled"]
+                or log["cid"] in containers or len(log["samples"]) < 5):
+            continue
+        containers.add(log["cid"])
+        rows = log["output"]
+        if profile == "preflight":
+            valid = rows[0]["schedulers"] == 1
+        elif profile.startswith("rate_"):
+            verify(log)
+            valid = detected(rows[-1])
+        else:
+            summary = rows[-2]
+            expected = {"stall":4,"delay":3,"noack":1}.get(profile,30)
+            valid = (rows[-1]["retired"] and summary["unique"] == summary["completed"] == expected
+                     and summary["peer"]["first_invites"] == expected and
+                     (summary["clean"] if expected == 30 else summary["fault_detected"]))
+        if valid:
+            passed[profile] = log["run"]
+    if required - passed.keys():
+        raise ValueError(f"missing same-image controls {sorted(required-passed.keys())}")
+    return passed

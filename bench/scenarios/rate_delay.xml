@@ -1,0 +1,61 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<!DOCTYPE scenario SYSTEM "sipp.dtd">
+<scenario name="Managed outbound">
+  <recv request="INVITE">
+    <action>
+      <assignstr assign_to="15" value="[clock_tick]"/>
+      <ereg regexp="INVITE sip:(b[a-z0-9]+-[0-9]+)@" search_in="msg" check_it="true" assign_to="1,2"/>
+      <ereg regexp="tag=([^;[:space:]]+)" search_in="hdr" header="From:" check_it="true" assign_to="3,4"/>
+    </action>
+  </recv>
+  <send><![CDATA[
+SIP/2.0 100 Trying
+[last_Via:]
+[last_From:]
+[last_To:]
+[last_Call-ID:]
+[last_CSeq:]
+Content-Length: 0
+
+]]></send>
+  <nop><action><assignstr assign_to="6" value="[delay]"/><todouble assign_to="5" variable="6"/></action></nop>
+  <pause variable="5"/>
+  <nop><action><log message="[$15] [clock_tick]\n"/></action></nop>
+  <send retrans="500"><![CDATA[
+SIP/2.0 200 OK
+[last_Via:]
+[last_From:]
+[last_To:];tag=[$2]
+[last_Call-ID:]
+[last_CSeq:]
+Contact: <sip:trunk@[local_ip]:[local_port]>
+Content-Type: application/sdp
+Content-Length: [len]
+
+v=0
+s=[$2]
+]]></send>
+  <recv request="ACK" timeout="5000">
+    <action>
+      <ereg regexp="tag=([^;[:space:]]+)" search_in="hdr" header="From:" check_it="true" assign_to="7,8"/>
+      <ereg regexp="tag=([^;[:space:]]+)" search_in="hdr" header="To:" check_it="true" assign_to="9,10"/>
+    </action>
+  </recv>
+  <recv request="BYE" timeout="250000">
+    <action>
+      <ereg regexp="tag=([^;[:space:]]+)" search_in="hdr" header="From:" check_it="true" assign_to="11,12"/>
+      <ereg regexp="tag=([^;[:space:]]+)" search_in="hdr" header="To:" check_it="true" assign_to="13,14"/>
+    </action>
+  </recv>
+  <send><![CDATA[
+SIP/2.0 200 OK
+[last_Via:]
+[last_From:]
+[last_To:]
+[last_Call-ID:]
+[last_CSeq:]
+Content-Length: 0
+
+]]></send>
+  <Reference variables="1,2,3,4,7,8,9,10,11,12,13,14"/>
+</scenario>
