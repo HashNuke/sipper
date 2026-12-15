@@ -28,10 +28,45 @@ Add Sipper to your Mix dependencies on Elixir 1.19 or later.
 {:sipper, "~> 0.5.0"}
 ```
 
+Run `mix deps.get` to install it.
+
+## Try it locally
+
+Save this as `probe.exs`. It sends a SIP OPTIONS request between two local
+UDP endpoints. You can run it without a Mix project, SIP account or Docker.
+
+```elixir
+Mix.install([{:sipper, "~> 0.5.0"}])
+
+alias Sipper.Client
+
+{:ok, peer} = Client.start_link()
+{:ok, caller} = Client.start_link()
+target = "sip:127.0.0.1:#{Client.local_port(peer)}"
+
+{:ok, ref} = Client.options(caller, target)
+{:ok, response} = Client.await_response(ref)
+IO.puts("#{response.status} #{response.reason}")
+```
+
+```sh
+elixir probe.exs
+```
+
+The script prints `200 OK`. To place a call, follow the
+[Asterisk quick start](docs/asterisk.md).
+
 ## Guides
 
-[Managed calls](docs/managed-calls.md) · [Asterisk quick start](docs/asterisk.md) · [Incoming calls](docs/incoming-calls.md) · [Registration](docs/registration.md)
+- [Managed outbound calls](docs/managed-calls.md)
+- [Incoming calls](docs/incoming-calls.md)
+- [Registration](docs/registration.md)
+- [Asterisk quick start](docs/asterisk.md)
+- [Protocol support](docs/protocol-support.md)
+- [Low-level SIP transactions](docs/low-level.md)
+- [API reference](https://hexdocs.pm/sipper/)
+- [Development and releases](docs/development.md)
+- [Changelog](CHANGELOG.md)
 
-[Protocol support](docs/protocol-support.md) · [Low-level SIP](docs/low-level.md) · [API docs](https://hexdocs.pm/sipper/) · [Development and releases](docs/development.md)
-
-[Changelog](CHANGELOG.md) · [Apache 2.0](https://github.com/HashNuke/sipper/blob/main/LICENSE) · [Notice](https://github.com/HashNuke/sipper/blob/main/NOTICE)
+Licensed under [Apache 2.0](https://github.com/HashNuke/sipper/blob/main/LICENSE).
+See [NOTICE](https://github.com/HashNuke/sipper/blob/main/NOTICE) for attribution.
