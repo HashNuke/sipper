@@ -194,7 +194,7 @@ defmodule SipperBench.RateTest do
   test "a terminal already in the mailbox after a slow hangup is censored" do
     alias SipperBench.Owner
     call = %Sipper.Call{account: self(), incarnation: make_ref(), ref: make_ref()}
-    send(self(), {:sipper_call, call, {:ended, :local, {:bye, :confirmed, 200}}})
+    send(self(), {:sipper_call, call, {:ended, :local, {:bye, :confirmed, :unchallenged}}})
 
     assert {:censored, :connected, :terminal_timeout} =
              Owner.terminal(call, %{}, System.monotonic_time(:millisecond) - 33_001)
@@ -202,7 +202,7 @@ defmodule SipperBench.RateTest do
 
   test "a prompt terminal includes synchronous hangup latency" do
     call = %Sipper.Call{account: self(), incarnation: make_ref(), ref: make_ref()}
-    send(self(), {:sipper_call, call, {:ended, :local, {:bye, :confirmed, 200}}})
+    send(self(), {:sipper_call, call, {:ended, :local, {:bye, :confirmed, :unchallenged}}})
 
     assert {:ok, %{teardown: elapsed}} =
              SipperBench.Owner.terminal(call, %{}, System.monotonic_time(:millisecond) - 120)

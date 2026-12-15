@@ -92,13 +92,15 @@ class CampaignTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             resume([*logs,failure],"same",["d"])
         self.assertEqual(resume([*logs,failure],"same",[])[0],{1:["pass","fail"]})
+        with self.assertRaisesRegex(ValueError,"repeated inconclusive"):
+            resume([*logs,failure | {"errors":["diagnostic"]},failure | {"run":"e","stop":"cleanup"}],"same",["d","e"])
         for change in ({"stop":"cleanup race"},{"errors":["diagnostic"]},
                        {"docker":{"ExitCode":1,"OOMKilled":False}}):
             self.assertEqual(resume([*logs,failure | change],"same",["d"])[0],{1:["pass"]})
         unhealthy = log("peer","u")
         unhealthy["output"][-1]["missed"] = 1
         self.assertEqual(resume([unhealthy,*logs],"same",["u"])[0],{1:["pass"]})
-        with self.assertRaisesRegex(ValueError,"repeated unhealthy"):
+        with self.assertRaisesRegex(ValueError,"repeated inconclusive"):
             resume([unhealthy,unhealthy | {"run":"v"},*logs],"same",["u","v"])
         with self.assertRaisesRegex(ValueError,"healthy control"):
             resume(logs,"same",["a"])

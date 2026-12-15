@@ -229,7 +229,7 @@ def resume(logs, image, acknowledged):
     """Require explicit inspection of interruptions. Never skip a measured result."""
     pending = set(acknowledged)
     accepted = []
-    unhealthy = set()
+    excluded = set()
     for log in logs:
         if log["run"] in pending:
             config = log["config"]
@@ -243,10 +243,10 @@ def resume(logs, image, acknowledged):
                 else:
                     if healthy(row):
                         raise ValueError("cannot omit a healthy control")
-                    key = (config["profile"], config["rate"])
-                    if key in unhealthy:
-                        raise ValueError("repeated unhealthy control, stop and investigate")
-                    unhealthy.add(key)
+            key = (config["profile"], config["rate"])
+            if key in excluded:
+                raise ValueError("repeated inconclusive trial, stop and investigate")
+            excluded.add(key)
             pending.remove(log["run"])
         else:
             accepted.append(log)
