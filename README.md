@@ -25,23 +25,64 @@ Run `mix deps.get` to install it.
 
 ## Place a call from your app
 
-If your app already has a process for each voice session, place the call
-there. Pass a [managed account PID](docs/managed-calls.md#configure-your-application)
+If your voice session already owns the call, [dial directly](docs/managed-calls.md#place-a-call).
+For a softphone with several lines, a GenServer per call can forward events
+to the session and handle hangup requests.
+
+```elixir
+defmodule MyApp.Phone do
+  use GenServer
+
+  def dial(account, target, offer_sdp) do
+    GenServer.start_link(__MODULE__, {self(), account, target, offer_sdp})
+  end
+
+  def hangup(phone), do: GenServer.call(phone, :hangup)
+
+  def init({session, account, target, offer_sdp}) do
+    monitor = Sipper.monitor(account)
+
+    case Sipper.call(account, target, offer: offer_sdp) do
+      {:ok, call} -> {:ok, %{call: call, session: session, monitor: monitor}}
+      {:error, reason} -> {:stop, reason}
+    end
+  end
+
+  def handle_call(:hangup, _from, state) do
+    {:reply, Sipper.hangup(state.call), state}
+  end
+
+  def handle_info({:sipper_call, call, event}, %{call: call} = state) do
+    send(state.session, {:phone, self(), event})
+
+    case event do
+      {:ended, _, _} -> {:stop, :normal, state}
+      _ -> {:noreply, state}
+    end
+  end
+
+  def handle_info({:DOWN, ref, :process, _, _}, %{monitor: ref} = state) do
+    send(state.session, {:phone, self(), :account_down})
+    {:stop, :normal, state}
+  end
+end
+```
+
+From your voice session, pass a [managed account PID](docs/managed-calls.md#configure-your-application)
 and the SDP offer from your media stack.
 
 ```elixir
-{:ok, call} = Sipper.call(account, "sip:600@pbx.example.com", offer: offer_sdp)
+{:ok, phone} = MyApp.Phone.dial(account, "sip:600@pbx.example.com", offer_sdp)
 
-# Later, when the user clicks Hang up
-Sipper.hangup(call)
+# When the user clicks Hang up
+MyApp.Phone.hangup(phone)
 ```
 
-That process owns the call and receives `{:sipper_call, call, event}` messages.
-Keep each SDP answer by leg and start audio when `{:connected, leg}` selects
-one. See [call events and cleanup](docs/managed-calls.md#place-a-call).
+Keep each SDP answer by leg. Start audio when the session receives
+`{:phone, ^phone, {:connected, leg}}` for the selected leg.
 
-Starting from a web request? [Supervise the call](docs/managed-calls.md#supervise-a-call)
-so it survives the response.
+See [account loss and admission timeouts](docs/managed-calls.md#handle-timeouts-and-termination)
+or [supervise a call that outlives a web request](docs/managed-calls.md#supervise-a-call).
 
 ## Guides
 
