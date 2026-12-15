@@ -101,11 +101,12 @@ These small samples check the harness and cannot establish capacity.
 SIPp summaries include cumulative failures for unexpected messages,
 receive timeouts and send timeouts. These are detail counters within
 peer failures. Do not add them to the call totals. The managed rate
-owner counts unexpected provisional responses other than 100 as
-censored attempts, since no terminal outcome has been observed.
-An unexpected final error status during setup or BYE, including
-a 481 cleanup, counts as a failed attempt. Both paths use
-`failures.unexpected_response`. Older summaries lack these details.
+owner records provisional responses other than 100 under
+`failures.unexpected_provisional`. The attempt is censored because
+no terminal outcome has been observed. Final error statuses count as
+failed attempts under `failures.unexpected_setup_response` or
+`failures.unexpected_teardown_response` (including a 481 on BYE).
+Older summaries lack these details.
 
 ## Fixed-rate trials
 

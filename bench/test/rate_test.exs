@@ -87,7 +87,19 @@ defmodule SipperBench.RateTest do
     alias SipperBench.Runner
     t = Trial.new("outbound", 20, 180)
     s = Runner.initial(t, nil, nil, 0)
-    stats = %{first_invites: 3599, success: 3599, failed: 0, retransmissions: 0}
+
+    stats = %{
+      first_invites: 3599,
+      success: 3599,
+      failed: 0,
+      retransmissions: 0,
+      unexpected_messages: 0,
+      receive_timeouts: 0,
+      send_timeouts: 0,
+      status: 0,
+      service: %{count: 3599}
+    }
+
     report = Runner.summary(%{s | completed: 3599, missed: 1, slot: 3600}, stats, 4)
 
     assert %{scheduled: 3600, started: 3599, completed: 3599, missed: 1, peak: 0, drain_ms: 4} =
@@ -216,7 +228,8 @@ defmodule SipperBench.RateTest do
       request = Sipper.Message.parse!(bytes, framing: :datagram)
       response = Sipper.Message.response(request, status, Sipper.Message.reason_phrase(status))
       :ok = :gen_udp.send(socket, ip, src, Sipper.Message.encode(response))
-      assert {^disposition, :admitted, :unexpected_response} = Task.await(task, 2000)
+      expected = if status == 180, do: :unexpected_provisional, else: :unexpected_setup_response
+      assert {^disposition, :admitted, ^expected} = Task.await(task, 2000)
     end
   end
 
@@ -224,7 +237,7 @@ defmodule SipperBench.RateTest do
     call = %Sipper.Call{account: self(), incarnation: make_ref(), ref: make_ref()}
     send(self(), {:sipper_call, call, {:ended, :local, {:bye, :gone, :unchallenged}}})
 
-    assert {:failed, :connected, :unexpected_response} =
+    assert {:failed, :connected, :unexpected_teardown_response} =
              SipperBench.Owner.terminal(call, %{}, System.monotonic_time(:millisecond))
   end
 
@@ -232,7 +245,8 @@ defmodule SipperBench.RateTest do
     call = %Sipper.Call{account: self(), incarnation: make_ref(), ref: make_ref()}
 
     for {cleanup, expected} <- [
-          {{:failed, Sipper.Error.new(:sip_final, :bye, status: 500)}, :unexpected_response},
+          {{:failed, Sipper.Error.new(:sip_final, :bye, status: 500)},
+           :unexpected_teardown_response},
           {{:unconfirmed, Sipper.Error.new(:transport, :bye)}, :teardown_failed}
         ] do
       send(self(), {:sipper_call, call, {:ended, :local, cleanup}})
