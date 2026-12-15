@@ -19,6 +19,7 @@
 
 ### Changed
 
+- Clarify which features require the checkout and how one managed account handles both call directions.
 - Bound ordinary call admission to one second. Existing call setup and
   ringing timers still apply after admission.
 

@@ -4,36 +4,45 @@
 [![GitHub Actions](https://github.com/HashNuke/sipper/actions/workflows/check.yml/badge.svg)](https://github.com/HashNuke/sipper/actions/workflows/check.yml)
 [![Apache 2.0](https://img.shields.io/badge/License-Apache%202.0-blue)](https://github.com/HashNuke/sipper/blob/main/LICENSE)
 
-**Add SIP calling to your Elixir application.**
+Sipper is a pure Elixir library for SIP signaling. Use it to register with
+a SIP peer, place calls and handle incoming invitations from a loopback
+peer. Sipper manages Digest authentication, retransmissions, dialogs and
+offer/answer timing. Your application supplies and interprets the SDP
+bytes and handles audio, video and RTP.
 
-Sipper is a pure Elixir SIP signaling library for building calling applications
-with Membrane or your preferred media stack. Register with a SIP peer, place
-calls, cancel while ringing, and end established calls. Sipper handles Digest
-authentication, retransmissions, dialogs, and when an SDP offer or answer is due.
+**Start one managed account per identity.** The same account can place
+calls and receive invitations on its UDP port. For individual SIP
+transactions, see the [low-level client and migration guide](docs/low-level.md).
 
-## Install and make a call
+[First call](#make-a-call-with-asterisk) · [Incoming calls](#receive-calls-on-the-same-account) · [Registration](#register-only-when-needed) · [Protocol support](#protocol-support)
 
-Use Elixir 1.19 or later. To follow this guide, add your Sipper checkout
-to the consuming application's Mix dependencies and run `mix deps.get`.
+## Installation
+
+Sipper requires Elixir 1.19 or later. For managed outbound calls, add the
+[Hex package](https://hex.pm/packages/sipper) to your Mix dependencies.
+
+```elixir
+{:sipper, "~> 0.1.0"}
+```
+
+This README follows the checkout. The incoming listener, prepared attempts,
+one-second admission bound and `Sipper.Client.await_response/2` arrived
+after 0.1.0. To use these features from an application next to this checkout,
+use a path dependency instead.
 
 ```elixir
 {:sipper, path: "../sipper"}
 ```
 
-The published dependency `{:sipper, "~> 0.1.0"}` supports managed outbound
-calls. The one-second admission bound, prepared attempts, incoming listener
-and raw response adapter described here are newer than 0.1.0.
+Run `mix deps.get` in your application. The standalone example below
+already uses the checkout and needs no changes to your project.
 
-**Start one managed account per identity.** Use `Sipper.start_link/1` from
-a linked owner or supervise the account with an explicit administrator.
-The same account handles outbound calls and optional inbound invitations.
-Use [Sipper.Client](docs/low-level.md) when you need individual transactions.
+## Make a call with Asterisk
 
-### Try it with Asterisk
-
-From this checkout, use the [local Docker lab](https://github.com/HashNuke/sipper/blob/main/dev/asterisk/README.md).
-The runner leases one loopback account and supplies its credentials only
-to the test process. No carrier or media pipeline is needed.
+With Docker running, execute these commands from the Sipper repository root.
+The [local Asterisk lab](https://github.com/HashNuke/sipper/blob/main/dev/asterisk/README.md)
+leases a loopback account for the test run. No carrier credentials or
+media pipeline are needed.
 
 ```sh
 scripts/asterisk start
@@ -41,42 +50,31 @@ scripts/asterisk status
 scripts/asterisk example-test test/first_call_test.exs
 ```
 
-The [standalone test](https://github.com/HashNuke/sipper/blob/main/examples/managed/test/first_call_test.exs)
-uses [TrunkExample.Lab](https://github.com/HashNuke/sipper/blob/main/examples/managed/lib/lab.ex)
-for the account, destination and a fixed PCMU offer. It calls extension
-600 on 127.0.0.1:15060. The application supplies the SDP bytes and
-receives the peer's answer. Sipper does no media processing.
+Expect **two passing tests**. The first calls extension 600 at
+`127.0.0.1:15060` without registering, receives an SDP answer and hangs up.
+The second registers, refreshes and removes a binding, then checks that
+a replacement account cannot reuse the old handle.
 
-The lab builds these account options from the leased environment.
-Only the credential locator goes into the child specification.
-The loopback profile permits the fixture's MD5 challenge.
+### Follow the call
 
-```elixir
-user = System.fetch_env!("SIPPER_ASTERISK_USER")
-peer = "127.0.0.1:15060"
-credential = Sipper.Credential.new!(
-  scope: :origin, service: "sip:#{peer}", realm: "asterisk",
-  username: user, source: {:env, "SIPPER_ASTERISK_PASSWORD"}
-)
-options = [aor: "sip:#{user}@#{peer}", registrar: "sip:#{peer}",
-           next_hop: {{127, 0, 0, 1}, 15060}, profile: :loopback_lab,
-           credentials: [credential]]
-```
-
-Here is the single-leg call in ExUnit. The test process owns the call
-and administers the supervised account. In an application, use a long-lived
-admin PID and a temporary owner for each call.
+This excerpt runs inside the [standalone ExUnit project](https://github.com/HashNuke/sipper/blob/main/examples/managed/test/first_call_test.exs).
+The test process administers the account and owns the call.
+[TrunkExample.Lab](https://github.com/HashNuke/sipper/blob/main/examples/managed/lib/lab.ex)
+supplies the leased account, extension 600 and a fixed PCMU offer.
 
 ```elixir
-account = start_supervised!({Sipper, admin: self(), account: options})
+alias TrunkExample.Lab
+
+account = start_supervised!({Sipper, admin: self(), account: Lab.account()})
 monitor = Sipper.monitor(account)
 
 try do
-  offer = TrunkExample.Lab.offer()
-  {:ok, call} = Sipper.call(account, "sip:600@#{peer}", offer: offer)
+  {:ok, call} = Sipper.call(account, Lab.target(), offer: Lab.offer())
+
   assert_receive {:sipper_call, ^call, {:answer, leg, _, _, {"application/sdp", bytes}}}, 5000
   assert byte_size(bytes) > 0
   assert_receive {:sipper_call, ^call, {:connected, ^leg}}, 5000
+
   :ok = Sipper.hangup(call)
   assert_receive {:sipper_call, ^call, {:ending, :local}}, 2000
   assert_receive {:sipper_call, ^call, {:ended, :local, {:bye, :confirmed, _}}}, 5000
@@ -86,34 +84,113 @@ after
 end
 ```
 
-### Ownership and failure
+`{:ok, call}` means the account admitted the request. Wait for
+`{:connected, leg}` before treating it as connected. This lab has one
+answering leg. When a peer forks a call, keep each answer by leg and
+give your media stack the answer for the selected leg.
 
-`Sipper.call/3` waits up to one second for admission. A returned handle
-identifies the call while it rings. Use `Sipper.correlation(call)` to
-match late events against the error's correlation reference. Local
-validation errors reject the command. A `:withdrawn` error proves no
-INVITE was authorized. On `:admission_unknown`, keep listening for settlement
-or account loss. Never retry automatically.
+### Configure your application
 
-For correlation before submission, use `Sipper.prepare_call(account)`,
-`Sipper.correlation(attempt)` and `Sipper.submit_call(attempt, target,
-[offer: offer], 1000)`. The budget extends through authorization of the
-first write. Only the creator can submit or withdraw. It can call
-`Sipper.withdraw(attempt)` before submission or after the call returns.
-A synchronous timeout attempts withdrawal. After authorization, withdrawal
-requests cancellation and reports uncertainty.
+Use `Sipper.start_link(account: options)` from a linked owner, or add
+`{Sipper, admin: admin_pid, account: options}` to your supervision tree.
+Choose a long-lived administrator and a temporary owner for each call.
+The administrator closes the account. The process that calls
+`Sipper.call/3` receives its events and controls the call.
 
-Use the [supervised owner](https://github.com/HashNuke/sipper/blob/main/examples/managed/README.md)
-for multiple forks, remote BYE and account loss. Keep each answer by leg.
-Release resources once on `:ending` and record cleanup on `:ended`. If
-the monitored PID goes down first, cleanup is unconfirmed. Keep references
-from a `:drain_incomplete` error. A replacement account needs a new monitor.
+Here is how the lab builds `options`. The runner sets the environment for
+its own process tree. The credential stores the password variable's name
+and limits its use to the given origin service and realm. The lab profile
+enables MD5 for this fixture.
 
-### Register only when needed
+```elixir
+user = System.fetch_env!("SIPPER_ASTERISK_USER")
+peer = "127.0.0.1:15060"
 
-Startup sends no REGISTER. The lab accepts authenticated calls to 600
-without registration. If the peer needs a contact binding, run this
-while the account is open, from the process that will own the binding.
+credential =
+  Sipper.Credential.new!(
+    scope: :origin,
+    service: "sip:#{peer}",
+    realm: "asterisk",
+    username: user,
+    source: {:env, "SIPPER_ASTERISK_PASSWORD"}
+  )
+
+options = [
+  aor: "sip:#{user}@#{peer}",
+  registrar: "sip:#{peer}",
+  next_hop: {{127, 0, 0, 1}, 15060},
+  profile: :loopback_lab,
+  credentials: [credential]
+]
+```
+
+### Handle timeouts and termination
+
+`Sipper.call/3` waits up to one second for admission. Setup and ringing
+have separate deadlines.
+
+| Outcome | What the owner should do |
+| --- | --- |
+| Local validation error | Fix the rejected input before submitting again. |
+| `:withdrawn` | No INVITE was authorized. Release the attempt's resources once. |
+| `:admission_unknown` | Never redial automatically. Match late events using `Sipper.correlation(call) == error.correlation`. Wait for termination or account loss. |
+| `{:ending, cause}` | Release application resources once, including on remote hangup. |
+| `{:ended, cause, cleanup}` | Record the cleanup outcome. |
+| Account `:DOWN` before termination | Treat cleanup as unconfirmed. Monitor the new PID after restart. |
+
+To correlate events before submission, prepare a one-use attempt in the
+call owner. Here `target` is the destination SIP URI and `offer` contains
+the application's SDP bytes. The 1,000 ms budget includes admission and
+authorization of the first INVITE write.
+
+```elixir
+attempt = Sipper.prepare_call(account)
+ref = Sipper.correlation(attempt)
+result = Sipper.submit_call(attempt, target, [offer: offer], 1000)
+```
+
+Only the creator can submit or withdraw. It can call `Sipper.withdraw(attempt)`
+before submission or after submission returns. A synchronous timeout attempts
+withdrawal. After authorization, withdrawal requests cancellation and reports
+uncertainty. See the [supervised owner](https://github.com/HashNuke/sipper/blob/main/examples/managed/README.md)
+for handling late events and retaining incomplete cleanup references.
+
+## Receive calls on the same account
+
+Incoming calls are disabled by default. From the account administrator,
+monitor the account and enable one direct loopback UDP peer. Here the
+administrator also acts as the dispatcher.
+
+```elixir
+monitor = Sipper.monitor(account)
+peer_address = {{127, 0, 0, 1}, 15060}
+{:ok, local_port} = Sipper.listen(account, self(), peer_address, [])
+```
+
+The peer sends an INVITE to the existing `local_port` with an SDP offer
+and a direct Contact matching the pinned peer. The reported From header
+is unverified. This profile excludes proxies and public carrier traffic.
+
+1. The dispatcher receives `{:sipper_incoming, invitation, admission}`.
+   It can ring with `Sipper.ring(invitation)` or decline with
+   `Sipper.decline(invitation, :busy)`.
+2. To accept, start a supervised owner with the invitation and admission
+   data. Call `Sipper.assign(invitation, owner_pid)` from the dispatcher.
+3. On `{:sipper_invitation, ^invitation, :assigned}`, the new owner calls
+   `Sipper.accept(invitation, answer_bytes)`. It waits for
+   `{:sipper_invitation, ^invitation, :connected}` after ACK.
+4. Keep the invitation for `Sipper.hangup(invitation)` and the terminal
+   events. If the account goes down first, cleanup is unconfirmed.
+
+Use `Sipper.answer(call, exchange, body)` for a pending SDP exchange on
+a call. See the [incoming dispatcher example](https://github.com/HashNuke/sipper/blob/main/examples/managed/README.md#incoming)
+for assignment and cleanup.
+
+## Register only when needed
+
+Startup sends no REGISTER. Registration alone leaves incoming calls
+disabled. If your peer needs a contact binding, use this ExUnit sequence
+while the account is open. The process that registers owns the binding.
 
 ```elixir
 {:ok, binding} = Sipper.register(account, refresh: :manual)
@@ -125,33 +202,13 @@ assert_receive {:sipper_registration, ^binding, {:refreshed, _}}, 5000
 assert_receive {:sipper_registration, ^binding, {:ended, :removed}}, 5000
 ```
 
-### Receive on the same account
-
-The admin pins a peer such as `{{127, 0, 0, 1}, 15060}` with
-`Sipper.listen(account, dispatcher, peer_address, [])`. The result
-includes the existing UDP port. The dispatcher can ring,
-decline or assign the invitation to a supervised owner. That owner uses
-`Sipper.accept(invitation, answer_bytes)`, waits for the ACK-driven
-`:connected` event and keeps the invitation for `Sipper.hangup/1`.
-Use `Sipper.answer(call, exchange, body)` for a pending offer on a call.
-Registration alone leaves incoming calls disabled.
-
 ## Protocol support
-
-The managed client places outbound calls and handles requests on their early
-and confirmed dialogs. The application supplies SDP bytes, chooses the media
-format and owns the media pipeline. Registration does not enable incoming
-calls. To receive calls in the loopback lab, the account administrator
-calls `Sipper.listen(account, dispatcher, {{127, 0, 0, 1}, peer_port})`.
-It returns the account’s UDP port. The peer must send an initial SDP offer
-and a direct Contact at that address and port. The reported From header
-is unverified. This profile excludes proxies and public carrier traffic.
 
 | SIP feature | Managed client support |
 | --- | --- |
 | OPTIONS and call control | Probe a service, place a call, cancel while ringing or hang up. Each operation has an owner. Forked calls select one leg and retire the others with the required ACK and BYE. |
-| Bounded submission | `Sipper.call/3` waits up to one second for admission. For a known reference and a deadline through first-write authorization, use `prepare_call/1`, `correlation/1` and `submit_call/4`. Withdrawal after authorization requests cancellation and reports uncertainty. Never automatically redial an uncertain call. |
-| Incoming INVITE | Disabled by default (405). The dispatcher can ring, decline or assign one owner. The owner supplies answer bytes with `Sipper.accept/2`. Wait for `:connected` after ACK. Either party can hang up. |
+| Bounded submission | [Prepare an attempt](#handle-timeouts-and-termination) to correlate events before submission and bound first-write authorization. |
+| Incoming INVITE | [Opt in](#receive-calls-on-the-same-account) for one direct loopback UDP peer. Disabled by default (405). |
 | Registration | REGISTER with manual or automatic refresh, grant expiry and explicit removal. Configure a registrar separately from the account identity. Sipper rejects malformed registrar settings at startup. |
 | SIP Digest | Scope credentials by service, realm and origin or proxy. The holder reads an environment variable when signing. SHA-256 and SHA-512-256 families are enabled by default. The loopback lab enables MD5 explicitly with `profile: :loopback_lab`. |
 | Transactions and transport | UDP with retransmission and `rport`, TCP and TLS streams. Handle timeouts, late responses, retransmitted finals and CANCEL crossing a successful INVITE. |
@@ -160,10 +217,10 @@ is unverified. This profile excludes proxies and public carrier traffic.
 | DNS discovery | Set `routing: :rfc3263` for service lookup and failover. OPTIONS route events report attempt number and transport. Initial INVITE can advance to another candidate. Dialog requests follow learned routes. |
 | Target refresh and re-INVITE | Use `Sipper.reoffer(call, body)` on a confirmed call. Respond to incoming changes through the application. After 491, renew the request after the retry interval if it is still needed. |
 | Reliable provisional responses | Set `reliable: :supported` or `reliable: :required` for 100rel. Sipper sequences PRACK per fork. The application supplies any required answer. Wait for `{:connected, leg}` before treating the call as connected. |
-| UPDATE | Enable `update: true` and check for peer `Allow: UPDATE`. On an early leg, wait for the reliable offer/answer exchange and PRACK to finish. Use `Sipper.update(call, leg, offer: body)` on the eligible leg or pass `:none` for a bodyless request. |
+| UPDATE | Enable `update: true` and check for peer `Allow: UPDATE`. On an early leg, wait for the reliable offer/answer exchange and PRACK to finish. Use `Sipper.update(call, leg, offer: body)` on the eligible leg or pass `offer: :none` for a bodyless request. Omitting `offer:` sends nothing. |
 | Session timers | Configure `session_timer:` on the account or call to negotiate an interval and refresher. Sipper handles 422 retries, refresh and expiry. Reusing the local offer for re-INVITE requires explicit consent. |
 | SIP Outbound | Register through approved edges with automatic renewal. UDP uses STUN and streams use CRLF keepalives. Recover failed flows independently and reuse live flows and compatible Service-Route entries for new requests. |
-| Blind transfer | Pin one peer for verified TLS or loopback lab UDP. Enable `transfer: true` on the call. Outgoing `Sipper.refer(call, target)` requires a confirmed dialog, a matching live Outbound GRUU, the remote GRUU and peer `tdialog` support. REFER acceptance and target outcome arrive separately. A configured `refer_owner` can accept or decline a matched referral. Attended transfer remains disabled. |
+| Blind transfer | Pin one peer for verified TLS or loopback lab UDP. Enable `transfer: true` on the call. Outgoing `Sipper.refer(call, target)` requires a confirmed dialog, a matching live Outbound GRUU, the remote GRUU and peer `tdialog` support. Acceptance and target outcome are separate. A failed REFER can end without acceptance. A configured `refer_owner` can accept or decline a matched referral. Attended transfer remains disabled. |
 
 Asterisk originates incoming calls and exercises authenticated outbound
 calls, registration and refresh. SIPp checks the outbound caller identity,
