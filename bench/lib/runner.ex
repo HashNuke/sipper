@@ -97,7 +97,7 @@ defmodule SipperBench.Runner do
         failures: Map.update(s.failures, kind, 1, &(&1 + 1))
     }
 
-    if s.failures == %{} do
+    if not is_map_key(s.failures, kind) do
       IO.puts(JSON.encode!(%{failure: kind, stage: stage, status: status, due: due}))
     end
 

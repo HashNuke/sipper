@@ -9,7 +9,7 @@ import sys
 import time
 from pathlib import Path
 
-from guard import limits, FLAGS
+from guard import limits, FLAGS, parallelism
 
 
 def report(**data):
@@ -33,7 +33,7 @@ def check():
         raise ValueError("toolchain mismatch")
     hashes = {p.name: hashlib.sha256(p.read_bytes()).hexdigest()
               for p in Path("/src/bench/scenarios").glob("*.xml")}
-    report(ready=settings, otp=version, scenarios=hashes,
+    report(ready=settings, allowed_cpus=parallelism(os.sched_getaffinity(0)), otp=version, scenarios=hashes,
            sipp_sha256=hashlib.sha256(Path("/bin/sipp").read_bytes()).hexdigest(),
            peer=sp.run(["sipp", "-v"], capture_output=True,
                                       text=True, timeout=1).stdout.strip().splitlines()[0])

@@ -37,7 +37,7 @@ defmodule SipperBench.Trial do
 
   def new(_, _, _), do: raise(ArgumentError, "unsupported trial")
 
-  @type action :: :drain | {:skip | :wait | :send | :reject, non_neg_integer()}
+  @type action :: :drain | {:skip | :wait | :send, non_neg_integer()} | {:reject, 1}
   @spec plan(integer(), non_neg_integer(), non_neg_integer(), t()) :: action()
   def plan(_, slot, _, %{total: total}) when slot >= total, do: :drain
 

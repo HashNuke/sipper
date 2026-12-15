@@ -130,7 +130,10 @@ The launcher checks the supplied manifests against every 180 s load
 trial for this image in creation order. After inspecting an interruption,
 include its path and pass `--inconclusive RUN_ID` at the end of each
 resume command. This cannot exclude a measured failure. Keep the
-original results directory intact.
+original results directory intact. A watchdog or cleanup failure
+invalidates a trial even after a summary appears. List every interruption
+in the report. Stop after a second unhealthy control of the same kind at
+the same rate. The container gate also checks CPU affinity before traffic.
 
 Rates bisect the interval between a demonstrated pass and the lowest
 failure, starting with 101 as the exclusive upper sentinel. The search
@@ -179,6 +182,7 @@ latency below 500 ms during the measured control window, SIPp service time
 below 500 ms across all calls and no missed slots. Probe work runs outside
 the dispatcher. An overdue sample or probe taking 500 ms aborts the trial.
 The 90 s drain budget allows 41 s to terminal events, 6 s for the
-peer, 34 s for retirement, 5 s for close and a 4 s margin. Report
+peer, 34 s for retirement, 5 s for close and a 4 s margin. The 33 s
+teardown window starts before synchronous hangup. Report
 censored attempts separately. Incomplete evidence leaves both bounds
 unchanged. Retain all trial paths including inconclusive runs.

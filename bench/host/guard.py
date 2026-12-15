@@ -12,6 +12,12 @@ CPUS = 2
 FLAGS = "+S 2:2 +SDcpu 1:1 +SDio 1 +sbwt none +sbwtdcpu none +sbwtdio none"
 
 
+def parallelism(allowed):
+    if len(allowed) < CPUS:
+        raise ValueError("insufficient container CPU affinity")
+    return sorted(allowed)
+
+
 def limits(memory_max, memory_swap_max, cpu_max, pids_max, interfaces):
     quota, period = map(int, cpu_max.split())
     if (quota != CPUS * period or period <= 0 or int(memory_max) != MEMORY or

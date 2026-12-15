@@ -71,19 +71,31 @@ defmodule SipperBench.Owner do
     hangup = now()
 
     case Sipper.hangup(call) do
-      :ok ->
-        receive do
-          {:sipper_call, ^call, {:ended, :local, {:bye, :confirmed, _}}} ->
-            {:ok, Map.put(times, :teardown, now() - hangup)}
+      :ok -> terminal(call, times, hangup)
+      {:error, _} -> {:censored, :connected, :hangup_error}
+    end
+  end
 
-          {:sipper_call, ^call, {:ended, _, _}} ->
+  @spec terminal(Sipper.Call.t(), Sample.reading(), integer()) :: result()
+  def terminal(call, times, hangup) do
+    deadline = hangup + 33_000
+
+    receive do
+      {:sipper_call, ^call, {:ended, reason, cleanup}} ->
+        ended = now()
+
+        cond do
+          ended > deadline ->
+            {:censored, :connected, :terminal_timeout}
+
+          reason == :local and match?({:bye, :confirmed, _}, cleanup) ->
+            {:ok, Map.put(times, :teardown, ended - hangup)}
+
+          true ->
             {:failed, :connected, :teardown_failed}
-        after
-          33_000 -> {:censored, :connected, :terminal_timeout}
         end
-
-      {:error, _} ->
-        {:censored, :connected, :hangup_error}
+    after
+      max(0, deadline - now()) -> {:censored, :connected, :terminal_timeout}
     end
   end
 

@@ -92,6 +92,16 @@ class CampaignTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             resume([*logs,failure],"same",["d"])
         self.assertEqual(resume([*logs,failure],"same",[])[0],{1:["pass","fail"]})
+        for change in ({"stop":"cleanup race"},{"errors":["diagnostic"]},
+                       {"docker":{"ExitCode":1,"OOMKilled":False}}):
+            self.assertEqual(resume([*logs,failure | change],"same",["d"])[0],{1:["pass"]})
+        unhealthy = log("peer","u")
+        unhealthy["output"][-1]["missed"] = 1
+        self.assertEqual(resume([unhealthy,*logs],"same",["u"])[0],{1:["pass"]})
+        with self.assertRaisesRegex(ValueError,"repeated unhealthy"):
+            resume([unhealthy,unhealthy | {"run":"v"},*logs],"same",["u","v"])
+        with self.assertRaisesRegex(ValueError,"healthy control"):
+            resume(logs,"same",["a"])
         for bad in [logs+[log("rate_delay","z")],logs[1:],logs + [logs[-1]], logs + [log("outbound","d") | {"image":"other"}],
                     logs + [log("outbound","d") | {"stop":"OOM"}]]:
             with self.assertRaises(ValueError):
@@ -165,3 +175,13 @@ class CampaignTest(unittest.TestCase):
         for bad in ([later],[load],[later,load],[load,load],[]):
             with self.assertRaises(ValueError):
                 inventory(reports,"pin",bad)
+
+
+    def test_incomplete_inventory_is_not_silently_discarded(self):
+        from campaign import inventory
+        for log in (dict(image="pin",run="lost",created_ns=1),
+                    dict(image="pin",run="lost",config={"profile":"smoke"})):
+            with self.assertRaises(ValueError):
+                inventory([log],"pin",[])
+        builder = dict(image="pin",run="builder-a",status="built")
+        self.assertEqual(inventory([builder],"pin",[]),[])

@@ -54,3 +54,9 @@ class GuardTest(unittest.TestCase):
         cutoff = ((1536 << 20) * 9 + 9) // 10
         self.assertIsNone(stop(4 << 30,0,cutoff-1,0,{},0))
         self.assertEqual(stop(4 << 30,0,cutoff,0,{},0), "container memory")
+
+    def test_parallel_execution_requires_two_allowed_cpus(self):
+        from guard import parallelism
+        with self.assertRaises(ValueError):
+            parallelism({3})
+        self.assertEqual(parallelism({1,3}),[1,3])

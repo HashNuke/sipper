@@ -22,6 +22,7 @@ class Preflight(unittest.TestCase):
         log = watch.trial(IMAGE, {"profile": "preflight"}, 30)
         self.assertEqual(log["docker"]["ExitCode"], 0)
         self.assertEqual(log["output"][-1]["schedulers"], 2)
+        self.assertGreaterEqual(len(log["gate"]["allowed_cpus"]), 2)
         self.assertGreaterEqual(len(log["samples"]), 5)
 
     def test_stop(self):

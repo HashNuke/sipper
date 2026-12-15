@@ -201,7 +201,15 @@ def qualifications(logs, image):
 
 def inventory(reports, image, selected):
     """Use the latest qualification and account for every formal load attempt."""
-    candidates = [log for log in reports if log.get("image") == image and "config" in log]
+    candidates = []
+    for log in reports:
+        if log.get("image") != image:
+            continue
+        if log.get("status") == "built" and log["run"].startswith("builder-"):
+            continue
+        if not log.get("config", {}).get("profile") or not isinstance(log.get("created_ns"), int):
+            raise ValueError(f"incomplete manifest {log.get('run')}")
+        candidates.append(log)
     ordered = sorted(candidates, key=lambda log: log["created_ns"])
     latest = {}
     loads = []
@@ -221,14 +229,24 @@ def resume(logs, image, acknowledged):
     """Require explicit inspection of interruptions. Never skip a measured result."""
     pending = set(acknowledged)
     accepted = []
+    unhealthy = set()
     for log in logs:
         if log["run"] in pending:
             config = log["config"]
             row = (log["output"] or [{}])[-1]
-            interrupted = log.get("stop") or log["errors"]
-            if (config["profile"] == "outbound" and verdict(row) != "inconclusive" or
-                    not interrupted and config["profile"] != "outbound" and healthy(row)):
-                raise ValueError("cannot omit a measured point or healthy control")
+            interrupted = (log.get("stop") or log["errors"] or log.get("cleanup_error")
+                           or log["docker"]["ExitCode"] or log["docker"]["OOMKilled"])
+            if not interrupted:
+                if config["profile"] == "outbound":
+                    if verdict(row) != "inconclusive":
+                        raise ValueError("cannot omit a measured point")
+                else:
+                    if healthy(row):
+                        raise ValueError("cannot omit a healthy control")
+                    key = (config["profile"], config["rate"])
+                    if key in unhealthy:
+                        raise ValueError("repeated unhealthy control, stop and investigate")
+                    unhealthy.add(key)
             pending.remove(log["run"])
         else:
             accepted.append(log)
