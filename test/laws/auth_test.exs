@@ -53,6 +53,38 @@ defmodule Sipper.Laws.AuthTest do
       """
     )
 
+    law(legacy_endpoint(transport),
+      ensures: Auth.transport_allowed?(:tls_legacy_digest, transport) == (transport == :tls),
+      proof: ~LEAN"""
+      simp [«legacy_endpoint:ensures/1», Elixir.Sipper.Auth.«transport_allowed?/2», Erlang.erlang.«==/2»]
+      """
+    )
+
+    law(legacy_digest_transport(transport),
+      ensures:
+        Auth.profile_allowed?(:tls_legacy_digest, transport, :direct) == (transport == :tls),
+      proof: ~LEAN"""
+      simp [«legacy_digest_transport:ensures/1», Elixir.Sipper.Auth.«profile_allowed?/3», Elixir.Sipper.Auth.«transport_allowed?/2», Erlang.erlang.«==/2»]
+      """
+    )
+
+    law(legacy_digest_requires_direct(transport),
+      ensures: Auth.profile_allowed?(:tls_legacy_digest, transport, :rfc3263) == false,
+      proof: ~LEAN"""
+      simp [«legacy_digest_requires_direct:ensures/1», Elixir.Sipper.Auth.«profile_allowed?/3»]
+      """
+    )
+
+    law(legacy_digest_algorithm(algorithm),
+      ensures:
+        Auth.algorithm_allowed?(:tls_legacy_digest, algorithm) ==
+          algorithm in ["MD5", "SHA-256", "SHA-256-sess", "SHA-512-256", "SHA-512-256-sess"],
+      proof: ~LEAN"""
+      simp [«legacy_digest_algorithm:ensures/1», Elixir.Sipper.Auth.«algorithm_allowed?/2», Erlang.erlang.«==/2»]
+      all_goals split <;> simp_all
+      """
+    )
+
     law(standard_digest(algorithm),
       ensures:
         Auth.algorithm_allowed?(:standard, algorithm) ==

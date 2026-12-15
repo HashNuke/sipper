@@ -19,6 +19,14 @@ the store for each matching challenge, so later signatures pick up a
 rotated password. Keep lookups fast because the account signs serially.
 Failed lookups end authentication with `:auth_unavailable`.
 
+When a registrar only offers MD5 Digest, an account can opt in with
+`profile: :tls_legacy_digest`, `transport: :tls` and direct routing. Use
+a dedicated account and scope each credential to that service and realm.
+This compatibility setting keeps certificate verification and prefers
+SHA when offered. [RFC 8760 §4](https://www.rfc-editor.org/rfc/rfc8760.html#section-4)
+discourages MD5. Remove the setting when the peer supports SHA. It has
+no effect on media, which your application must protect separately.
+
 Here is how the [Asterisk lab](asterisk.md) builds `options`. The runner
 sets the environment for its own process tree. The credential stores the password variable's name
 and limits its use to the given origin service and realm. The lab profile

@@ -4587,6 +4587,11 @@ defmodule Sipper.Endpoint do
 
   @spec change_auth(t(), keyword(), pid(), tuple()) :: map() | nil
   defp change_auth(state, opts, pid, destination) do
+    opts =
+      if match?({:managed, _}, state.handler) or opts[:credential_holder] != nil,
+        do: opts,
+        else: Keyword.put_new(opts, :auth_profile, :raw)
+
     case opts[:reinvite] || opts[:update_dialog] do
       nil ->
         auth_context(opts)
@@ -4617,7 +4622,7 @@ defmodule Sipper.Endpoint do
           registration_guard: opts[:registration_guard],
           registration_edge: opts[:registration_edge],
           removal: opts[:expires] == 0,
-          profile: opts[:auth_profile] || :raw,
+          profile: opts[:auth_profile] || :standard,
           deadline: opts[:options_deadline] || opts[:commit_before],
           retry_window: opts[:retry_window],
           attempts: attempts,
@@ -4633,6 +4638,7 @@ defmodule Sipper.Endpoint do
           {:retried, t()} | :no_retry
   defp authenticate_retry(state, key, record, response, effects) do
     with %{attempts: attempts} = auth when not is_nil(auth) <- record.auth,
+         true <- Sipper.Auth.transport_allowed?(auth.profile, state.transport),
          true <- current_dialog_write?(state, record.change_opts, record.pid),
          :ok <- check_write(record.options_deadline),
          true <- registration_open?(record),

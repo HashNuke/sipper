@@ -4,6 +4,8 @@
 
 ### Added
 
+- Opt in to legacy MD5 Digest for a direct, verified TLS account with `profile: :tls_legacy_digest`. The standard profile still requires SHA.
+
 - Resolve managed Digest passwords from an application store with `Sipper.CredentialResolver`.
 
 - Configure incoming IPv4 UDP peers with `Sipper.listen/3`. A trusted loose router can record one or both interfaces while each dialog stays bound to the peer that sent its INVITE.

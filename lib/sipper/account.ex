@@ -73,7 +73,7 @@ defmodule Sipper.Account do
             },
             incoming: %{reference() => IncomingRefer.t()},
             retired_failures: [reference()],
-            profile: :standard | :loopback_lab,
+            profile: Sipper.Auth.managed_profile(),
             local_contact: binary(),
             edge_contacts: %{pid() => binary()},
             stream_tables: %{pid() => :ets.tid() | nil},
@@ -444,6 +444,7 @@ defmodule Sipper.Account do
          :ok <- validate_registration_config(account),
          {:ok, transport} <- validate_transport(account, uri),
          {:ok, routing} <- validate_routing(account),
+         :ok <- validate_digest_transport(profile, transport, routing),
          {:ok, next_hop} <- validate_next_hop(account),
          {:ok, outbound_proxy} <- validate_outbound_proxy(account),
          {:ok, credentials} <- validate_credentials(account),
@@ -500,14 +501,25 @@ defmodule Sipper.Account do
   end
 
   @spec validate_profile(term(), :inet.ip_address()) ::
-          {:ok, :standard | :loopback_lab} | {:error, Error.t()}
-  defp validate_profile(:standard, _), do: {:ok, :standard}
+          {:ok, Sipper.Auth.managed_profile()} | {:error, Error.t()}
+  defp validate_profile(profile, _) when profile in [:standard, :tls_legacy_digest],
+    do: {:ok, profile}
 
   defp validate_profile(:loopback_lab, ip) do
     if loopback?(ip), do: {:ok, :loopback_lab}, else: {:error, Error.new(:invalid_option, :admit)}
   end
 
   defp validate_profile(_, _), do: {:error, Error.new(:invalid_option, :admit)}
+
+  # RFC 8760 §§2,4. Legacy Digest is opt-in only on a verified TLS-only account.
+  @spec validate_digest_transport(Auth.managed_profile(), transport(), routing()) ::
+          :ok | {:error, Error.t()}
+  defp validate_digest_transport(profile, transport, routing) do
+    if Auth.profile_allowed?(profile, transport, routing),
+      do: :ok,
+      else:
+        {:error, Error.new(:invalid_option, :admit, summary: "legacy Digest requires direct TLS")}
+  end
 
   @spec validate_port(term()) :: {:ok, :inet.port_number()} | {:error, Error.t()}
   defp validate_port(port) when is_integer(port) and port >= 0 and port <= 65_535,

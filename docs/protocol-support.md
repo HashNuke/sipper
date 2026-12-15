@@ -6,7 +6,7 @@
 | Bounded submission | [Prepare an attempt](managed-calls.md#handle-timeouts-and-termination) to correlate events before submission and bound first-write authorization. |
 | Incoming INVITE | [Opt in](incoming-calls.md) for one direct loopback UDP peer. Disabled by default (405). |
 | Registration | REGISTER with manual or automatic refresh, grant expiry and explicit removal. Configure a registrar separately from the account identity. Sipper rejects malformed registrar settings at startup. |
-| SIP Digest | Scope credentials by service, realm and origin or proxy. The holder consults an application resolver or environment variable when signing. SHA-256 and SHA-512-256 families are enabled by default. The loopback lab enables MD5 explicitly with `profile: :loopback_lab`. |
+| SIP Digest | Scope credentials by service, realm and origin or proxy. The holder consults an application resolver or environment variable when signing. SHA-256 and SHA-512-256 families are enabled by default. Direct TLS accounts can opt in to MD5 with `profile: :tls_legacy_digest`. The loopback lab enables MD5 explicitly with `profile: :loopback_lab`. |
 | Transactions and transport | UDP with retransmission and `rport`, TCP and TLS streams. Handle timeouts, late responses, retransmitted finals and CANCEL crossing a successful INVITE. |
 | SDP offer and answer | Send an initial offer or delegate a delayed answer to an application responder. Sipper tracks outstanding exchanges, preview answers and the answer due in ACK or PRACK. |
 | TLS and SIPS | Outbound TLS 1.3 with certificate and SIP domain verification, SNI and connection reuse by service identity. Secure routes fail closed on downgrade. Inbound requests use existing connections. No inbound TLS listener is provided. |

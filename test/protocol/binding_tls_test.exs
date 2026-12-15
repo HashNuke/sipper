@@ -257,6 +257,90 @@ defmodule Sipper.Protocol.BindingTLSTest do
     assert :ok = Sipper.close(ua)
   end
 
+  # European credential registrar, 2026-12-15. RFC 8760 §2.6 defaults omitted qop to auth.
+  @tag legacy_digest: true
+  test "an explicitly configured TLS account accepts the peer's legacy Digest challenge", ctx do
+    config = tls_digest_account(ctx)
+
+    assert {:ok, ua} =
+             Sipper.start_link(
+               account: Keyword.put(config, :profile, :tls_legacy_digest),
+               advertised: @advertised
+             )
+
+    {:ok, b} = Sipper.register(ua)
+    assert_receive {:sipper_registration, ^b, {:registered, _}}, 1500
+    :ok = Sipper.refresh(b)
+    assert_receive {:sipper_registration, ^b, {:refreshed, _}}, 1500
+    :ok = Sipper.unregister(b)
+    assert_receive {:sipper_registration, ^b, {:ended, :removed}}, 1500
+    [_, first, _, renewed, _, removed] = TLSPeer.requests(ctx.peer)
+
+    for {signed, n} <- Enum.with_index([first, renewed, removed], 1) do
+      header = Message.get(signed, "Authorization")
+      assert header =~ ~r/algorithm=MD5(,|$)/
+      assert header =~ ~r/qop=auth(,|$)/
+      assert header =~ "nc=0000000#{n}"
+      assert header =~ "cnonce="
+      # The fixture reuses one nonce throughout the binding.
+      challenge = %Sipper.Digest{realm: "lab", nonce: "n", algorithm: "MD5", qop: ["auth"]}
+
+      assert Sipper.Digest.verify(
+               header,
+               %{username: "600", password: "fixture", realm: "lab"},
+               "REGISTER",
+               signed.request_uri,
+               challenge: challenge
+             )
+    end
+
+    assert :ok = Sipper.close(ua)
+  end
+
+  @tag legacy_digest: true
+  test "the standard account refuses the same legacy challenge over TLS", ctx do
+    {:ok, ua} = Sipper.start_link(account: tls_digest_account(ctx), advertised: @advertised)
+    {:ok, b} = Sipper.register(ua)
+    assert_receive {:sipper_registration, ^b, {:ended, {:failed, %Error{status: 401}}}}, 1500
+    assert [_] = TLSPeer.requests(ctx.peer)
+    assert :ok = Sipper.close(ua)
+  end
+
+  test "legacy TLS Digest cannot be enabled on an account with a clear transport", ctx do
+    for {transport, routing} <- [udp: :direct, tcp: :direct, tls: :rfc3263] do
+      config = [
+        aor: "sip:600@voice.example.test",
+        profile: :tls_legacy_digest,
+        routing: routing,
+        transport: transport
+      ]
+
+      assert {:error, %Error{kind: :invalid_option, summary: "legacy Digest requires direct TLS"}} =
+               Sipper.start_link(account: config)
+    end
+
+    assert TLSPeer.connections(ctx.peer) == 0
+  end
+
+  @spec tls_digest_account(map()) :: keyword()
+  defp tls_digest_account(ctx) do
+    var = "SIPPER_TEST_DIGEST_#{System.unique_integer([:positive])}"
+    System.put_env(var, "fixture")
+    on_exit(fn -> System.delete_env(var) end)
+    service = "sip:voice.example.test"
+
+    credential =
+      Credential.new!(
+        scope: :origin,
+        service: service,
+        username: "600",
+        realm: "lab",
+        source: {:env, var}
+      )
+
+    Keyword.merge(ctx.config, registrar: service, credentials: [credential])
+  end
+
   @tag authenticate: true
   test "a SIPS registrar promotes the identity across 423 and Digest", ctx do
     var = "SIPPER_TEST_BIND_TLS_#{System.unique_integer([:positive])}"
@@ -330,6 +414,16 @@ defmodule Sipper.Protocol.BindingTLSTest do
   @spec respond(Message.t(), map()) :: Message.t() | nil
   defp respond(%{method: method}, _) when method in ["INVITE", "ACK"], do: nil
   defp respond(%{method: "BYE"} = req, _), do: Message.response(req, 200, "OK")
+
+  defp respond(req, %{legacy_digest: true} = ctx) do
+    if is_nil(Message.get(req, "Authorization")) do
+      Message.response(req, 401, "Unauthorized", [
+        {"WWW-Authenticate", ~s(Digest realm="lab",nonce="n",algorithm=MD5)}
+      ])
+    else
+      respond(req, Map.delete(ctx, :legacy_digest))
+    end
+  end
 
   defp respond(req, ctx) do
     expires = Message.get(req, "Expires")

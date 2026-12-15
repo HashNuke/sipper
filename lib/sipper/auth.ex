@@ -17,7 +17,8 @@ defmodule Sipper.Auth do
           optional(:scope) => scope() | nil
         }
   @type credentials :: credential() | [credential()] | keyword()
-  @type profile :: :standard | :loopback_lab | :raw
+  @type managed_profile :: :standard | :tls_legacy_digest | :loopback_lab
+  @type profile :: managed_profile() | :raw
   @type counts :: %{{scope(), binary(), binary()} => pos_integer()}
 
   @max_retries 3
@@ -30,15 +31,16 @@ defmodule Sipper.Auth do
           retry_result()
   def checked_retry(request, response, credentials, progress, counts, branch) do
     role = scope(response.status)
+    profile = progress.profile
 
     with {:ok, challenge} <-
-           select(permitted(response, role, progress[:profile] || :raw), credentials, role),
+           select(permitted(response, role, profile), credentials, role),
          seen = MapSet.member?(progress.rejected, {role, challenge.realm}),
          :retry <- retry_challenge(seen, challenge.stale, progress.attempts),
          {:ok, signed, updated, _meta} <-
            retry_request(request, response, credentials,
              branch: branch,
-             profile: progress[:profile] || :raw,
+             profile: profile,
              counts: counts,
              prior: progress.signed,
              body: request.body
@@ -66,10 +68,25 @@ defmodule Sipper.Auth do
   # The raw API retains its existing interoperability policy.
   @doc false
   @spec algorithm_allowed?(profile(), binary()) :: boolean()
+  def algorithm_allowed?(:tls_legacy_digest, algorithm),
+    do: algorithm in ["MD5", "SHA-256", "SHA-256-sess", "SHA-512-256", "SHA-512-256-sess"]
+
   def algorithm_allowed?(:standard, algorithm),
     do: algorithm in ["SHA-256", "SHA-256-sess", "SHA-512-256", "SHA-512-256-sess"]
 
   def algorithm_allowed?(profile, _), do: profile in [:loopback_lab, :raw]
+
+  @doc false
+  @spec transport_allowed?(profile(), Sipper.Account.transport()) :: boolean()
+  def transport_allowed?(:tls_legacy_digest, transport), do: transport == :tls
+  def transport_allowed?(_, _), do: true
+
+  @doc false
+  @spec profile_allowed?(profile(), Sipper.Account.transport(), Sipper.Account.routing()) ::
+          boolean()
+  def profile_allowed?(profile, transport, :direct), do: transport_allowed?(profile, transport)
+  def profile_allowed?(:tls_legacy_digest, _, _), do: false
+  def profile_allowed?(_, _, _), do: true
 
   @doc false
   @spec permitted(Message.t(), scope(), profile()) :: [Digest.t()]

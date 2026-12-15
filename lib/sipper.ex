@@ -35,7 +35,7 @@ defmodule Sipper do
   @type account_option ::
           {:aor | :registrar | :outbound_proxy, binary()}
           | {:credentials, [Sipper.Credential.t()]}
-          | {:profile, :standard | :loopback_lab}
+          | {:profile, Sipper.Auth.managed_profile()}
           | {:outbound, outbound()}
           | {:routing, :direct | :rfc3263}
           | {:transport, :udp | :tcp | :tls}

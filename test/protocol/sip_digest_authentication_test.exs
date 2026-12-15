@@ -6,6 +6,27 @@ defmodule Sipper.Protocol.SIPDigestAuthenticationTest do
   @origin %{username: "origin", password: "origin-secret", realm: "lab", scope: :origin}
   @proxy %{username: "proxy", password: "proxy-secret", realm: "lab", scope: :proxy}
 
+  test "an endpoint cannot use the legacy TLS profile to retry an MD5 challenge on UDP" do
+    challenge = challenge("lab", "nonce-1")
+
+    peer =
+      TestLoopbackPeer.start(fn req ->
+        challenge_response(req, 401, "WWW-Authenticate", challenge)
+      end)
+
+    {:ok, client} = Client.start_link(ip: {127, 0, 0, 1})
+
+    {:ok, ref} =
+      Client.options(client, "sip:600@127.0.0.1:#{peer.port}",
+        from_uri: "sip:origin@127.0.0.1",
+        credentials: [@origin],
+        auth_profile: :tls_legacy_digest
+      )
+
+    assert {:ok, %{status: 401}} = Client.await(ref, 2000)
+    assert [_] = TestLoopbackPeer.requests(peer)
+  end
+
   test "a 401 challenge is answered with an origin credential" do
     challenge = challenge("lab", "nonce-1")
 

@@ -63,7 +63,7 @@ defmodule Sipper.BindingFlow do
           credential_holder: pid() | nil,
           auth: :none | :account,
           proxy_configured: boolean(),
-          auth_profile: :standard | :loopback_lab,
+          auth_profile: Sipper.Auth.managed_profile(),
           outbound: keyword() | nil,
           transport: Sipper.Account.transport(),
           edge_endpoints: %{pos_integer() => {pid(), binary()}},
