@@ -2,7 +2,7 @@ defmodule SipperBench.Snapshot do
   @moduledoc false
   @type counts :: %{atom() => non_neg_integer()}
 
-  @retained ~w(calls invitations bindings by_ref transactions entries dialogs managed acks pending owner_monitors owed_answers udp_pins transfers)a
+  @retained ~w(calls invitations bindings by_ref transactions entries dialogs managed acks ack_groups pending owner_monitors owed_answers udp_pins transfers)a
   @spec retired?(counts()) :: boolean()
   def retired?(counts), do: Enum.all?(@retained, &(counts[&1] == 0))
 
@@ -89,6 +89,7 @@ defmodule SipperBench.Snapshot do
       entries: if(s.routing.trunk, do: map_size(s.routing.trunk.entries), else: 0),
       managed: map_size(s.managed_dialogs),
       acks: map_size(s.acks),
+      ack_groups: map_size(Map.get(s.routing, :ack_keys, %{})),
       endpoint_queue: queue(),
       endpoint_reductions: reductions()
     }

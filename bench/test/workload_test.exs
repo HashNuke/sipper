@@ -23,6 +23,15 @@ defmodule SipperBench.WorkloadTest do
     assert %{calls: 0, invitations: 0, entries: 0, bindings: 0, transactions: 0, dialogs: 0} =
              Snapshot.accounts([account])
 
+    assert %{acks: 0, ack_groups: 0} = Snapshot.accounts([account])
+    endpoint = :sys.get_state(account).endpoint
+    key = {"call", "from", "to", 1}
+    groups = %{{"call", 1} => %{key => true}}
+    :sys.replace_state(endpoint, &%{&1 | routing: Map.put(&1.routing, :ack_keys, groups)})
+    counts = Snapshot.accounts([account])
+    assert %{acks: 0, ack_groups: 1} = counts
+    refute Snapshot.retired?(counts)
+
     assert :ok = Sipper.close(account)
   end
 end
