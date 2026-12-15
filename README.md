@@ -21,7 +21,7 @@ all 15,120 outbound calls per trial at **84 starts per second**.
 Add Sipper to your Mix dependencies on Elixir 1.19 or later.
 
 ```elixir
-{:sipper, "~> 0.7.0"}
+{:sipper, "~> 0.7.1"}
 ```
 
 Run `mix deps.get` to install it.
