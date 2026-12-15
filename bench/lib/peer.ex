@@ -20,8 +20,8 @@ defmodule SipperBench.Peer do
   def join(rows, tokens, direction) do
     dialogs =
       for row <- rows,
-          [token, id, _tag, to] <- [tags(String.split(row), direction)],
-          token == to,
+          [token, id, _other_tag, token_tag] <- [tags(String.split(row), direction)],
+          token == token_tag,
           do: {token, id}
 
     {matched, ids} = Enum.unzip(dialogs)
@@ -35,23 +35,24 @@ defmodule SipperBench.Peer do
   defp tags([_, _, _, _] = row, :inbound), do: row
   defp tags(_, _), do: []
 
-  @spec pacing([integer()]) :: {:ok, non_neg_integer()} | :error
-  def pacing([first | _] = starts) when first in 0..1500 do
+  @spec pacing([integer()]) :: {:ok | :error, non_neg_integer()} | :error
+  def pacing([first | _] = starts) do
     drift =
       starts
       |> Enum.with_index()
       |> Enum.map(fn {t, i} -> abs(t - first - i * 1000) end)
       |> Enum.max()
 
-    if drift <= 100, do: {:ok, drift}, else: :error
+    if drift <= 100 and first in 0..1500, do: {:ok, drift}, else: {:error, drift}
   end
 
   def pacing(_), do: :error
 
-  @spec timed([binary()], [binary()], direction()) :: {[binary()], map()}
-  defp timed(rows, _, :outbound), do: {rows, %{}}
+  @type timing_result :: {:ok, [binary()], map()} | {:error, :bad_timing | map()}
+  @spec timed([binary()], [binary()], direction()) :: timing_result()
+  def timed(rows, _, :outbound), do: {:ok, rows, %{}}
 
-  defp timed(rows, tokens, :inbound) do
+  def timed(rows, tokens, :inbound) do
     {starts, dialogs} = Enum.split_with(rows, &String.starts_with?(&1, "start "))
 
     {attempts, ticks} =
@@ -62,9 +63,24 @@ defmodule SipperBench.Peer do
       |> Enum.unzip()
 
     true = Enum.sort(attempts) == Enum.sort(tokens)
-    {:ok, drift} = pacing(ticks)
-    times = Map.new(Enum.zip(attempts, ticks))
 
+    case pacing(ticks) do
+      {:ok, drift} ->
+        timing_records(dialogs, Map.new(Enum.zip(attempts, ticks)), hd(ticks), drift)
+
+      {:error, drift} ->
+        {:error, %{first: hd(ticks), max_drift: drift}}
+
+      :error ->
+        {:error, :bad_timing}
+    end
+  rescue
+    _ in [MatchError, ArgumentError, KeyError] -> {:error, :bad_timing}
+  end
+
+  @spec timing_records([binary()], %{binary() => integer()}, integer(), non_neg_integer()) ::
+          timing_result()
+  defp timing_records(dialogs, times, first, drift) do
     {records, h} =
       Enum.map_reduce(dialogs, %{}, fn row, acc ->
         [token, id, tag, local, finish] = String.split(row)
@@ -75,7 +91,7 @@ defmodule SipperBench.Peer do
          SipperBench.Metrics.record(acc, :setup, duration)}
       end)
 
-    {records, %{max_drift: drift, first: hd(ticks), setup: SipperBench.Metrics.summary(h).setup}}
+    {:ok, records, %{max_drift: drift, first: first, setup: SipperBench.Metrics.summary(h).setup}}
   end
 
   @spec stats(binary()) :: counts()
@@ -93,35 +109,39 @@ defmodule SipperBench.Peer do
     }
   end
 
-  @spec start(binary(), pos_integer(), [binary()]) :: port()
-  def start(scenario, count, extra) do
-    args =
-      [
-        "-sf",
-        "/src/bench/scenarios/#{scenario}.xml",
-        "-i",
-        "127.0.0.1",
-        "-p",
-        "5068",
-        "-nostdin",
-        "-m",
-        to_string(count),
-        "-l",
-        "256",
-        "-trace_logs",
-        "-log_file",
-        "/tmp/dialogs",
-        "-trace_stat",
-        "-stf",
-        "/tmp/stats",
-        "-fd",
-        "1s",
-        "-timer_resol",
-        "1",
-        "-timeout",
-        "95s",
-        "-timeout_error"
-      ] ++ extra
+  @type mode :: :smoke | :sweep | :soak
+  @spec args(binary(), pos_integer(), [binary()], mode()) :: [binary()]
+  def args(scenario, count, extra, mode) do
+    log = if mode == :smoke, do: ["-trace_logs", "-log_file", "/tmp/dialogs"], else: []
+
+    [
+      "-sf",
+      "/src/bench/scenarios/#{scenario}.xml",
+      "-i",
+      "127.0.0.1",
+      "-p",
+      "5068",
+      "-nostdin",
+      "-m",
+      to_string(count),
+      "-l",
+      "256",
+      "-trace_stat",
+      "-stf",
+      "/tmp/stats",
+      "-fd",
+      "1s",
+      "-timer_resol",
+      "1",
+      "-timeout",
+      Map.fetch!(%{smoke: "95s", sweep: "270s", soak: "2010s"}, mode),
+      "-timeout_error"
+    ] ++ log ++ extra
+  end
+
+  @spec start(binary(), pos_integer(), [binary()], mode()) :: port()
+  def start(scenario, count, extra, mode \\ :smoke) do
+    args = args(scenario, count, extra, mode)
 
     port =
       Port.open({:spawn_executable, "/bin/sipp"}, [
@@ -170,7 +190,15 @@ defmodule SipperBench.Peer do
         IO.puts(JSON.encode!(%{peer_totals: counts}))
         {n, rows} = records(File.read!("/tmp/dialogs"))
 
-        {rows, timings} = timed(rows, tokens, direction)
+        {rows, timings} =
+          case timed(rows, tokens, direction) do
+            {:ok, matched, times} ->
+              {matched, times}
+
+            {:error, evidence} ->
+              IO.puts(JSON.encode!(%{invalid_peer_timing: evidence}))
+              raise "invalid peer timing"
+          end
 
         if join(rows, tokens, direction) != :ok,
           do:
@@ -181,7 +209,39 @@ defmodule SipperBench.Peer do
         Map.merge(counts, %{repeated_200: n, peer_timings: timings})
 
       {^port, {:exit_status, status}} ->
+        IO.puts(JSON.encode!(%{peer_exit: status}))
         raise("SIPp failed #{status}")
+    after
+      6000 -> raise "peer timeout"
+    end
+  end
+
+  @spec totals(port(), boolean()) :: counts()
+  def totals(port, partial) do
+    if partial do
+      case Port.info(port, :os_pid) do
+        {:os_pid, pid} ->
+          {_, 0} = System.cmd("sh", ["-ec", "kill -USR1 $1", "peer", to_string(pid)])
+
+        nil ->
+          :ok
+      end
+    end
+
+    await_exit(port)
+  end
+
+  @spec await_exit(port()) :: counts()
+  defp await_exit(port) do
+    receive do
+      {^port, {:data, _}} ->
+        await_exit(port)
+
+      {^port, {:exit_status, status}} ->
+        counters = stats(File.read!("/tmp/stats"))
+        IO.puts(JSON.encode!(%{peer: counters, exit: status}))
+        0 = status
+        counters
     after
       6000 -> raise "peer timeout"
     end

@@ -103,6 +103,22 @@ def charge(size, message):
     return size
 
 
+class SampleRing:
+    """Reserve start-up and the first five minutes alongside a six-minute tail."""
+    def __init__(self):
+        self.costs = []
+        self.size = 0
+
+    def append(self, log, snapshot):
+        if len(self.costs) == 680:
+            log["samples"].pop(320)
+            self.size -= self.costs.pop(320)
+        cost = charge(0, snapshot)
+        self.size += cost
+        self.costs.append(cost)
+        log["samples"].append(snapshot)
+
+
 def consume(proc, log, start, deadline):
     idle_start = None
     last = clock()
@@ -114,7 +130,7 @@ def consume(proc, log, start, deadline):
     next_sample = start
     size = 0
     retained = charge(0, log)
-    costs = []
+    ring = SampleRing()
     poll = select.poll()
     poll.register(proc.stdout, select.POLLIN)
     try:
@@ -172,6 +188,8 @@ def consume(proc, log, start, deadline):
                         raise ValueError("unrecognized gate event")
                     if "result" in msg or "diagnostic" in msg:
                         retained = charge(retained, msg.get("result", msg.get("diagnostic")))
+                        if retained + ring.size > 1 << 20:
+                            raise RuntimeError("report overflow")
             now = clock()
             if not event_file and not finished and now - start > 8:
                 raise TimeoutError("startup")
@@ -180,15 +198,9 @@ def consume(proc, log, start, deadline):
             if event_file and now >= next_sample:
                 snapshot = sample(root)
                 snapshot["t"] = round(now - start, 3)
-                if len(log["samples"]) >= 360:
-                    log["samples"].pop(0)
-                    retained -= costs.pop(0)
-                cost = charge(0, snapshot)
-                costs.append(cost)
-                retained += cost
-                if retained > 1 << 20:
+                ring.append(log, snapshot)
+                if retained + ring.size > 1 << 20:
                     raise RuntimeError("report overflow")
-                log["samples"].append(snapshot)
                 log["peak"] = max(log["peak"], snapshot["peak"])
                 reason = stop(*(snapshot[k] for k in ("available", "pressure", "memory", "tasks", "events")), now - pulse)
                 if reason:

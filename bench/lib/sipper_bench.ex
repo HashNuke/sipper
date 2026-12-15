@@ -32,12 +32,18 @@ defmodule SipperBench do
 
     IO.puts(JSON.encode!(runtime()))
 
-    case JSON.decode!(System.fetch_env!("BENCH_CONFIG"))["profile"] do
+    config = JSON.decode!(System.fetch_env!("BENCH_CONFIG"))
+
+    case config["profile"] do
       "preflight" ->
         :ok
 
       profile when profile in ["smoke", "inbound", "delay", "noack", "stall"] ->
         SipperBench.Smoke.run(profile)
+
+      profile ->
+        SipperBench.Trial.new(profile, config["rate"], config["duration"])
+        |> SipperBench.Runner.run()
     end
   end
 end

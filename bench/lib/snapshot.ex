@@ -34,9 +34,19 @@ defmodule SipperBench.Snapshot do
       {^ref, result} -> result
     after
       1000 ->
-        :sys.remove(pid, ref, 1000)
-        raise "missing sample"
+        timeout(pid, ref)
     end
+  end
+
+  @spec timeout(pid(), reference()) :: no_return()
+  def timeout(pid, ref) do
+    try do
+      :sys.remove(pid, ref, 1000)
+    catch
+      :exit, _ -> :ok
+    end
+
+    raise "missing sample"
   end
 
   @spec counts(struct()) :: {pid(), counts()} | counts()
@@ -44,6 +54,7 @@ defmodule SipperBench.Snapshot do
     {s.endpoint,
      %{
        calls: map_size(s.calls),
+       worker_queue: worker_queue(s.calls),
        invitations: map_size(s.bind.invitations),
        bindings: map_size(s.bindings),
        account_queue: queue(),
@@ -52,7 +63,18 @@ defmodule SipperBench.Snapshot do
   end
 
   defp counts(%Sipper.Endpoint{} = s) do
+    buffers =
+      if s.socket do
+        {:ok, opts} = :inet.getopts(s.socket, [:recbuf, :sndbuf])
+        opts
+      else
+        [recbuf: 0, sndbuf: 0]
+      end
+
     %{
+      by_ref: map_size(s.by_ref),
+      rcvbuf: buffers[:recbuf],
+      sndbuf: buffers[:sndbuf],
       transactions: map_size(s.transactions) + map_size(s.servers),
       dialogs: map_size(s.dialogs),
       entries: if(s.routing.trunk, do: map_size(s.routing.trunk.entries), else: 0),
@@ -61,6 +83,20 @@ defmodule SipperBench.Snapshot do
       endpoint_queue: queue(),
       endpoint_reductions: reductions()
     }
+  end
+
+  @spec worker_queue(map()) :: non_neg_integer()
+  defp worker_queue(calls) do
+    case :maps.next(:maps.iterator(calls)) do
+      {_, %{flow: pid}, _} when is_pid(pid) ->
+        case Process.info(pid, :message_queue_len) do
+          {:message_queue_len, n} -> n
+          nil -> 0
+        end
+
+      _ ->
+        0
+    end
   end
 
   @spec queue() :: non_neg_integer()

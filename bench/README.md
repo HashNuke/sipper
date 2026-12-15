@@ -91,3 +91,56 @@ and confirmed BYE cleanup. A detected stall or absent ACK must report
 `clean=false` even though the control itself succeeds. Timings use local
 monotonic milliseconds. Null percentiles indicate too few observations.
 These small samples check the harness and cannot establish capacity.
+
+## Fixed-rate trials
+
+Build once from a clean checkout and keep the builder record with the
+trial files. Use the same image for every point. Start with short
+diagnostic runs. The following commands each launch a separate container.
+
+```sh
+bench/run idle "$image" --duration 10
+bench/run driver "$image" --duration 10 --rate 1
+bench/run peer "$image" --duration 10 --rate 1
+bench/run outbound "$image" --duration 10 --rate 1
+```
+
+The driver checks whether the schedule itself can keep up. The peer
+control uses an independent UDP caller with fixed synthetic addresses,
+CSeq values and dialog checks. It drives the same SIPp server as the
+managed profile. All participants share one CPU. CPU, memory, datagram
+errors and pressure should be interpreted together. The ten-second
+profiles have no measured cohort and cannot establish capacity.
+
+After smoke and the independent controls pass, use `bench/sweep "$image"`
+to run the floor at 1 start/s. A single invocation tests one point.
+It runs a driver and peer control, then up to three outbound trials in
+fresh containers. Each has a 300 s deadline and 5 s between trials.
+Review each result before continuing. To resume, append the completed
+manifest paths in their original order to the same command. Keep every
+failed and inconclusive manifest. Never resume from an aborted control
+as if it had passed.
+
+Rates bisect the interval between a demonstrated pass and the lowest
+failure, starting with 101 as the exclusive upper sentinel. The search
+stops at adjacent bounds. A failure at the floor gives no demonstrated
+operating point. A pass at 100 establishes a lower bound. Keep a log
+of elapsed time and stop after four points or two hours per batch.
+For a passing point, all three trials must pass. Each lasts 180 s plus
+startup and drain. The first 60 s warm the runtime. Later calls remain
+in their start cohort through teardown. Every scheduled start must
+complete cleanly, at most 1% of measured starts may exceed 500 ms to
+connection and mean outstanding calls in the last 30 s must be within
+one call above the first 30 s. Treat absent evidence and unhealthy
+controls as inconclusive. A miss under healthy controls identifies a
+limit of the combined workload.
+
+`bench/report FILE ...` prints compact JSON lines for comparison.
+Counters in each measurement window include first, last, min, max,
+sum and sample count. Use differences for cumulative CPU ticks,
+scheduler busy and total time, reductions and GC counters. Use the sum
+divided by count for mean visible backlog. BEAM memory and RSS are
+in bytes. CPU ticks come from Linux procfs. Worker queue length samples
+one tracked worker. The watchdog retains the first 320 and last 360
+samples in longer trials. Reports omit local paths and raw diagnostic
+strings. Inspect the original local manifest for failures.

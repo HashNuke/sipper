@@ -1,0 +1,17 @@
+#!/usr/bin/env python3
+"""Print one JSON summary per trial file. Inspect failures locally before sharing."""
+import argparse
+import json
+from pathlib import Path
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parent / "host"))
+from report import compact
+
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument("files", nargs="+", type=Path)
+args = parser.parse_args()
+for file in args.files:
+    log = json.loads(file.read_text())
+    if "samples" in log:
+        print(json.dumps(compact(log),separators=(",",":")))

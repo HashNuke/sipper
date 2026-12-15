@@ -18,7 +18,12 @@ defmodule SipperBench.Smoke do
            missed: non_neg_integer()
          }
 
-  @spec clean?(pos_integer(), non_neg_integer(), Peer.counts(), non_neg_integer()) :: boolean()
+  @spec clean?(
+          pos_integer(),
+          non_neg_integer(),
+          Peer.counts() | Peer.evidence(),
+          non_neg_integer()
+        ) :: boolean()
   def clean?(total, completed, peer, missed) do
     total == completed and peer.success == total and peer.failed == 0 and missed == 0
   end
@@ -61,6 +66,14 @@ defmodule SipperBench.Smoke do
 
     drained = now()
     direction = if profile in ["inbound", "noack"], do: :inbound, else: :outbound
+
+    IO.puts(
+      JSON.encode!(%{
+        owners: Map.take(state, [:started, :admitted, :connected, :missed]),
+        completed: length(state.results)
+      })
+    )
+
     counts = Peer.finish(peer, Enum.map(state.results, &elem(&1, 0)), direction)
     unique = state.results |> Enum.map(&elem(&1, 1)) |> Enum.uniq() |> length()
 
@@ -306,9 +319,9 @@ defmodule SipperBench.Smoke do
 
   @spec outbound(pid(), binary(), integer(), pid() | nil) :: result()
   def outbound(account, token, due, parent \\ nil) do
-    if parent, do: send(parent, {:stage, :started})
     start = now()
     if start >= due + 1000, do: raise("expired submission")
+    if parent, do: send(parent, {:stage, :started})
 
     {:ok, call} =
       Sipper.call(account, "sip:#{token}@127.0.0.1:5068",
@@ -356,7 +369,7 @@ defmodule SipperBench.Smoke do
   end
 
   @spec drain(pid(), integer()) :: :ok
-  defp drain(account, limit) do
+  def drain(account, limit) do
     counts = Snapshot.accounts([account])
 
     cond do
@@ -367,7 +380,17 @@ defmodule SipperBench.Smoke do
         raise "retention cap"
 
       Enum.all?(
-        [:transactions, :calls, :entries, :invitations, :bindings, :dialogs, :managed, :acks],
+        [
+          :by_ref,
+          :transactions,
+          :calls,
+          :entries,
+          :invitations,
+          :bindings,
+          :dialogs,
+          :managed,
+          :acks
+        ],
         &(counts[&1] == 0)
       ) ->
         :ok

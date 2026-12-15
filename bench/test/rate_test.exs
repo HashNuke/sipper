@@ -1,0 +1,116 @@
+defmodule SipperBench.RateTest do
+  use ExUnit.Case, async: true
+
+  alias SipperBench.{Control, Sample, Trial}
+
+  test "independent peer correlation includes all dialog keys" do
+    response =
+      "SIP/2.0 200 OK\r\nFrom: <sip:600@127.0.0.1>;tag=localb1-0\r\nTo: <sip:b1-0@127.0.0.1:5068>;tag=b1-0\r\nCall-ID: b1-0@bench\r\nCSeq: 1 INVITE\r\nContent-Type: application/sdp\r\nContent-Length: 13\r\n\r\nv=0\r\ns=b1-0\r\n"
+
+    assert Control.matches?(response, "b1-0", "1 INVITE")
+    refute Control.matches?(response, "b1-0", "2 BYE")
+    refute Control.matches?(String.replace(response, ";tag=b1-0", ";tag=x"), "b1-0", "1 INVITE")
+    refute Control.matches?(String.replace(response, "0@bench", "1@bench"), "b1-0", "1 INVITE")
+  end
+
+  test "aggregate samples without retaining per-attempt state" do
+    a = Sample.combine(%{}, %{count: 2, cpu: 13})
+    b = Sample.combine(a, %{count: 3, cpu: 18})
+    assert b.count == %{first: 2, last: 3, min: 2, max: 3, sum: 5, n: 2}
+  end
+
+  test "scheduled cohort stays stable through drain" do
+    assert Trial.window(59_999, 180) == :warm
+    assert Trial.window(60_000, 180) == :first
+    assert Trial.window(90_000, 180) == :middle
+    assert Trial.window(150_000, 180) == :last
+    assert Trial.window(180_000, 180) == :drain
+  end
+
+  test "sampler captures reductions, CPU, RSS and UDP drops" do
+    assert %{rx: _, tx: _, rcvbuf_errors: _, sndbuf_errors: _} = Sample.udp()
+    :erlang.system_flag(:scheduler_wall_time, true)
+
+    assert %{rss: rss, reductions: _, cpu_ticks: _, binary: _, ets: _, gc: _, scheduler_total: _} =
+             Sample.runtime(nil)
+
+    assert rss > 0
+  end
+
+  test "sweep peer arguments disable per-dialog logging" do
+    args = SipperBench.Peer.args("outbound", 18_000, [], :sweep)
+    refute "-trace_logs" in args
+    assert "-trace_stat" in args
+    assert "-nostdin" in args
+  end
+
+  test "account probe includes retention, worker and datagram buffers" do
+    account = start_supervised!({Sipper, admin: self(), account: [aor: "sip:600@127.0.0.1"]})
+
+    assert %{worker_queue: 0, by_ref: 0, rcvbuf: _, sndbuf: _} =
+             SipperBench.Snapshot.accounts([account])
+
+    :ok = Sipper.close(account)
+  end
+
+  test "cap rejects a slot and terminal timings stay with its start cohort" do
+    trial = Trial.new("outbound", 51, 180)
+    assert Trial.plan(60_000, 3060, 256, trial) == {:reject, 1}
+    assert Trial.plan(60_000, 3060, 255, trial) == {:send, 60_000}
+    assert Trial.plan(60_041, 3060, 255, trial) == {:skip, 2}
+    assert Trial.plan(60_001, 3061, 255, trial) == {:wait, 18}
+    assert Trial.plan(180_000, 9180, 0, trial) == :drain
+    assert_raise ArgumentError, fn -> Trial.new("outbound", 101, 180) end
+  end
+
+  test "terminal results carry a warm or measured cohort and loss stays explicit" do
+    alias SipperBench.Runner
+    t = Trial.new("outbound", 20, 180)
+    s = Runner.initial(t, nil, nil, 100)
+    s = Runner.record(s, 59_999, {:ok, %{lag: 2, scheduled: 502}})
+    s = Runner.record(s, 60_000, {:ok, %{lag: 1, scheduled: 11}})
+    s = Runner.record(s, 61_000, {:error, :admission_unknown})
+    assert s.completed == 2
+    assert s.failures == %{admission_unknown: 1}
+    assert %{scheduled: %{count: 1, max: 11}} = SipperBench.Metrics.summary(s.measured)
+    assert %{scheduled: %{count: 2, over500: 1}} = SipperBench.Metrics.summary(s.all)
+  end
+
+  test "bounded no-SIP driver schedules owners and drains" do
+    t = Trial.new("driver", 10, 10)
+    data = SipperBench.Runner.exercise(%{t | total: 2, duration: 1}, nil, nil)
+    assert %{completed: 2, missed: 0, rejected: 0, failures: %{}} = data
+    assert map_size(data.active) == 0
+  end
+
+  test "end-to-end control output is explicit about missing calls" do
+    alias SipperBench.Runner
+    t = Trial.new("outbound", 20, 180)
+    s = Runner.initial(t, nil, nil, 0)
+    stats = %{first_invites: 3599, success: 3599, failed: 0, retransmissions: 0}
+    report = Runner.summary(%{s | completed: 3599, missed: 1, slot: 3600}, stats, 4)
+
+    assert %{scheduled: 3600, started: 3599, completed: 3599, missed: 1, peak: 0, drain_ms: 4} =
+             report
+  end
+
+  test "reserve a complete final second for measured backlog and bound the deadline" do
+    assert Trial.timeout(Trial.new("outbound", 1, 180)) == 300
+    assert Trial.timeout(Trial.new("outbound", 1, 1800)) == 2100
+    assert "270s" in SipperBench.Peer.args("outbound", 180, [], :sweep)
+    assert "2010s" in SipperBench.Peer.args("outbound", 1800, [], :soak)
+  end
+
+  test "check owner deadline at the actual submission rate" do
+    alias SipperBench.Runner
+    due = System.monotonic_time(:millisecond) - 11
+    assert {:error, :expired_slot} = Runner.attempt("outbound", self(), "b-1", due, due + 10)
+    s = Runner.initial(Trial.new("outbound", 100, 180), nil, nil, 0)
+    assert %{missed: 1, failures: %{}} = Runner.record(s, 0, {:error, :expired_slot})
+  end
+
+  test "idle starts no owners" do
+    s = SipperBench.Runner.initial(Trial.new("idle", 1, 10), nil, nil, 100)
+    assert s.trial.total == 0
+  end
+end

@@ -72,9 +72,9 @@ defmodule SipperBench.SmokeTest do
 
   test "reject a late or bunched SIPp schedule from the peer's clock" do
     assert {:ok, _} = Peer.pacing([1000, 2002, 3000])
-    assert :error = Peer.pacing([1000, 3005, 3006])
-    assert :error = Peer.pacing([1000, 2000, 2001])
-    assert :error = Peer.pacing([2200, 3200, 4200])
+    assert {:error, 1005} = Peer.pacing([1000, 3005, 3006])
+    assert {:error, 999} = Peer.pacing([1000, 2000, 2001])
+    assert {:error, _} = Peer.pacing([2200, 3200, 4200])
   end
 
   test "an owner must check expiry after spawn before calling" do
@@ -102,5 +102,45 @@ defmodule SipperBench.SmokeTest do
       end)
 
     assert JSON.decode!(out) == %{"completed" => 2}
+  end
+
+  test "expired owners do not emit a start" do
+    assert_raise RuntimeError, "expired submission", fn ->
+      SipperBench.Smoke.outbound(
+        self(),
+        "b1-0",
+        System.monotonic_time(:millisecond) - 1001,
+        self()
+      )
+    end
+
+    refute_received {:stage, :started}
+  end
+
+  test "preserve peer status on a failed exit" do
+    port = Port.open({:spawn_executable, "/bin/false"}, [:exit_status])
+
+    output =
+      ExUnit.CaptureIO.capture_io(fn ->
+        assert_raise RuntimeError, fn -> Peer.finish(port, [], :outbound) end
+      end)
+
+    assert JSON.decode!(output) == %{"peer_exit" => 1}
+  end
+
+  test "malformed timing records give structured evidence" do
+    assert {:error, :bad_timing} = Peer.timed(["start b-1 1000", "bad"], ["b-1"], :inbound)
+
+    assert {:error, %{max_drift: 1100}} =
+             Peer.timed(["start b-1 1000", "start b-2 3100"], ["b-1", "b-2"], :inbound)
+  end
+
+  test "missing target cannot obscure a timed-out probe" do
+    {pid, ref} = spawn_monitor(fn -> :ok end)
+    assert_receive {:DOWN, ^ref, :process, ^pid, :normal}
+
+    assert_raise RuntimeError, "missing sample", fn ->
+      SipperBench.Snapshot.timeout(pid, make_ref())
+    end
   end
 end

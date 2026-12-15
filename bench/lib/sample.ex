@@ -1,0 +1,93 @@
+defmodule SipperBench.Sample do
+  @moduledoc false
+
+  @type reading :: %{atom() => integer()}
+  @type rollup :: %{
+          atom() => %{
+            first: integer(),
+            last: integer(),
+            min: integer(),
+            max: integer(),
+            sum: integer(),
+            n: pos_integer()
+          }
+        }
+
+  @spec combine(rollup(), reading()) :: rollup()
+  def combine(acc, sample) do
+    Enum.reduce(sample, acc, fn {name, v}, values ->
+      Map.update(values, name, %{first: v, last: v, min: v, max: v, sum: v, n: 1}, fn a ->
+        %{a | last: v, min: min(v, a.min), max: max(v, a.max), sum: a.sum + v, n: a.n + 1}
+      end)
+    end)
+  end
+
+  @spec udp() :: reading()
+  def udp do
+    [_, values] =
+      File.read!("/proc/net/snmp")
+      |> String.split("\n")
+      |> Enum.filter(&String.starts_with?(&1, "Udp:"))
+
+    [_, rx, no_port, errors, tx, rcvbuf, sndbuf | _] = String.split(values)
+
+    Map.new(
+      [
+        rx: rx,
+        tx: tx,
+        no_port: no_port,
+        udp_errors: errors,
+        rcvbuf_errors: rcvbuf,
+        sndbuf_errors: sndbuf
+      ],
+      fn {k, v} -> {k, String.to_integer(v)} end
+    )
+  end
+
+  @spec runtime(port() | nil) :: reading()
+  def runtime(peer) do
+    {gc, words, _} = :erlang.statistics(:garbage_collection)
+    {reductions, _} = :erlang.statistics(:reductions)
+    [{_, busy, total} | _] = Enum.sort(:erlang.statistics(:scheduler_wall_time))
+    {rss, cpu} = process("self")
+    memory = :erlang.memory()
+
+    metrics = %{
+      rss: rss,
+      cpu_ticks: cpu,
+      reductions: reductions,
+      scheduler_busy: busy,
+      scheduler_total: total,
+      gc: gc,
+      gc_words: words,
+      run_queue: :erlang.statistics(:run_queue),
+      processes: :erlang.system_info(:process_count),
+      binary: memory[:binary],
+      ets: memory[:ets],
+      process_bytes: memory[:processes],
+      beam: memory[:total]
+    }
+
+    case peer && Port.info(peer, :os_pid) do
+      {:os_pid, pid} -> peer_metrics(metrics, pid)
+      _ -> metrics
+    end
+  end
+
+  @spec peer_metrics(reading(), pos_integer()) :: reading()
+  defp peer_metrics(metrics, pid) do
+    {rss, cpu} = process(to_string(pid))
+    Map.merge(metrics, %{peer_cpu_ticks: cpu, peer_rss: rss})
+  rescue
+    File.Error -> metrics
+  end
+
+  @spec process(binary()) :: {non_neg_integer(), non_neg_integer()}
+  defp process(pid) do
+    status = File.read!("/proc/#{pid}/status")
+    [_, rss] = Regex.run(~r/VmRSS:\s+(\d+)/, status)
+    [_, tail] = :binary.split(File.read!("/proc/#{pid}/stat"), ") ")
+    [u, s] = String.split(tail) |> Enum.slice(11, 2) |> Enum.map(&String.to_integer/1)
+    {String.to_integer(rss) * 1024, u + s}
+  end
+end
