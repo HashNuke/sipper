@@ -48,6 +48,7 @@ defmodule Sipper.Protocol.TCPTransportTest do
         :gen_tcp.close(socket)
       end)
 
+    monitor = Process.monitor(server)
     {:ok, client} = Client.start_link(transport: :tcp, ip: {127, 0, 0, 1})
     {:ok, ref} = Client.options(client, "sip:600@127.0.0.1:#{port}", from_uri: "sip:a@127.0.0.1")
 
@@ -66,8 +67,7 @@ defmodule Sipper.Protocol.TCPTransportTest do
              "OPTIONS"
            )
 
-    Process.sleep(500)
-    refute Process.alive?(server)
+    assert_receive {:DOWN, ^monitor, :process, ^server, :normal}, 2_000
     :gen_tcp.close(listener)
   end
 

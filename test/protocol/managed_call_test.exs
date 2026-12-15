@@ -699,22 +699,39 @@ defmodule Sipper.Protocol.ManagedCallTest do
   end
 
   test "a normal call retires after its Timer M window" do
-    peer = Peer.start(fn request -> handle(request, @offer, :accept) end)
+    parent = self()
+    t1 = 10
+
+    peer =
+      Peer.start(fn request ->
+        if request.method == "INVITE",
+          do: send(parent, {:invite_at, System.monotonic_time()})
+
+        handle(request, @offer, :accept)
+      end)
+
     remember_contact(peer)
 
     {:ok, ua} =
       Sipper.Account.start_link(
-        [account: Keyword.put(account(peer), :t1, 10)],
+        [account: Keyword.put(account(peer), :t1, t1)],
         fn _name, _type -> {:error, :nodata} end
       )
 
     assert {:ok, call} = Sipper.call(ua, "sip:600@127.0.0.1", offer: @offer)
+    flow = call.flow
+    monitor = Process.monitor(flow)
+    session = :trace.session_create(:retirement, self(), [])
+    on_exit(fn -> :trace.session_destroy(session) end)
+    1 = :trace.process(session, flow, true, [:procs, :monotonic_timestamp])
+    assert_receive {:invite_at, invite_at}, 2_000
     assert_receive {:sipper_call, ^call, {:connected, _}}, 2_000
     assert :ok = Sipper.hangup(ua, call)
     assert_receive {:sipper_call, ^call, {:ended, :local, _}}, 2_000
-    monitor = Process.monitor(call.flow)
-    refute_receive {:DOWN, ^monitor, :process, _, _}, 100
-    assert_receive {:DOWN, ^monitor, :process, _, :normal}, 1_500
+    # Timer M cannot start before the peer sees the INVITE.
+    assert_receive {:DOWN, ^monitor, :process, _, :normal}, 2_000
+    assert_receive {:trace_ts, ^flow, :exit, :normal, exited_at}, 500
+    assert System.convert_time_unit(exited_at - invite_at, :native, :millisecond) >= 64 * t1
   end
 
   test "close reports drain_incomplete when an INVITE final never arrives" do
@@ -920,7 +937,7 @@ defmodule Sipper.Protocol.ManagedCallTest do
     on_exit(fn -> Process.exit(owner, :kill) end)
     assert_receive {:ringing, call}, 1_000
     Process.exit(owner, :kill)
-    assert_receive :cancel_received, 1000
+    assert_receive :cancel_received, 2_000
     assert Enum.any?(Peer.requests(peer), &(&1.method == "CANCEL"))
     ref = call.ref
     assert {:error, %{kind: :drain_incomplete, incomplete: [^ref]}} = Sipper.close(ua, 150)

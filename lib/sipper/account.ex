@@ -344,7 +344,7 @@ defmodule Sipper.Account do
   end
 
   @impl true
-  @spec init({:config, map()}) :: {:ok, t()} | {:stop, Error.t()}
+  @spec init({:config, map()}) :: {:ok, t()} | {:stop, Error.t()} | {:error, Error.t()}
   def init({:config, config}) do
     with {:ok, endpoints} <- start_endpoints(config),
          {:ok, holder} <- start_holder(config, endpoints) do
@@ -390,6 +390,7 @@ defmodule Sipper.Account do
 
       {:ok, state}
     else
+      {:error, %Error{kind: :unreachable_bind} = error} -> {:error, error}
       {:error, %Error{} = error} -> {:stop, error}
     end
   end
@@ -770,8 +771,14 @@ defmodule Sipper.Account do
 
     Enum.reduce_while(keys, {:ok, %{}}, fn key, {:ok, acc} ->
       case open_endpoint(config, key) do
-        {:ok, endpoint} -> {:cont, {:ok, Map.put(acc, key, endpoint)}}
-        {:error, %Error{} = error} -> {:halt, {:error, error}}
+        {:ok, endpoint} ->
+          {:cont, {:ok, Map.put(acc, key, endpoint)}}
+
+        {:error, %Error{} = error} ->
+          # A failed bind returns normally to the caller. Release earlier listeners explicitly.
+          deadline = System.monotonic_time(:millisecond) + 1_000
+          Enum.each(Map.values(acc), &stop_endpoint(&1, deadline, nil))
+          {:halt, {:error, error}}
       end
     end)
   end

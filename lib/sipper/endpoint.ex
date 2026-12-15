@@ -453,7 +453,7 @@ defmodule Sipper.Endpoint do
   end
 
   @impl true
-  @spec init(keyword()) :: {:ok, t()} | {:stop, term()}
+  @spec init(keyword()) :: {:ok, t()} | {:stop, term()} | {:error, term()}
   def init(opts) do
     ip = Keyword.get(opts, :ip, {127, 0, 0, 1})
     port = Keyword.get(opts, :port, 0)
@@ -545,7 +545,7 @@ defmodule Sipper.Endpoint do
   end
 
   @spec start_tcp(:inet.ip_address(), :inet.port_number(), keyword()) ::
-          {:ok, t()} | {:stop, term()}
+          {:ok, t()} | {:error, term()}
   defp start_tcp(ip, port, opts) do
     case :gen_tcp.listen(port, [
            :binary,
@@ -594,14 +594,14 @@ defmodule Sipper.Endpoint do
         {:ok, state}
 
       {:error, reason} ->
-        {:stop, reason}
+        {:error, reason}
     end
   end
 
   @spec start_udp(:inet.ip_address(), :inet.port_number(), keyword()) ::
-          {:ok, t()} | {:stop, term()}
+          {:ok, t()} | {:error, term()}
   defp start_udp(ip, port, opts) do
-    case :gen_udp.open(port, [:binary, active: true, ip: ip, reuseaddr: true]) do
+    case :gen_udp.open(port, [:binary, active: true, ip: ip]) do
       {:ok, socket} ->
         {:ok, bound_port} = :inet.port(socket)
 
@@ -636,7 +636,7 @@ defmodule Sipper.Endpoint do
         {:ok, state}
 
       {:error, reason} ->
-        {:stop, reason}
+        {:error, reason}
     end
   end
 

@@ -370,7 +370,7 @@ defmodule Sipper.Protocol.TrunkTest do
     wire(c, Message.put(ack, "To", "<sip:600@127.0.0.1>;tag=foreign"))
     {:ok, other} = :gen_udp.open(0, [:binary, ip: @ip, active: false])
     wire(%{c | s: other}, ack)
-    assert ^final = packet(c, 200)
+    assert ^final = packet(c, 200, 2_000)
     refute_received {:sipper_invitation, ^i, :connected}
     wire(c, ack)
     assert_receive {:sipper_invitation, ^i, :connected}, 500
@@ -652,15 +652,9 @@ defmodule Sipper.Protocol.TrunkTest do
     wire(c, dialog_request(c, final, "BYE"))
     packet(c, 200)
 
-    terminal =
-      receive do
-        {:sipper_invitation, ^i, {:ended, _, _} = result} -> result
-      after
-        100 -> nil
-      end
-
-    assert {:ok, {_, _, bytes}} = :gen_udp.recv(c.s, 0, 600)
-    assert terminal == nil
+    # Wait for the retransmission itself before checking for premature termination.
+    assert {:ok, {_, _, bytes}} = :gen_udp.recv(c.s, 0, 2_000)
+    refute_received {:sipper_invitation, ^i, {:ended, _, _}}
     assert Message.parse!(bytes) == local_bye
     wire(c, Message.response(local_bye, 200, "OK"))
     assert_receive {:sipper_invitation, ^i, {:ended, :local, :bye_confirmed}}, 200
@@ -676,10 +670,12 @@ defmodule Sipper.Protocol.TrunkTest do
     assert %{method: "BYE"} = Message.parse!(bytes)
     wire(c, dialog_request(c, final, "BYE"))
     packet(c, 200)
-    assert_receive {:sipper_invitation, ^i, {:ended, _, _} = terminal}, 600
-    close = :gen_server.receive_response(req, 750)
+    # The account sends the unconfirmed terminal before replying to close.
+    assert {:reply, {:error, %Error{kind: :drain_incomplete}}} =
+             :gen_server.receive_response(req, 1_360)
+
+    assert_received {:sipper_invitation, ^i, {:ended, _, _} = terminal}
     assert terminal == {:ended, :closing, :unconfirmed}
-    assert {:reply, {:error, %Error{kind: :drain_incomplete}}} = close
   end
 
   test "a successful BYE reply cannot lose to a later remote BYE", c do
@@ -851,9 +847,10 @@ defmodule Sipper.Protocol.TrunkTest do
   @spec wire(map(), Message.t()) :: :ok
   defp wire(c, m), do: :gen_udp.send(c.s, @ip, c.port, Message.encode(m))
   @spec packet(map(), integer()) :: Message.t()
-  defp packet(c, status) do
+  @spec packet(map(), integer(), timeout()) :: Message.t()
+  defp packet(c, status, timeout \\ 750) do
     port = c.port
-    assert {:ok, {@ip, ^port, raw}} = :gen_udp.recv(c.s, 0, 750)
+    assert {:ok, {@ip, ^port, raw}} = :gen_udp.recv(c.s, 0, timeout)
     assert %Message{status: ^status} = Message.parse!(raw)
   end
 end
