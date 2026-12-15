@@ -18,24 +18,21 @@ transactions, see the [low-level client and migration guide](docs/low-level.md).
 
 ## Installation
 
-Sipper requires Elixir 1.19 or later. For managed outbound calls, add the
+Sipper requires Elixir 1.19 or later. Add the
 [Hex package](https://hex.pm/packages/sipper) to your Mix dependencies.
 
 ```elixir
-{:sipper, "~> 0.1.0"}
+{:sipper, "~> 0.5.0"}
 ```
 
-This README follows the checkout. The incoming listener, prepared attempts,
-one-second admission bound and `Sipper.Client.await_response/2` arrived
-after 0.1.0. To use these features from an application next to this checkout,
-use a path dependency instead.
+Run `mix deps.get` in your application. Version 0.5.0 includes the opt-in
+incoming listener for a pinned loopback UDP peer, prepared outbound attempts
+and `Sipper.Client.await_response/2`. When upgrading from 0.1.0, account for
+the new one-second admission limit on `Sipper.call/3`. Setup and ringing
+timers still apply after admission. See the [changelog](CHANGELOG.md).
 
-```elixir
-{:sipper, path: "../sipper"}
-```
-
-Run `mix deps.get` in your application. The standalone example below
-already uses the checkout and needs no changes to your project.
+The standalone Asterisk example below requires a repository checkout.
+It uses a local path dependency and leaves your application unchanged.
 
 ## Make a call with Asterisk
 
@@ -278,7 +275,7 @@ bin/setup-tests
 mix hex.publish --dry-run --yes
 mix check
 bin/release
-git push origin v0.1.0
+git push origin v0.5.0
 mix hex.publish
 ```
 
