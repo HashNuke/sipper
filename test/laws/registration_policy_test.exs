@@ -4,6 +4,30 @@ defmodule Sipper.Laws.RegistrationPolicyTest do
 
   alias Sipper.RegistrationPolicy
 
+  # The registrar grants positive whole seconds. A 90 percent refresh
+  # leaves 100 ms per granted second, regardless of the requested lifetime.
+  laws "automatic registration schedule" do
+    law(ten_percent_margin(grant),
+      requires: is_integer(grant) and grant > 0,
+      ensures: RegistrationPolicy.refresh_margin_ms(grant, 90) == grant * 100,
+      proof: ~LEAN"""
+      cases grant <;> simp [«ten_percent_margin:requires/1», Erlang.erlang.«is_integer/1», Lynx.Term.true, Lynx.Term.false, Lynx.Except.andAlso] at requires
+      simp [«ten_percent_margin:ensures/1», Elixir.Sipper.RegistrationPolicy.«refresh_margin_ms/2»]
+      """
+    )
+
+    law(direct_keepalive(secure, direct),
+      requires: is_boolean(secure) and is_boolean(direct),
+      ensures: RegistrationPolicy.crlf_allowed?(secure, direct, 180) == (secure and direct),
+      proof: ~LEAN"""
+      simp only [«direct_keepalive:requires/2», Erlang.erlang.«is_boolean/1»] at requires
+      repeat' first | split at requires | contradiction
+      all_goals simp_all [«direct_keepalive:ensures/2», Elixir.Sipper.RegistrationPolicy.«crlf_allowed?/3»,
+        Elixir.Sipper.RegistrationPolicy.«valid_expiry?/1», Erlang.erlang.«==/2»]
+      """
+    )
+  end
+
   laws "registration admission" do
     law(cutoff_blocks_writes(stopped, removal),
       requires: is_boolean(stopped) and is_boolean(removal),

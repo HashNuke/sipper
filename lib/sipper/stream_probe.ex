@@ -43,7 +43,16 @@ defmodule Sipper.StreamProbe do
   @spec schedule(ping(), socket()) :: ping()
   defp schedule(p, socket) do
     Process.cancel_timer(p.cadence)
-    {:crlf, delay} = Outbound.keepalive(:tcp, p.spec.interval, &UdpProbe.draw/1)
+
+    delay =
+      case p.spec.interval do
+        {:crlf, seconds} ->
+          seconds * 1000
+
+        interval ->
+          {:crlf, ms} = Outbound.keepalive(:tcp, interval, &UdpProbe.draw/1)
+          ms
+      end
 
     timer =
       :erlang.start_timer(max(now(), p.last + delay), self(), {:ping, socket, p.spec.generation},

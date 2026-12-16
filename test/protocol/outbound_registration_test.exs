@@ -13,6 +13,22 @@ defmodule Sipper.Protocol.OutboundRegistrationTest do
     assert Peer.requests(peer) == []
   end
 
+  test "direct timer overrides cannot replace negotiated Outbound policy" do
+    peer = Peer.start(fn _ -> nil end)
+
+    config =
+      approved(Keyword.delete(account(peer), :next_hop), [{1, "sip:127.0.0.1:#{peer.port}"}])
+
+    {:ok, ua} = Sipper.start_link(account: config)
+
+    for options <- [[refresh: {:percent, 90}], [keepalive: {:crlf, 180}]] do
+      assert {:error, %Error{kind: :invalid_option, stage: :admit}} = Sipper.register(ua, options)
+    end
+
+    assert_idle(peer)
+    :ok = Sipper.close(ua)
+  end
+
   @tag :edge_identity
   test "duplicate reg-ids cannot redirect one flow to the other edge" do
     first = Peer.start(fn _ -> nil end)

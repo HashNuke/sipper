@@ -9,7 +9,7 @@ defmodule Sipper.UdpProbe do
           generation: key(),
           id: pos_integer(),
           peer: {:inet.ip_address(), :inet.port_number()},
-          interval: pos_integer() | nil,
+          interval: pos_integer() | {:crlf, pos_integer()} | nil,
           expires: integer()
         }
   @typep request :: %{start: integer(), timer: reference(), attempt: 0..7, bytes: binary()}

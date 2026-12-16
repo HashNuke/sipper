@@ -39,6 +39,26 @@ defmodule Sipper.Protocol.BindingTLSTest do
     %{peer: peer, config: config}
   end
 
+  test "reject malformed CRLF timing before opening a stream", ctx do
+    {:ok, ua} = Sipper.start_link(account: ctx.config, advertised: @advertised)
+
+    for invalid <- [
+          nil,
+          180,
+          {:stun, 180},
+          {:crlf, 0},
+          {:crlf, -1},
+          {:crlf, 1.5},
+          {:crlf, 4_294_967_296}
+        ] do
+      assert {:error, %Error{stage: :admit, kind: :invalid_option}} =
+               Sipper.register(ua, keepalive: invalid)
+    end
+
+    assert TLSPeer.connections(ctx.peer) == 0
+    :ok = Sipper.close(ua)
+  end
+
   for {name, extra, advertised, kind} <- [
         {:unsafe_registrar, [registrar: "sips:voice.example.test;transport=udp"], nil,
          :secure_route_required},

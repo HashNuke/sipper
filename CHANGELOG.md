@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- Choose an automatic refresh percentage of the registrar's actual grant
+  and opt into periodic CRLF ping and pong on a direct TLS registration.
+
 ## 0.7.1 - 2026-12-15
 
 ### Changed

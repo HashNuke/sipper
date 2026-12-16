@@ -3642,9 +3642,10 @@ defmodule Sipper.Account do
   defp binding_intent(state, _, :register),
     do: {:reply, {:error, Error.new(:busy, :register)}, state}
 
-  @spec binding_options(keyword(), binary()) :: :ok | {:error, Error.t()}
-  defp binding_options(opts, registrar) do
-    allowed = [:registrar, :outbound, :auth, :expires, :refresh, :contact_profile]
+  @spec binding_options(keyword(), t()) :: :ok | {:error, Error.t()}
+  defp binding_options(opts, state) do
+    registrar = state.registrar
+    allowed = [:registrar, :outbound, :auth, :expires, :refresh, :contact_profile, :keepalive]
 
     cond do
       not Keyword.keyword?(opts) or Keyword.keys(opts) -- allowed != [] ->
@@ -3657,7 +3658,7 @@ defmodule Sipper.Account do
         {:error, Error.new(:invalid_target, :admit)}
 
       Keyword.get(opts, :auth, :account) not in [:account, :none] or
-          Keyword.get(opts, :refresh, :manual) not in [:manual, :auto] ->
+          not valid_timers?(opts, state) ->
         {:error, Error.new(:invalid_option, :admit)}
 
       not Sipper.RegistrationPolicy.valid_expiry?(Keyword.get(opts, :expires, 60)) ->
@@ -3668,12 +3669,40 @@ defmodule Sipper.Account do
     end
   end
 
+  @spec valid_timers?(keyword(), t()) :: boolean()
+  defp valid_timers?(opts, state) do
+    valid_refresh?(Keyword.get(opts, :refresh, :manual), state.outbound) and
+      keepalive_allowed?(opts, state)
+  end
+
+  @spec valid_refresh?(term(), keyword() | nil) :: boolean()
+  defp valid_refresh?({:percent, n}, nil), do: n in 1..99
+  defp valid_refresh?(mode, _), do: mode in [:manual, :auto]
+
+  @spec keepalive_allowed?(keyword(), t()) :: boolean()
+  defp keepalive_allowed?(opts, state) do
+    case Keyword.fetch(opts, :keepalive) do
+      :error ->
+        true
+
+      {:ok, {:crlf, seconds}} ->
+        Sipper.RegistrationPolicy.crlf_allowed?(
+          state.transport == :tls,
+          state.routing == :direct and is_nil(state.outbound),
+          seconds
+        )
+
+      _ ->
+        false
+    end
+  end
+
   @spec admit_binding(keyword(), pid(), reference(), t()) ::
           {:ok, Binding.t(), t()} | {:error, Error.t()}
   defp admit_binding(opts, owner, ref, state) do
     registrar = state.registrar
 
-    with :ok <- binding_options(opts, registrar),
+    with :ok <- binding_options(opts, state),
          outbound = Keyword.get(opts, :outbound, state.outbound),
          :ok <- validate_outbound(state.outbound),
          :ok <- validate_outbound(outbound),
@@ -3820,6 +3849,12 @@ defmodule Sipper.Account do
     guard = :atomics.new(2, [])
     :atomics.put(guard, 2, 9_223_372_036_854_775_807)
 
+    {refresh, percent} =
+      case Keyword.get(opts, :refresh, :manual) do
+        {:percent, percent} -> {:auto, percent}
+        mode -> {mode, 50}
+      end
+
     config = %{
       endpoint: state.endpoint,
       binding: binding,
@@ -3840,7 +3875,7 @@ defmodule Sipper.Account do
       transport: state.transport,
       edge_endpoints: edge_endpoints(state, opts),
       expires: opts[:expires] || 60,
-      refresh: opts[:refresh] || :manual,
+      timers: %{refresh: refresh, percent: percent, keepalive: opts[:keepalive]},
       tls_reference: opts[:tls_reference]
     }
 
@@ -3862,7 +3897,7 @@ defmodule Sipper.Account do
           routes: [],
           ingress: nil,
           phase: :registering,
-          refresh: config.refresh
+          refresh: config.timers.refresh
         }
 
         monitors = Map.put(state.monitors, record.owner_monitor, {:binding_owner, binding.ref})

@@ -23,6 +23,17 @@ defmodule Sipper.Protocol.BindingLeaseTest do
     %{peer: peer, ua: ua, b: b, req: req}
   end
 
+  @tag refresh: {:percent, 90}, trace_renewal: true
+  test "percentage renewal follows the granted interval even when shorter than requested", ctx do
+    endpoint = :sys.get_state(ctx.ua).endpoint
+    start = Sipper.TestUDPTrace.sent_at(endpoint, ctx.req)
+    grant(ctx, ctx.req, "2")
+    assert_receive {:sipper_registration, _, {:registered, %{expires: 2, refresh: :auto}}}, 500
+    assert_receive {:request, renewal, _}, 2300
+    assert_in_delta Sipper.TestUDPTrace.sent_at(endpoint, renewal) - start, 1800, 170
+    assert Message.cseq(renewal) == {elem(Message.cseq(ctx.req), 0) + 1, "REGISTER"}
+  end
+
   @tag refresh: :auto, trace_renewal: true
   test "automatic renewal uses half the grant from transmission", ctx do
     endpoint = :sys.get_state(ctx.ua).endpoint

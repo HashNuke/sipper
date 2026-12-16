@@ -100,7 +100,8 @@ defmodule Sipper.Protocol.OutboundStreamTest do
   end
 
   @spec tls_edge() :: {pid(), Sipper.Binding.t(), :ssl.sslsocket(), binary()}
-  defp tls_edge do
+  @spec tls_edge(:outbound | keyword()) :: {pid(), Sipper.Binding.t(), :ssl.sslsocket(), binary()}
+  defp tls_edge(options \\ :outbound) do
     dir = Path.join(System.tmp_dir!(), "sipper-stream-#{System.unique_integer([:positive])}")
     on_exit(fn -> File.rm_rf!(dir) end)
     host = "voice.example.test"
@@ -123,9 +124,14 @@ defmodule Sipper.Protocol.OutboundStreamTest do
       registrar: "sips:registrar.example.test",
       transport: :tls,
       next_hop: {@ip, port},
-      tls: [trust: {:cacertfile, ca}],
-      outbound: policy
+      tls: [trust: {:cacertfile, ca}]
     ]
+
+    {config, options} =
+      case options do
+        :outbound -> {Keyword.put(config, :outbound, policy), []}
+        direct -> {Keyword.put(config, :registrar, "sip:#{host}"), direct}
+      end
 
     {:ok, ua} =
       Sipper.start_link(
@@ -134,7 +140,7 @@ defmodule Sipper.Protocol.OutboundStreamTest do
         advertised: {"ua.example.test", 5091}
       )
 
-    {:ok, b} = Sipper.register(ua)
+    assert {:ok, b} = Sipper.register(ua, options)
     {:ok, s} = :ssl.transport_accept(l, 2000)
     {:ok, s} = :ssl.handshake(s, 2000)
     {ua, b, s, host}
@@ -203,6 +209,81 @@ defmodule Sipper.Protocol.OutboundStreamTest do
         do: assert(raw =~ "Contact: <sips:safe@example.test;gr>"),
         else: assert(raw =~ ";ob>")
     end
+  end
+
+  @spec direct_grant(:ssl.sslsocket(), binary()) :: :ok
+  defp direct_grant(s, expires) do
+    {:ok, register} = :ssl.recv(s, 0, 1500)
+    assert String.starts_with?(register, "REGISTER ")
+    assert register =~ ";transport=tls"
+    refute register =~ "reg-id="
+    fields = register |> String.split("\r\n") |> copy_fields()
+    assert List.last(fields) == "Expires: #{expires}"
+
+    :ssl.send(s, [
+      "SIP/2.0 200 OK\r\n",
+      Enum.join(fields, "\r\n"),
+      "\r\nContent-Length: 0\r\n\r\n"
+    ])
+  end
+
+  test "a configured direct TLS contact pings the registered stream and stops on removal" do
+    {ua, b, s, _} = tls_edge(expires: 600, contact_profile: :legacy_tls, keepalive: {:crlf, 1})
+    :ok = direct_grant(s, "600")
+    assert_receive {:sipper_registration, ^b, {:registered, %{expires: 600}}}, 1000
+    assert {:ok, "\r\n\r\n"} = :ssl.recv(s, 4, 1500)
+    :ok = :ssl.send(s, "\r\n")
+    :ok = Sipper.refresh(b)
+    :ok = direct_grant(s, "600")
+    assert_receive {:sipper_registration, ^b, {:refreshed, _}}, 1000
+    assert {:ok, "\r\n\r\n"} = :ssl.recv(s, 4, 1500)
+    :ok = :ssl.send(s, "\r\n")
+    :ok = Sipper.unregister(b)
+    :ok = direct_grant(s, "0")
+    assert_receive {:sipper_registration, ^b, {:ended, :removed}}, 1000
+    assert {:error, :timeout} = :ssl.recv(s, 0, 1200)
+    :ok = Sipper.close(ua)
+  end
+
+  test "a lost direct TLS stream retires the binding without Outbound recovery" do
+    {ua, b, s, _} =
+      tls_edge(
+        expires: 600,
+        refresh: {:percent, 90},
+        contact_profile: :legacy_tls,
+        keepalive: {:crlf, 180}
+      )
+
+    :ok = direct_grant(s, "600")
+    assert_receive {:sipper_registration, ^b, {:registered, _}}, 1000
+    [flow] = :sys.get_state(b.flow).flows
+    assert Process.read_timer(flow.renew_timer) in 538_000..540_000
+    [ping] = :sys.get_state(flow.endpoint).routing.pings |> Map.values()
+    assert Process.read_timer(ping.cadence) in 178_000..180_000
+    :ok = :ssl.close(s)
+    assert_receive {:sipper_registration, ^b, {:lost, %Sipper.Error{kind: :flow_failed}}}, 1000
+
+    assert_receive {:sipper_registration, ^b,
+                    {:ended, {:failed, %Sipper.Error{kind: :flow_failed}}}},
+                   1000
+
+    :ok = Sipper.close(ua)
+  end
+
+  test "a missing direct TLS pong closes the stream and reports loss only once" do
+    {ua, b, s, _} = tls_edge(expires: 600, contact_profile: :legacy_tls, keepalive: {:crlf, 1})
+    :ok = direct_grant(s, "600")
+    assert_receive {:sipper_registration, ^b, {:registered, _}}, 1000
+    assert {:ok, "\r\n\r\n"} = :ssl.recv(s, 4, 1500)
+    [flow] = :sys.get_state(b.flow).flows
+    ping = Map.fetch!(:sys.get_state(flow.endpoint).routing.pings, flow.socket)
+    assert Process.read_timer(ping.timer) in 9_000..10_000
+    send(flow.endpoint, {:timeout, ping.timer, {:pong, flow.socket, flow.physical}})
+    assert_receive {:sipper_registration, ^b, {:lost, %Sipper.Error{kind: :flow_failed}}}, 1000
+    assert_receive {:sipper_registration, ^b, {:ended, {:failed, _}}}, 1000
+    assert {:error, :closed} = :ssl.recv(s, 0, 1000)
+    :ok = Sipper.close(ua)
+    refute_received {:sipper_registration, ^b, _}
   end
 
   test "TLS ping and fragmented pong use the verified registration channel" do

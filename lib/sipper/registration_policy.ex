@@ -3,6 +3,17 @@ defmodule Sipper.RegistrationPolicy do
   Pure registration retry and expiry decisions from RFC 3261 section 10.
   """
 
+  # RFC 3261 §10.2.4. The margin is measured from the actual expiry,
+  # so a shorter grant also gets refreshed before its own deadline.
+  @doc false
+  @spec refresh_margin_ms(pos_integer(), 1..99) :: pos_integer()
+  def refresh_margin_ms(grant, percent), do: grant * ((100 - percent) * 10)
+
+  @doc false
+  @spec crlf_allowed?(boolean(), boolean(), term()) :: boolean()
+  def crlf_allowed?(true, true, seconds), do: valid_expiry?(seconds)
+  def crlf_allowed?(_, _, _), do: false
+
   @doc false
   # RFC 5630 §5.1.1.1. The binding identity follows the registrar,
   # independently of TLS used only on the hop to an outbound proxy.

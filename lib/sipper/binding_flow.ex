@@ -71,7 +71,11 @@ defmodule Sipper.BindingFlow do
           fallback_route:
             {%{pos_integer() => {:inet.ip_address(), :inet.port_number()}}, binary() | nil} | nil,
           expires: pos_integer(),
-          refresh: :manual | :auto,
+          timers: %{
+            refresh: :manual | :auto,
+            percent: 1..99,
+            keepalive: {:crlf, pos_integer()} | nil
+          },
           generation: non_neg_integer(),
           flows: [flow()],
           pending: %{reference() => map()},
@@ -104,7 +108,7 @@ defmodule Sipper.BindingFlow do
             cleaned: false,
             fallback_route: nil,
             expires: 60,
-            refresh: :manual,
+            timers: %{refresh: :manual, percent: 50, keepalive: nil},
             generation: 0,
             flows: [],
             pending: %{},
@@ -299,6 +303,17 @@ defmodule Sipper.BindingFlow do
   end
 
   @spec lose_flow(t(), flow()) :: t()
+  # Direct registrations have no Outbound flow set to recover. Withdraw
+  # admission immediately and let the owner decide whether to register again.
+  defp lose_flow(%{outbound: nil} = state, flow) do
+    error = Error.new(:flow_failed, :register)
+    :atomics.put(state.stop_ref, 1, 1)
+    :ets.delete_all_objects(state.identities)
+    state = withdraw_refresh(state, flow)
+    emit(state, {:lost, error})
+    emit(state, {:ended, {:failed, error}})
+  end
+
   defp lose_flow(state, flow), do: outage(state, flow, Error.new(:flow_failed, :register))
 
   @spec outage(t(), flow(), Error.t()) :: t()
@@ -365,7 +380,9 @@ defmodule Sipper.BindingFlow do
   end
 
   @spec start_probe(t(), flow()) :: :ok
-  defp start_probe(%{outbound: policy} = state, flow) when policy != nil do
+  defp start_probe(%{outbound: nil, timers: %{keepalive: nil}}, _), do: :ok
+
+  defp start_probe(state, flow) do
     spec = %{
       owner: self(),
       guard: state.stop_ref,
@@ -373,7 +390,7 @@ defmodule Sipper.BindingFlow do
       physical_guard: flow.physical_guard,
       id: flow.id,
       peer: flow.destination,
-      interval: flow.interval,
+      interval: state.timers.keepalive || flow.interval,
       expires: flow.expires_at
     }
 
@@ -381,8 +398,6 @@ defmodule Sipper.BindingFlow do
       do: Endpoint.monitor_udp(flow.endpoint, spec),
       else: Endpoint.monitor_stream(flow.endpoint, flow.socket, spec)
   end
-
-  defp start_probe(_, _), do: :ok
 
   @spec lease_timer(t(), flow() | nil, atom(), reference(), reference()) :: t()
   defp lease_timer(state, %{renew_timer: timer} = flow, :renew, generation, timer) do
@@ -1448,9 +1463,12 @@ defmodule Sipper.BindingFlow do
     event = if state.generation == 1, do: {:registered, info}, else: {:refreshed, info}
     state = emit(state, event)
 
-    if state.refresh == :auto,
-      do: schedule_refresh(state, flow, flow.expires_at - flow.grant * 500),
-      else: state
+    if state.timers.refresh == :auto do
+      margin = RegistrationPolicy.refresh_margin_ms(flow.grant, state.timers.percent)
+      schedule_refresh(state, flow, flow.expires_at - margin)
+    else
+      state
+    end
   end
 
   @spec retry_min_expires(t(), flow(), Message.t(), map()) :: t()
@@ -1534,7 +1552,7 @@ defmodule Sipper.BindingFlow do
     emit(state, {:refresh_failed, error, info(state, flow)})
     transient = error.kind in [:transport, :timer_f] or error.status == 503
 
-    if transient and state.refresh == :auto and is_nil(state.outbound) do
+    if transient and state.timers.refresh == :auto and is_nil(state.outbound) do
       delay = max(RegistrationPolicy.backoff(flow.failures), error.retry_after || 0)
       schedule_refresh(state, flow, now() + delay * 1000)
     else
@@ -1562,7 +1580,7 @@ defmodule Sipper.BindingFlow do
       expires: 0,
       expires_at_ms: 0,
       generation: state.generation,
-      refresh: state.refresh
+      refresh: state.timers.refresh
     }
   end
 
@@ -1573,7 +1591,7 @@ defmodule Sipper.BindingFlow do
       expires: flow.grant || 0,
       expires_at_ms: flow.expires_at || 0,
       generation: state.generation,
-      refresh: state.refresh
+      refresh: state.timers.refresh
     }
   end
 

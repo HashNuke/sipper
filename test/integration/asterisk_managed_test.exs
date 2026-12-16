@@ -857,6 +857,19 @@ defmodule Sipper.Integration.AsteriskManagedTest do
     assert_received {:sipper_registration, ^b, {:ended, :removed}}
   end
 
+  test "a percentage refresh uses the authenticated Asterisk grant" do
+    {:ok, ua} = Sipper.start_link(account: account(env()))
+    assert {:ok, b} = Sipper.register(ua, expires: 10, refresh: {:percent, 90})
+    assert_receive {:sipper_registration, ^b, {:registered, initial}}, 3000
+    assert initial.expires in 9..10
+    assert_receive {:sipper_registration, ^b, {:refreshed, next}}, 9800
+    first_sent = initial.expires_at_ms - initial.expires * 1000
+    next_sent = next.expires_at_ms - next.expires * 1000
+    assert_in_delta next_sent - first_sent, initial.expires * 900, 550
+    assert :ok = Sipper.close(ua, 3000)
+    assert_received {:sipper_registration, ^b, {:ended, :removed}}
+  end
+
   test "automatic renewal replaces the Asterisk grant before expiry" do
     env = env()
     {:ok, ua} = Sipper.start_link(account: account(env))

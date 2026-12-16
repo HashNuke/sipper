@@ -59,7 +59,8 @@ defmodule Sipper do
   @type register_option ::
           auth_option()
           | {:expires, 1..4_294_967_295}
-          | {:refresh, :auto | :manual}
+          | {:refresh, :auto | :manual | {:percent, 1..99}}
+          | {:keepalive, {:crlf, 1..4_294_967_295}}
           | {:contact_profile, :legacy_tls}
           | {:registrar, binary()}
           | {:outbound, outbound()}
