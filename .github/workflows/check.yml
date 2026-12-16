@@ -24,6 +24,12 @@ jobs:
         run: |
           sudo apt-get -o Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.sources -o Dir::Etc::sourceparts=- update
           sudo apt-get -o Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.sources -o Dir::Etc::sourceparts=- install -y elan
+      - &cache-lean
+        name: Cache Lean toolchain
+        uses: actions/cache@v6
+        with:
+          path: ~/.elan/toolchains
+          key: lean-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('lean-toolchain') }}
       - &cache-deps
         name: Cache Mix dependencies and the Lynx Lean build
         uses: actions/cache@v6
@@ -44,6 +50,7 @@ jobs:
       - *checkout
       - *setup-beam
       - *install-elan
+      - *cache-lean
       - *cache-deps
       - uses: docker/setup-buildx-action@v4
       - name: Build Asterisk with cached layers
