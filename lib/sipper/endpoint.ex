@@ -1083,8 +1083,12 @@ defmodule Sipper.Endpoint do
     live =
       Sipper.RegistrationPolicy.live?(System.monotonic_time(:millisecond), :atomics.get(guard, 2))
 
-    allowed =
-      Sipper.RegistrationPolicy.write?(:atomics.get(guard, 1) == 1, opts[:expires] == 0, live)
+    # The endpoint observes TLS loss before the binding can withdraw queued
+    # refreshes. Check the same stream guard before dialing and at handoff.
+    stream = opts[:registration_stream_guard]
+    lost = is_reference(stream) and :atomics.get(stream, 1) == 1
+    stopped = :atomics.get(guard, 1) == 1
+    allowed = Sipper.RegistrationPolicy.write?(stopped, opts[:expires] == 0, live, lost)
 
     Sipper.RegistrationPolicy.resume?(available, Process.alive?(flow), allowed)
   end

@@ -6,6 +6,8 @@
 
 - Choose an automatic refresh percentage of the registrar's actual grant
   and opt into periodic CRLF ping and pong on a direct TLS registration.
+  If the monitored stream fails, Sipper reports the loss and retires
+  queued refreshes, even if the last renewal failed.
 
 ## 0.7.1 - 2026-12-15
 

@@ -65,6 +65,11 @@ defmodule Sipper.RegistrationPolicy do
   def transmit?(stopped, action, live), do: write?(stopped, action == :remove, live)
 
   @doc false
+  @spec write?(boolean(), boolean(), boolean(), boolean()) :: boolean()
+  def write?(stopped, removal, live, stream_lost),
+    do: write?(stopped or stream_lost, removal, live)
+
+  @doc false
   @spec write?(boolean(), boolean(), boolean()) :: boolean()
   def write?(_, _, false), do: false
   def write?(true, false, _), do: false

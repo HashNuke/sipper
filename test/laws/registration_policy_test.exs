@@ -29,6 +29,17 @@ defmodule Sipper.Laws.RegistrationPolicyTest do
   end
 
   laws "registration admission" do
+    law(lost_stream_only_allows_removal(stopped, removal),
+      requires: is_boolean(stopped) and is_boolean(removal),
+      ensures: RegistrationPolicy.write?(stopped, removal, true, true) == removal,
+      proof: ~LEAN"""
+      simp only [«lost_stream_only_allows_removal:requires/2», Erlang.erlang.«is_boolean/1»] at requires
+      repeat' first | split at requires | contradiction
+      all_goals simp_all [«lost_stream_only_allows_removal:ensures/2», Elixir.Sipper.RegistrationPolicy.«write?/4»,
+        Elixir.Sipper.RegistrationPolicy.«write?/3», Erlang.erlang.«==/2»]
+      """
+    )
+
     law(cutoff_blocks_writes(stopped, removal),
       requires: is_boolean(stopped) and is_boolean(removal),
       ensures: RegistrationPolicy.write?(stopped, removal, false) == false,

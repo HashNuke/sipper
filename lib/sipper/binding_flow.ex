@@ -252,7 +252,11 @@ defmodule Sipper.BindingFlow do
   def handle_info(_message, state), do: {:noreply, state}
 
   @spec probe_result(t(), flow() | nil, reference(), :ok | :failed) :: t()
-  defp probe_result(state, %{state: :registered} = flow, token, result) do
+  # A failed refresh leaves the previous grant live. A pong must not reset
+  # its retry backoff, but transport loss still invalidates that grant.
+  defp probe_result(state, flow, token, result)
+       when flow.state == :registered or
+              (is_nil(state.outbound) and not is_nil(flow.grant) and result == :failed) do
     if Outbound.live_probe?(flow.physical, token, not stopped?(state)) do
       case result do
         :ok -> %{state | flows: replace_flow(state.flows, %{flow | failures: 0})}
@@ -663,6 +667,7 @@ defmodule Sipper.BindingFlow do
         cseq: flow.cseq + 1,
         notify_request: true,
         registration_guard: state.stop_ref,
+        registration_stream_guard: if(state.timers.keepalive, do: flow.physical_guard),
         registration_gate: gate,
         stop_ref: stop,
         accept_ref: stop,

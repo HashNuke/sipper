@@ -270,6 +270,62 @@ defmodule Sipper.Protocol.OutboundStreamTest do
     :ok = Sipper.close(ua)
   end
 
+  @tag :direct_loss
+  test "a rejected refresh does not hide a subsequent direct TLS loss" do
+    {ua, b, s, _} = tls_edge(expires: 600, contact_profile: :legacy_tls, keepalive: {:crlf, 180})
+    :ok = direct_grant(s, "600")
+    assert_receive {:sipper_registration, ^b, {:registered, _}}, 1000
+    :ok = Sipper.refresh(b)
+    {:ok, register} = :ssl.recv(s, 0, 1500)
+    fields = register |> String.split("\r\n") |> copy_fields()
+
+    :ok =
+      :ssl.send(s, [
+        "SIP/2.0 503 Service Unavailable\r\n",
+        Enum.join(fields, "\r\n"),
+        "\r\nContent-Length: 0\r\n\r\n"
+      ])
+
+    assert_receive {:sipper_registration, ^b, {:refresh_failed, %{status: 503}, _}}, 1000
+    :ok = :ssl.close(s)
+    assert_receive {:sipper_registration, ^b, {:lost, %Sipper.Error{kind: :flow_failed}}}, 1000
+    assert_receive {:sipper_registration, ^b, {:ended, {:failed, _}}}, 1000
+    :ok = Sipper.close(ua)
+  end
+
+  @tag :direct_loss
+  test "a queued refresh cannot redial before the owner processes a direct TLS loss" do
+    {ua, b, s, _} = tls_edge(expires: 600, contact_profile: :legacy_tls, keepalive: {:crlf, 180})
+    :ok = direct_grant(s, "600")
+    assert_receive {:sipper_registration, ^b, {:registered, _}}, 1000
+    [flow] = :sys.get_state(b.flow).flows
+    ep = flow.endpoint
+    assert Map.has_key?(:sys.get_state(ep).routing.pings, flow.socket)
+    :ok = :sys.suspend(ep)
+
+    try do
+      send(ep, {:ssl_closed, flow.socket})
+      :ok = Sipper.refresh(b)
+      assert map_size(:sys.get_state(b.flow).pending) == 1
+      :ok = :sys.suspend(b.flow)
+    after
+      :ok = :sys.resume(ep)
+    end
+
+    try do
+      state = :sys.get_state(ep)
+      assert state.conns == %{}
+      assert map_size(state.stream_dials) == 0
+    after
+      :ok = :sys.resume(b.flow)
+    end
+
+    assert_receive {:sipper_registration, ^b, {:lost, %Sipper.Error{kind: :flow_failed}}}, 1000
+    assert_receive {:sipper_registration, ^b, {:ended, {:failed, _}}}, 1000
+    :ok = :ssl.close(s)
+    :ok = Sipper.close(ua)
+  end
+
   test "a missing direct TLS pong closes the stream and reports loss only once" do
     {ua, b, s, _} = tls_edge(expires: 600, contact_profile: :legacy_tls, keepalive: {:crlf, 1})
     :ok = direct_grant(s, "600")
