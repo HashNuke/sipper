@@ -17,6 +17,9 @@ defmodule Sipper.SetupTestsTest do
       File.write!(path, """
       #!/bin/sh
       echo "${0##*/} $*" >> calls
+      if [ "${0##*/}" = elan ] && [ "$1" = which ]; then
+        [ "$ELAN_TOOLCHAIN" = "leanprover/lean4:v4.36.0" ] && [ -f cached ] || exit 1
+      fi
       """)
 
       File.chmod!(path, 0o755)
@@ -40,12 +43,25 @@ defmodule Sipper.SetupTestsTest do
     assert calls == """
            mix local.hex --if-missing --force
            mix setup
+           elan which lean
            elan toolchain install leanprover/lean4:v4.36.0
            mix deps.compile
            """
 
     assert {_, 0} = ctx.run.(["--asterisk"])
     assert ctx.calls.() =~ "asterisk start\nasterisk status"
+  end
+
+  test "reuses a cached pinned Lean toolchain in both CI jobs", ctx do
+    File.touch!(Path.join(ctx.tmp_dir, "cached"))
+
+    for args <- [[], ["--asterisk"]] do
+      assert {_, 0} = ctx.run.(args)
+    end
+
+    refute ctx.calls.() =~ "toolchain install"
+    assert ctx.calls.() =~ "mix deps.compile"
+    assert ctx.calls.() =~ "asterisk status"
   end
 
   test "rejects toolchain drift before building or starting Docker", ctx do

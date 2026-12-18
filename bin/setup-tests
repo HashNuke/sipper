@@ -16,7 +16,9 @@ if [ "$toolchain" != "$(cat deps/lynx/lean-toolchain)" ]; then
   echo "Update lean-toolchain to match the locked Lynx dependency." >&2
   exit 1
 fi
-elan toolchain install "$toolchain"
+if ! ELAN_TOOLCHAIN="$toolchain" elan which lean >/dev/null 2>&1; then
+  elan toolchain install "$toolchain"
+fi
 mix deps.compile
 
 if [ "${1:-}" = --asterisk ]; then
