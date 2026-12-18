@@ -3,6 +3,7 @@ defmodule Sipper.SecureRoute do
   alias Sipper.{Address, Credential, Dialog, Discovery, Message, TrunkRoute, URI}
 
   @type policy :: %{
+          optional(:transport) => :tls | :udp,
           optional(:dialog_routing) => :standard | :pinned_proxy | :private_pbx,
           optional(:resolver) => Discovery.resolver() | nil,
           origin: URI.t(),
@@ -156,18 +157,20 @@ defmodule Sipper.SecureRoute do
           origin: origin,
           proxy: %URI{scheme: "sip"} = proxy,
           socket: {{_, _, _, _}, _} = peer
-        },
+        } = policy,
         _
       ) do
+    transport = Map.get(policy, :transport, :tls)
+
     with true <-
            TrunkRoute.dialog_allowed?(
              service(origin) == service(proxy),
-             TrunkRoute.proxy_dialog?(dialog, peer)
+             TrunkRoute.proxy_dialog?(dialog, peer, transport)
            ),
          {:ok, host} when is_binary(host) <- Credential.normalize_host(proxy.host) do
       {:ok, dialog,
        [
-         tls_reference: host,
+         tls_reference: if(transport == :tls, do: host),
          destination: peer,
          service: proxy,
          dialog_proxy: URI.to_string(proxy)

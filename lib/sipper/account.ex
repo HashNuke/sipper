@@ -606,7 +606,7 @@ defmodule Sipper.Account do
   end
 
   # RFC 3261 §12.2.1.1 and RFC 5658 §5. Preserve the route pair
-  # while pinning the first interface to a named TLS proxy.
+  # while pinning the first interface to a named proxy.
   @spec dialog_routing(keyword(), transport(), routing(), term(), URI.t() | nil) ::
           {:ok, :standard | :pinned_proxy | :private_pbx} | {:error, Error.t()}
   defp dialog_routing(account, transport, routing, socket, proxy) do
@@ -621,25 +621,32 @@ defmodule Sipper.Account do
            do: {:ok, :private_pbx},
            else: {:error, Error.new(:invalid_option, :admit)}
 
-      {{:ok, :pinned_proxy}, :tls, :direct, {{_, _, _, _}, _},
-       %URI{scheme: "sip", params: [], user: nil}} ->
-        if is_nil(URI.ip(proxy)),
-          do: {:ok, :pinned_proxy},
-          else:
-            {:error,
-             Error.new(:invalid_option, :admit,
-               summary:
-                 "pinned proxy routing requires direct TLS, a named proxy and a fixed IPv4 peer"
-             )}
+      {{:ok, :pinned_proxy}, _, :direct, {{_, _, _, _}, _},
+       %URI{scheme: "sip", params: [], user: nil, headers: [], password: nil}} ->
+        if is_nil(URI.ip(proxy)) and
+             proxy_transport?(transport, Keyword.has_key?(account, :transport)),
+           do: {:ok, :pinned_proxy},
+           else:
+             {:error,
+              Error.new(:invalid_option, :admit,
+                summary:
+                  "pinned proxy routing requires direct TLS or explicit UDP, a named proxy and a fixed IPv4 peer"
+              )}
 
       _ ->
         {:error,
          Error.new(:invalid_option, :admit,
            summary:
-             "pinned proxy routing requires direct TLS, a named proxy and a fixed IPv4 peer"
+             "pinned proxy routing requires direct TLS or explicit UDP, a named proxy and a fixed IPv4 peer"
          )}
     end
   end
+
+  @doc false
+  @spec proxy_transport?(transport(), boolean()) :: boolean()
+  def proxy_transport?(:tls, _), do: true
+  def proxy_transport?(:udp, true), do: true
+  def proxy_transport?(_, _), do: false
 
   # RFC 3261 §§8.1.1.3, 8.1.1.8 and 10.2. INVITE identity is independent
   # of the account Contact and the address registered for inbound calls.
@@ -3260,7 +3267,8 @@ defmodule Sipper.Account do
   defp prepare_call_contact(_, _, %{transport: :tls, bind: %{advertised: nil}}),
     do: {:error, Error.new(:invalid_option, :admit, summary: "advertised is required")}
 
-  defp prepare_call_contact(uri, opts, %{transport: :tls} = state) do
+  defp prepare_call_contact(uri, opts, state)
+       when state.transport == :tls or state.bind.dialog_routing == :pinned_proxy do
     target = URI.parse(uri)
 
     with {:ok, _} <- prepare_options(uri, opts, state, make_ref()) do
@@ -3269,6 +3277,7 @@ defmodule Sipper.Account do
       policy = %{
         origin: target,
         dialog_routing: state.bind.dialog_routing,
+        transport: state.transport,
         proxy: state.outbound_proxy,
         socket: state.next_hop,
         resolver: state.resolver

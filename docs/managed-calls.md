@@ -208,21 +208,26 @@ The calling URI uses the account scheme and host without a port, URI
 parameters or a user=phone marker. A named proxy reached by a fixed TLS
 next hop is direct routing. DNS discovery and clear transports are excluded.
 
-### Double Record-Route on a fixed TLS proxy
+### Double Record-Route on a fixed proxy
 
 Set `dialog_routing: :pinned_proxy` only for a provider that records both
-sides of a TLS proxy in every answered call. Use a direct TLS account
+sides of a proxy in every answered call. Use a direct TLS account
 with a fixed IPv4 `next_hop` and a named `sip:` outbound proxy matching the
 dialed service. Calls use proxy credentials only. Registration retains
 its separate credentials.
+
+For a UDP-only peer, explicitly set `transport: :udp` alongside
+`dialog_routing: :pinned_proxy`. UDP provides no encryption or peer
+authentication. The fixed address limits routing only. MD5 on UDP
+requires the separate opt-in in [peer compatibility](peer-compatibility.md).
 
 The returned route set must have two loose IPv4 entries with `r2=on` and
 the caller's From tag in both `ftag` parameters. The outer address must
 match the pinned peer. The Contact must be a SIP URI with an IPv4 host,
 explicit port and `transport=udp`. This describes the far interface.
-Sipper sends ACK and BYE over TLS to the named proxy, preserving the
+Sipper sends ACK and BYE over the configured transport to the fixed peer, preserving the
 Contact and both Route entries. It never dials the internal UDP address.
 Other dialog shapes fail closed. Use the default policy for other peers.
 Remove `:pinned_proxy` when the provider supplies a Contact and route set
-that pass the standard TLS policy and a live call confirms ACK and BYE
+that pass the standard policy and a live call confirms ACK and BYE
 delivery in both directions.

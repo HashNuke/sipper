@@ -13,6 +13,7 @@ defmodule Sipper.Protocol.ManagedForkTest do
     service =
       if ctx[:authenticate] && !ctx[:changed_service], do: "127.0.0.1:#{port}", else: "127.0.0.1"
 
+    service = if ctx[:pinned], do: "voice.example.test", else: service
     account = [aor: "sip:600@127.0.0.1", next_hop: {@ip, port}, t1: 300, t2: 600]
 
     account =
@@ -38,6 +39,11 @@ defmodule Sipper.Protocol.ManagedForkTest do
     account =
       if ctx[:via_proxy],
         do: Keyword.put(account, :outbound_proxy, "sip:#{service}"),
+        else: account
+
+    account =
+      if ctx[:pinned],
+        do: Keyword.merge(account, transport: :udp, dialog_routing: :pinned_proxy),
         else: account
 
     {:ok, ua} = Sipper.Account.start_link([account: account], fn _, _ -> {:error, :nodata} end)
@@ -178,6 +184,51 @@ defmodule Sipper.Protocol.ManagedForkTest do
 
     {prack, _} = expect_packet(ctx.peer, "PRACK", "a")
     prack
+  end
+
+  # Sanitized Telnyx UDP answer, 2026-12-18. RFC 3261 §§12.1.2 and 13.2.2.4.
+  @tag authenticate: true, via_proxy: true, pinned: true
+  test "a signed ACK and BYE stay on the pinned UDP proxy behind a double route", ctx do
+    {_, port, _} = ctx.peer
+
+    challenge =
+      Message.response(ctx.invite, 407, "Challenge", [
+        {"Proxy-Authenticate", ~s(Digest realm="lab", nonce="abc", algorithm=SHA-256, qop="auth")}
+      ])
+      |> Message.put_first("To", Message.get(ctx.invite, "To") <> ";tag=auth")
+
+    send_packet(ctx.peer, challenge)
+    expect_packet(ctx.peer, "ACK", "auth")
+    {retry, _} = expect_packet(ctx.peer, "INVITE", nil)
+    assert Message.get(retry, "Proxy-Authorization")
+    tag = Message.from_tag(retry)
+    first = "<sip:127.0.0.1:#{port};r2=on;lr;ftag=#{tag}>"
+    second = "<sip:192.0.2.1;r2=on;lr;ftag=#{tag}>"
+    {:ok, sink} = :gen_udp.open(0, [:binary, active: false, ip: @ip])
+    {:ok, other} = :inet.port(sink)
+    target = "sip:callee@127.0.0.1:#{other};transport=udp"
+
+    answer =
+      success(ctx.peer, retry, "winner")
+      |> Message.put("Contact", "<#{target}>")
+      |> Message.add("Record-Route", second)
+      |> Message.add("Record-Route", first)
+
+    send_packet(ctx.peer, answer)
+    {ack, _} = expect_packet(ctx.peer, "ACK", "winner")
+    assert ack.request_uri == target
+    assert Message.get_all(ack, "Route") == [first, second]
+    assert Message.get(ack, "Proxy-Authorization") == Message.get(retry, "Proxy-Authorization")
+    refute Message.get(ack, "Authorization")
+    assert_receive {:sipper_call, _, {:connected, "winner"}}
+    assert :ok = Sipper.hangup(ctx.call)
+    {bye, _} = expect_packet(ctx.peer, "BYE", "winner")
+    assert bye.request_uri == target
+    assert Message.get_all(bye, "Route") == [first, second]
+    send_packet(ctx.peer, Message.response(bye, 200, "OK"))
+    assert_receive {:sipper_call, _, {:ended, :local, {:bye, :confirmed, _}}}, 750
+    assert_quiet({sink, other, port})
+    :gen_udp.close(sink)
   end
 
   for leg <- ["selected", "private"], changed <- [:route, :target] do

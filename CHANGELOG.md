@@ -28,6 +28,9 @@
 
 - Preserve a third loose route behind a verified UDP proxy pair on inbound
   calls with `:loose_proxy` routing.
+- Send authenticated ACKs through a fixed UDP proxy that records both
+  interfaces when `transport: :udp` and `dialog_routing: :pinned_proxy`
+  are explicit. Standard routing keeps its original credential checks.
 
 - Report certificate hostname mismatches on OTP 29 as `:tls_identity`
   instead of a generic `:tls_handshake` error.

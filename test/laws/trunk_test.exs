@@ -47,6 +47,22 @@ defmodule Sipper.Laws.TrunkTest do
       """
     )
 
+    law(proxy_transport(explicit),
+      requires: explicit in [true, false],
+      ensures:
+        Sipper.Account.proxy_transport?(:udp, explicit) == explicit and
+          Sipper.Account.proxy_transport?(:tls, explicit) == true and
+          Sipper.Account.proxy_transport?(:tcp, explicit) == false,
+      proof: ~LEAN"""
+      simp [«proxy_transport:requires/1», Lynx.Term.true] at requires
+      by_cases t : explicit = Lynx.Term.atom "true"
+      · subst explicit
+        rfl
+      · simp_all
+        rfl
+      """
+    )
+
     law(unpinned_dialog(matches),
       ensures: TrunkRoute.dialog_allowed?(false, matches) == false,
       proof: ~LEAN"""

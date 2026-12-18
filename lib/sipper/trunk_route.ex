@@ -85,8 +85,8 @@ defmodule Sipper.TrunkRoute do
 
   # RFC 3261 §§12.1.2 and 12.2.1.1, RFC 5658 §5. Only the
   # first interface is dialled. The other addresses are opaque to us.
-  @spec proxy_dialog?(Dialog.t(), Invitation.peer()) :: boolean()
-  def proxy_dialog?(%Dialog{secure: false, route_set: [_, _] = routes} = dialog, peer) do
+  @spec proxy_dialog?(Dialog.t(), Invitation.peer(), :udp | :tls) :: boolean()
+  def proxy_dialog?(%Dialog{secure: false, route_set: [_, _] = routes} = dialog, peer, transport) do
     with target when is_binary(target) <- dialog.remote_target,
          %URI{
            scheme: "sip",
@@ -97,13 +97,13 @@ defmodule Sipper.TrunkRoute do
          } = uri
          when port in 1..65_535 <- URI.parse(target),
          {:ok, _} <- :inet.parse_ipv4strict_address(:binary.bin_to_list(uri.host)) do
-      permitted?(routes, :loose_proxy, peer, dialog.local_tag, :tls)
+      permitted?(routes, :loose_proxy, peer, dialog.local_tag, transport)
     else
       _ -> false
     end
   end
 
-  def proxy_dialog?(_, _), do: false
+  def proxy_dialog?(_, _, _), do: false
 
   @spec dialog_allowed?(boolean(), boolean()) :: boolean()
   def dialog_allowed?(true, true), do: true

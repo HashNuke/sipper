@@ -590,7 +590,51 @@ defmodule Sipper.Protocol.BindingTLSTest do
     end
   end
 
-  test "pinned proxy routing requires a named service and fixed direct TLS", ctx do
+  test "UDP proxy routes require the original socket, transport, service and both tags" do
+    uri = Sipper.URI.parse("sip:voice.example.test")
+
+    policy = %{
+      origin: uri,
+      proxy: uri,
+      socket: {{127, 0, 0, 1}, 5060},
+      transport: :udp,
+      dialog_routing: :pinned_proxy
+    }
+
+    first = "<sip:127.0.0.1;r2=on;lr;ftag=client>"
+    inner = "<sip:192.0.2.1;r2=on;lr;ftag=client>"
+
+    dialog = %Sipper.Dialog{
+      local_tag: "client",
+      route_set: [first, inner],
+      remote_target: "sip:callee@192.0.2.2:5080;transport=udp"
+    }
+
+    assert {:ok, ^dialog, opts} = Sipper.SecureRoute.plan(dialog, policy, true)
+    assert opts[:destination] == policy.socket
+    refute opts[:tls_reference]
+
+    for other <- [
+          %{policy | socket: {{127, 0, 0, 2}, 5060}},
+          %{policy | socket: {{127, 0, 0, 1}, 5061}},
+          %{policy | origin: Sipper.URI.parse("sip:other.test")}
+        ] do
+      assert {:error, :secure_route_required} = Sipper.SecureRoute.plan(dialog, other, true)
+    end
+
+    for other <- [
+          %{dialog | local_tag: "other"},
+          %{dialog | route_set: [first, String.replace(inner, "client", "other")]},
+          %{dialog | route_set: [String.replace(first, ";lr", ";lr;transport=tls"), inner]},
+          %{dialog | route_set: [first, inner, inner]},
+          %{dialog | remote_target: "sip:192.0.2.1:5080;transport=udp;maddr=192.0.2.2"}
+        ] do
+      assert {:error, :secure_route_required} = Sipper.SecureRoute.plan(other, policy, true)
+    end
+  end
+
+  test "pinned proxy routing requires a named service and fixed direct TLS or explicit UDP",
+       ctx do
     proxy = [outbound_proxy: "sip:voice.example.test", dialog_routing: :pinned_proxy]
     config = Keyword.merge(ctx.config, proxy)
 
