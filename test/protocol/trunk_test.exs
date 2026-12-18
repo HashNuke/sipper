@@ -144,6 +144,66 @@ defmodule Sipper.Protocol.TrunkTest do
   end
 
   @tag :default
+  test "a larger explicit limit accepts up to 1024 unique peers", c do
+    peers = for port <- 1..1024, do: {@ip, port}
+
+    for limit <- [0, 1023, 1025] do
+      assert {:error, %Error{kind: :invalid_option}} =
+               Sipper.listen(c.ua, self(), peers: peers, peer_limit: limit)
+    end
+
+    assert {:ok, _} = Sipper.listen(c.ua, self(), peers: peers, peer_limit: 1024)
+  end
+
+  test "double routes match a numeric IPv6 first hop without trusting the second", c do
+    routes =
+      "<sip:[0:0:0:0:0:0:0:1]:#{c.p};r2=on;lr;ftag=caller>, <sip:[2001:db8::1];r2=on;lr;ftag=caller>"
+
+    msg = Message.add(invite(c), "Record-Route", routes)
+
+    assert nil ==
+             Sipper.TrunkRoute.refusal(msg, {{0, 0, 0, 0, 0, 0, 0, 1}, c.p}, :loose_proxy, :udp)
+
+    assert 403 ==
+             Sipper.TrunkRoute.refusal(msg, {{0, 0, 0, 0, 0, 0, 0, 2}, c.p}, :loose_proxy, :udp)
+  end
+
+  test "an IPv6 listener matches equivalent IPv6 Contact literals and replies on the source socket" do
+    ip = {0, 0, 0, 0, 0, 0, 0, 1}
+    {:ok, s} = :gen_udp.open(0, [:inet6, :binary, ip: ip, active: false])
+    {:ok, p} = :inet.port(s)
+    {:ok, ua} = Sipper.start_link(ip: ip, account: [aor: "sip:600@[::1]"])
+
+    try do
+      for bad <- [
+            @ip,
+            {0, 0, 0, 0, 0, 0, 0, 0},
+            {0xFF02, 0, 0, 0, 0, 0, 0, 1},
+            {0, 0, 0, 0, 0, 65_535, 0x7F00, 1}
+          ] do
+        assert {:error, _} = Sipper.listen(ua, self(), peers: [{bad, p}])
+      end
+
+      assert {:ok, port} = Sipper.listen(ua, self(), peers: [{ip, p}])
+
+      req =
+        invite(%{port: port, p: p})
+        |> Message.put("Contact", "<sip:caller@[0:0:0:0:0:0:0:1]:#{p}>")
+        |> Message.encode()
+        |> IO.iodata_to_binary()
+        |> :binary.replace("127.0.0.1", "[::1]", [:global])
+
+      :ok = :gen_udp.send(s, ip, port, req)
+      assert_receive {:sipper_incoming, i, %{peer: {^ip, ^p}}}, 1500
+      :ok = Sipper.decline(i, :busy)
+      assert {:ok, {^ip, ^port, _}} = :gen_udp.recv(s, 0, 1000)
+    after
+      :gen_udp.close(s)
+      Sipper.close(ua)
+    end
+  end
+
+  @tag :default
   test "listener limit counts distinct ports on the same address", c do
     peers = for port <- 5060..5123, do: {@ip, port}
 

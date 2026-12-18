@@ -107,3 +107,19 @@ for local fixtures.
 `:tls_legacy_digest` remains an alias for `:digest_md5_tls`.
 `:legacy_tls` remains an alias for `:explicit_tls_transport` in
 `Sipper.register/2`. Neither option enables TLS 1.2.
+
+## Private Asterisk accounts
+
+For a PBX that rewrites registration Contacts, set `tls_source_port: :advertised`
+inside the account. Set the same nonzero port in the top-level `:port` and
+`:advertised` options. Use one port per account, direct TLS and a fixed
+`:next_hop`. A busy port fails the connection. Other accounts use ephemeral
+source ports.
+
+If a PBX returns a numeric `sip:` Contact with the deprecated
+`transport=tls` parameter, set `dialog_routing: :private_pbx` on that
+account only. Use a named `sip:` outbound proxy for certificate verification,
+an RFC 1918 IPv4 next hop and a numeric extension at that exact IP and port.
+This mode requires an empty route set and that same socket in the Contact.
+It keeps ACK and BYE on the configured TLS proxy. Remove it when the PBX
+supports standard Contact routing.

@@ -4,6 +4,11 @@
 
 ### Added
 
+- Configure private PBX accounts with `tls_source_port: :advertised` and
+  `dialog_routing: :private_pbx`. Both settings are opt-in.
+- Accept IPv6 listener peers and support up to 1024 endpoints with
+  `:peer_limit`. The default remains 64.
+
 - Allow MD5 Digest on a direct TLS account with `:digest_md5_tls` and mark a
   registration Contact with `:explicit_tls_transport`. Existing names still work.
 - Add `:digest_md5_unencrypted` for explicitly selected UDP or TCP accounts

@@ -8,7 +8,7 @@ defmodule Sipper.Invitation do
   @enforce_keys [:account, :endpoint, :ref]
   defstruct @enforce_keys
   @opaque t :: %__MODULE__{account: pid(), endpoint: pid(), ref: reference()}
-  @type peer :: {:inet.ip4_address(), 1..65_535}
+  @type peer :: {:inet.ip_address(), 1..65_535}
   @type admission :: %{
           attempt: reference(),
           target: binary(),

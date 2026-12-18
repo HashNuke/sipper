@@ -161,7 +161,7 @@ defmodule Sipper.Account do
   def start_supervised(start), do: start.()
 
   @startup_keys ~w(name admin observer refer_owner ip port advertised)a
-  @account_keys ~w(aor calling_number dialog_routing credentials registrar profile outbound outbound_proxy transport next_hop tls routing session_timer)a
+  @account_keys ~w(aor tls_source_port calling_number dialog_routing credentials registrar profile outbound outbound_proxy transport next_hop tls routing session_timer)a
 
   @spec startup_config(keyword(), Discovery.resolver(), :public | :internal) ::
           {:ok, map()} | {:error, Error.t()}
@@ -451,6 +451,7 @@ defmodule Sipper.Account do
            dialog_routing(account, transport, routing, next_hop, outbound_proxy),
          {:ok, credentials} <- validate_credentials(account),
          {:ok, tls} <- validate_tls_profile(account, transport, mode),
+         {:ok, tls} <- source_port(account, transport, routing, next_hop, port, advertised, tls),
          :ok <- validate_discovery(account, routing, next_hop) do
       {:ok,
        %{
@@ -607,11 +608,18 @@ defmodule Sipper.Account do
   # RFC 3261 §12.2.1.1 and RFC 5658 §5. Preserve the route pair
   # while pinning the first interface to a named TLS proxy.
   @spec dialog_routing(keyword(), transport(), routing(), term(), URI.t() | nil) ::
-          {:ok, :standard | :pinned_proxy} | {:error, Error.t()}
+          {:ok, :standard | :pinned_proxy | :private_pbx} | {:error, Error.t()}
   defp dialog_routing(account, transport, routing, socket, proxy) do
     case {Keyword.fetch(account, :dialog_routing), transport, routing, socket, proxy} do
       {:error, _, _, _, _} ->
         {:ok, :standard}
+
+      {{:ok, :private_pbx}, :tls, :direct, {ip, _},
+       %URI{scheme: "sip", params: [], user: nil, headers: [], password: nil}} ->
+        if is_nil(URI.ip(proxy)) and
+             SecureRoute.pinned_pbx_contact?(ip, {:ok, ip}, "transport", "tls"),
+           do: {:ok, :private_pbx},
+           else: {:error, Error.new(:invalid_option, :admit)}
 
       {{:ok, :pinned_proxy}, :tls, :direct, {{_, _, _, _}, _},
        %URI{scheme: "sip", params: [], user: nil}} ->
@@ -704,6 +712,24 @@ defmodule Sipper.Account do
   def discovery_transports(:tls, _explicit?), do: [:tls]
   def discovery_transports(transport, true), do: [transport]
   def discovery_transports(_transport, false), do: [:udp, :tcp]
+
+  @spec source_port(keyword(), transport(), routing(), term(), integer(), term(), keyword()) ::
+          {:ok, keyword()} | {:error, Error.t()}
+  defp source_port(account, transport, routing, hop, port, advertised, tls) do
+    case {Keyword.fetch(account, :tls_source_port), transport, routing, hop, advertised} do
+      {:error, _, _, _, _} ->
+        {:ok, tls}
+
+      {{:ok, :advertised}, :tls, :direct, {_, _}, {_, ^port}} when port > 0 ->
+        {:ok, Keyword.put(tls, :sipper_source_port, port)}
+
+      _ ->
+        {:error,
+         Error.new(:invalid_option, :admit,
+           summary: "TLS source port requires a fixed direct peer and matching advertised port"
+         )}
+    end
+  end
 
   @spec validate_tls_profile(keyword(), transport(), :public | :internal) ::
           {:ok, keyword()} | {:error, Error.t()}

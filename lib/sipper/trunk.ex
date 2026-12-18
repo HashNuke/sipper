@@ -54,7 +54,7 @@ defmodule Sipper.Trunk do
         }
   @type t :: %{
           lease: lease(),
-          peers: TrunkRoute.peers(),
+          peers: MapSet.t(Invitation.peer()),
           mode: TrunkRoute.mode(),
           dispatcher: pid() | nil,
           monitor: reference(),
@@ -118,7 +118,7 @@ defmodule Sipper.Trunk do
 
       trunk = %{
         lease: lease,
-        peers: peers,
+        peers: MapSet.new(peers),
         mode: mode,
         dispatcher: dispatcher,
         monitor: monitor,

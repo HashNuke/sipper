@@ -33,8 +33,13 @@ for assignment and cleanup.
 
 ## Trusted UDP peers
 
-Use the keyword form to accept traffic from 1 to 64 distinct IPv4
-address and port pairs. Two ports on one address use two entries. The limit
+List exact IPv4 or IPv6 address and port pairs in `:peers`. The default limit
+is 64. Set `peer_limit: 256`, for example, to raise it for one listener
+(maximum 1024). Keep peers in the bind address family. Use separate
+accounts for IPv4 and IPv6. IPv6 accepts loopback, global unicast
+(`2000::/3`) and unique local (`fc00::/7`) addresses. Use brackets around
+IPv6 literals in SIP URIs, such as `sip:600@[2001:db8::1]`.
+ Two ports on one address use two entries. The limit
 counts signaling peers, independently of call capacity. Bind the account to a reachable interface. If the
 public address differs, set `:advertised` on account startup to the
 signaling host and port that should appear in Contact.
@@ -56,7 +61,7 @@ URI with `;lr` and optional `;transport=udp`.
 
 A proxy can also record both its interfaces as described in
 [RFC 5658 §5](https://www.rfc-editor.org/rfc/rfc5658.html#section-5).
-This profile supports a pair of IPv4 SIP routes, each with `;r2=on;lr;ftag=TAG`
+This profile supports a pair of numeric SIP routes, each with `;r2=on;lr;ftag=TAG`
 and optional UDP transport. The `r2` and `ftag` markers are proxy conventions.
 They are supported only on a pair. Both tags must match the initial From tag.
 The first route must identify the original peer. Sipper preserves both
@@ -105,11 +110,11 @@ after removal. This profile excludes RFC 5626 Outbound and SIPS URIs.
 The admission includes the TLS server name in `:verified_identity` and
 the network endpoint in `:peer`. Treat `:reported_from` and `:reported_to`
 as peer assertions. Check the target against your own application records.
-For direct delivery use a SIP Contact with the matching IPv4 address and
-port (default 5061). Loose routing uses the same IPv4 and tag checks as
+For direct delivery use a SIP Contact with the matching IP address and
+port (default 5061). Loose routing uses the same address and tag checks as
 above. The first hop must match the TLS peer. Sipper tolerates a legacy
 TLS transport marker from that peer. The default Contact omits it.
-With `routing: :loose_proxy`, a matched pair may have a third loose IPv4 route with an explicit port
+With `routing: :loose_proxy`, a matched pair may have a third loose numeric route with an explicit port
 and one opaque parameter on TLS.
 An inner route with absent or UDP transport is carried back to the proxy.
 Sipper sends no traffic to that inner address. Media encryption and

@@ -35,7 +35,8 @@ defmodule Sipper do
   @type account_option ::
           {:aor | :registrar | :outbound_proxy, binary()}
           | {:calling_number, binary()}
-          | {:dialog_routing, :pinned_proxy}
+          | {:dialog_routing, :pinned_proxy | :private_pbx}
+          | {:tls_source_port, :advertised}
           | {:credentials, [Sipper.Credential.t()]}
           | {:profile, Sipper.Auth.managed_profile()}
           | {:outbound, outbound()}
@@ -55,6 +56,7 @@ defmodule Sipper do
           listen_option()
           | {:binding, Binding.t()}
           | {:peers, nonempty_list(Invitation.peer())}
+          | {:peer_limit, 1..1024}
           | {:routing, :direct | :loose_proxy}
   @type auth_option :: {:auth, :account | :none}
   @type probe_option :: auth_option() | {:timeout_ms, 1..120_000}
@@ -125,7 +127,7 @@ defmodule Sipper do
   end
 
   @doc """
-  Enable incoming INVITEs from pinned IPv4 peers.
+  Enable incoming INVITEs from pinned IPv4 or IPv6 peers.
 
   For TLS, pass `binding: binding` alongside `:peers` after receiving
   `:registered`. Only the verified connection carrying the current grant

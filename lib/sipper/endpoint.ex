@@ -2113,6 +2113,7 @@ defmodule Sipper.Endpoint do
   defp dial_tls({{ip, port}, {reference, _profile}}, {bind_ip, tls, deadline})
        when is_binary(reference) do
     {policy, tls} = Keyword.pop(tls, :sipper_policy, :tls13)
+    {source_port, tls} = Keyword.pop(tls, :sipper_source_port, 0)
 
     tls_opts =
       tls ++
@@ -2126,7 +2127,7 @@ defmodule Sipper.Endpoint do
           verify_fun: {&Verify.verify_fun/3, reference}
         ]
 
-    open_tls(ip, port, bind_ip, tls_opts, deadline)
+    open_tls(ip, port, {bind_ip, source_port}, tls_opts, deadline)
   end
 
   defp dial_tls(_key, _config), do: {:error, :tls_identity_required}
@@ -2157,15 +2158,15 @@ defmodule Sipper.Endpoint do
   @spec open_tls(
           :inet.ip_address(),
           :inet.port_number(),
-          :inet.ip_address(),
+          {:inet.ip_address(), :inet.port_number()},
           list(),
           integer() | nil
         ) ::
           tls_result()
-  defp open_tls(ip, port, bind_ip, tls_opts, deadline) do
+  defp open_tls(ip, port, {bind_ip, source_port}, tls_opts, deadline) do
     limit = System.monotonic_time(:millisecond) + 5_000
     cutoff = min(deadline || limit, limit)
-    tcp_opts = [:binary, active: false, ip: bind_ip, nodelay: true]
+    tcp_opts = [:binary, active: false, ip: bind_ip, port: source_port, nodelay: true]
 
     case connect_before_expiry(ip, port, tcp_opts, remaining_ms(cutoff)) do
       {:ok, tcp} ->

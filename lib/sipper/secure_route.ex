@@ -3,7 +3,7 @@ defmodule Sipper.SecureRoute do
   alias Sipper.{Address, Credential, Dialog, Discovery, Message, TrunkRoute, URI}
 
   @type policy :: %{
-          optional(:dialog_routing) => :standard | :pinned_proxy,
+          optional(:dialog_routing) => :standard | :pinned_proxy | :private_pbx,
           optional(:resolver) => Discovery.resolver() | nil,
           origin: URI.t(),
           proxy: URI.t() | nil,
@@ -179,6 +179,25 @@ defmodule Sipper.SecureRoute do
 
   def plan(_, %{dialog_routing: :pinned_proxy}, _), do: {:error, :secure_route_required}
 
+  # RFC 5630 §3.1.4 deprecates transport=tls. Only an explicitly
+  # selected private PBX may return it on a numeric, unrouted dialog.
+  def plan(%Dialog{remote_target: target} = dialog, %{dialog_routing: :private_pbx} = policy, _) do
+    with true <- is_binary(target),
+         %URI{} = uri <- URI.parse(target),
+         true <- pbx_contact?(uri, dialog, policy),
+         {:ok, host} when is_binary(host) <- Credential.normalize_host(policy.proxy.host) do
+      {:ok, dialog,
+       [
+         tls_reference: host,
+         destination: policy.socket,
+         service: policy.proxy,
+         dialog_proxy: URI.to_string(policy.proxy)
+       ]}
+    else
+      _ -> {:error, :secure_route_required}
+    end
+  end
+
   def plan(dialog, policy, authorized) do
     secure = policy.origin.scheme == "sips" or dialog.secure
 
@@ -293,6 +312,48 @@ defmodule Sipper.SecureRoute do
 
     valid_parameters?(uri) and dialog_transport?(transport, transports)
   end
+
+  # Compatibility for a private Asterisk PBX behind the configured TLS name.
+  # Never take an address, port or TLS identity from a received Contact.
+  @spec pbx_contact?(URI.t(), Dialog.t(), policy()) :: boolean()
+  defp pbx_contact?(
+         %URI{
+           scheme: "sip",
+           host: host,
+           port: port,
+           password: nil,
+           headers: [],
+           params: [{key, value}]
+         },
+         %{secure: false, route_set: []},
+         %{
+           dialog_routing: :private_pbx,
+           socket: {peer, port},
+           origin: %URI{scheme: "sip", host: host, port: port, user: number, params: []},
+           proxy: %URI{scheme: "sip", user: nil, params: []}
+         }
+       )
+       when port in 1..65_535 and is_binary(number) and is_binary(value) do
+    Regex.match?(~r/\A[0-9]{1,32}\z/, number) and
+      pinned_pbx_contact?(
+        peer,
+        Credential.normalize_host(host),
+        Message.ascii_downcase(key),
+        Message.ascii_downcase(value)
+      )
+  end
+
+  defp pbx_contact?(_, _, _), do: false
+
+  @doc false
+  @spec pinned_pbx_contact?(term(), term(), term(), term()) :: boolean()
+  def pinned_pbx_contact?({10, _, _, _} = ip, {:ok, ip}, "transport", "tls"), do: true
+
+  def pinned_pbx_contact?({172, n, _, _} = ip, {:ok, ip}, "transport", "tls") when n in 16..31,
+    do: true
+
+  def pinned_pbx_contact?({192, 168, _, _} = ip, {:ok, ip}, "transport", "tls"), do: true
+  def pinned_pbx_contact?(_, _, _, _), do: false
 
   @spec compatible?(URI.t()) :: boolean()
   defp compatible?(uri) do

@@ -235,4 +235,103 @@ defmodule Sipper.Laws.TrunkTest do
       """
     )
   end
+
+  # Parsing, TLS identity and socket ownership are integration boundaries.
+  laws "only the pinned private socket accepts the PBX transport spelling" do
+    law(private_socket(octet),
+      requires: is_integer(octet) and octet >= 0 and octet <= 255,
+      ensures:
+        Sipper.SecureRoute.pinned_pbx_contact?(
+          {10, 0, 0, octet},
+          {:ok, {10, 0, 0, octet}},
+          "transport",
+          "tls"
+        ),
+      proof: ~LEAN"""
+      simp only [«private_socket:requires/1», Lynx.Term.true,
+        Lynx.Except.andAlso_eq_true] at requires
+      cases octet <;> simp [Erlang.erlang.«is_integer/1», Lynx.Term.true, Lynx.Term.false] at requires
+      simp [«private_socket:ensures/1», Elixir.Sipper.SecureRoute.«pinned_pbx_contact?/4», Lynx.Term.true]
+      all_goals first | rfl | omega | (split <;> simp_all <;> try omega)
+      """
+    )
+
+    law(wrong_socket(octet),
+      requires: is_integer(octet) and octet >= 0 and octet <= 255,
+      ensures:
+        not Sipper.SecureRoute.pinned_pbx_contact?(
+          {10, 0, 0, octet},
+          {:ok, {10, 0, 1, octet}},
+          "transport",
+          "tls"
+        ),
+      proof: ~LEAN"""
+      simp only [«wrong_socket:requires/1», Lynx.Term.true,
+        Lynx.Except.andAlso_eq_true] at requires
+      cases octet <;> simp [Erlang.erlang.«is_integer/1», Lynx.Term.true, Lynx.Term.false] at requires
+      simp [«wrong_socket:ensures/1», Elixir.Sipper.SecureRoute.«pinned_pbx_contact?/4», Erlang.erlang.«not/1», Lynx.Term.true]
+      all_goals first | rfl | omega | (split <;> simp_all <;> try omega)
+      """
+    )
+
+    law(public_socket(octet),
+      requires: is_integer(octet) and octet >= 0 and octet <= 255,
+      ensures:
+        not Sipper.SecureRoute.pinned_pbx_contact?(
+          {203, 0, 113, octet},
+          {:ok, {203, 0, 113, octet}},
+          "transport",
+          "tls"
+        )
+    )
+
+    law(no_downgrade(octet),
+      requires: is_integer(octet) and octet >= 0 and octet <= 255,
+      ensures:
+        not Sipper.SecureRoute.pinned_pbx_contact?(
+          {10, 0, 0, octet},
+          {:ok, {10, 0, 0, octet}},
+          "transport",
+          "udp"
+        )
+    )
+  end
+
+  laws "bounded listener" do
+    law(expanded(n),
+      requires: is_integer(n) and n >= 1 and n <= 1024,
+      ensures: TrunkRoute.peer_count_allowed?(n, 1024),
+      proof: ~LEAN"""
+      simp only [«expanded:requires/1», Lynx.Term.true,
+        Lynx.Except.andAlso_eq_true] at requires
+      cases n <;> simp [Erlang.erlang.«is_integer/1», Lynx.Term.true, Lynx.Term.false] at requires
+      simp [«expanded:ensures/1», Elixir.Sipper.TrunkRoute.«peer_count_allowed?/2», Lynx.Term.true]
+      all_goals first | rfl | omega | (split <;> simp_all <;> try omega)
+      """
+    )
+
+    law(too_many(n),
+      requires: is_integer(n) and n > 1024,
+      ensures: not TrunkRoute.peer_count_allowed?(n, n),
+      proof: ~LEAN"""
+      simp only [«too_many:requires/1», Lynx.Term.true,
+        Lynx.Except.andAlso_eq_true] at requires
+      cases n <;> simp [Erlang.erlang.«is_integer/1», Lynx.Term.true, Lynx.Term.false] at requires
+      simp [«too_many:ensures/1», Elixir.Sipper.TrunkRoute.«peer_count_allowed?/2», Erlang.erlang.«not/1», Lynx.Term.true]
+      all_goals first | rfl | omega | (split <;> simp_all <;> try omega)
+      """
+    )
+
+    law(default_limit(n),
+      requires: is_integer(n) and n > 64,
+      ensures: not TrunkRoute.peer_count_allowed?(n, 64),
+      proof: ~LEAN"""
+      simp only [«default_limit:requires/1», Lynx.Term.true,
+        Lynx.Except.andAlso_eq_true] at requires
+      cases n <;> simp [Erlang.erlang.«is_integer/1», Lynx.Term.true, Lynx.Term.false] at requires
+      simp [«default_limit:ensures/1», Elixir.Sipper.TrunkRoute.«peer_count_allowed?/2», Erlang.erlang.«not/1», Lynx.Term.true]
+      all_goals split <;> simp_all [Int.not_le.mpr requires]
+      """
+    )
+  end
 end

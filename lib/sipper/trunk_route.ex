@@ -10,14 +10,18 @@ defmodule Sipper.TrunkRoute do
   def policy({127, 0, 0, 1}, {{127, 0, 0, 1}, port} = peer, opts) when port in 1..65_535,
     do: {:ok, [peer], :direct, opts}
 
-  def policy({_, _, _, _} = bind, opts, []) when is_list(opts) do
+  def policy(bind, opts, [])
+      when is_tuple(bind) and tuple_size(bind) in [4, 8] and is_list(opts) do
     with true <- Keyword.keyword?(opts),
-         [] <- Keyword.keys(opts) -- [:peers, :routing, :pending_limit, :decision_timeout],
-         peers when length(peers) in 1..64 <- Keyword.get(opts, :peers),
+         [] <-
+           Keyword.keys(opts) --
+             [:peers, :peer_limit, :routing, :pending_limit, :decision_timeout],
+         peers when is_list(peers) <- Keyword.get(opts, :peers),
+         true <- peer_count_allowed?(length(peers), Keyword.get(opts, :peer_limit, 64)),
          true <- Enum.uniq(peers) == peers and Enum.all?(peers, &peer?/1),
          true <- Enum.all?(peers, fn {ip, _port} -> Sipper.Account.bind_allows?(bind, ip) end),
          mode when mode in [:direct, :loose_proxy] <- Keyword.get(opts, :routing, :direct) do
-      {:ok, peers, mode, Keyword.drop(opts, [:peers, :routing])}
+      {:ok, peers, mode, Keyword.drop(opts, [:peers, :peer_limit, :routing])}
     else
       _ -> :error
     end
@@ -25,9 +29,21 @@ defmodule Sipper.TrunkRoute do
 
   def policy(_, _, _), do: :error
 
+  @doc false
+  @spec peer_count_allowed?(non_neg_integer(), term()) :: boolean()
+  def peer_count_allowed?(count, limit) when limit in 1..1024, do: count >= 1 and count <= limit
+  def peer_count_allowed?(_, _), do: false
+
   @spec peer?(term()) :: boolean()
   defp peer?({{a, b, c, d}, port}),
     do: a in 1..223 and b in 0..255 and c in 0..255 and d in 0..255 and port in 1..65_535
+
+  defp peer?({{0, 0, 0, 0, 0, 0, 0, 1}, port}), do: port in 1..65_535
+
+  defp peer?({{first, _, _, _, _, _, _, _} = ip, port}) do
+    :inet.is_ip_address(ip) and port in 1..65_535 and
+      (first in 0x2000..0x3FFF or first in 0xFC00..0xFDFF)
+  end
 
   defp peer?(_), do: false
 
@@ -80,7 +96,7 @@ defmodule Sipper.TrunkRoute do
            params: [{"transport", "udp"}]
          } = uri
          when port in 1..65_535 <- URI.parse(target),
-         {:ok, _} <- :inet.parse_ipv4strict_address(String.to_charlist(uri.host)) do
+         {:ok, _} <- :inet.parse_ipv4strict_address(:binary.bin_to_list(uri.host)) do
       permitted?(routes, :loose_proxy, peer, dialog.local_tag, :tls)
     else
       _ -> false
@@ -113,7 +129,8 @@ defmodule Sipper.TrunkRoute do
   # The r2 and ftag markers are proxy conventions specific to this profile.
   defp permitted?([outer, inner], mode, peer, tag, transport) when is_binary(tag) and tag != "" do
     with %URI{} = first <- double_route(outer),
-         %URI{} = second <- double_route(inner) do
+         %URI{} = second <- double_route(inner),
+         true <- same_family?(second, peer) do
       valid =
         paired_tags?(tag, route_tag(first.params, transport), route_tag(second.params, :udp))
 
@@ -125,7 +142,8 @@ defmodule Sipper.TrunkRoute do
 
   defp permitted?([outer, inner, last], :loose_proxy, peer, tag, :tls) do
     paired = permitted?([outer, inner], :loose_proxy, peer, tag, :tls)
-    tail_allowed?(paired, loose_tail?(double_route(last)))
+    tail = double_route(last)
+    tail_allowed?(paired, loose_tail?(tail) and same_family?(tail, peer))
   end
 
   defp permitted?(_, _, _, _, _), do: false
@@ -156,6 +174,9 @@ defmodule Sipper.TrunkRoute do
   def paired_tags?(tag, tag, tag), do: true
   def paired_tags?(_, _, _), do: false
 
+  @spec same_family?(URI.t(), Invitation.peer()) :: boolean()
+  defp same_family?(uri, {ip, _}), do: tuple_size(URI.ip(uri)) == tuple_size(ip)
+
   @spec double_route(binary()) :: URI.t() | nil
   defp double_route(route) when byte_size(route) <= 512 do
     with %Address{
@@ -163,7 +184,7 @@ defmodule Sipper.TrunkRoute do
            uri: %URI{scheme: "sip", user: nil, password: nil, headers: []} = uri
          } <-
            Address.parse(route),
-         {:ok, _} <- :inet.parse_ipv4strict_address(String.to_charlist(uri.host)) do
+         {:ok, _} <- :inet.parse_strict_address(:binary.bin_to_list(uri.host)) do
       uri
     else
       _ -> nil
@@ -206,8 +227,14 @@ defmodule Sipper.TrunkRoute do
 
   @spec matches?(URI.t(), Invitation.peer(), :udp | :tls) :: boolean()
   defp matches?(uri, {ip, port}, transport),
-    do:
-      uri.host == List.to_string(:inet.ntoa(ip)) and (uri.port || default_port(transport)) == port
+    do: host_matches?(uri.host, ip) and (uri.port || default_port(transport)) == port
+
+  # RFC 5954 §4.2 compares IPv6 literals by address, not spelling.
+  @spec host_matches?(binary(), :inet.ip_address()) :: boolean()
+  defp host_matches?(host, ip) when tuple_size(ip) == 8,
+    do: :inet.parse_ipv6strict_address(:binary.bin_to_list(host)) == {:ok, ip}
+
+  defp host_matches?(host, ip), do: host == List.to_string(:inet.ntoa(ip))
 
   @spec transport?([{binary(), binary() | nil}], :udp | :tls) :: boolean()
   defp transport?([], :tls), do: true
