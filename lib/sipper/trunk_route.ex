@@ -140,17 +140,18 @@ defmodule Sipper.TrunkRoute do
     end
   end
 
-  defp permitted?([outer, inner, last], :loose_proxy, peer, tag, :tls) do
-    paired = permitted?([outer, inner], :loose_proxy, peer, tag, :tls)
+  defp permitted?([outer, inner, last], :loose_proxy, peer, tag, transport) do
+    paired = permitted?([outer, inner], :loose_proxy, peer, tag, transport)
     tail = double_route(last)
-    tail_allowed?(paired, loose_tail?(tail) and same_family?(tail, peer))
+    tail_allowed?(transport, paired, loose_tail?(tail) and same_family?(tail, peer))
   end
 
   defp permitted?(_, _, _, _, _), do: false
 
-  @spec tail_allowed?(boolean(), boolean()) :: boolean()
-  def tail_allowed?(true, true), do: true
-  def tail_allowed?(_, _), do: false
+  @spec tail_allowed?(:udp | :tls, boolean(), boolean()) :: boolean()
+  def tail_allowed?(:tls, true, true), do: true
+  def tail_allowed?(:udp, true, true), do: true
+  def tail_allowed?(_, _, _), do: false
 
   # RFC 3261 §12.1.1. This route only travels back to the verified first
   # hop. Do not interpret a proxy's opaque parameter as a new destination.

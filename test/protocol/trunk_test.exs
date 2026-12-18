@@ -38,6 +38,44 @@ defmodule Sipper.Protocol.TrunkTest do
     packet(c, 403)
   end
 
+  # Sanitized Telnyx UDP route set, 2026-12-18. RFC 5658 §5.
+  @tag :default
+  test "a verified UDP proxy pair carries one opaque route back on BYE", c do
+    assert {:ok, _} = Sipper.listen(c.ua, self(), peers: [{@ip, c.p}], routing: :loose_proxy)
+    first = "<sip:127.0.0.1:#{c.p};r2=on;lr;ftag=caller>"
+    second = "<sip:192.0.2.2;r2=on;lr;ftag=caller>"
+    last = "<sip:192.0.2.3:5080;lr;opaque=x%20y>"
+    routes = [first, second, last]
+
+    for {bad, n} <-
+          Enum.with_index([
+            [second, first, last],
+            [String.replace(first, ";lr", ";lr;transport=tls"), second, last],
+            [first, String.replace(second, "caller", "other"), last],
+            [first, second, String.replace(last, "opaque", "maddr")],
+            routes ++ [last]
+          ]) do
+      wire(c, Message.add(invite(c, "bad#{n}"), "Record-Route", Enum.join(bad, ", ")))
+      packet(c, 100)
+      packet(c, 403)
+    end
+
+    i = admission(c, Enum.reduce(routes, invite(c), &Message.add(&2, "Record-Route", &1)))
+    :ok = Sipper.assign(i, self())
+    assert_receive {:sipper_invitation, ^i, :assigned}
+    :ok = Sipper.accept(i, "answer")
+    final = packet(c, 200)
+    assert Message.get_all(final, "Record-Route") == routes
+    wire(c, dialog_request(c, final, "ACK"))
+    assert_receive {:sipper_invitation, ^i, :connected}, 500
+    assert :ok = Sipper.hangup(i)
+    assert {:ok, {@ip, _, raw}} = :gen_udp.recv(c.s, 0, 750)
+    bye = Message.parse!(raw)
+    assert bye.method == "BYE"
+    assert Message.get_all(bye, "Route") == routes
+    wire(c, Message.response(bye, 200, "OK"))
+  end
+
   @tag :default
   test "a double routing proxy receives both routes in request order on BYE", c do
     assert {:ok, _} = Sipper.listen(c.ua, self(), peers: [{@ip, c.p}], routing: :loose_proxy)

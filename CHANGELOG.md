@@ -26,6 +26,9 @@
 
 ### Fixed
 
+- Preserve a third loose route behind a verified UDP proxy pair on inbound
+  calls with `:loose_proxy` routing.
+
 - Report certificate hostname mismatches on OTP 29 as `:tls_identity`
   instead of a generic `:tls_handshake` error.
 

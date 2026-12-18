@@ -64,7 +64,9 @@ A proxy can also record both its interfaces as described in
 This profile supports a pair of numeric SIP routes, each with `;r2=on;lr;ftag=TAG`
 and optional UDP transport. The `r2` and `ftag` markers are proxy conventions.
 They are supported only on a pair. Both tags must match the initial From tag.
-The first route must identify the original peer. Sipper preserves both
+The first route must identify the original peer. A third loose numeric route
+with an explicit port and one opaque parameter may follow the verified
+pair over UDP or TLS. Sipper preserves all
 routes in request order and sends BYE to that peer.
 
 Preloaded Route, strict routes and other next hops are refused.
@@ -115,7 +117,7 @@ port (default 5061). Loose routing uses the same address and tag checks as
 above. The first hop must match the TLS peer. Sipper tolerates a legacy
 TLS transport marker from that peer. The default Contact omits it.
 With `routing: :loose_proxy`, a matched pair may have a third loose numeric route with an explicit port
-and one opaque parameter on TLS.
+and one opaque parameter as on UDP.
 An inner route with absent or UDP transport is carried back to the proxy.
 Sipper sends no traffic to that inner address. Media encryption and
 authorization of callers belong to your application.
