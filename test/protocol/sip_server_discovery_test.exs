@@ -1138,7 +1138,7 @@ defmodule Sipper.Protocol.SIPServerDiscoveryTest do
     end
   end
 
-  @spec naptr(non_neg_integer(), non_neg_integer(), binary(), binary()) :: Discovery.record()
+  @spec naptr(non_neg_integer(), non_neg_integer(), binary(), binary()) :: Discovery.dns_record()
   defp naptr(order, preference, service, replacement) do
     %{
       type: :naptr,
@@ -1153,15 +1153,15 @@ defmodule Sipper.Protocol.SIPServerDiscoveryTest do
   end
 
   @spec srv(non_neg_integer(), non_neg_integer(), :inet.port_number(), binary()) ::
-          Discovery.record()
+          Discovery.dns_record()
   defp srv(priority, weight, port, target) do
     %{type: :srv, priority: priority, weight: weight, port: port, target: target, ttl: @ttl}
   end
 
-  @spec a(:inet.ip4_address()) :: Discovery.record()
+  @spec a(:inet.ip4_address()) :: Discovery.dns_record()
   defp a(address), do: %{type: :a, address: address, ttl: @ttl}
 
-  @spec aaaa(:inet.ip6_address()) :: Discovery.record()
+  @spec aaaa(:inet.ip6_address()) :: Discovery.dns_record()
   defp aaaa(address), do: %{type: :aaaa, address: address, ttl: @ttl}
 
   test "a resolver question is clipped to the remaining operation budget" do

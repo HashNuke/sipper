@@ -44,6 +44,8 @@ defmodule Sipper do
           | {:next_hop, {:inet.ip_address(), 1..65_535}}
           | {:tls,
              [
+               allow_tls_1_2: boolean(),
+               post_quantum: :required,
                trust: :system | {:cacertfile, binary()},
                client_identity: {:pem_files, binary(), binary()}
              ]}
@@ -61,7 +63,7 @@ defmodule Sipper do
           | {:expires, 1..4_294_967_295}
           | {:refresh, :auto | :manual | {:percent, 1..99}}
           | {:keepalive, {:crlf, 1..4_294_967_295}}
-          | {:contact_profile, :legacy_tls}
+          | {:contact_profile, :explicit_tls_transport | :legacy_tls}
           | {:registrar, binary()}
           | {:outbound, outbound()}
   @type call_option ::

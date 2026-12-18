@@ -16,6 +16,16 @@ defmodule Sipper.Integration.AsteriskManagedTest do
   @spec fetch_password(binary()) :: {:ok, binary()} | :error
   def fetch_password("leased"), do: System.fetch_env("SIPPER_ASTERISK_PASSWORD")
 
+  test "opt-in cleartext MD5 registers and removes a direct UDP binding" do
+    config = Keyword.merge(account(env()), profile: :digest_md5_unencrypted, transport: :udp)
+    {:ok, ua} = Sipper.start_link(account: config)
+    {:ok, binding} = Sipper.register(ua)
+    assert_receive {:sipper_registration, ^binding, {:registered, _}}, 5000
+    assert :ok = Sipper.unregister(binding)
+    assert_receive {:sipper_registration, ^binding, {:ended, :removed}}, 5000
+    assert :ok = Sipper.close(ua)
+  end
+
   test "an application resolver authenticates registration and removal" do
     config = account(env())
     [credential] = Keyword.fetch!(config, :credentials)

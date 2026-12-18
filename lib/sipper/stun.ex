@@ -65,7 +65,7 @@ defmodule Sipper.Stun do
     pad = rem(4 - rem(n, 4), 4)
 
     case rest do
-      <<_::binary-size(pad), tail::binary>> ->
+      <<_::binary-size(^pad), tail::binary>> ->
         attributes(tail, packet, id, scan(type, value, id, result))
 
       _ ->

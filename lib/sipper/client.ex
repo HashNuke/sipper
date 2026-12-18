@@ -544,9 +544,6 @@ defmodule Sipper.Client do
         {:ok, _state} = Sipper.OfferAnswer.reject(state, ref)
         cancel = cancel(client, ref)
         {:error, {:timeout, %{reason: :local_deadline, ref: ref, cancel: cancel}}}
-
-      {:error, reason} ->
-        {:error, reason}
     end
   end
 

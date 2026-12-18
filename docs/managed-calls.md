@@ -19,8 +19,9 @@ the store for each matching challenge, so later signatures pick up a
 rotated password. Keep lookups fast because the account signs serially.
 Failed lookups end authentication with `:auth_unavailable`.
 
+See [peer compatibility](peer-compatibility.md) for transport choices.
 When a registrar only offers MD5 Digest, an account can opt in with
-`profile: :tls_legacy_digest`, `transport: :tls` and direct routing. Use
+`profile: :digest_md5_tls`, `transport: :tls` and direct routing. Use
 a dedicated account and scope each credential to that service and realm.
 This compatibility setting keeps certificate verification and prefers
 SHA when offered. [RFC 8760 §4](https://www.rfc-editor.org/rfc/rfc8760.html#section-4)

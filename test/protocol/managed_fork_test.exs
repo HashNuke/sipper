@@ -1534,12 +1534,12 @@ defmodule Sipper.Protocol.ManagedForkTest do
   end
 
   for tag <- [nil, "a", "b"] do
-    @tag_name tag
+    @tag preview_tag: tag
     test "missing final answer never connects with preview #{inspect(tag)}", ctx do
-      if @tag_name do
+      if ctx.preview_tag do
         send_packet(
           ctx.peer,
-          progress(ctx, @tag_name, 183) |> Message.set_body("preview", "application/sdp")
+          progress(ctx, ctx.preview_tag, 183) |> Message.set_body("preview", "application/sdp")
         )
       end
 

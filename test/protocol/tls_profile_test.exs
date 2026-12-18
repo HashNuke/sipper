@@ -69,6 +69,10 @@ defmodule Sipper.Protocol.TLSProfileTest do
     client = {:pem_files, "client.pem", "key.pem"}
 
     for tls <- [
+          [post_quantum: :absent],
+          [post_quantum: false],
+          [allow_tls_1_2: "true"],
+          [allow_tls_1_2: false, allow_tls_1_2: true],
           [trust: :system, trust: {:cacertfile, "other.pem"}],
           [client_identity: client, client_identity: client],
           [trust: {:cacertfile, ""}],

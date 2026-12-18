@@ -43,7 +43,7 @@ defmodule Sipper.Test.TLSPeer do
             "req",
             "-x509",
             "-newkey",
-            "rsa:2048",
+            Keyword.get(opts, :key_algorithm, "rsa:2048"),
             "-nodes",
             "-keyout",
             ca_key,
@@ -68,7 +68,7 @@ defmodule Sipper.Test.TLSPeer do
         [
           "req",
           "-newkey",
-          "rsa:2048",
+          Keyword.get(opts, :key_algorithm, "rsa:2048"),
           "-nodes",
           "-keyout",
           key,
@@ -135,6 +135,9 @@ defmodule Sipper.Test.TLSPeer do
         listen_opts
       end
 
+    listen_opts =
+      Keyword.take(opts, [:ciphers, :supported_groups, :signature_algs]) ++ listen_opts
+
     port = Keyword.get(opts, :port, 0)
     {:ok, listen} = :ssl.listen(port, listen_opts)
 
@@ -148,6 +151,7 @@ defmodule Sipper.Test.TLSPeer do
           failures: 0,
           buffer: "",
           protocol: nil,
+          cipher: nil,
           sni: nil,
           connections: 0,
           snis: [],
@@ -177,6 +181,9 @@ defmodule Sipper.Test.TLSPeer do
 
   @spec protocol(t()) :: atom() | nil
   def protocol(peer), do: call(peer, :protocol)
+
+  @spec cipher(t()) :: map() | nil
+  def cipher(peer), do: call(peer, :cipher)
 
   @spec sni(t()) :: binary() | nil
   def sni(peer), do: call(peer, :sni)
@@ -247,10 +254,10 @@ defmodule Sipper.Test.TLSPeer do
 
   @spec connection_info(term(), map()) :: map()
   defp connection_info(socket, state) do
-    protocol =
-      case :ssl.connection_information(socket, [:protocol]) do
-        {:ok, [protocol: protocol]} -> protocol
-        _other -> nil
+    info =
+      case :ssl.connection_information(socket, [:protocol, :selected_cipher_suite]) do
+        {:ok, info} -> info
+        _other -> []
       end
 
     sni =
@@ -261,7 +268,8 @@ defmodule Sipper.Test.TLSPeer do
 
     %{
       state
-      | protocol: protocol,
+      | protocol: info[:protocol],
+        cipher: info[:selected_cipher_suite],
         sni: sni,
         connections: state.connections + 1,
         snis: if(sni, do: [sni | state.snis], else: state.snis)
@@ -328,6 +336,7 @@ defmodule Sipper.Test.TLSPeer do
   defp reply(:requests, state), do: Enum.reverse(state.requests)
   defp reply(:bytes, state), do: state.bytes
   defp reply(:failures, state), do: state.failures
+  defp reply(:cipher, state), do: state.cipher
   defp reply(:protocol, state), do: state.protocol
   defp reply(:sni, state), do: state.sni
   defp reply(:connections, state), do: state.connections

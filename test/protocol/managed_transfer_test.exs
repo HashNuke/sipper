@@ -1225,16 +1225,18 @@ defmodule Sipper.Protocol.ManagedTransferTest do
     final(ctx, inv, 486)
     assert_receive {:sipper_call, ^call, {:ending, _}}, 500
 
-    for _ <- 1..30, reduce: false do
-      true ->
-        true
+    acknowledged? =
+      for _ <- 1..30, reduce: false do
+        true ->
+          true
 
-      false ->
-        {_, msg} = packet(ctx.s)
-        if msg.method == "NOTIFY", do: assert(Message.call_id(msg) == Message.call_id(first))
-        msg.method == "ACK"
-    end
-    |> then(&assert(&1))
+        false ->
+          {_, msg} = packet(ctx.s)
+          if msg.method == "NOTIFY", do: assert(Message.call_id(msg) == Message.call_id(first))
+          msg.method == "ACK"
+      end
+
+    assert acknowledged?
 
     assert {:error, :timeout} = :gen_udp.recv(ctx.s, 0, 60)
   end

@@ -21,6 +21,7 @@ defmodule Sipper.MixProject do
         extras: ~w(
           README.md
           docs/managed-calls.md
+          docs/peer-compatibility.md
           docs/incoming-calls.md
           docs/registration.md
           docs/asterisk.md

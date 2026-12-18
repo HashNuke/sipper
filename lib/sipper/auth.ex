@@ -17,7 +17,12 @@ defmodule Sipper.Auth do
           optional(:scope) => scope() | nil
         }
   @type credentials :: credential() | [credential()] | keyword()
-  @type managed_profile :: :standard | :tls_legacy_digest | :loopback_lab
+  @type managed_profile ::
+          :standard
+          | :digest_md5_tls
+          | :tls_legacy_digest
+          | :digest_md5_unencrypted
+          | :loopback_lab
   @type profile :: managed_profile() | :raw
   @type counts :: %{{scope(), binary(), binary()} => pos_integer()}
 
@@ -68,8 +73,9 @@ defmodule Sipper.Auth do
   # The raw API retains its existing interoperability policy.
   @doc false
   @spec algorithm_allowed?(profile(), binary()) :: boolean()
-  def algorithm_allowed?(:tls_legacy_digest, algorithm),
-    do: algorithm in ["MD5", "SHA-256", "SHA-256-sess", "SHA-512-256", "SHA-512-256-sess"]
+  def algorithm_allowed?(profile, algorithm)
+      when profile in [:digest_md5_tls, :tls_legacy_digest, :digest_md5_unencrypted],
+      do: algorithm in ["MD5", "SHA-256", "SHA-256-sess", "SHA-512-256", "SHA-512-256-sess"]
 
   def algorithm_allowed?(:standard, algorithm),
     do: algorithm in ["SHA-256", "SHA-256-sess", "SHA-512-256", "SHA-512-256-sess"]
@@ -78,14 +84,21 @@ defmodule Sipper.Auth do
 
   @doc false
   @spec transport_allowed?(profile(), Sipper.Account.transport()) :: boolean()
-  def transport_allowed?(:tls_legacy_digest, transport), do: transport == :tls
+  def transport_allowed?(:digest_md5_unencrypted, transport), do: transport in [:udp, :tcp]
+
+  def transport_allowed?(profile, transport)
+      when profile in [:digest_md5_tls, :tls_legacy_digest], do: transport == :tls
+
   def transport_allowed?(_, _), do: true
 
   @doc false
   @spec profile_allowed?(profile(), Sipper.Account.transport(), Sipper.Account.routing()) ::
           boolean()
   def profile_allowed?(profile, transport, :direct), do: transport_allowed?(profile, transport)
-  def profile_allowed?(:tls_legacy_digest, _, _), do: false
+
+  def profile_allowed?(profile, _, _)
+      when profile in [:digest_md5_tls, :tls_legacy_digest, :digest_md5_unencrypted], do: false
+
   def profile_allowed?(_, _, _), do: true
 
   @doc false

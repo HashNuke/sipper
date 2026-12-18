@@ -27,6 +27,12 @@ Add Sipper to your Mix dependencies on Elixir 1.19 or later.
 
 Run `mix deps.get` to install it.
 
+## Security defaults
+
+- Set `transport: :tls` for verified TLS 1.3 signaling. Encrypt media separately.
+- [MD5 Digest and TLS 1.2](docs/peer-compatibility.md) require explicit opt-in.
+- For [incoming TLS calls](docs/incoming-calls.md#calls-on-a-registered-tls-connection), wait for `:registered`, then call `Sipper.listen/3` with the binding and trusted peers.
+
 ## Place a call from your app
 
 Give each outbound call a temporary worker with `Sipper.CallOwner`.

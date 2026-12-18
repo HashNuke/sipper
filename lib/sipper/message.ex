@@ -525,23 +525,19 @@ defmodule Sipper.Message do
   defp build(start_line, headers, body_part, framing, opts) do
     with {:ok, fields} <- start_line_fields(start_line),
          {:ok, content_length} <- content_length(headers),
-         {:ok, body, consumed, rest_ok?} <-
+         {:ok, body, consumed} <-
            body_for(framing, body_part, content_length, opts) do
-      if rest_ok? do
-        message = %__MODULE__{
-          method: fields.method,
-          request_uri: fields.request_uri,
-          status: fields.status,
-          reason: fields.reason,
-          version: fields.version,
-          headers: headers,
-          body: body
-        }
+      message = %__MODULE__{
+        method: fields.method,
+        request_uri: fields.request_uri,
+        status: fields.status,
+        reason: fields.reason,
+        version: fields.version,
+        headers: headers,
+        body: body
+      }
 
-        {:ok, message, consumed}
-      else
-        {:error, :truncated_body}
-      end
+      {:ok, message, consumed}
     end
   end
 
@@ -598,12 +594,12 @@ defmodule Sipper.Message do
   end
 
   @spec body_for(:stream | :datagram, binary(), non_neg_integer() | nil, keyword()) ::
-          {:ok, binary(), non_neg_integer(), true} | {:incomplete, term()} | {:error, atom()}
+          {:ok, binary(), non_neg_integer()} | {:incomplete, term()} | {:error, atom()}
   defp body_for(:datagram, data, nil, opts) do
     if byte_size(data) > limit(opts, :max_body) do
       {:error, :body_too_large}
     else
-      {:ok, data, byte_size(data), true}
+      {:ok, data, byte_size(data)}
     end
   end
 
@@ -611,7 +607,7 @@ defmodule Sipper.Message do
     cond do
       length > limit(opts, :max_body) -> {:error, :body_too_large}
       byte_size(data) < length -> {:error, :truncated_body}
-      true -> {:ok, binary_part(data, 0, length), length, true}
+      true -> {:ok, binary_part(data, 0, length), length}
     end
   end
 
@@ -626,7 +622,7 @@ defmodule Sipper.Message do
         {:incomplete, {:body, length - byte_size(data)}}
 
       true ->
-        {:ok, binary_part(data, 0, length), length, true}
+        {:ok, binary_part(data, 0, length), length}
     end
   end
 

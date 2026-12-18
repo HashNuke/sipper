@@ -19,6 +19,7 @@ defmodule Sipper.TLS.Verify do
   # RFC 5280 §4.2. OTP handles criticality for unrecognized extensions.
   @doc false
   @spec event(term(), binary()) :: :authorize | result()
+  def event({:bad_cert, :hostname_check_failed}, _reference), do: {:fail, :tls_identity}
   def event({:bad_cert, reason}, _reference), do: {:fail, reason}
   def event(:valid, reference), do: {:valid, reference}
   def event(:valid_peer, _reference), do: :authorize

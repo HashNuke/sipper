@@ -144,6 +144,16 @@ defmodule Sipper.Protocol.TrunkTest do
   end
 
   @tag :default
+  test "listener limit counts distinct ports on the same address", c do
+    peers = for port <- 5060..5123, do: {@ip, port}
+
+    assert {:error, %Error{kind: :invalid_option}} =
+             Sipper.listen(c.ua, self(), peers: [{@ip, 5124} | peers])
+
+    assert {:ok, _} = Sipper.listen(c.ua, self(), peers: peers)
+  end
+
+  @tag :default
   test "remote peers are explicit and a loose route must point back to its source", c do
     peer = {@ip, c.p}
 

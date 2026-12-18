@@ -1,5 +1,29 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- Allow MD5 Digest on a direct TLS account with `:digest_md5_tls` and mark a
+  registration Contact with `:explicit_tls_transport`. Existing names still work.
+- Add `:digest_md5_unencrypted` for explicitly selected UDP or TCP accounts
+  with a fixed next hop. The standard profile still rejects MD5.
+- Enable restricted TLS 1.2 per account with `tls: [allow_tls_1_2: true]`.
+  TLS accounts still require TLS 1.3 by default.
+- Require ML-KEM-1024 and ML-DSA-87 on TLS 1.3 with
+  `tls: [post_quantum: :required]`. See [peer compatibility](docs/peer-compatibility.md).
+
+### Changed
+
+- Development and CI use Elixir 1.20.5 and OTP 29.1.3. Update typespecs
+  using `Sipper.Discovery.record()` to `Sipper.Discovery.dns_record()`
+  to avoid the new built-in type name.
+
+### Fixed
+
+- Report certificate hostname mismatches on OTP 29 as `:tls_identity`
+  instead of a generic `:tls_handshake` error.
+
 ## 0.7.2 - 2026-12-16
 
 ### Added

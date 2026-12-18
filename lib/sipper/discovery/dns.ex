@@ -91,7 +91,7 @@ defmodule Sipper.Discovery.DNS do
   end
 
   @spec finish_answer(
-          [Discovery.record()],
+          [Discovery.dns_record()],
           binary(),
           binary(),
           Discovery.rr_type(),
@@ -115,7 +115,7 @@ defmodule Sipper.Discovery.DNS do
   defp chain_ttl(nil, ttl), do: ttl
   defp chain_ttl(previous, ttl), do: min(previous, ttl)
 
-  @spec records_for([tuple()], binary(), Discovery.rr_type()) :: [Discovery.record()]
+  @spec records_for([tuple()], binary(), Discovery.rr_type()) :: [Discovery.dns_record()]
   defp records_for(records, target, type) do
     records |> Enum.filter(&(owner(&1) == target)) |> Enum.flat_map(&record(&1, type))
   end
@@ -161,14 +161,14 @@ defmodule Sipper.Discovery.DNS do
     |> String.downcase()
   end
 
-  @spec record(tuple(), Discovery.rr_type()) :: [Discovery.record()]
+  @spec record(tuple(), Discovery.rr_type()) :: [Discovery.dns_record()]
   defp record({:dns_rr, _domain, type, :in, _cnt, ttl, data, _tm, _bm, _func}, type) do
     [typed(type, data, ttl)]
   end
 
   defp record(_rr, _type), do: []
 
-  @spec typed(Discovery.rr_type(), term(), non_neg_integer()) :: Discovery.record()
+  @spec typed(Discovery.rr_type(), term(), non_neg_integer()) :: Discovery.dns_record()
   defp typed(:naptr, {order, preference, flags, services, regexp, replacement}, ttl) do
     %{
       type: :naptr,

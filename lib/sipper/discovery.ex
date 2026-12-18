@@ -41,8 +41,8 @@ defmodule Sipper.Discovery do
           required(:address) => :inet.ip_address(),
           required(:ttl) => non_neg_integer()
         }
-  @type record :: naptr() | srv() | address()
-  @type answer :: {:ok, nonempty_list(record())} | {:error, :nodata | :nxdomain | :temporary}
+  @type dns_record :: naptr() | srv() | address()
+  @type answer :: {:ok, nonempty_list(dns_record())} | {:error, :nodata | :nxdomain | :temporary}
   @type resolver :: (name(), rr_type() -> answer())
   @type draw :: (non_neg_integer() -> integer())
 
@@ -522,10 +522,6 @@ defmodule Sipper.Discovery do
           {:ok, [candidate()], boolean()} | {:error, error()}
   defp explicit_transport_uri(uri, config) do
     case resolve_srv(uri, config, config.transport) do
-      {:ok, [], false, false} ->
-        transport = wire_transport(uri.scheme, config.transport)
-        addresses(uri, config, transport, default_port(transport))
-
       {:ok, found, temporary?, _denied?} ->
         {:ok, found, temporary?}
 
@@ -657,10 +653,6 @@ defmodule Sipper.Discovery do
           boolean(),
           term()
         ) :: {:ok, [candidate()], boolean()} | {:error, error()}
-  defp continue_transports(uri, config, rest, found, temp?, denied?, {:ok, [], ft, fd}) do
-    resolve_transports(uri, config, rest, found, temp? or ft, denied? or fd)
-  end
-
   defp continue_transports(uri, config, rest, found, temp?, denied?, {:ok, records, ft, fd}) do
     resolve_transports(uri, config, rest, found ++ records, temp? or ft, denied? or fd)
   end
@@ -707,7 +699,7 @@ defmodule Sipper.Discovery do
     end
   end
 
-  @spec srv_records([record()], transport(), map()) ::
+  @spec srv_records([dns_record()], transport(), map()) ::
           {:ok, [candidate()], boolean(), boolean()}
           | :absent
           | :denied

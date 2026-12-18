@@ -58,7 +58,7 @@ defmodule Sipper.Address do
         [value]
 
       index ->
-        <<first::binary-size(index), ?,, rest::binary>> = value
+        <<first::binary-size(^index), ?,, rest::binary>> = value
         [first | split_list(rest)]
     end
   end

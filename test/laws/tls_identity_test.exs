@@ -2,11 +2,45 @@ defmodule Sipper.Laws.TLSIdentityTest do
   use ExUnit.Case, async: true
   use Lynx.Case
 
-  alias Sipper.TLS.{Identity, Verify}
+  alias Sipper.TLS.{Identity, Policy, Verify}
+
+  laws "TLS version negotiation" do
+    law(required_post_quantum(allow, available),
+      ensures:
+        Policy.select(allow, {:ok, :required}, available) ==
+          case {allow, available} do
+            {false, true} -> :post_quantum
+            _ -> :error
+          end,
+      proof: ~LEAN"""
+      simp [«required_post_quantum:ensures/2», Elixir.Sipper.TLS.Policy.«select/3», Erlang.erlang.«==/2»]
+      all_goals split <;> simp_all <;> split <;> simp_all
+      """
+    )
+
+    law(only_explicit_compatibility(flag),
+      ensures:
+        Policy.versions(flag) ==
+          if(flag === true, do: [:"tlsv1.3", :"tlsv1.2"], else: [:"tlsv1.3"]),
+      proof: ~LEAN"""
+      simp [«only_explicit_compatibility:ensures/1», Elixir.Sipper.TLS.Policy.«versions/1», Erlang.erlang.«=:=/2», Erlang.erlang.«==/2»]
+      all_goals split <;> simp_all
+      """
+    )
+  end
 
   # RFC 5922 §§7.1–7.3. Booleans denote eligible SIP names and exact
   # matches after DER parsing, DNS validation and ASCII case normalization.
   laws "SIP service authorization" do
+    law(hostname_rejection(reference),
+      ensures:
+        Verify.event({:bad_cert, :hostname_check_failed}, reference) ==
+          {:fail, :tls_identity},
+      proof: ~LEAN"""
+      simp [«hostname_rejection:ensures/1», Elixir.Sipper.TLS.Verify.«event/2», Erlang.erlang.«==/2»]
+      """
+    )
+
     law(conflicting_uri_prevents_fallback(dns_match),
       ensures: Identity.authorization(true, false, dns_match) == {:error, :tls_identity},
       proof: ~LEAN"""

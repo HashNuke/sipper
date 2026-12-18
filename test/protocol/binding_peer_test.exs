@@ -55,6 +55,60 @@ defmodule Sipper.Protocol.BindingPeerTest do
     assert :ok = Sipper.close(ua, 500)
   end
 
+  test "a direct TCP account retries MD5 only with explicit permission" do
+    {:ok, listener} = :gen_tcp.listen(0, [:binary, active: false, ip: @ip])
+    {:ok, port} = :inet.port(listener)
+    service = "sip:127.0.0.1:#{port}"
+    var = "SIPPER_TEST_TCP_#{System.unique_integer([:positive])}"
+    System.put_env(var, "fixture")
+    on_exit(fn -> System.delete_env(var) end)
+
+    credential =
+      Sipper.Credential.new!(
+        scope: :origin,
+        realm: "lab",
+        username: "600",
+        service: service,
+        source: {:env, var}
+      )
+
+    base = [
+      aor: "sip:600@127.0.0.1",
+      registrar: service,
+      credentials: [credential],
+      transport: :tcp,
+      next_hop: {@ip, port}
+    ]
+
+    for opts <- [[], [profile: :digest_md5_unencrypted]] do
+      {:ok, ua} = Sipper.start_link(account: base ++ opts)
+      {:ok, binding} = Sipper.register(ua)
+      {:ok, socket} = :gen_tcp.accept(listener, 1500)
+      initial = read(socket, "")
+      assert is_nil(Message.get(initial, "Authorization"))
+      challenge = ~s(Digest realm="lab",nonce="n",algorithm=MD5)
+      reply = Message.response(initial, 401, "Unauthorized", [{"WWW-Authenticate", challenge}])
+      :ok = :gen_tcp.send(socket, Message.encode(reply))
+
+      if opts == [] do
+        assert_receive {:sipper_registration, ^binding,
+                        {:ended, {:failed, %Sipper.Error{status: 401}}}},
+                       1500
+      else
+        signed = read(socket, "")
+        assert Message.get(signed, "Authorization") =~ "algorithm=MD5"
+        send_grant(socket, signed, "60")
+        assert_receive {:sipper_registration, ^binding, {:registered, _}}, 1500
+        :ok = Sipper.unregister(binding)
+        send_grant(socket, read(socket, ""), "0")
+        assert_receive {:sipper_registration, ^binding, {:ended, :removed}}, 1500
+      end
+
+      :ok = Sipper.close(ua)
+      :gen_tcp.close(socket)
+    end
+  end
+
   test "a disconnected TCP refresh backs off and resumes on the same binding" do
     {:ok, listener} = :gen_tcp.listen(0, [:binary, active: false, ip: @ip])
     {:ok, port} = :inet.port(listener)

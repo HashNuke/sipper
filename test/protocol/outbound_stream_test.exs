@@ -942,7 +942,7 @@ defmodule Sipper.Protocol.OutboundStreamTest do
     with [head, body] <- :binary.split(buffer, "\r\n\r\n"),
          [_, digits] <- Regex.run(~r/Content-Length: (\d+)/i, head),
          size = String.to_integer(digits),
-         <<payload::binary-size(size), rest::binary>> <- body do
+         <<payload::binary-size(^size), rest::binary>> <- body do
       {head <> "\r\n\r\n" <> payload, rest}
     else
       _ ->

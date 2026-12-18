@@ -278,6 +278,58 @@ defmodule Sipper.Protocol.BindingTLSTest do
     assert :ok = Sipper.close(ua)
   end
 
+  for profile <- [:standard, :digest_md5_tls, :tls_legacy_digest],
+      contact <- [nil, :explicit_tls_transport, :legacy_tls] do
+    @tag legacy_digest: true, digest_profile: profile, marker: contact
+    test "TLS Digest #{profile} and Contact #{inspect(contact)} work independently", ctx do
+      config = Keyword.put(tls_digest_account(ctx), :profile, ctx.digest_profile)
+      assert {:ok, ua} = Sipper.start_link(account: config, advertised: @advertised)
+      opts = if ctx.marker, do: [contact_profile: ctx.marker], else: []
+      assert {:ok, binding} = Sipper.register(ua, opts)
+
+      if ctx.digest_profile == :standard do
+        assert_receive {:sipper_registration, ^binding, {:ended, {:failed, %Error{status: 401}}}},
+                       1500
+
+        assert [_] = TLSPeer.requests(ctx.peer)
+      else
+        assert_receive {:sipper_registration, ^binding, {:registered, _}}, 1500
+        [_, signed] = TLSPeer.requests(ctx.peer)
+        assert Message.get(signed, "Authorization") =~ "algorithm=MD5"
+      end
+
+      for request <- TLSPeer.requests(ctx.peer) do
+        assert String.contains?(Message.get(request, "Contact"), ";transport=tls") ==
+                 (ctx.marker != nil)
+      end
+
+      assert :ok = Sipper.close(ua)
+    end
+  end
+
+  test "cleartext MD5 requires an explicit direct UDP or TCP transport and fixed peer" do
+    base = [aor: "sip:600@voice.example.test", profile: :digest_md5_unencrypted]
+    fixed = Keyword.put(base, :next_hop, {{127, 0, 0, 1}, 5060})
+
+    for invalid <- [
+          fixed,
+          Keyword.put(base, :transport, :udp),
+          Keyword.put(fixed, :transport, :tls),
+          Keyword.merge(fixed, transport: :tcp, routing: :rfc3263)
+        ] do
+      assert {:error, %Error{kind: :invalid_option}} = Sipper.start_link(account: invalid)
+    end
+
+    for transport <- [:udp, :tcp] do
+      assert {:ok, ua} = Sipper.start_link(account: Keyword.put(fixed, :transport, transport))
+
+      assert {:error, %Error{kind: :invalid_option}} =
+               Sipper.register(ua, contact_profile: :explicit_tls_transport)
+
+      assert :ok = Sipper.close(ua)
+    end
+  end
+
   # European credential registrar, 2026-12-15. RFC 8760 §2.6 defaults omitted qop to auth.
   @tag legacy_digest: true
   test "an explicitly configured TLS account accepts the peer's legacy Digest challenge", ctx do

@@ -5,7 +5,7 @@ defmodule Sipper.Endpoint do
 
   alias Sipper.{Dialog, Message, SecureRoute, Subscription, Transaction, URI}
   alias Sipper.{IncomingRefer, Notifier}
-  alias Sipper.TLS.Verify
+  alias Sipper.TLS.{Policy, Verify}
   alias Sipper.Transport.UDP, as: UDPTransport
 
   @typep managed_dialog :: %{
@@ -2112,13 +2112,14 @@ defmodule Sipper.Endpoint do
   @spec dial_tls(tls_key(), {:inet.ip_address(), keyword(), integer() | nil}) :: tls_result()
   defp dial_tls({{ip, port}, {reference, _profile}}, {bind_ip, tls, deadline})
        when is_binary(reference) do
+    {policy, tls} = Keyword.pop(tls, :sipper_policy, :tls13)
+
     tls_opts =
       tls ++
+        Policy.options(policy) ++
         [
           :binary,
           active: false,
-          versions: [:"tlsv1.3"],
-          session_tickets: :disabled,
           verify: :verify_peer,
           server_name_indication: String.to_charlist(reference),
           customize_hostname_check: [match_fun: fn _reference, _presented -> true end],

@@ -33,8 +33,9 @@ for assignment and cleanup.
 
 ## Trusted UDP peers
 
-Use the keyword form to accept traffic from up to 64 distinct IPv4
-addresses and ports. Bind the account to a reachable interface. If the
+Use the keyword form to accept traffic from 1 to 64 distinct IPv4
+address and port pairs. Two ports on one address use two entries. The limit
+counts signaling peers, independently of call capacity. Bind the account to a reachable interface. If the
 public address differs, set `:advertised` on account startup to the
 signaling host and port that should appear in Contact.
 
@@ -122,7 +123,7 @@ is silently discarded.
 
 ### Compatibility with legacy registrars
 
-Use `Sipper.register(ua, contact_profile: :legacy_tls)` only for a registrar
+Use `Sipper.register(ua, contact_profile: :explicit_tls_transport)` only for a registrar
 that accepts registration but fails to deliver calls over that TLS connection
 without `;transport=tls` on the Contact. This explicit exception to RFC 5630
 §5.1.1.1 applies to any direct TLS account using a SIP URI without Outbound.

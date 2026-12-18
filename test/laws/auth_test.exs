@@ -53,6 +53,32 @@ defmodule Sipper.Laws.AuthTest do
       """
     )
 
+    law(cleartext_transport(transport),
+      ensures:
+        Auth.profile_allowed?(:digest_md5_unencrypted, transport, :direct) ==
+          transport in [:udp, :tcp],
+      proof: ~LEAN"""
+      simp [«cleartext_transport:ensures/1», Elixir.Sipper.Auth.«profile_allowed?/3», Elixir.Sipper.Auth.«transport_allowed?/2», Erlang.erlang.«==/2»]
+      all_goals split <;> simp_all
+      """
+    )
+
+    law(cleartext_requires_direct(transport),
+      ensures: Auth.profile_allowed?(:digest_md5_unencrypted, transport, :rfc3263) == false,
+      proof: ~LEAN"""
+      simp [«cleartext_requires_direct:ensures/1», Elixir.Sipper.Auth.«profile_allowed?/3»]
+      """
+    )
+
+    law(cleartext_algorithms(algorithm),
+      ensures:
+        Auth.algorithm_allowed?(:digest_md5_unencrypted, algorithm) ==
+          Auth.algorithm_allowed?(:tls_legacy_digest, algorithm),
+      proof: ~LEAN"""
+      simp [«cleartext_algorithms:ensures/1», Elixir.Sipper.Auth.«algorithm_allowed?/2»]
+      """
+    )
+
     law(legacy_endpoint(transport),
       ensures: Auth.transport_allowed?(:tls_legacy_digest, transport) == (transport == :tls),
       proof: ~LEAN"""

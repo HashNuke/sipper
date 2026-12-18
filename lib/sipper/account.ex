@@ -7,7 +7,7 @@ defmodule Sipper.Account do
   use Sipper.Status
 
   alias Sipper.Discovery.DNS
-  alias Sipper.TLS.Identity
+  alias Sipper.TLS.{Identity, Policy}
 
   alias Sipper.{
     Address,
@@ -331,10 +331,7 @@ defmodule Sipper.Account do
 
   @spec monitor(GenServer.server() | Probe.t()) :: reference() | nil
   def monitor(%Probe{account: account}) when is_pid(account) do
-    case GenServer.whereis(account) do
-      nil -> nil
-      pid -> Process.monitor(pid)
-    end
+    Process.monitor(account)
   end
 
   def monitor(account) do
@@ -435,7 +432,8 @@ defmodule Sipper.Account do
          :ok <- validate_public_options(account, mode),
          :ok <- Sipper.SessionTimer.validate(Keyword.get(account, :session_timer, :disabled)),
          {:ok, ip} <- validate_ip(Keyword.get(opts, :ip, @default_ip)),
-         {:ok, profile} <- validate_profile(Keyword.get(account, :profile, :standard), ip),
+         {:ok, profile} <-
+           validate_profile(Keyword.get(account, :profile, :standard), ip, account),
          {:ok, port} <- validate_port(Keyword.get(opts, :port, @default_port)),
          {:ok, advertised} <-
            validate_advertised(Keyword.get(opts, :advertised), ip),
@@ -506,25 +504,44 @@ defmodule Sipper.Account do
     end
   end
 
-  @spec validate_profile(term(), :inet.ip_address()) ::
+  @spec validate_profile(term(), :inet.ip_address(), keyword()) ::
           {:ok, Sipper.Auth.managed_profile()} | {:error, Error.t()}
-  defp validate_profile(profile, _) when profile in [:standard, :tls_legacy_digest],
-    do: {:ok, profile}
+  defp validate_profile(profile, _, _)
+       when profile in [:standard, :tls_legacy_digest, :digest_md5_tls],
+       do: {:ok, profile}
 
-  defp validate_profile(:loopback_lab, ip) do
+  defp validate_profile(:digest_md5_unencrypted, _, account) do
+    if Keyword.get(account, :transport) in [:udp, :tcp] and Keyword.get(account, :next_hop) != nil do
+      {:ok, :digest_md5_unencrypted}
+    else
+      {:error,
+       Error.new(:invalid_option, :admit,
+         summary: "unencrypted Digest requires explicit UDP or TCP and a fixed next hop"
+       )}
+    end
+  end
+
+  defp validate_profile(:loopback_lab, ip, _) do
     if loopback?(ip), do: {:ok, :loopback_lab}, else: {:error, Error.new(:invalid_option, :admit)}
   end
 
-  defp validate_profile(_, _), do: {:error, Error.new(:invalid_option, :admit)}
+  defp validate_profile(_, _, _), do: {:error, Error.new(:invalid_option, :admit)}
 
-  # RFC 8760 §§2,4. Legacy Digest is opt-in only on a verified TLS-only account.
+  # RFC 8760 §§2,4. MD5 compatibility must never change transport or enable discovery.
   @spec validate_digest_transport(Auth.managed_profile(), transport(), routing()) ::
           :ok | {:error, Error.t()}
   defp validate_digest_transport(profile, transport, routing) do
-    if Auth.profile_allowed?(profile, transport, routing),
-      do: :ok,
-      else:
+    cond do
+      Auth.profile_allowed?(profile, transport, routing) ->
+        :ok
+
+      profile == :digest_md5_unencrypted ->
+        {:error,
+         Error.new(:invalid_option, :admit, summary: "unencrypted Digest requires direct routing")}
+
+      true ->
         {:error, Error.new(:invalid_option, :admit, summary: "legacy Digest requires direct TLS")}
+    end
   end
 
   @spec validate_port(term()) :: {:ok, :inet.port_number()} | {:error, Error.t()}
@@ -695,12 +712,17 @@ defmodule Sipper.Account do
 
     with true <- Keyword.keyword?(tls),
          true <- Enum.uniq_by(tls, &elem(&1, 0)) == tls,
-         [] <- Keyword.keys(tls) -- [:trust, :client_identity],
+         [] <- Keyword.keys(tls) -- [:trust, :client_identity, :allow_tls_1_2, :post_quantum],
+         {:ok, policy} <- Policy.validate(tls),
          {:ok, trust} <- trust_options(Keyword.get(tls, :trust, :system), mode),
          {:ok, client} <- client_options(Keyword.fetch(tls, :client_identity)) do
-      {:ok, trust ++ client}
+      {:ok, [sipper_policy: policy] ++ trust ++ client}
     else
-      _invalid -> {:error, Error.new(:invalid_option, :admit, summary: "invalid TLS profile")}
+      :unavailable ->
+        {:error, Error.new(:invalid_option, :admit, summary: "post-quantum TLS unavailable")}
+
+      _invalid ->
+        {:error, Error.new(:invalid_option, :admit, summary: "invalid TLS profile")}
     end
   end
 
@@ -2775,8 +2797,6 @@ defmodule Sipper.Account do
   defp send_error({:error, :options_deadline}),
     do: {:error, Error.new(:options_deadline, :options)}
 
-  defp send_error({:error, :limit}), do: {:error, Error.new(:limit, :options)}
-
   defp send_error({:error, :auth_unavailable}),
     do: {:error, Error.new(:auth_unavailable, :authenticate)}
 
@@ -3651,7 +3671,11 @@ defmodule Sipper.Account do
       not Keyword.keyword?(opts) or Keyword.keys(opts) -- allowed != [] ->
         {:error, Error.new(:invalid_option, :admit)}
 
-      Keyword.fetch(opts, :contact_profile) not in [:error, {:ok, :legacy_tls}] ->
+      Keyword.fetch(opts, :contact_profile) not in [
+        :error,
+        {:ok, :legacy_tls},
+        {:ok, :explicit_tls_transport}
+      ] ->
         {:error, Error.new(:invalid_option, :admit)}
 
       Keyword.get(opts, :registrar, registrar) != registrar ->
@@ -3764,11 +3788,17 @@ defmodule Sipper.Account do
   # RFC 5630 §5.1.1.1 forbids generating this marker. Remove this
   # REGISTER-only exception when affected registrars route ordinary
   # SIP Contacts over the registering TLS connection.
-  @spec contact_parameters(nil | :legacy_tls, t(), keyword() | nil, :sip | :sips) ::
+  @spec contact_parameters(
+          nil | :legacy_tls | :explicit_tls_transport,
+          t(),
+          keyword() | nil,
+          :sip | :sips
+        ) ::
           {:ok, [{binary(), binary()}]} | {:error, Error.t()}
   defp contact_parameters(nil, _, _, _), do: {:ok, []}
 
-  defp contact_parameters(:legacy_tls, state, outbound, scheme) do
+  defp contact_parameters(profile, state, outbound, scheme)
+       when profile in [:legacy_tls, :explicit_tls_transport] do
     direct = state.routing == :direct and is_nil(outbound) and state.bind.advertised != nil
 
     if legacy_contact_allowed?(state.transport, direct, scheme == :sip) do

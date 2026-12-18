@@ -603,11 +603,6 @@ defmodule Sipper.BindingFlow do
   end
 
   @spec register_all(t()) :: t()
-  defp register_all(%{flows: []} = state) do
-    emit(state, {:ended, {:failed, Error.new(:no_route, :register)}})
-    state
-  end
-
   defp register_all(state) do
     Enum.reduce(state.flows, state, fn flow, state ->
       case send_register(state, flow, state.expires) do
