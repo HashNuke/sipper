@@ -27,12 +27,6 @@ Add Sipper to your Mix dependencies on Elixir 1.19 or later.
 
 Run `mix deps.get` to install it.
 
-## Security defaults
-
-- Set `transport: :tls` for verified TLS 1.3 signaling. Encrypt media separately.
-- [MD5 Digest and TLS 1.2](docs/peer-compatibility.md) require explicit opt-in.
-- For [incoming TLS calls](docs/incoming-calls.md#calls-on-a-registered-tls-connection), wait for `:registered`, then call `Sipper.listen/3` with the binding and trusted peers.
-
 ## Place a call from your app
 
 Give each outbound call a temporary worker with `Sipper.CallOwner`.
@@ -61,6 +55,24 @@ MyApp.Phone.hangup(owner)
 The session receives `{:sipper_call_owner, owner, event}` messages.
 Keep each SDP answer by leg and start audio when `{:connected, leg}`
 selects one. The worker stops when the call ends or the session exits.
+
+## Security defaults
+
+- Set `transport: :tls` for verified TLS 1.3 signaling. Encrypt media separately.
+- [MD5 Digest and TLS 1.2](docs/peer-compatibility.md) require explicit opt-in.
+- For [incoming TLS calls](docs/incoming-calls.md#calls-on-a-registered-tls-connection), wait for `:registered`, then call `Sipper.listen/3` with the binding and trusted peers.
+
+## Guides
+
+- [Managed outbound calls](docs/managed-calls.md)
+- [Incoming calls](docs/incoming-calls.md)
+- [Registration](docs/registration.md)
+- [Asterisk quick start](docs/asterisk.md)
+- [Protocol support](docs/protocol-support.md)
+- [Low-level SIP transactions](docs/low-level.md)
+- [API reference](https://hexdocs.pm/sipper/)
+- [Development and releases](docs/development.md)
+- [Changelog](CHANGELOG.md)
 
 ## UDP loopback benchmark
 
@@ -101,17 +113,7 @@ on that revision estimated 111 KiB of additional BEAM memory per dialog
 between 1 and 200 held calls. Each level ran three times for 60 seconds
 after setup transactions retired.
 
-## Guides
-
-- [Managed outbound calls](docs/managed-calls.md)
-- [Incoming calls](docs/incoming-calls.md)
-- [Registration](docs/registration.md)
-- [Asterisk quick start](docs/asterisk.md)
-- [Protocol support](docs/protocol-support.md)
-- [Low-level SIP transactions](docs/low-level.md)
-- [API reference](https://hexdocs.pm/sipper/)
-- [Development and releases](docs/development.md)
-- [Changelog](CHANGELOG.md)
+## License
 
 Licensed under [Apache 2.0](https://github.com/HashNuke/sipper/blob/main/LICENSE).
 See [NOTICE](https://github.com/HashNuke/sipper/blob/main/NOTICE) for attribution.
