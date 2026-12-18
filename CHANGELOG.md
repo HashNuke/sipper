@@ -1,37 +1,43 @@
 # Changelog
 
-## Unreleased
+## 0.8.0 - 2026-12-18
 
 ### Added
 
-- Configure private PBX accounts with `tls_source_port: :advertised` and
-  `dialog_routing: :private_pbx`. Both settings are opt-in.
-- Accept IPv6 listener peers and support up to 1024 endpoints with
-  `:peer_limit`. The default remains 64.
-
-- Allow MD5 Digest on a direct TLS account with `:digest_md5_tls` and mark a
-  registration Contact with `:explicit_tls_transport`. Existing names still work.
-- Add `:digest_md5_unencrypted` for explicitly selected UDP or TCP accounts
-  with a fixed next hop. The standard profile still rejects MD5.
-- Enable restricted TLS 1.2 per account with `tls: [allow_tls_1_2: true]`.
-  TLS accounts still require TLS 1.3 by default.
+- Accept exact IPv4 or IPv6 address and port pairs for incoming calls.
+  Use separate listeners for each address family. Incoming calls remain
+  opt-in with a default limit of 64 peers per listener. Set `peer_limit`
+  to allow up to 1,024.
+- Use `profile: :digest_md5_tls` for direct TLS accounts and
+  `contact_profile: :explicit_tls_transport` for registration Contacts.
+  The previous names `:tls_legacy_digest` and `:legacy_tls` remain aliases.
+- Allow MD5 Digest over explicitly selected UDP or TCP with
+  `profile: :digest_md5_unencrypted`, direct routing and a fixed numeric
+  next hop. The standard profile still rejects MD5. Prefer TLS for public
+  trunks because Digest does not encrypt signaling.
+- Allow TLS 1.2 per account with `tls: [allow_tls_1_2: true]` using
+  ECDHE and AES-GCM. TLS accounts still require TLS 1.3 by default.
 - Require ML-KEM-1024 and ML-DSA-87 on TLS 1.3 with
-  `tls: [post_quantum: :required]`. See [peer compatibility](docs/peer-compatibility.md).
+  `tls: [post_quantum: :required]` on a compatible OTP 29 runtime.
+  See [peer compatibility](docs/peer-compatibility.md).
+- Support private Asterisk accounts that need a fixed TLS source port
+  or a numeric TLS Contact. Opt in separately with
+  `tls_source_port: :advertised` and `dialog_routing: :private_pbx`.
 
 ### Changed
 
-- Development and CI use Elixir 1.20.5 and OTP 29.1.3. Update typespecs
-  using `Sipper.Discovery.record()` to `Sipper.Discovery.dns_record()`
-  to avoid the new built-in type name.
+- Rename `Sipper.Discovery.record()` to `Sipper.Discovery.dns_record()`
+  to avoid a built-in type name on OTP 29. Update typespecs that reference
+  the old name. Development and CI now use Elixir 1.20.5 and OTP 29.1.3.
 
 ### Fixed
 
-- Preserve a third loose route behind a verified UDP proxy pair on inbound
-  calls with `:loose_proxy` routing.
-- Send authenticated ACKs through a fixed UDP proxy that records both
-  interfaces when `transport: :udp` and `dialog_routing: :pinned_proxy`
-  are explicit. Standard routing keeps its original credential checks.
-
+- Accept a third loose route behind a verified UDP proxy pair with
+  `routing: :loose_proxy`. This fixes rejected inbound Telnyx calls.
+- Send authenticated ACKs and subsequent BYEs through the configured
+  UDP proxy when it records both interfaces. Explicitly set
+  `transport: :udp` and `dialog_routing: :pinned_proxy`. Standard routing
+  keeps its existing credential checks.
 - Report certificate hostname mismatches on OTP 29 as `:tls_identity`
   instead of a generic `:tls_handshake` error.
 

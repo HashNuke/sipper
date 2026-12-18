@@ -1,8 +1,8 @@
 # Peer compatibility
 
 Choose transport, Digest authentication and inbound routing separately on
-each managed account. The following options are available on the development
-branch. On 0.7.2 use the previous spellings in the last section.
+each managed account. Sipper 0.8.0 keeps the [previous spellings](#previous-spellings)
+for TLS Digest and registration Contact options.
 
 ## A Telnyx credential connection
 
