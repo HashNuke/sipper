@@ -1,4 +1,4 @@
-# Sipper
+# ![Sipper](docs/assets/sipper.svg)
 
 **Add SIP calling to your Elixir application.**
 

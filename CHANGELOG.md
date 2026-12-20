@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+
+- The README and HexDocs home page now use the new Sipper wordmark.
+
 ## 0.8.0 - 2026-12-18
 
 ### Added

@@ -1,0 +1,29 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1440 172" width="1440" height="172" role="img" aria-labelledby="name">
+  <title id="name">Sipper</title>
+  <desc>Two pairs of fine copper traces connect the Sipper wordmark to the edges.</desc>
+  <defs>
+    <linearGradient id="copper" gradientUnits="userSpaceOnUse" x1="0" x2="490">
+      <stop stop-color="#bf6656" stop-opacity="0"/>
+      <stop offset=".43" stop-color="#e17b5d"/>
+      <stop offset="1" stop-color="#ffce96"/>
+    </linearGradient>
+    <g id="pair" stroke="url(#copper)" stroke-width="2.8" fill="none">
+      <path d="M0 39H153Q171 39 184 52L224 92Q237 105 255 105H447"/>
+      <path d="M0 133H185Q203 133 216 120L256 80Q269 67 287 67H490"/>
+      <circle cx="455" cy="105" r="6.5"/>
+      <circle cx="497" cy="67" r="6.5" fill="#ffce96"/>
+    </g>
+  </defs>
+  <rect width="1440" height="172" rx="20" fill="#101013"/>
+  <use href="#pair"/>
+  <use href="#pair" transform="translate(1440 172) rotate(180)"/>
+  <g fill="#faf6f0" transform="translate(560.90 44.56) scale(0.74) skewX(0)">
+    <path d="M1 68h25c.9 9 7 13 18 13 9 0 14-3 14-9 0-5-4-7-13-9l-15-3C12 56 3 47 3 31 3 12 19-1 43-1c25 0 40 12 41 33H59c-1-8-7-12-17-12-9 0-13 3-13 8 0 4 3 7 12 9l15 3c19 4 29 13 29 29 0 20-16 33-42 33C17 102 2 90 1 68Z"/>
+    <path d="M93 27h25v73H93Z"/>
+    <path id="p" fill-rule="evenodd" d="M128 27h24v10c5-8 12-12 22-12 19 0 32 15 32 38 0 24-13 39-32 39-10 0-17-4-21-10v32h-25Zm39 20c-9 0-15 6-15 17 0 10 6 17 15 17s14-7 14-17c0-11-5-17-14-17Z"/>
+    <use href="#p" x="85"/>
+    <path fill-rule="evenodd" d="M372 70h-51c1 9 7 14 15 14 7 0 11-2 13-7h23c-3 15-17 25-37 25-24 0-39-15-39-38s16-39 39-39c24 0 38 16 37 40Zm-51-14h27c0-8-5-13-13-13s-13 5-14 13Z"/>
+    <path d="M380 27h24v12c4-10 12-15 25-13v24c-16-3-24 4-24 17v33h-25Z"/>
+    <circle fill="#ffaf80" cx="105.5" cy="7" r="13.5"/>
+  </g>
+</svg>
