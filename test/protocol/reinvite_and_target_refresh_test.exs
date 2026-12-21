@@ -682,10 +682,16 @@ defmodule Sipper.Protocol.ReinviteAndTargetRefreshTest do
     :sys.suspend(call.flow)
 
     try do
-      Process.sleep(240)
+      # RFC 3261 §9.2 depends on whether the INVITE final has been sent.
+      {final, raw} = response(ctx.peer, 488)
+      assert Message.cseq(final) == {1, "INVITE"}
+
       reply(ctx.peer, ctx.port, cancel)
-      response(ctx.peer, 488)
-      response(ctx.peer, 200)
+      {ok, _} = response(ctx.peer, 200)
+      assert Message.cseq(ok) == {1, "CANCEL"}
+
+      reply(ctx.peer, ctx.port, Message.set_body(req, @bytes, @mime))
+      assert {_, ^raw} = response(ctx.peer, 488)
     after
       :sys.resume(call.flow)
     end
