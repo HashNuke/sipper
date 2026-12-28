@@ -187,13 +187,11 @@ defmodule Sipper.Protocol.SIPDigestAuthenticationTest do
     challenge = challenge("lab", "nonce-late")
 
     peer =
-      TestLoopbackPeer.start(fn request ->
-        good = Message.response(request, 200, "OK", [])
-        late = challenge_response(request, 401, "WWW-Authenticate", challenge)
-        {:replies, [good, late], fn _ -> nil end}
+      TestLoopbackPeer.start(fn _request ->
+        {:reply, nil, fn request -> Message.response(request, 200, "OK", []) end}
       end)
 
-    {:ok, client} = Client.start_link(ip: {127, 0, 0, 1})
+    {:ok, client} = Client.start_link(ip: {127, 0, 0, 1}, t1: 50)
 
     {:ok, ref} =
       Client.options(client, "sip:600@127.0.0.1:#{peer.port}",
@@ -202,8 +200,13 @@ defmodule Sipper.Protocol.SIPDigestAuthenticationTest do
       )
 
     assert {:ok, %{status: 200}} = Client.await(ref, 2_000)
+    [request | _] = TestLoopbackPeer.requests(peer)
+    late = challenge_response(request, 401, "WWW-Authenticate", challenge)
+    assert :ok = TestLoopbackPeer.send_message(peer, late)
     Process.sleep(100)
-    assert length(TestLoopbackPeer.requests(peer)) == 1
+    requests = TestLoopbackPeer.requests(peer)
+    assert [^request, ^request | _] = requests
+    assert Enum.all?(requests, &(&1 == request))
   end
 
   test "a challenged INVITE keeps its Completed transaction for duplicate 401 ACK replay" do
