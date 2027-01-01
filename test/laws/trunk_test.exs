@@ -316,6 +316,20 @@ defmodule Sipper.Laws.TrunkTest do
   end
 
   laws "bounded listener" do
+    law(entry_capacity(count, limit),
+      requires:
+        is_integer(count) and count >= 0 and is_integer(limit) and limit >= 1 and limit <= 1024,
+      ensures: Trunk.entry_available?(count, limit) == count < limit,
+      proof: ~LEAN"""
+      simp only [«entry_capacity:requires/2», Lynx.Term.true,
+        Lynx.Except.andAlso_eq_true] at requires
+      cases count <;> simp [Erlang.erlang.«is_integer/1», Lynx.Term.true, Lynx.Term.false] at requires
+      cases limit <;> simp [Lynx.Term.true, Lynx.Term.false] at requires
+      simp [«entry_capacity:ensures/2», Elixir.Sipper.Trunk.«entry_available?/2»,
+        Erlang.erlang.«==/2», Erlang.erlang.«</2»]
+      """
+    )
+
     law(expanded(n),
       requires: is_integer(n) and n >= 1 and n <= 1024,
       ensures: TrunkRoute.peer_count_allowed?(n, 1024),

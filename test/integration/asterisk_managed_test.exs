@@ -67,6 +67,7 @@ defmodule Sipper.Integration.AsteriskManagedTest do
     assert {:ok, _} =
              Sipper.listen(inbound, self(),
                peers: [{{127, 0, 0, 2}, 5060}, peer],
+               entry_limit: 1000,
                decision_timeout: 1200
              )
 
