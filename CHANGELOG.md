@@ -1,6 +1,12 @@
 # Changelog
 
-## Unreleased
+## 0.8.1 - 2027-01-01
+
+### Added
+
+- Set `entry_limit` in `Sipper.listen/3` or `Sipper.listen/4` to allow between
+  1 and 1,024 retained incoming invitations per listener. The default stays
+  at 128 and `pending_limit` still bounds invitations awaiting a decision.
 
 ### Changed
 

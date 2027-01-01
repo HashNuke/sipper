@@ -59,7 +59,8 @@ defmodule Sipper.Trunk do
           dispatcher: pid() | nil,
           monitor: reference(),
           channel: :atomics.atomics_ref(),
-          limit: pos_integer(),
+          entry_limit: 1..1024,
+          pending_limit: 1..128,
           timeout: pos_integer(),
           entries: %{reference() => entry()}
         }
@@ -111,8 +112,9 @@ defmodule Sipper.Trunk do
     with {:ok, peers, mode, opts} <- TrunkRoute.policy(state.ip, peer, opts),
          {:ok, port} <- listener_port(state, lease, peers),
          true <- Process.alive?(dispatcher) and Keyword.keyword?(opts),
-         [] <- Keyword.keys(opts) -- [:pending_limit, :decision_timeout],
-         limit when limit in 1..128 <- Keyword.get(opts, :pending_limit, 16),
+         [] <- Keyword.keys(opts) -- [:entry_limit, :pending_limit, :decision_timeout],
+         entry_limit when entry_limit in 1..1024 <- Keyword.get(opts, :entry_limit, 128),
+         pending_limit when pending_limit in 1..128 <- Keyword.get(opts, :pending_limit, 16),
          timeout when timeout in 1..30_000 <- Keyword.get(opts, :decision_timeout, 15_000) do
       monitor = Process.monitor(dispatcher, tag: :trunk_down)
 
@@ -123,7 +125,8 @@ defmodule Sipper.Trunk do
         dispatcher: dispatcher,
         monitor: monitor,
         channel: channel,
-        limit: limit,
+        entry_limit: entry_limit,
+        pending_limit: pending_limit,
         timeout: timeout,
         entries: %{}
       }
@@ -420,12 +423,16 @@ defmodule Sipper.Trunk do
     end
   end
 
+  @doc false
+  @spec entry_available?(non_neg_integer(), 1..1024) :: boolean()
+  def entry_available?(count, limit), do: count < limit
+
   @spec available?(t()) :: boolean()
   defp available?(t),
     do:
       :atomics.get(t.channel, 1) == 0 and is_pid(t.dispatcher) and Process.alive?(t.dispatcher) and
-        map_size(t.entries) < 128 and
-        Enum.count(t.entries, fn {_, entry} -> entry.phase == :pending end) < t.limit
+        entry_available?(map_size(t.entries), t.entry_limit) and
+        Enum.count(t.entries, fn {_, entry} -> entry.phase == :pending end) < t.pending_limit
 
   @spec valid?(Message.t()) :: boolean()
   defp valid?(req) do

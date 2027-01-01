@@ -405,6 +405,59 @@ defmodule Sipper.Protocol.TrunkTest do
   end
 
   @tag :default
+  test "a connected invitation fills the entry limit without blocking teardown", c do
+    assert {:ok, _} = Sipper.listen(c.ua, self(), peers: [{@ip, c.p}], entry_limit: 1)
+    {i, final} = accept(c)
+    wire(c, dialog_request(c, final, "ACK"))
+    assert_receive {:sipper_invitation, ^i, :connected}, 300
+
+    wire(c, invite(c, "other"))
+    packet(c, 100)
+    packet(c, 503)
+    refute_received {:sipper_incoming, _, _}
+
+    wire(c, dialog_request(c, final, "BYE"))
+    packet(c, 200)
+    assert_receive {:sipper_invitation, ^i, {:ended, :remote, :remote_bye}}
+  end
+
+  @tag :default
+  test "128 retained entries fill the default listener", c do
+    assert {:ok, _} = Sipper.listen(c.ua, self(), peers: [{@ip, c.p}])
+    fill_default_capacity(c)
+    wire(c, invite(c, "next"))
+    packet(c, 100)
+    packet(c, 503)
+    refute_received {:sipper_incoming, _, _}
+  end
+
+  @tag :default
+  test "a larger listener admits entry 129 and still bounds pending decisions", c do
+    assert {:ok, _} = Sipper.listen(c.ua, self(), {@ip, c.p}, entry_limit: 1000, pending_limit: 1)
+    fill_default_capacity(c)
+    admission(c, invite(c, "next"))
+    wire(c, invite(c, "pending"))
+    packet(c, 100)
+    packet(c, 503)
+    refute_received {:sipper_incoming, _, _}
+  end
+
+  # Populate the admission table without running hundreds of simultaneous SIP timers.
+  @spec fill_default_capacity(map()) :: map()
+  defp fill_default_capacity(c) do
+    {i, final} = accept(c)
+    wire(c, dialog_request(c, final, "ACK"))
+    assert_receive {:sipper_invitation, ^i, :connected}, 300
+
+    :sys.replace_state(c.ep, fn st ->
+      entries = st.routing.trunk.entries
+      [entry] = Map.values(entries)
+      full = Enum.reduce(2..128, entries, fn _, acc -> Map.put(acc, make_ref(), entry) end)
+      put_in(st.routing.trunk.entries, full)
+    end)
+  end
+
+  @tag :default
   test "only the administrator may install a live dispatcher with bounded options", c do
     peer = {@ip, c.p}
 
@@ -412,6 +465,10 @@ defmodule Sipper.Protocol.TrunkTest do
              Task.await(Task.async(fn -> Sipper.listen(c.ua, self(), peer) end))
 
     for options <- [
+          [entry_limit: 0],
+          [entry_limit: 1025],
+          [entry_limit: 1.0],
+          [entry_limit: 1, entry_limit: 2],
           [pending_limit: 0],
           [decision_timeout: 30_001],
           [unknown: true],
@@ -420,7 +477,7 @@ defmodule Sipper.Protocol.TrunkTest do
       assert {:error, %Error{kind: :invalid_option}} = Sipper.listen(c.ua, self(), peer, options)
     end
 
-    assert {:ok, _} = Sipper.listen(c.ua, self(), peer)
+    assert {:ok, _} = Sipper.listen(c.ua, self(), peer, entry_limit: 1024)
     assert {:error, %Error{kind: :busy}} = Sipper.listen(c.ua, self(), peer)
   end
 

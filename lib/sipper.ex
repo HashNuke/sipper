@@ -51,7 +51,8 @@ defmodule Sipper do
                client_identity: {:pem_files, binary(), binary()}
              ]}
           | {:session_timer, session_timer()}
-  @type listen_option :: {:pending_limit, 1..128} | {:decision_timeout, 1..30_000}
+  @type listen_option ::
+          {:entry_limit, 1..1024} | {:pending_limit, 1..128} | {:decision_timeout, 1..30_000}
   @type trunk_option ::
           listen_option()
           | {:binding, Binding.t()}
@@ -140,8 +141,10 @@ defmodule Sipper do
   The original positional peer form remains loopback-only.
   Pass all keyword options together in the third argument when using `:peers`.
   Only the account administrator may install a dispatcher. The result
-  is the local port at installation. Set `:pending_limit` to 1..128 (default 16)
-  and `:decision_timeout` to 1..30_000 ms (default 15_000).
+  is the local port at installation. Set `:entry_limit` to 1..1024 (default 128)
+  to bound all incoming invitations retained by this listener, including
+  connected calls. Set `:pending_limit` to 1..128 (default 16) for invitations
+  awaiting a decision and `:decision_timeout` to 1..30_000 ms (default 15_000).
 
   The dispatcher receives `{:sipper_incoming, invitation, admission}`.
   The current owner receives `{:sipper_invitation, invitation, event}`.

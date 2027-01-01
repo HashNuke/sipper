@@ -31,6 +31,25 @@ Use `Sipper.answer(call, exchange, body)` for a pending SDP exchange on
 a call. See the [incoming dispatcher example](https://github.com/HashNuke/sipper/blob/main/examples/managed/README.md#incoming)
 for assignment and cleanup.
 
+## Listener capacity
+
+Each listener retains up to 128 incoming invitations by default. To change
+this limit, pass an integer from 1 to 1024 when installing the listener.
+
+```elixir
+{:ok, port} = Sipper.listen(account, self(), peers: [peer_address], entry_limit: 1000)
+```
+
+Pending decisions, accepted calls and entries retained to handle
+retransmissions share this budget. A full listener refuses a new eligible
+INVITE with 503. Existing calls can still complete. Sipper allocates entries
+as invitations arrive. Raising the limit does not reserve space for calls.
+
+The separate `:pending_limit` (default 16, range 1 to 128) still bounds
+invitations awaiting the application's decision. Transaction limits also
+apply. Measure sustainable capacity with your own traffic before raising
+the limit in production.
+
 ## Trusted UDP peers
 
 List exact IPv4 or IPv6 address and port pairs in `:peers`. The default limit

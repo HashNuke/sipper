@@ -15,7 +15,7 @@ defmodule Sipper.TrunkRoute do
     with true <- Keyword.keyword?(opts),
          [] <-
            Keyword.keys(opts) --
-             [:peers, :peer_limit, :routing, :pending_limit, :decision_timeout],
+             [:peers, :peer_limit, :routing, :entry_limit, :pending_limit, :decision_timeout],
          peers when is_list(peers) <- Keyword.get(opts, :peers),
          true <- peer_count_allowed?(length(peers), Keyword.get(opts, :peer_limit, 64)),
          true <- Enum.uniq(peers) == peers and Enum.all?(peers, &peer?/1),
